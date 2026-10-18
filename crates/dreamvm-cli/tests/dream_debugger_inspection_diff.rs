@@ -28,7 +28,12 @@ fn compare(entry: &str, enabled: bool) {
         }
         let schedulers = if matches!(
             entry,
-            "spinning_shape" | "external_shape" | "fun_shape" | "apply_shape" | "mixed_shape"
+            "spinning_shape"
+                | "external_shape"
+                | "fun_shape"
+                | "apply_shape"
+                | "mixed_shape"
+                | "file_fallback_shape"
         ) {
             "2"
         } else {
@@ -52,6 +57,9 @@ fn compare(entry: &str, enabled: bool) {
     assert_eq!(stock.code(), 0, "pinned inspection: {}", stock.combined());
     let pinned_producer = match entry {
         "mixed_shape" => Some("mixed=consistent_context\nmixed_exit=killed\n"),
+        "file_fallback_shape" => {
+            Some("file_fallback=consistent_context\nfile_fallback_exit=killed\n")
+        }
         "external_shape" => Some(
             r#"producer={external,2,[{value,-7},{value,counter}],[{1,[{function,{debugger_inspection_probe,external_spin,2}},{line,380}],#{code => {opaque,1},slots => []}},{0,'<terminate process normally>',#{code => {opaque,0},slots => []}}]}
 producer_exit=killed
@@ -167,4 +175,9 @@ fn variable_apply_context_matches_original_suspended_arguments() {
 #[test]
 fn mixed_arity_call_context_agrees_with_the_admitted_frame() {
     compare("mixed_shape", true);
+}
+
+#[test]
+fn loaded_intercept_module_fallback_keeps_the_actual_stop_context() {
+    compare("file_fallback_shape", true);
 }
