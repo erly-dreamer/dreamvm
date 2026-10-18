@@ -4,5 +4,6 @@ mod exit;
 #[cfg(feature = "beam")]
 mod parked;
 mod port;
+mod publish;
 mod residents;
 mod test_hooks;
