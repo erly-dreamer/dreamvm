@@ -768,7 +768,7 @@ async fn drive(
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).
 
-        let Ok(etf_term) = owned_to_etf(dream_term) else {
+        let Ok(mut etf_term) = owned_to_etf(dream_term) else {
             continue;
         };
 
