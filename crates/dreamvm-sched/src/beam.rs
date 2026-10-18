@@ -14298,8 +14298,8 @@ mod tests {
             .unwrap();
     }
 
-    /// A distribution monitor exit folds into the subscribed watcher's DOWN
-    /// mailbox message and wakes its real scheduler task.
+    /// Distribution monitor exits fold default and custom-tagged DOWN messages
+    /// into the subscribed watcher's mailbox and wake its real scheduler task.
     #[test]
     fn apply_monitor_p_exit_live_target_pushes_down_signal() {
         let atom_table = AtomTable::default();
@@ -14309,12 +14309,26 @@ mod tests {
         let watched = make_erl_pid_remote("remote@host");
         let watched_pid = DreamPid::external(watched.clone());
         let ref_ = make_local_ref(&sched, 77);
+        let tagged_ref = make_local_ref(&sched, 78);
+        let custom_tag = erly_symbols::Atom::known("custom_down");
         sched
             .test_with_resident_mut_preserving_membership(&watcher_pid, |process| {
                 process
                     .try_reserve_selected_process_monitor_origin()
                     .unwrap();
+                process.try_reserve_selected_monitor_tag().unwrap();
                 process.commit_selected_process_monitor_origin(ref_.clone(), watched_pid.clone());
+                process
+                    .try_reserve_selected_process_monitor_origin()
+                    .unwrap();
+                process.commit_selected_process_monitor_origin(
+                    tagged_ref.clone(),
+                    watched_pid.clone(),
+                );
+                process.rare_mut().selected_monitor_tags.insert(
+                    tagged_ref.clone(),
+                    OwnedTerm::portable_atom(custom_tag.clone()),
+                );
             })
             .unwrap();
 
@@ -14327,26 +14341,54 @@ mod tests {
             from: dreamvm_resources::DistMonitorObject::Pid(watched_pid.clone()),
             reason: dreamvm_resources::SelectedEtfExitReason::Normal,
         });
+        sched.dist_inbox_sender().push(DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(resident_pid(
+                &sched,
+                &watcher_pid,
+            )),
+            ref_: local_fixture_ref(&sched, &tagged_ref),
+            from: dreamvm_resources::DistMonitorObject::Pid(watched_pid.clone()),
+            reason: dreamvm_resources::SelectedEtfExitReason::Normal,
+        });
         settle_selected_dist_fixture_inputs(&mut sched);
 
         let down = sched
             .test_take_mailbox_message(&watcher_pid)
             .unwrap()
             .expect("the subscribed watcher receives DOWN");
+        let tagged_down = sched
+            .test_take_mailbox_message(&watcher_pid)
+            .unwrap()
+            .expect("the subscribed watcher receives custom-tagged DOWN");
         assert_eq!(
-            dreamvm_etf::owned_to_etf(down).unwrap(),
-            erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
-                erly_etf::Term::Reference(ref_.to_erly()),
-                erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
-                erly_etf::Term::Pid(watched_pid.to_erly()),
-                erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
-            ])
+            vec![
+                dreamvm_etf::owned_to_etf(down).unwrap(),
+                dreamvm_etf::owned_to_etf(tagged_down).unwrap(),
+            ],
+            vec![
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+                    erly_etf::Term::Reference(ref_.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                    erly_etf::Term::Pid(watched_pid.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
+                ]),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(custom_tag),
+                    erly_etf::Term::Reference(tagged_ref.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+                    erly_etf::Term::Pid(watched_pid.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("normal")),
+                ]),
+            ]
         );
         sched
             .test_with_resident(&watcher_pid, |process| {
                 assert_eq!(process.status, dreamvm_process::ProcessStatus::Runnable);
-                assert!(!process.rare_opt().unwrap().monitors_out.contains_key(&ref_));
+                let rare = process.rare_opt().unwrap();
+                assert!(!rare.monitors_out.contains_key(&ref_));
+                assert!(!rare.monitors_out.contains_key(&tagged_ref));
+                assert!(!rare.selected_monitor_tags.contains_key(&tagged_ref));
             })
             .unwrap();
         assert!(

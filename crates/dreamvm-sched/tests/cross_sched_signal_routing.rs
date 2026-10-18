@@ -333,7 +333,7 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
 // ---------------------------------------------------------------------------
 
 /// A dying monitored process Q on scheduler 1, watched by P on scheduler 0, must
-/// deliver `{'DOWN', Ref, process, Q, Reason}` to P. The `exit_process`
+/// deliver default and custom-tagged DOWN tuples to P. The `exit_process`
 /// monitor-DOWN cascade runs under scheduler 1's Store authority; P (the
 /// watcher) is sibling-owned, so the cascade must route the `Signal::Down`
 /// cross-scheduler. Before the fix, the bare owner-local lookup missed P and
@@ -346,6 +346,11 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         .vm_identity_domain()
         .mint_ref([5, 0, 0])
         .expect("the monitor reference fits the scheduler VM");
+    let tagged_mref = scheds[SCHED_Q]
+        .vm_identity_domain()
+        .mint_ref([6, 0, 0])
+        .expect("the tagged monitor reference fits the scheduler VM");
+    let custom_tag = Atom::from_utf8(b"custom_down").unwrap();
 
     // Seed the monitor: P (watcher) records monitors_out[ref] = Q on scheduler 0;
     // Q (target) records monitors_in[ref] = P on scheduler 1.
@@ -355,6 +360,15 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
                 .rare_mut()
                 .monitors_out
                 .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
+            p_proc.try_reserve_selected_monitor_tag().unwrap();
+            p_proc.rare_mut().selected_monitor_tags.insert(
+                tagged_mref.clone(),
+                OwnedTerm::portable_atom(custom_tag.clone()),
+            );
+            p_proc
+                .rare_mut()
+                .monitors_out
+                .insert(tagged_mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
         })
         .expect("P on sched 0");
     scheds[SCHED_Q]
@@ -363,6 +377,10 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
                 .rare_mut()
                 .monitors_in
                 .insert(mref.clone(), p.clone());
+            q_proc
+                .rare_mut()
+                .monitors_in
+                .insert(tagged_mref.clone(), p.clone());
         })
         .expect("Q on sched 1");
 
@@ -397,6 +415,28 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
         )),
         "sibling monitor must deliver exact Ref, current-VM Q and boom: {delivered:?}"
     );
+    assert!(
+        delivered.iter().any(|message| is_signal_message(
+            message,
+            "custom_down",
+            &q,
+            Some(&tagged_mref.to_erly())
+        )),
+        "sibling monitor must retain its custom DOWN tag: {delivered:?}"
+    );
+    assert_eq!(
+        delivered.len(),
+        2,
+        "each monitor publishes exactly one DOWN"
+    );
+    scheds[SCHED_P]
+        .test_with_resident(&p, |process| {
+            let rare = process.rare_opt().unwrap();
+            assert!(!rare.monitors_out.contains_key(&mref));
+            assert!(!rare.monitors_out.contains_key(&tagged_mref));
+            assert!(!rare.selected_monitor_tags.contains_key(&tagged_mref));
+        })
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------
