@@ -914,6 +914,19 @@ mod tests {
         draft
             .verify_operation_receipts(&module)
             .expect("original source, debit and poll obligations");
+        for site in draft.plan.sites() {
+            let instruction = &module.instructions[site.source.offset.index()];
+            let expected = if matches!(site.flow, TermControlFlow::BeforeInstructionEscape) {
+                0
+            } else {
+                StandardCost::cost(instruction)
+            };
+            assert_eq!(
+                site.opcode_debit, expected,
+                "original callback source debit at {:?}",
+                site.source
+            );
+        }
         for required in [
             TermControlOperation::Send,
             TermControlOperation::LoopRec,

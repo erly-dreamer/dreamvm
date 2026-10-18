@@ -76,6 +76,9 @@ escapes; handlers and unrelated backward edges refuse. Function-clause failure
 retains original before-instruction deopt. Runtime operation receipts,
 paid-phase publication, helper layout and complete consumer qualification
 remain required before activating this extension.
+The admitted Send retains its ordinary-call source debit; unadmitted tail
+calls remain unpaid before-instruction escapes. Each debit already enters the
+plan fingerprint and the scoped product key, independently of context ABI.
 
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
