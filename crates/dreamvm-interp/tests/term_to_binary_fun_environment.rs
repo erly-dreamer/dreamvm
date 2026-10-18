@@ -108,7 +108,7 @@ fn repeated_fun_environment_serialization_matches_pinned_otp() {
             .map(dreamvm_etf::owned_to_etf)
             .unwrap_or_else(|error| panic!("DREAM work({mode}) failed: {error}"))
             .expect("DREAM fixed-work result must project to ETF");
-        assert_row_matches_otp(mode, &dream_row, &otp_row);
+        assert_row_matches_otp(mode, &dream_row, otp_row);
     }
 }
 
