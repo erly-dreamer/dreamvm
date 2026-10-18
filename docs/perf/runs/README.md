@@ -20,6 +20,7 @@ in [`../experiments/`](../experiments/README.md).
 
 - [Remote call cache and plain-site shortcuts, 2026-10-18](remote-call-cache-2026-10-18.md)
 - [Inline map queries and compound exact equality, 2026-10-18](inline-map-query-2026-10-18.md)
+- [Yielding BIF slices continue in the open slot, 2026-10-18](yielding-slice-slot-2026-10-18.md)
 
 - [Per-instruction large copies and X-register clearing, 2026-10-18](dispatch-copies-and-x-register-clearing-2026-10-18.md)
 
