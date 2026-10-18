@@ -1,0 +1,143 @@
+//! A slot reads and builds process storage through bounded qualification work.
+//!
+//! Every operand read once reopened the process's B5 storage, upgraded the
+//! owner's term-domain edge and read the VM wire identity; construction
+//! admitted each operand word as a root. These laws count that work per
+//! operation on real fixtures, as the difference between a short and a long
+//! run of one workload so spawn, exit and activation cancel.
+#![cfg(feature = "test-observability")]
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_term::storage_access_observation::{self as access, StorageAccessCounts};
+use erly_etf::Term;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+struct Cost {
+    access: StorageAccessCounts,
+    instructions: u64,
+}
+
+fn measure(function: &str, n: i32) -> Cost {
+    let function = function.to_owned();
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut module = None;
+            for name in ["otp/erlang", "otp/lists", "slot_storage_probe"] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
+                        .unwrap();
+                let activated = scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
+                if name == "slot_storage_probe" {
+                    module = Some(activated);
+                }
+            }
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler.atom_table().intern(&function).unwrap(),
+                    &[Term::Integer(n)],
+                )
+                .unwrap();
+            access::reset();
+            dreamvm_interp::dispatch_observation::reset();
+            let pid = scheduler.spawn_activated_module(
+                Arc::clone(&module.unwrap()),
+                entry,
+                SpawnOpts::default(),
+            );
+            for _ in 0..(100 * n as usize + 10_000) {
+                match scheduler.run_one() {
+                    RunResult::Exited(exited, _, _) if exited == pid => {
+                        return Cost {
+                            access: access::snapshot(),
+                            instructions: dreamvm_interp::dispatch_observation::snapshot()
+                                .instructions,
+                        };
+                    }
+                    RunResult::Exception(exited, error) if exited == pid => {
+                        panic!("{function}({n}) raised {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("{function}({n}) did not finish");
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Per-unit cost: the difference of a long and a short run over the extra units.
+fn per_unit(function: &str, short: i32, long: i32) -> [f64; 5] {
+    let (a, b) = (measure(function, short), measure(function, long));
+    let units = f64::from(long - short);
+    let diff = |long: u64, short: u64| (long as f64 - short as f64) / units;
+    [
+        diff(b.access.source_openings, a.access.source_openings),
+        diff(b.access.domain_upgrades, a.access.domain_upgrades),
+        diff(b.access.wire_identity_reads, a.access.wire_identity_reads),
+        diff(
+            b.access.build_root_admissions,
+            a.access.build_root_admissions,
+        ),
+        diff(b.instructions, a.instructions),
+    ]
+}
+
+/// Ceilings per unit: `[openings, upgrades, wire reads, build admissions]`.
+/// They are the cost at the start of the series, rounded up; each commit that
+/// removes work tightens its row.
+fn assert_within(function: &str, short: i32, long: i32, ceilings: [f64; 4]) {
+    let cost = per_unit(function, short, long);
+    eprintln!("{function}: per unit {cost:?} (openings, upgrades, wire, admissions, instructions)");
+    let names = [
+        "source openings",
+        "domain upgrades",
+        "wire identity reads",
+        "build root admissions",
+    ];
+    for ((name, got), ceiling) in names.iter().zip(cost).zip(ceilings) {
+        assert!(
+            got <= ceiling,
+            "{function}: {got} {name} per unit exceeds {ceiling}"
+        );
+    }
+}
+
+#[test]
+fn a_ring_hop_stays_within_its_storage_bounds() {
+    assert_within("hop", 50, 150, [64.0, 8.0, 4.0, 0.0]);
+}
+
+#[test]
+fn a_call_round_trip_stays_within_its_storage_bounds() {
+    assert_within("call", 50, 150, [68.0, 9.0, 4.0, 0.0]);
+}
+
+#[test]
+fn a_skipped_message_stays_within_its_storage_bounds() {
+    assert_within("selp", 100, 300, [21.0, 1.0, 1.0, 0.0]);
+}
+
+#[test]
+fn a_cons_cell_stays_within_its_storage_bounds() {
+    assert_within("cons", 1000, 3000, [3.1, 0.0, 0.0, 2.1]);
+}

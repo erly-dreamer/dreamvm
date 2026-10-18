@@ -801,6 +801,8 @@ impl RegionSetOwner {
                 if word == ExecutionWord::non_value() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
+                #[cfg(feature = "test-observability")]
+                crate::storage_access_observation::note_build_root_admission();
                 admission
                     .admit(&identity, word)
                     .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;

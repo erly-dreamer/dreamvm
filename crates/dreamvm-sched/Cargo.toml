@@ -113,6 +113,7 @@ test-observability = [
     "dreamvm-gc?/test-observability",
     "dreamvm-interp?/test-observability",
     "dreamvm-process/test-observability",
+    "dreamvm-term/test-observability",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could

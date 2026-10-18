@@ -412,6 +412,9 @@ pub use selected_rustler_call::{ResidentRustlerCallCompletion, ResidentRustlerCa
 pub mod code_service_observation;
 pub mod cpu_topology;
 mod dispatch;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub mod dispatch_observation;
 mod dispatch_trace;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
@@ -9971,6 +9974,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
+            #[cfg(feature = "test-observability")]
+            {
+                dispatch_observation::note_instruction();
+                if self.process.selected_completed_call_trace_entry.is_some()
+                    || self.process.admitted_beam_call_entry.is_some()
+                    || self.process.paid_call_source.is_some()
+                    || self.process.resident_stateless_bif.is_some()
+                    || self.process.saved_call_refresh_pending
+                    || self.process.has_native_call_state()
+                    || self.process.debugger_x_context.is_some()
+                {
+                    dispatch_observation::note_gate_check();
+                }
+            }
 
             // K3 alloc-pressure: yield the slot when the reduction budget is
             // spent OR the running process has crossed its young-generation

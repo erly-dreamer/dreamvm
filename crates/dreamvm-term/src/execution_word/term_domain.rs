@@ -1330,6 +1330,8 @@ impl PublicationTargetMarker {
     /// Validate the marker's nonowning term-domain edge for a lexical read
     /// that does not project local identities into wire vocabulary.
     pub(super) fn validate_domain_liveness(&self) -> Result<(), TermDomainClockRejection> {
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_domain_upgrade();
         let _state = self
             .domain
             .upgrade()
@@ -1340,6 +1342,11 @@ impl PublicationTargetMarker {
     pub(super) fn current_vm_wire_identity(
         &self,
     ) -> Result<(erly_symbols::Atom, u32), TermDomainClockRejection> {
+        #[cfg(feature = "test-observability")]
+        {
+            crate::storage_access_observation::note_domain_upgrade();
+            crate::storage_access_observation::note_wire_identity_read();
+        }
         let state = self
             .domain
             .upgrade()

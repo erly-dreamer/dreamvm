@@ -15,6 +15,10 @@ compile_error!("DREAM execution words require a 64-bit pointer target");
 #[doc(hidden)]
 pub mod collection_allocation_observation;
 
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub mod storage_access_observation;
+
 #[cfg(any(test, feature = "test-observability"))]
 mod binary_window_allocation_fault;
 #[cfg(any(test, feature = "test-observability"))]

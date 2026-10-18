@@ -7366,6 +7366,8 @@ struct QualifiedResidentMapOrigin<'owner> {
 
 impl<'owner> LiveB5Source<'owner> {
     fn open(owner: &'owner RegionSetOwner) -> Result<Self, B5RelocationRejection> {
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_source_opening();
         let (base, allocation) = owner.live_base_and_layout()?;
         if allocation.size() == size_of::<B5Header>() {
             return Ok(Self {
@@ -7439,6 +7441,8 @@ impl<'owner> LiveB5Source<'owner> {
     fn open_region_set_detach(
         owner: &'owner RegionSetOwner,
     ) -> Result<Self, B5RelocationRejection> {
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_source_opening();
         let (base, allocation) = owner.live_base_and_layout()?;
         if allocation.size() == size_of::<B5Header>() {
             return Ok(Self {

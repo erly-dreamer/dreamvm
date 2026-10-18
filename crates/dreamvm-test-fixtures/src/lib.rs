@@ -1106,6 +1106,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "signal_drain_sites",
     // A loop of erlang:yield/0 round trips, to count what a slot exit costs.
     "slot_route_lookups",
+    // Hop, call, selective-receive and cons workloads for the storage access laws.
+    "slot_storage_probe",
     // Ordinary execution roots retained across explicit GC, compiled with pinned OTP.
     "observed_gc",
     "async_bif_trap",
