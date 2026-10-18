@@ -2328,8 +2328,9 @@ invoking its current-role callback, with current caller and timeout-close
 options. The original inherited-alarm differential qualifies a finite busy
 alarm reaching the same pending CONNECT after FDOPEN and infinity, with its
 exact original reference, pending old send reply, empty wrapper queue and
-complete donor cleanup. Timeout-close cohort revocation, other alarm/role
-combinations, FORCE, sendfile and owned descriptor retirement remain open.
+complete donor cleanup. The passive borrowed timeout-close control below
+qualifies cohort revocation. Other alarm/role combinations, active/exit behavior,
+FORCE, sendfile and owned descriptor retirement remain open.
 Unused timer preparation retires at the original offloan publication frontier,
 without retaining capacity or notice credits behind blocked payload IO.
 
@@ -2341,5 +2342,8 @@ queue revocation and current interest withdrawal together. PREBOUND retains its
 original descriptor, Connected role and halves; native Resource close is
 unchanged. The bank marks its retained input discarded before the callback's
 original buffer unlock, notices and wakes retire under independent containment.
-The original timeout-close differential still needs its actual after result;
-owned descriptor absence and other pending-role combinations remain open.
+The original passive borrowed timeout-close differential qualifies its exact
+reply, empty queue, retained descriptor and status, same-Port send reuse,
+physical prefix without discarded tail, and donor survival after wrapper close.
+Owned descriptor absence, active/exit behavior and other pending-role
+combinations remain unqualified.

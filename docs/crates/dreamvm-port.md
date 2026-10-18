@@ -1166,8 +1166,10 @@ selects the actual popped request identity or send callback through its current
 role; current caller replacement is serialized by the original output history.
 The original inherited-send-alarm differential qualifies current Connecting
 expiry after FDOPEN and infinity, retaining the original CONNECT reference,
-old send reply, queue-clear disposition and donor cleanup. Other shared-alarm
-combinations and timeout-close cohort revocation remain unqualified.
+old send reply, queue-clear disposition and donor cleanup. The passive borrowed
+timeout-close control also qualifies current queue revocation and subsequent
+reuse of the same Port and donor without its discarded logical tail. Other
+shared-alarm, pending-input and active/exit combinations remain unqualified.
 
 Finite canonical requests now retain a move-only receipt to their actual
 callback-owned deadline entry. Multi entries are ordered independently of

@@ -168,6 +168,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   dispatch applies to the one driver alarm. CONNECT infinity leaves an earlier
   finite busy-send alarm intact; its expiry in Connecting completes the
   CONNECT reference with timeout instead of replying to the old send caller.
+  For a borrowed PREBOUND descriptor, `tcp_desc_close` clears logical input and
+  output, while `erl_inet_close` withdraws current interest but retains the
+  descriptor and Connected state. A passive timeout-close can therefore be
+  followed by another send on the same Port.
 - **Mitigation:** retain actual selected events across replacement and dispatch
   their callbacks through the current driver state. Do not reinterpret a
   successful callback by adding a peername check. A queued TCP write alone is
@@ -175,7 +179,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   the remote application reads.
 - **Authority:** pinned OTP 29.0.5 `inet_drv.c`, `inet_ctl_fdopen`,
   `tcp_inet_output`'s Connecting branch, `TCP_REQ_CONNECT`,
-  `tcp_inet_timeout`, and `add_multi_timer`.
+  `tcp_inet_timeout`, `add_multi_timer`, `tcp_inet_send_timeout`,
+  `tcp_desc_close`, and `erl_inet_close`.
 - **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
   stream write and varies only whether its peer drains it. A fresh IPv4
   CONNECT on the same Port times out with the old event unready, but returns
@@ -184,7 +189,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   survival independently of queued-output flushing. The same fixture's
   `connect_inherited_alarm/0` establishes a real busy-send alarm before FDOPEN
   and infinite CONNECT, then checks the exact CONNECT ref, pending former
-  send ref, cleared queue and donor survival through teardown.
+  send ref, cleared queue and donor survival through teardown. Its
+  `timeout_close/0` control checks the retained descriptor and status, then
+  same-Port reuse with an exact physical prefix and marker that excludes the
+  discarded logical tail, followed by donor reuse after wrapper close.
 
 ## Modern socket counters
 

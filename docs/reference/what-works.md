@@ -224,6 +224,11 @@ with an infinite timeout. If it expires while the Port is Connecting, the
 original CONNECT reference receives `{error, timeout}`, the wrapper queue is
 cleared, and the former send reply stays pending. Borrowed donors remain open.
 
+On a passive borrowed TCP Port, a busy-send timeout with `send_timeout_close`
+clears queued output while retaining the same descriptor and connected state.
+The same Port accepts a later send, and closing its wrapper leaves the donor
+open.
+
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
 `enotconn`, matching OTP. Closing the wrapper discards its remaining queued
