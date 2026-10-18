@@ -910,14 +910,17 @@ does not establish fragment lifetime across receive, collection or a queue-mode
 change. Generic imports preserve aliases. Complete BuildOwned message purpose,
 cold and literal fit, trace-label literal copying, off-heap lifetime and the
 physical cold-pressure gate remain unfinished.
-Max-heap refusal currently
-follows completed collection; OTP instead rejects the first over-limit phase
-before completing it, emits no GC-end trace and does not count a completed
-collection. A refused Minor admission can also precede Full fallback. The
-shared threshold retains both original phase charges when fallback runs, but
-that post-collection maximum does not establish the first-refused-phase
-admission, trace or completed-accounting ordering. These source
-changes do not qualify the complete max-heap contract.
+Parked BEAM system-task collection admits the original pre-copy max-heap
+quantity using the same mark state and before-exclusion attribution. A refused
+phase retains that move-only plan without allocating a destination or rewriting
+roots. Accepted trace publication resumes the original plan; only its actual
+commit supplies completed statistics. Preliminary Minor admission keeps its
+own prospective blocks before Full fallback, rather than combining a Minor
+total with Full event fields. Source mutation must remain frozen across a
+retained plan; descriptor and root equality alone do not prove that contract.
+The running PostDispatch collector still checks after collection and needs the
+same first-refused-phase cutover. Geometry, off-heap lifetime and complete
+allocation quantities remain separately unqualified.
 
 Process heap observation carries the exact requested layout extent of the
 sole published B5 allocation. It includes the coallocated header and reserved

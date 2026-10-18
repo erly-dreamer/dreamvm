@@ -270,6 +270,12 @@ unchanged value. Keeping both map versions alive does not charge that binary
 again when it survives collection. Compound `persistent_term` lookups retain
 separate [identity and accounting limitations](otp-parity-gaps.md).
 
+A remotely requested major GC of a parked BEAM process checks `max_heap_size`
+before copying. A limit kill emits collection start and `gc_max_heap_size`,
+without an end event or completed-GC accounting. The original request reply
+and kill ordering are preserved. Running-process admission and remaining heap
+geometry limits are tracked in the [parity gaps](otp-parity-gaps.md).
+
 `erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]`.
 `Bytes` is the requested backing size of published DREAM process heaps,
 including their reserved space. It excludes borrowed module literals, external

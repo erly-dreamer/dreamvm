@@ -2199,6 +2199,12 @@ operation atom and PID or name atom through the existing event owner. They need
 no detached graph role; destination preparation and retry recover those same
 scalars. The local mailbox builder, IP encoder and custom `enabled_ports` and
 `trace_ports` callbacks consume the same recipe, with optional timestamps.
+
+GC trace recipes carry one closed operation for Minor or Major start/end and
+max-heap refusal. Their shared field iterator preserves ordinary ordered GC
+metadata, while `gc_max_heap_size` omits `wordsize` and adds the prospective
+blocks to original capacity. The scheduler owns phase order, frozen routes
+and publication retirement; this recipe does not decide collection admission.
 Closed events retain their separate exact owned reason. Process trace subjects
 and PID self-suppression retain their existing behavior. A connected SEND recipe
 retains the original Port and receiver as scalars and builds the exact nested

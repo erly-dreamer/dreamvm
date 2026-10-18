@@ -225,6 +225,14 @@ This scalar observation retains no graph or authority and never substitutes
 the cumulative construction census for current occupancy. Other cold families
 and immutable literal or global provenance remain unqualified here.
 
+A stopped collection may retain its original mark and exclusion state before
+layout preparation. Admission refusal allocates no destination and restores
+the same source owner and root coordinates. Resumption consumes that move-only
+plan after owner-generation, descriptor and complete-root validation. The
+scheduler must keep all source mutators quiescent across restored lexical
+loans; scalar equality is not a substitute for that freeze. A proven terminal
+can discard the marks without performing collection or rewriting roots.
+
 Partial selected build sessions also have inert transfer custody. It moves
 the original builder fields, private handles, pending opcode staging, map
 ordering and partial seal together. Restoration reinstates both builder

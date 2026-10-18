@@ -3060,18 +3060,20 @@ is:
   parked process. Like the existing taskless off-slot collection, a parked
   serve records each completed collection in the original VM accounting before
   publishing its replies, including when several requests share that collection.
-  Refusal records nothing; a later completed collection records again. It emits
-  no `gc_minor_start`/`gc_major_start`
-  trace pair; only the in-slot boundary collection emits those events.
-  This is an observable parity gap. A remotely requested major collection
-  that kills its parked target at the max-heap limit emits `gc_major_start`
-  and `gc_max_heap_size` on pinned OTP, without `gc_major_end`. Matching the
-  collection reply and killed result does not qualify those events. With the
-  fixture loaded before sampling VM totals, this killed request leaves OTP
-  collection and reclaimed-word counters unchanged, while DREAM increments
-  the collection count. OTP's `erl_gc.c` exits its max-heap kill path before
-  collection completion and its end trace. This pre-collection kill must not
-  be recorded as a completed collection.
+  Refusal records nothing; a later completed collection records again.
+  Parked BEAM GC checks its original pre-copy limit before destination
+  allocation or root rewrite. Its frozen trace routes publish collection start
+  and, on a limit refusal, `gc_max_heap_size` without an end event. A hard
+  refusal marks the target exiting before the original successful request
+  reply, without recording a completed collection. An eligible Minor checks
+  its own charge before old-space fallback; an accepted fallback publishes
+  Minor end then Major start before the Full admission.
+  A deferred trace publication retains the same move-only marks and complete
+  roots. Ordinary arrivals, stopped-peer heap loans and target introspection
+  cannot mutate that source. A proven fatal control discards the marks before
+  the original terminal work; frozen route sources retire after heap-lease
+  restoration. The ordinary running PostDispatch collector still needs this
+  precollection admission and first-refused-phase ordering.
   Under the selected heap, queued and pending request identifiers stay in the
   process root census until the exact running or parked inventory detaches
   them. The requester then receives a destination-built
