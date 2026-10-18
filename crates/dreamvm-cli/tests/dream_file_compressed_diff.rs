@@ -31,23 +31,9 @@ mod support;
 
 use support::TempDir;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn tempdir() -> TempDir {
     support::tempdir("comp-test")
@@ -87,7 +73,7 @@ fn run_otp(otp_root: &Path, script: &Path) -> (String, i32) {
 }
 
 fn run_dream(otp_root: &Path, script: &Path) -> (String, i32) {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
@@ -122,7 +108,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 /// read, or `{error, eio}` through `erl_tar`).
 #[test]
 fn file_open_compressed_round_trip_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: file_open_compressed_round_trip_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -159,7 +145,7 @@ fn file_open_compressed_round_trip_matches_otp() {
 /// filename returned `{error, eio}`. The whole table + extract must match OTP.
 #[test]
 fn erl_tar_compressed_table_and_extract_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: erl_tar_compressed_table_and_extract_matches_otp requires mise OTP 29.0.5"
         );
@@ -198,7 +184,7 @@ fn erl_tar_compressed_table_and_extract_matches_otp() {
 /// first call. The resulting tar failed later with an invalid header checksum.
 #[test]
 fn safe_inflate_drains_buffered_input_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -232,7 +218,7 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
 /// the same stream instead of assuming that auto-detect means zlib framing.
 #[test]
 fn inflate_auto_detect_streaming_and_reset_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise OTP 29.0.5"
         );
@@ -277,7 +263,7 @@ fn inflate_auto_detect_streaming_and_reset_matches_otp() {
 /// parameters. The second output is an independent stream with OTP bytes.
 #[test]
 fn deflate_reset_fresh_stream_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: deflate_reset_fresh_stream_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -309,7 +295,7 @@ fn deflate_reset_fresh_stream_matches_otp() {
 /// a refused exception terminal.
 #[test]
 fn deflate_end_with_queued_input_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: deflate_end_with_queued_input_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -336,7 +322,7 @@ fn deflate_end_with_queued_input_matches_otp() {
 /// raise OTP's data_error, then remain closable.
 #[test]
 fn inflate_end_before_stream_end_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: inflate_end_before_stream_end_matches_otp requires mise OTP 29.0.5");
         return;
     };

@@ -34,24 +34,8 @@ mod support;
 
 use support::TempDir;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("iex-tab-{tag}"))
@@ -79,7 +63,7 @@ fn run_escript(bin: &Path, subcommand: bool, otp_root: &Path, script: &Path) -> 
 }
 
 fn assert_escript_matches(tag: &str, driver: &str, sanity_marker: &str) {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: {tag} requires the mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -87,8 +71,13 @@ fn assert_escript_matches(tag: &str, driver: &str, sanity_marker: &str) {
     let script = dir.join("driver.escript");
     std::fs::write(&script, driver).expect("write driver escript");
 
-    let otp = run_escript(&otp_bin(&otp_root, "escript"), false, &otp_root, &script);
-    let dream = run_escript(&dream_bin(), true, &otp_root, &script);
+    let otp = run_escript(
+        &support::tool_bin(&otp_root, "escript"),
+        false,
+        &otp_root,
+        &script,
+    );
+    let dream = run_escript(&support::dream_bin(), true, &otp_root, &script);
 
     assert!(
         otp.contains(sanity_marker),

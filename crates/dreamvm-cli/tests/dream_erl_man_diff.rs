@@ -13,16 +13,6 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn dream_bin() -> PathBuf {
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(
-        binary.is_file(),
-        "missing DREAM binary: {}",
-        binary.display()
-    );
-    binary
-}
-
 fn pinned_erl() -> Option<PathBuf> {
     let root = support::otp_root()?;
     Some(support::tool_bin(&root, "erl"))
@@ -39,7 +29,7 @@ fn write_program(path: &Path, body: &str, mode: u32) {
 
 fn dream_erl(directory: &Path) -> PathBuf {
     let erl = directory.join("erl");
-    symlink(dream_bin(), &erl).expect("create DREAM erl compatibility link");
+    symlink(support::dream_bin(), &erl).expect("create DREAM erl compatibility link");
     erl
 }
 
@@ -70,7 +60,7 @@ fn run_man_probe(launcher: &Path, path: &std::ffi::OsStr) -> Output {
 }
 
 fn run_namespaced_man_probe(path: &std::ffi::OsStr) -> Output {
-    Command::new(dream_bin())
+    Command::new(support::dream_bin())
         .arg("erl")
         .args([
             "-noshell",
@@ -199,7 +189,7 @@ fn erl_man_fallback_uses_the_executable_install_root() {
         .expect("run fallback-root probe");
 
     assert!(output.status.success(), "{:?}", output.status);
-    let expected = dream_bin()
+    let expected = support::dream_bin()
         .parent()
         .expect("DREAM binary directory")
         .join("man");

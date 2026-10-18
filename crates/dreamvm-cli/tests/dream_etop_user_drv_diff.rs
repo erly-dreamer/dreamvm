@@ -37,28 +37,8 @@ mod support;
 use support::TempDir;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("etop-{tag}"))
@@ -123,7 +103,7 @@ fn res_lines(stdout: &str) -> Vec<String> {
 /// makes that used to bring DREAM down.
 #[test]
 fn start_interactive_noshell_raw_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: start_interactive_noshell_raw_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -141,11 +121,11 @@ fn start_interactive_noshell_raw_matches_otp() {
     )
     .expect("write startint escript");
 
-    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg(&script);
     let otp = res_lines(&run_capped(otp_cmd, Duration::from_secs(20)));
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg(&script)
@@ -189,7 +169,7 @@ fn start_interactive_noshell_raw_matches_otp() {
 /// old-shell mode on a non-tty and answers `ok`.
 #[test]
 fn start_interactive_zero_arity_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: start_interactive_zero_arity_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -212,11 +192,11 @@ fn start_interactive_zero_arity_matches_otp() {
     )
     .expect("write startint0 escript");
 
-    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg(&script);
     let otp = res_lines(&run_capped(otp_cmd, Duration::from_secs(20)));
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg(&script)
@@ -258,7 +238,7 @@ fn start_interactive_zero_arity_matches_otp() {
 /// message-sink registered as `init` so the send succeeds.
 #[test]
 fn init_send_does_not_raise_badarg() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: init_send_does_not_raise_badarg requires mise OTP 29.0.5");
         return;
     };
@@ -278,11 +258,11 @@ fn init_send_does_not_raise_badarg() {
     )
     .expect("write initsend escript");
 
-    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg(&script);
     let otp = res_lines(&run_capped(otp_cmd, Duration::from_secs(10)));
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg(&script)
@@ -314,7 +294,7 @@ fn init_send_does_not_raise_badarg() {
 /// Differential: OTP-29's own escript must also render the header.
 #[test]
 fn etop_text_report_reaches_output_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: etop_text_report_reaches_output_like_otp requires mise OTP 29.0.5");
         return;
     };
@@ -338,7 +318,7 @@ fn etop_text_report_reaches_output_like_otp() {
     let header_present =
         |stdout: &str| stdout.contains("nonode@nohost") && stdout.contains("Load:");
 
-    let mut otp_cmd = Command::new(otp_escript(&otp_root));
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
     otp_cmd.arg(&script);
     let otp_out = run_capped(otp_cmd, Duration::from_secs(8));
     assert!(
@@ -346,7 +326,7 @@ fn etop_text_report_reaches_output_like_otp() {
         "sanity: OTP-29 etop must render a text report header; got:\n{otp_out}"
     );
 
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
         .arg(&script)

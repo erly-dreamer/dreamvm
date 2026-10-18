@@ -8,8 +8,6 @@
 
 mod support;
 
-use std::ffi::OsString;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -78,13 +76,6 @@ fn run_bounded(mut command: Command, wall: Duration) -> Run {
     }
 }
 
-fn oracle_path(otp_root: &Path, elixir_root: &Path) -> OsString {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let mut entries = vec![otp_root.join("bin"), elixir_root.join("bin")];
-    entries.extend(std::env::split_paths(&inherited));
-    std::env::join_paths(entries).expect("join pinned OTP and Elixir PATH")
-}
-
 #[cfg(unix)]
 #[test]
 fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
@@ -101,7 +92,7 @@ fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
     let mut oracle_command = Command::new(elixir_root.join("bin/elixir"));
     oracle_command
         .arg(&script)
-        .env("PATH", oracle_path(&otp_root, &elixir_root));
+        .env("PATH", support::toolchains_path(&[&otp_root, &elixir_root]));
     let oracle = run_bounded(oracle_command, Duration::from_secs(20));
 
     let mut dream_command = Command::new(dream_bin());

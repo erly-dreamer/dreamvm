@@ -25,15 +25,8 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// Build an escript whose `main/1` is `n` sequential `run(I, fun() -> ... end)`
 /// statements -- the flat interpreted-body shape that drives `erl_eval`'s
@@ -78,7 +71,7 @@ fn dream_escript_flat_body_rss_bounded() {
     const RSS_CAP_KB: u64 = 1_500_000;
 
     let script = write_escript(&flat_body_escript(150));
-    let dream = dream_bin();
+    let dream = support::dream_bin();
 
     let mut child = Command::new(&dream)
         .arg("escript")

@@ -55,22 +55,8 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/escript").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// The probe.
 ///
@@ -175,7 +161,7 @@ fn run(cmd: &mut Command) -> String {
 
 #[test]
 fn gc_trace_tags_name_the_collection_kind_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -200,7 +186,7 @@ fn gc_trace_tags_name_the_collection_kind_like_otp() {
         );
     }
 
-    let dream = run(Command::new(dream_bin())
+    let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
         .env("DREAM_OTP_ROOT", &otp_root)

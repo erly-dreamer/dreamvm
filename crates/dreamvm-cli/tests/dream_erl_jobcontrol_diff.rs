@@ -76,12 +76,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// A controlling terminal is required: skip cleanly where the sandbox has no
 /// `/dev/ptmx` (the PTY driver could only `pty.fork()` and fail, proving nothing).
 fn have_ptmx() -> bool {
@@ -265,7 +259,14 @@ fn sigwinch_resize_rewrap_matches_otp() {
          margin wrap at col 30); ECHO_HEX={otp}"
     );
 
-    let dream_run = run_driver(&otp_root, &py, PTY_DRIVER_WINCH, &dream_bin(), true, &dir);
+    let dream_run = run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_WINCH,
+        &support::dream_bin(),
+        true,
+        &dir,
+    );
     let dream_geometry = line_value(&dream_run, "GEOMETRY")
         .expect("DREAM erl produced no GEOMETRY result over the pty");
     assert_eq!(dream_geometry, otp_geometry);
@@ -377,7 +378,14 @@ fn ctrl_g_job_control_matches_otp() {
         otp[2].1
     );
 
-    let dream_out = run_driver(&otp_root, &py, PTY_DRIVER_CTRLG, &dream_bin(), true, &dir);
+    let dream_out = run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_CTRLG,
+        &support::dream_bin(),
+        true,
+        &dir,
+    );
     for (k, otp_v) in &otp {
         let dream_v = line_value(&dream_out, k)
             .unwrap_or_else(|| panic!("DREAM erl produced no {k} (failed to reach a prompt)"));
@@ -512,7 +520,7 @@ fn sigstop_sigcont_resume_matches_otp() {
         &otp_root,
         &py,
         PTY_DRIVER_STOP,
-        &dream_bin(),
+        &support::dream_bin(),
         true,
         &dir,
     ));

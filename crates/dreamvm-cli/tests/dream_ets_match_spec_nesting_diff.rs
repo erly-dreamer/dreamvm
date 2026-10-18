@@ -21,24 +21,6 @@
 
 mod support;
 
-use dreamvm_test_toolchain::OtpInstallation;
-
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: match-spec differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("match-spec oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("match-spec oracle must be C BEAM");
-    Some(otp)
-}
-
 // This match-spec runtime probe uses committed bytecode. Source-escript
 // compilation is covered separately and would run Core/SSA before any row.
 fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool, entry: &str) -> String {
@@ -163,7 +145,7 @@ fn result_lines(output: &str) -> Vec<&str> {
 
 #[test]
 fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
-    let Some(installation) = canonical_otp() else {
+    let Some(installation) = support::canonical_otp() else {
         return;
     };
     let otp_output = run_nesting_fixture(installation.root(), false, "main");
@@ -248,7 +230,7 @@ fn match_spec_nesting_is_bounded_with_otp_error_semantics() {
 
 #[test]
 fn sparse_match_variables_rewrite_the_complete_execution_source_like_otp() {
-    let Some(installation) = canonical_otp() else {
+    let Some(installation) = support::canonical_otp() else {
         return;
     };
     let otp = run_nesting_fixture(installation.root(), false, "sparse");

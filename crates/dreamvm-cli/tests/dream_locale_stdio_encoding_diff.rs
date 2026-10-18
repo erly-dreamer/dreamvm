@@ -29,27 +29,10 @@
 //! installed-UTF-8-locale case skips when no UTF-8 locale is installed on the
 //! host (CI minimal containers); the `C`/POSIX regression case always runs.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `erl` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// Find an *installed* UTF-8 locale by parsing `locale -a`. OTP's `unicode`
 /// default fires only when `setlocale(LC_CTYPE, "")` succeeds with a UTF-8
@@ -82,7 +65,7 @@ fn installed_utf8_locale() -> Option<String> {
 
 /// Raw stdout bytes of OTP `erl -noshell -eval <expr>` under `locale`.
 fn run_otp(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
-    Command::new(otp_bin(otp_root, "erl"))
+    Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
@@ -96,7 +79,7 @@ fn run_otp(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
 
 /// Raw stdout bytes of `dreamvm erl -noshell -eval <expr>` under `locale`.
 fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
-    Command::new(dream_bin())
+    Command::new(support::dream_bin())
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
@@ -123,7 +106,7 @@ const ENC_PROBE: &str = "io:format(\"~p\\n\", [proplists:get_value(encoding, io:
 /// `locale charmap` codeset probe + `set_stdio_default_encoding_unicode`.
 #[test]
 fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp requires mise OTP 29.0.5"
         );
@@ -164,7 +147,7 @@ fn dream_installed_utf8_locale_stdio_defaults_to_unicode_like_otp() {
 /// regression so the unicode-locale fix does not flip the POSIX case.
 #[test]
 fn dream_posix_locale_stdio_stays_latin1_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_posix_locale_stdio_stays_latin1_like_otp requires mise OTP 29.0.5");
         return;
     };
@@ -195,7 +178,7 @@ fn dream_posix_locale_stdio_stays_latin1_like_otp() {
 /// valid UTF-8 locale and the unicode default is correct, not a divergence).
 #[test]
 fn dream_uninstalled_utf8_locale_stays_latin1_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_uninstalled_utf8_locale_stays_latin1_like_otp requires mise OTP 29.0.5"
         );

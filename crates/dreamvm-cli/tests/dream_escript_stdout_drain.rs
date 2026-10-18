@@ -29,6 +29,8 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod support;
+
 /// Lines the escript prints, enough to exercise pending output at shutdown.
 const N_LINES: usize = 500;
 
@@ -60,16 +62,6 @@ impl ExitRoute {
             ExitRoute::InitStop => "init:stop()",
         }
     }
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(
-        bin.exists(),
-        "CARGO_BIN_EXE_dreamvm does not exist: {}",
-        bin.display()
-    );
-    bin
 }
 
 /// The distinctive line for index `i` (1-based), zero-padded so lexical and
@@ -111,7 +103,7 @@ fn write_escript(dir: &std::path::Path, scheduler_count: usize, route: ExitRoute
 /// Run `dreamvm escript <script>` once and return its `DRAIN-*` stdout lines in
 /// order.
 fn run_escript(script: &std::path::Path) -> (bool, Vec<String>) {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .env("RUST_LOG", "off")

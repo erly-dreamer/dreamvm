@@ -32,11 +32,6 @@ use support::{TempDir, otp_root};
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Path to the OTP `erl` / `erlc` binaries in the pinned install.
-fn otp_bin(otp_root: &std::path::Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
 const PROBE_SRC: &str = r#"-module(cb_erlc_probe).
 -export([add/2, greet/0, roundtrip/1]).
 
@@ -88,7 +83,7 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
     // --- compile the same source with OTP erlc into otp/ -------------------
     let otp_out = tmp.join("otp");
     std::fs::create_dir_all(&otp_out).expect("mkdir otp_out");
-    let status = Command::new(otp_bin(&otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(&otp_root, "erlc"))
         .arg("-o")
         .arg(&otp_out)
         .arg(&src)
@@ -122,7 +117,7 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
 /// Run an expression under OTP `erl` with `Dir` on the code path, returning
 /// trimmed stdout.
 fn run_under_otp_erl(otp_root: &std::path::Path, code_dir: &std::path::Path, expr: &str) -> String {
-    let out = Command::new(otp_bin(otp_root, "erl"))
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-pa")
         .arg(code_dir)

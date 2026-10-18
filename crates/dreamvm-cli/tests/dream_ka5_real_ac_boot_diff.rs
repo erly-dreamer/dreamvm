@@ -40,25 +40,10 @@
 //! `#[ignore]` (spawns the heavyweight daemon); run with `--ignored`.
 //! Skipped (clean) when the `mise`-pinned OTP 29.0.5 is not installed.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
+mod support;
 
 /// The `-eval` expression both VMs evaluate. It probes the real AC and prints
 /// `KA5:` lines. `halt()` closes the scripted run cleanly.
@@ -84,7 +69,7 @@ fn ka5_lines(stdout: &str) -> Vec<String> {
 }
 
 fn run_otp(otp_root: &Path) -> String {
-    let out = Command::new(otp_bin(otp_root, "erl"))
+    let out = Command::new(support::tool_bin(otp_root, "erl"))
         .arg("-noshell")
         .arg("-eval")
         .arg(PROBE)
@@ -94,7 +79,7 @@ fn run_otp(otp_root: &Path) -> String {
 }
 
 fn run_dream(otp_root: &Path) -> String {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
@@ -113,7 +98,7 @@ fn run_dream(otp_root: &Path) -> String {
 /// a `{noproc, ...}` crash with no `KA5:` lines.
 #[test]
 fn dream_erl_scripted_boots_real_application_controller() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_erl_scripted_boots_real_application_controller needs mise OTP 29.0.5"
         );

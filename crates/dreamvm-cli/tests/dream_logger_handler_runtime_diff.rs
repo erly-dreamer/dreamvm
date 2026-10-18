@@ -69,24 +69,7 @@ mod support;
 
 use support::{TempDir, TempFile, executable_tempfile};
 
-use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.is_dir().then_some(root)
-}
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// One escript exercising the whole handler runtime. The escript module itself
 /// is the custom `logger_handler` callback module (its `-export`ed
@@ -347,7 +330,7 @@ fn run(cmd: &mut Command, who: &str) -> Vec<String> {
 
 #[test]
 fn dream_logger_handler_runtime_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_logger_handler_runtime_matches_otp requires mise OTP 29.0.5");
         return;
     };
@@ -357,13 +340,13 @@ fn dream_logger_handler_runtime_matches_otp() {
     let dream_dir = tempdir("dream");
 
     let otp = run(
-        Command::new(otp_bin(&otp_root, "escript"))
+        Command::new(support::tool_bin(&otp_root, "escript"))
             .arg(&script)
             .arg(&otp_dir),
         "OTP escript",
     );
     let dream = run(
-        Command::new(dream_bin())
+        Command::new(support::dream_bin())
             .arg("escript")
             .arg(&script)
             .arg(&dream_dir)

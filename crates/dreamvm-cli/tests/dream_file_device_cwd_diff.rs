@@ -139,22 +139,6 @@ fn run_bounded(mut command: Command) -> Run {
     }
 }
 
-fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match OtpInstallation::discover() {
-        Ok(otp) => otp,
-        Err(error) if error.is_absent() => {
-            eprintln!("SKIP: device-cwd differential requires pinned OTP: {error}");
-            return None;
-        }
-        Err(error) => panic!("pinned OTP discovery failed: {error}"),
-    };
-    otp.require_pinned_version()
-        .expect("device-cwd oracle must use the workspace OTP pin");
-    otp.require_canonical_beam()
-        .expect("device-cwd oracle must be C BEAM");
-    Some(otp)
-}
-
 fn otp_command(
     otp: &OtpInstallation,
     script: &std::path::Path,
@@ -187,7 +171,7 @@ fn dream_command(
 
 #[test]
 fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
-    let Some(otp) = canonical_otp() else {
+    let Some(otp) = support::canonical_otp() else {
         return;
     };
     let script = support::executable_tempfile("file-device-cwd", ".escript", DRIVER);

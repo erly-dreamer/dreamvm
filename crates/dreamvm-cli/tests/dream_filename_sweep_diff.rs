@@ -44,18 +44,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile, otp_root};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// One differential case: a label and an Erlang expression (spliced into the
 /// generated escript verbatim) that evaluates to the value under test.
@@ -355,7 +345,7 @@ fn dream_filename_sweep_matches_otp() {
         return;
     };
     let script = write_escript(&build_battery_escript());
-    let otp_escript = otp_bin(&otp_root, "escript");
+    let otp_escript = support::tool_bin(&otp_root, "escript");
 
     for env in [ENV_DEFAULT, ENV_OVERRIDE] {
         let otp_lines = run_battery(&otp_escript, &[], &script, &otp_root, env);
@@ -368,7 +358,7 @@ fn dream_filename_sweep_matches_otp() {
             CASES.len(),
         );
 
-        let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root, env);
+        let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root, env);
 
         // Per-case comparison: report the first divergence by its case label so
         // a failure points straight at the offending `filename:*` call rather

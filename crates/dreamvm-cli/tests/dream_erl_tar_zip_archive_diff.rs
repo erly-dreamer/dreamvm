@@ -38,15 +38,9 @@ mod support;
 
 use support::{TempDir, otp_root};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("tarzip-{tag}"))
@@ -120,7 +114,7 @@ fn run_dream_in(
     args: &[&str],
     cwd: Option<&Path>,
 ) -> (String, i32, String) {
-    let mut cmd = Command::new(dream_bin());
+    let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
         .args(args)

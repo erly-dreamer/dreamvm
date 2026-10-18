@@ -46,19 +46,8 @@ mod support;
 
 use support::{TempFile, otp_root, tempfile};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// Returns the named executable from the discovered OTP installation.
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// One differential case.
 struct Case {
@@ -396,7 +385,7 @@ fn dream_erl_source_tooling_matches_otp() {
     // here means the oracle drifted (e.g. an OTP bump) -- regenerate the
     // expected constants, never silently re-pin.
     let otp_lines = run_battery(
-        &otp_bin(&otp_root, "escript"),
+        &support::tool_bin(&otp_root, "escript"),
         &[],
         &script,
         &macro_file,
@@ -409,7 +398,13 @@ fn dream_erl_source_tooling_matches_otp() {
     );
 
     // Contract: DREAM matches OTP byte-for-byte across the whole battery.
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &macro_file, &otp_root);
+    let dream_lines = run_battery(
+        &support::dream_bin(),
+        &["escript"],
+        &script,
+        &macro_file,
+        &otp_root,
+    );
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax diverged from OTP 29.0.5"

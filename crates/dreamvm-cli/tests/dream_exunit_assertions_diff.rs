@@ -34,13 +34,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The DREAM binary under test.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// Prepend the selected tool directories so child processes cannot switch to
 /// an unrelated ambient `erl` or `elixir`.
 fn prepend_path(dirs: &[PathBuf]) -> String {
@@ -198,7 +191,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
     );
 
     // --- DREAM: consume the same pinned Elixir .beam set on DREAM's VM ---
-    let mut dream_cmd = Command::new(dream_bin());
+    let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["elixir", script.to_str().unwrap()])
         .env("DREAM_OTP_ROOT", &otp_root)
@@ -351,7 +344,7 @@ fn dream_elixirc_doctest_matches_oracle() {
     // --- DREAM: its own elixirc compile, then its own elixir run ---
     let dream_ebin = scratch.join("dream_ebin");
     std::fs::create_dir_all(&dream_ebin).expect("create dream ebin");
-    let mut dream_compile = Command::new(dream_bin());
+    let mut dream_compile = Command::new(support::dream_bin());
     dream_compile
         .args([
             "elixirc",
@@ -379,7 +372,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         "dreamvm elixirc produced no .beam (the new launcher must compile)"
     );
 
-    let mut dream_run = Command::new(dream_bin());
+    let mut dream_run = Command::new(support::dream_bin());
     dream_run
         .args([
             "elixir",

@@ -50,18 +50,6 @@ use support::{TempDir, otp_root};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Returns the named executable from the discovered OTP installation.
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-/// The DREAM binary under test, invoked as the `escript` subcommand.
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// The committed gizmo fixture directory.
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gizmo")
@@ -88,7 +76,7 @@ fn compile_gizmo(otp_root: &Path, dir: &Path) -> PathBuf {
     erls.sort();
     assert!(!erls.is_empty(), "no .erl sources in {src:?}");
 
-    let status = Command::new(otp_bin(otp_root, "erlc"))
+    let status = Command::new(support::tool_bin(otp_root, "erlc"))
         .arg("-o")
         .arg(&ebin)
         .args(&erls)
@@ -117,7 +105,7 @@ fn result_lines(run: &Run) -> Vec<String> {
 }
 
 fn run_otp(otp_root: &Path, script: &Path, ebin: &Path) -> Run {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(support::tool_bin(otp_root, "escript"))
         .arg(script)
         .arg(ebin)
         .output()
@@ -129,7 +117,7 @@ fn run_otp(otp_root: &Path, script: &Path, ebin: &Path) -> Run {
 }
 
 fn run_dream(otp_root: &Path, script: &Path, ebin: &Path) -> Run {
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
         .arg(ebin)

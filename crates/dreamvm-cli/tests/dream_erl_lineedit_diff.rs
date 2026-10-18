@@ -48,12 +48,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 /// A controlling terminal is required: skip cleanly where the sandbox has no
 /// `/dev/ptmx` (then the PTY driver could only `pty.fork()` and fail, which is
 /// not proof of anything).
@@ -217,8 +211,16 @@ fn assert_edits_match(scenario: &str, tag: &str) {
         "OTP erl edit stream [{scenario}] was empty -- oracle captured no redraw bytes"
     );
 
-    let dream = capture_edits(&otp_root, &py, &driver, &dream_bin(), true, scenario, &dir)
-        .expect("DREAM erl produced no EDIT_HEX line (failed to reach a prompt over the pty)");
+    let dream = capture_edits(
+        &otp_root,
+        &py,
+        &driver,
+        &support::dream_bin(),
+        true,
+        scenario,
+        &dir,
+    )
+    .expect("DREAM erl produced no EDIT_HEX line (failed to reach a prompt over the pty)");
 
     assert_eq!(
         dream,

@@ -36,18 +36,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile, otp_root};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn otp_escript(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin").join("escript")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// One case: a format string and an Erlang term literal for the args list. The
 /// expected output is taken live from OTP 29.0.5 as the oracle; DREAM must match
@@ -170,7 +160,12 @@ fn dream_io_lib_pretty_wrap_matches_otp() {
     let script = write_escript(&build_escript());
 
     // OTP is the live oracle: collect its rendering of every case.
-    let otp_blocks = run(&otp_escript(&otp_root), &[], &script, &otp_root);
+    let otp_blocks = run(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_blocks.len(),
         CASES.len(),
@@ -180,7 +175,7 @@ fn dream_io_lib_pretty_wrap_matches_otp() {
     );
 
     // DREAM must match OTP byte-for-byte on every case.
-    let dream_blocks = run(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_blocks = run(&support::dream_bin(), &["escript"], &script, &otp_root);
 
     assert_eq!(
         dream_blocks.len(),

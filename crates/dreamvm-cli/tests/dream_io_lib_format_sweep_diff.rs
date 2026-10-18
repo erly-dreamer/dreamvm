@@ -37,18 +37,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile, otp_root};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// One differential case: a format string, an Erlang term literal for the args
 /// list, and the OTP-29.0.5-pinned rendered output.
@@ -273,14 +263,19 @@ fn dream_io_lib_format_sweep_matches_otp() {
     // Sanity gate: OTP 29.0.5 must produce the pinned baseline. A failure here
     // means the pinned oracle drifted (deliberate OTP bump) and the `expected`
     // constants need regenerating -- never silently re-pin.
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines, want,
         "sanity: OTP 29.0.5 io_lib:format baseline drifted from the pinned expected strings"
     );
 
     // The contract: DREAM matches OTP byte-for-byte across the whole battery.
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM io_lib:format diverged from OTP 29.0.5 on a control sequence"
@@ -346,8 +341,8 @@ fn dream_local_closure_renders_otp_fun_form() {
             .collect()
     };
 
-    let otp_lines = run(&otp_bin(&otp_root, "escript"), &[]);
-    let dream_lines = run(&dream_bin(), &["escript"]);
+    let otp_lines = run(&support::tool_bin(&otp_root, "escript"), &[]);
+    let dream_lines = run(&support::dream_bin(), &["escript"]);
 
     // `#Fun<atom.int.int>`: module atom non-empty, then OldIndex and OldUniq,
     // each a (possibly negative) integer with at least one digit. rsplitn from

@@ -47,12 +47,6 @@ const ADDRESS_SPACE_LIMIT_KB: u64 = 8_000_000;
 /// it means unbounded work, not a slow host.
 const WALL: Duration = Duration::from_secs(90);
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inline-copy-blowup")
 }
@@ -78,7 +72,7 @@ fn dream_compile(source: &Path, outdir: &Path, extra_env: &[(&str, &str)]) -> (b
         .collect();
     let shell = format!(
         "{exports}ulimit -v {ADDRESS_SPACE_LIMIT_KB}; exec {} erl -noshell -eval '{script}'",
-        dream_bin().display()
+        support::dream_bin().display()
     );
 
     let started = Instant::now();
@@ -201,7 +195,7 @@ fn dream_puts_a_shared_value_into_a_large_map() {
     let script = "hamt_put_sharing:main().";
     let shell = format!(
         "ulimit -v {ADDRESS_SPACE_LIMIT_KB}; exec {} erl +S 1 -noshell -pa {} -eval '{script}'",
-        dream_bin().display(),
+        support::dream_bin().display(),
         scratch.display()
     );
     let started = Instant::now();

@@ -54,19 +54,8 @@ mod support;
 
 use support::{TempFile, executable_tempfile, otp_root};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-
-/// Returns the named executable from the discovered OTP installation.
-fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
-    otp_root.join("bin").join(name)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// Build an escript whose `main/1` evaluates every `expr` via the full scan ->
 /// parse -> eval pipeline and prints one `Idx|Body` line per expr, where `Body`
@@ -302,7 +291,12 @@ fn dream_erl_eval_values_match_otp() {
         "values",
     );
 
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines.len(),
         VALUE_CASES.len(),
@@ -311,7 +305,7 @@ fn dream_erl_eval_values_match_otp() {
         VALUE_CASES.len()
     );
 
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM erl_eval value flow diverged from OTP 29.0.5"
@@ -391,14 +385,19 @@ fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
         .collect();
 
     // Sanity gate: OTP 29.0.5 must produce the pinned baseline.
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines, want,
         "sanity: OTP 29.0.5 reason-BIF stacktrace baseline drifted from pinned"
     );
 
     // The contract: DREAM matches OTP -- no spurious reason-BIF frame.
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM reason-BIF stacktrace top frame diverged from OTP 29.0.5"
@@ -450,12 +449,17 @@ fn dream_erl_eval_error_3_stacktrace_matches_otp() {
         .enumerate()
         .map(|(i, top)| format!("{i}|{top}"))
         .collect();
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines, want,
         "pinned OTP 29.0.5 error/3 baseline drifted"
     );
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(dream_lines, otp_lines, "DREAM error/3 top frame diverged");
 }
 
@@ -479,9 +483,14 @@ fn dream_erts_internal_spawn_init_beam_body_matches_otp() {
         "spawn-init-beam",
     );
     let expected = vec!["0|7".to_owned(), "1|{error,function_clause}".to_owned()];
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(otp_lines, expected, "pinned OTP 29.0.5 spawn_init drifted");
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM spawn_init BEAM body diverged"
@@ -528,11 +537,16 @@ fn dream_erl_eval_nif_error_bif_frame_matches_otp() {
         .enumerate()
         .map(|(i, top)| format!("{i}|{top}"))
         .collect();
-    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_battery(
+        &support::tool_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines, want,
         "pinned OTP 29.0.5 nif_error baseline drifted"
     );
-    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(dream_lines, otp_lines, "DREAM nif_error BIF frame diverged");
 }

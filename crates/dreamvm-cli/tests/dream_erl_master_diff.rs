@@ -10,19 +10,10 @@
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.5");
-    root.join("bin/erl").exists().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
-}
+mod support;
 
 fn local_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -158,7 +149,7 @@ fn assert_master_relay_result(direction: &str, child: std::process::Output, mast
 
 #[test]
 fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -185,7 +176,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
         ]);
     let otp_master_guard = MasterGuard::start(&mut otp_master_cmd).expect("start OTP master");
     let dream_child_short = format!("dream_child_{}", std::process::id());
-    let dream_child = Command::new(dream_bin())
+    let dream_child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
@@ -209,7 +200,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     // and `file_server_2` services to the pinned OTP child's stock relay code.
     let dream_master_short = format!("dream_master_{}", std::process::id());
     let dream_master = format!("{dream_master_short}@{host}");
-    let mut dream_master_cmd = Command::new(dream_bin());
+    let mut dream_master_cmd = Command::new(support::dream_bin());
     dream_master_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
@@ -260,7 +251,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
 /// the connection ages out on tick timeout.
 #[test]
 fn erl_master_relays_work_for_the_dream_to_dream_pair() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -271,7 +262,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
 
     let master_short = format!("dd_master_{}", std::process::id());
     let master = format!("{master_short}@{host}");
-    let mut master_cmd = Command::new(dream_bin());
+    let mut master_cmd = Command::new(support::dream_bin());
     master_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
@@ -288,7 +279,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
         ]);
     let master_guard = MasterGuard::start(&mut master_cmd).expect("start DREAM master");
     let child_short = format!("dd_child_{}", std::process::id());
-    let child = Command::new(dream_bin())
+    let child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
@@ -311,7 +302,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
 
 #[test]
 fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
         return;
     };
@@ -320,7 +311,7 @@ fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
         std::process::id()
     ));
     std::fs::write(&vm_args, "-epmd_module custom_epmd\n").expect("write vm.args");
-    let output = Command::new(dream_bin())
+    let output = Command::new(support::dream_bin())
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("daemon")

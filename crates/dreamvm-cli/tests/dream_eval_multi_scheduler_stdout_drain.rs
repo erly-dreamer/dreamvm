@@ -24,8 +24,9 @@
 //!
 //! A single run may miss this race, so each scheduler count is repeated.
 
-use std::path::PathBuf;
 use std::process::Command;
+
+mod support;
 
 /// The payload printed by the eval driver. Distinctive so a partial or racing
 /// write is unambiguous in the assertion message.
@@ -35,21 +36,11 @@ const PAYLOAD: &str = "DREAM_STDOUT_DRAIN_PAYLOAD_0123456789";
 /// shutdown path without making the test prohibitively slow.
 const ITERATIONS: usize = 15;
 
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(
-        bin.exists(),
-        "CARGO_BIN_EXE_dreamvm does not exist: {}",
-        bin.display()
-    );
-    bin
-}
-
 /// Run `dreamvm erl +S <n> -noshell -eval '<print payload>, halt(0)'` once and
 /// return the captured stdout (trimmed of the trailing newline).
 fn run_eval_at(scheduler_count: usize) -> String {
     let eval = format!("io:format(\"~s~n\", [\"{PAYLOAD}\"]), halt(0).");
-    let out = Command::new(dream_bin())
+    let out = Command::new(support::dream_bin())
         .arg("erl")
         .arg("+S")
         .arg(scheduler_count.to_string())

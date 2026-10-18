@@ -13,19 +13,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn dream_bin() -> PathBuf {
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(
-        binary.is_file(),
-        "missing DREAM binary: {}",
-        binary.display()
-    );
-    binary
-}
-
 fn dream_erl(directory: &Path) -> PathBuf {
     let erl = directory.join("erl");
-    symlink(dream_bin(), &erl).expect("create DREAM erl compatibility link");
+    symlink(support::dream_bin(), &erl).expect("create DREAM erl compatibility link");
     erl
 }
 
@@ -120,7 +110,13 @@ fn environment_order_and_args_file_extra_match_pinned_otp() {
         &command_file,
         &sources,
     );
-    let namespaced = run_order_probe(&dream_bin(), &["erl"], &otp_root, &command_file, &sources);
+    let namespaced = run_order_probe(
+        &support::dream_bin(),
+        &["erl"],
+        &otp_root,
+        &command_file,
+        &sources,
+    );
 
     assert!(
         expected.status.success(),
@@ -187,7 +183,7 @@ fn no_epmd_environment_flag_matches_pinned_otp_when_distribution_stays_down() {
 
     for actual in [
         run(&dream_erl(&directory), &[]),
-        run(&dream_bin(), &["erl"]),
+        run(&support::dream_bin(), &["erl"]),
     ] {
         assert_eq!(
             actual.status.code(),
@@ -234,7 +230,7 @@ fn debugger_boot_mode_matches_pinned_otp() {
         );
         for actual in [
             run(&dream_erl, &[], debugger),
-            run(&dream_bin(), &["erl"], debugger),
+            run(&support::dream_bin(), &["erl"], debugger),
         ] {
             assert_eq!(actual.status.code(), expected.status.code());
             assert_eq!(actual.stdout, expected.stdout);
