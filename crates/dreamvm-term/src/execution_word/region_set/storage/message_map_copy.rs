@@ -189,7 +189,9 @@ impl RegionSetOwner {
                 let word = if let Some(value) = value.as_small() {
                     ExecutionWord::small(value)
                 } else if let Some(atom) = value.as_atom() {
-                    ExecutionWord::atom(crate::atom_registry::intern_atom(atom).index())
+                    let index = crate::atom_registry::try_intern_atom(atom)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    ExecutionWord::atom(index.index())
                 } else if value.is_nil() {
                     Ok(ExecutionWord::nil())
                 } else {
