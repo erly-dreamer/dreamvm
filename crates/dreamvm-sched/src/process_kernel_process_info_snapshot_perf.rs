@@ -748,11 +748,11 @@ pub(crate) fn run_from_env() {
     for receipt in receipts {
         println!("{receipt}");
     }
+    // Process-info snapshots now always derive collections from parsed keys.
     println!(
-        "ordinary_library=true test=false observers=false topology=same-vm-scheduler-homes owners={owners} population_per_target={population} aggregate_peers={} queries={total} normal_exits={births_count} worker_stack_bytes={} prep_seconds=600 work_seconds=180 teardown_seconds=600 selected_fields={}",
+        "ordinary_library=true test=false observers=false topology=same-vm-scheduler-homes owners={owners} population_per_target={population} aggregate_peers={} queries={total} normal_exits={births_count} worker_stack_bytes={} prep_seconds=600 work_seconds=180 teardown_seconds=600 selected_fields=true",
         owners * population,
-        crate::BEAM_INTERP_STACK_SIZE,
-        cfg!(feature = "process-info-selected-fields")
+        crate::BEAM_INTERP_STACK_SIZE
     );
     println!("work_digest={name}:{population}:{total}:{owners}");
 }

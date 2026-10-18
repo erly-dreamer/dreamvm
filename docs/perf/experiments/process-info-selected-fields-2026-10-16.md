@@ -1,20 +1,25 @@
 # Requested process-info collections
 
-The private direct `process-info-selected-fields` policy captures only the
-owned collections requested by an already parsed process-info request. The
-five stack-local fields are links, outgoing monitors (including Port monitors),
-incoming monitors, suspending relationships and saved calls. Scalar observation,
-request-position status, heap and execution snapshots, pins, signal barrier,
-reply construction and retry remain with their existing owners. No selection
-is retained in a Process or snapshot. The unchanged default keeps its original
-full snapshot body and four caller expressions; it does not compute the fields
-and discard them. The temporary duplicated constructor is an unselected measured
-peer and must be removed after the decision. Unused lower code and ELF footprint
-still belong to actual ordinary-binary qualification, not a source-only claim.
+This contract records the fixed comparison that selected the canonical
+requested-collection snapshot implementation. The comparison selector has been
+removed; current callers use the selected snapshot path directly. Results below
+refer to the frozen comparison source and do not qualify later source changes.
+
+The canonical snapshot path captures only the owned collections requested
+by an already parsed process-info request. The five stack-local fields are links,
+outgoing monitors (including Port monitors), incoming monitors, suspending
+relationships and saved calls. Full-snapshot callers use the same constructor
+with all five fields enabled. Scalar observation, request-position status, heap
+and execution snapshots, pins, signal barrier, reply construction and retry
+remain with their existing owners. No selection is retained in a Process or
+snapshot. The frozen comparison's selected arm is now the production path; its
+unselected arm and selector were removed after the decision.
 
 `process_info_snapshot` is a harness-free owning Sched bench enabled by
-`process-info-snapshot-bench`. Add only `process-info-selected-fields` for the
-candidate. Its hidden entry rejects test or optional observer libraries. Build
+`process-info-snapshot-bench`. The recorded A/B comparison added
+`process-info-selected-fields` to the candidate arm; that selector is not part
+of the current implementation. The hidden bench entry rejects test or optional
+observer libraries. Build
 and freeze both artifacts with normal opt3/debug0/assertions-off/overflow-off
 owning libraries (`test=false`), no observers anywhere, the same toolchain,
 features except that one policy, profiles, dependency graph, source, fixtures,

@@ -1464,6 +1464,16 @@ pub struct SelectedProcessInfoFields {
     pub last_calls: bool,
 }
 
+impl SelectedProcessInfoFields {
+    const ALL: Self = Self {
+        links: true,
+        monitors: true,
+        monitored_by: true,
+        suspending: true,
+        last_calls: true,
+    };
+}
+
 /// Target-local selected sequential-trace snapshot with one pinned label.
 
 #[derive(Clone, Debug)]
@@ -5379,83 +5389,11 @@ impl Process {
         heap: dreamvm_gc::ProcessHeapObservation,
         observed_status: &ProcessStatus,
     ) -> SelectedProcessInfoSnapshot {
-        let rare = self.rare_opt();
-        let status = self.selected_process_info_status(observed_status);
-        SelectedProcessInfoSnapshot {
-            pid: self.pid.clone(),
-            sensitive: self.flags.sensitive,
-            priority_messages: rare.is_some_and(|rare| {
-                !rare.priority_links.is_empty()
-                    || !rare.priority_port_links.is_empty()
-                    || !rare.priority_monitors_out.is_empty()
-            }),
-            links: rare
-                .map(|rare| {
-                    rare.links
-                        .sorted_values()
-                        .into_iter()
-                        .filter(|pid| !rare.links_unlinking.contains_key(pid))
-                        .map(SelectedProcessInfoLink::Pid)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            monitors: rare
-                .map(|rare| rare.monitors_out.values().cloned().collect())
-                .unwrap_or_default(),
-            port_monitors: rare
-                .map(|rare| rare.port_monitors_out.values().cloned().collect())
-                .unwrap_or_default(),
-            suspending: rare
-                .map(|rare| {
-                    rare.suspending
-                        .iter()
-                        .map(|(pid, count)| {
-                            if rare.active_suspends.contains(pid) {
-                                (pid.clone(), *count, 0)
-                            } else {
-                                (pid.clone(), 0, *count)
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            priority: self.flags.priority,
-            trap_exit: self.flags.trap_exit,
-            status,
-            message_queue_len: self.inbox.message_len(),
-            heap_size: heap.young_limit,
-            total_heap_size: heap.young_limit.saturating_add(heap.old_limit),
-            reductions: self.reductions,
-            memory_bytes: heap
-                .young_limit
-                .saturating_add(heap.old_limit)
-                .saturating_mul(core::mem::size_of::<usize>())
-                .saturating_add(self.inbox.message_len().saturating_mul(8)),
-            minor_gcs: heap.minor_gcs,
-            fullsweep_after: heap.max_minor_gcs,
-            min_heap_size: self.flags.min_heap_size,
-            min_bin_vheap_size: heap.min_bin_vheap_size,
-            max_heap_size: self.flags.max_heap_size,
-            max_heap_size_kill: self.flags.max_heap_size_kill,
-            max_heap_size_error_logger: self.flags.max_heap_size_error_logger,
-            max_heap_size_include_shared_binaries: self.flags.max_heap_size_include_shared_binaries,
-            error_handler: self.flags.error_handler.clone(),
-            initial_call: self.initial_call.clone(),
-            monitored_by: rare
-                .map(|rare| rare.monitors_in.values().cloned().collect())
-                .unwrap_or_default(),
-            save_calls_enabled: self.flags.save_calls_depth.is_some(),
-            last_calls: rare
-                .map(|rare| rare.last_calls.iter().cloned().collect())
-                .unwrap_or_default(),
-            group_leader: self.group_leader.clone(),
-            trace_flags: self.flags.trace_flags,
-            min_bin_vheap_current: heap.bin_vheap_size,
-            message_queue_data_off_heap: self.flags.message_queue_data_off_heap,
-            parent: self.parent.clone(),
-            async_dist: self.flags.async_dist,
-            gc_info: GcInfoSnapshot::from_gc(heap),
-        }
+        self.selected_process_info_snapshot_fields_at(
+            heap,
+            observed_status,
+            SelectedProcessInfoFields::ALL,
+        )
     }
 
     /// Capture scalar state and only the requested owned collections.

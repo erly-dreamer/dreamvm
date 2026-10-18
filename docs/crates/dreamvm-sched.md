@@ -34,18 +34,17 @@ failures retain their existing preparation classification; no driver effect
 is admitted for rejected data. OTP `erl_bif_port.c::erts_internal_port_control_3`
 maps lookup, code and `erts_port_control` refusal to the same raw atom.
 
-The private direct `process-info-selected-fields` comparator derives five
-collection fields from already parsed introspection keys only in its candidate
-callers. Running and parked BEAM, taskless and RustHost target observations use
-the same request-position lifecycle. Default and explicit key lists select
-only their requested collections; `monitors` includes process and Port rows.
-Backtrace and process-display requests select none of these collections, and
-trace-info keeps its earlier dedicated return. The original default call sites
-perform no field-selection work. Scalar state, sensitivity, execution and heap
-snapshots, message/sequence pins, port-link appending, ordered signal barrier,
-result allocation and retry semantics remain with their original owners. This
-unselected policy requires normal-library measurement including full-request
-controls; it adds no retained holder or process layout.
+Process-info target observations derive five stack-local collection fields
+from the already parsed request keys. Running and parked BEAM, taskless and
+RustHost target observations use the same request-position lifecycle. Default
+and explicit key lists select only their requested collections; `monitors`
+includes process and Port rows. Backtrace and process-display requests select
+none of these collections, and trace-info keeps its earlier dedicated return.
+Callers that need the complete snapshot use the same constructor with all five
+collection fields enabled. No selection is retained in a Process or snapshot.
+Scalar state, sensitivity, execution and heap snapshots, message/sequence pins,
+port-link appending, ordered signal barrier, result allocation and retry
+semantics remain with their original owners.
 The separate private `process-info-snapshot-bench` consumer uses genuine
 fixture-created relationships and normal process-info signals on one or four
 same-VM scheduler homes. Its [fixed workload contract](../perf/experiments/process-info-selected-fields-2026-10-16.md)

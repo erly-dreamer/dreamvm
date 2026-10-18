@@ -102,15 +102,13 @@ pub(crate) use flight::{
     prepare_single_containment_transfer, restore_single_containment, transfer_single_containment,
     validate_single_containment_restore,
 };
-#[cfg(feature = "process-info-selected-fields")]
-pub(crate) use introspect::selected_process_info_fields;
 #[cfg(feature = "beam")]
 pub(crate) use introspect::{
     build_selected_introspect_result, complete_selected_introspect_snapshot,
     parse_taskless_selected_introspect_request, prepare_selected_introspect_plan,
     prepare_selected_process_display_plan, selected_existing_build_root, selected_introspect_list,
-    selected_local_spawn_arguments, selected_local_spawn_monitor_tag, selected_port_info_term_plan,
-    selected_static_charlist,
+    selected_process_info_fields,
+    selected_local_spawn_monitor_tag, selected_port_info_term_plan, selected_static_charlist,
 };
 pub(crate) use lease::{CurrentLeaseDisposition, apply_status_disposed, membership_for_status};
 #[cfg(feature = "beam")]

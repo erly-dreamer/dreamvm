@@ -1,6 +1,6 @@
 //! Selected process and port introspection: request parsing, info plans and snapshots.
 
-#[cfg(any(feature = "beam", feature = "process-info-selected-fields"))]
+#[cfg(feature = "beam")]
 use crate::process_kernel::*;
 
 #[cfg(feature = "beam")]
@@ -479,7 +479,6 @@ pub(crate) fn prepare_selected_process_display_plan(
     .map_err(|_| ())
 }
 
-#[cfg(feature = "process-info-selected-fields")]
 pub(crate) fn selected_process_info_fields(
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
 ) -> dreamvm_process::SelectedProcessInfoFields {

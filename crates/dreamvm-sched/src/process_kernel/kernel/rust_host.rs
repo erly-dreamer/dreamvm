@@ -2549,12 +2549,6 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                    #[cfg(not(feature = "process-info-selected-fields"))]
-                    let mut snapshot = process.selected_process_info_snapshot_at(
-                        heap_scope.observation(),
-                        &observed_status,
-                    );
-                    #[cfg(feature = "process-info-selected-fields")]
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
                         heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
