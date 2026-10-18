@@ -111,7 +111,7 @@ impl RegionSetOwner {
     }
 
     pub(super) fn collect_stopped_inner_with_admission(
-        mut self,
+        self,
         lease: Option<&SchedulerTermLease>,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
@@ -121,7 +121,11 @@ impl RegionSetOwner {
     ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
         if self.is_empty() == Ok(true) {
             if !admit(RegionSetCollectionExcludedReachability::default()) {
-                return Ok(B5CollectionOutcome::Refused { owner: self, roots });
+                return Ok(B5CollectionOutcome::Refused {
+                    owner: self,
+                    roots,
+                    trace: None,
+                });
             }
             return Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
                 owner: self,
@@ -157,8 +161,14 @@ impl RegionSetOwner {
         let prepared = match self.prepare_stopped_collection_with_admission(
             lease, &roots, mode, excluded, &faults, admit,
         ) {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return Ok(B5CollectionOutcome::Refused { owner: self, roots }),
+            Ok(PreparedB5CollectionAttempt::Ready(prepared)) => prepared,
+            Ok(PreparedB5CollectionAttempt::Deferred(trace)) => {
+                return Ok(B5CollectionOutcome::Refused {
+                    owner: self,
+                    roots,
+                    trace: Some(trace),
+                });
+            }
             Err(rejection) => {
                 return Err(B5CollectionFailure {
                     owner: self,
@@ -168,6 +178,15 @@ impl RegionSetOwner {
             }
         };
 
+        Ok(B5CollectionOutcome::Collected(
+            self.commit_prepared_collection(prepared),
+        ))
+    }
+
+    pub(super) fn commit_prepared_collection(
+        mut self,
+        prepared: PreparedB5Collection,
+    ) -> B5CollectionSuccess {
         let mut candidate = prepared.candidate;
         let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
@@ -177,12 +196,12 @@ impl RegionSetOwner {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_commits += 1);
 
-        Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
+        B5CollectionSuccess {
             owner: self,
             roots: prepared.roots,
             report: prepared.report,
             retirement_incident,
-        }))
+        }
     }
 
     #[cfg(test)]
@@ -414,7 +433,12 @@ impl RegionSetOwner {
             faults,
             |_| true,
         )
-        .map(|prepared| prepared.expect("unconditional collection admission cannot refuse"))
+        .map(|prepared| match prepared {
+            PreparedB5CollectionAttempt::Ready(prepared) => prepared,
+            PreparedB5CollectionAttempt::Deferred(_) => {
+                unreachable!("unconditional collection admission cannot refuse")
+            }
+        })
     }
 
     fn prepare_stopped_collection_with_admission(
@@ -425,7 +449,7 @@ impl RegionSetOwner {
         excluded_range: Option<RegionSetCollectionRootRange>,
         faults: &RelocationFaultSelector,
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
-    ) -> Result<Option<PreparedB5Collection>, B5RelocationRejection> {
+    ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
         let mut minor_roots = Vec::new();
@@ -542,14 +566,47 @@ impl RegionSetOwner {
                 )
             }
         };
+        let trace = PreparedB5CollectionTrace {
+            generation: source.marker().generation(),
+            descriptor: source.descriptor,
+            mode,
+            minor_roots,
+            reachability,
+            excluded,
+        };
         if !admit(excluded) {
-            return Ok(None);
+            return Ok(PreparedB5CollectionAttempt::Deferred(trace));
         }
-        let expected_binary_vheap = reachability
-            .binary_vheap
-            .after_collection(mode, reachability.young_binary_survivors)?;
+        self.finish_stopped_collection_trace(lease, roots, source, &trace, faults)
+            .map(PreparedB5CollectionAttempt::Ready)
+    }
+
+    pub(super) fn finish_stopped_collection_trace(
+        &self,
+        lease: Option<&SchedulerTermLease>,
+        roots: &[ExecutionWord],
+        source: LiveB5Source<'_>,
+        trace: &PreparedB5CollectionTrace,
+        faults: &RelocationFaultSelector,
+    ) -> Result<PreparedB5Collection, B5RelocationRejection> {
+        let generation = trace.generation;
+        let descriptor = trace.descriptor;
+        let mode = trace.mode;
+        let minor_roots = &trace.minor_roots;
+        let reachability = &trace.reachability;
+        let excluded = trace.excluded;
+        if generation != source.marker().generation() || descriptor != source.descriptor {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let traced_roots = if mode == B5CollectionMode::Minor {
+            minor_roots.as_slice()
+        } else {
+            roots
+        };
+        let expected_binary_vheap = reachability.binary_vheap.after_collection(mode, reachability.young_binary_survivors)?;
+
         faults.check(RelocationFaultPoint::AfterReachability)?;
-        let collection = B5CollectionPlan::prepare(&source, &reachability, mode)?;
+        let collection = B5CollectionPlan::prepare(&source, reachability, mode)?;
 
         let replacement_descriptor = collection.replacement_descriptor(&source)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
@@ -651,7 +708,7 @@ impl RegionSetOwner {
                 candidate_bytes: candidate.requested_bytes().expect("validated candidate retains its layout"),
             });
         }
-        Ok(Some(PreparedB5Collection {
+        Ok(PreparedB5Collection {
             candidate,
             roots: rewritten_roots,
             report: B5CollectionReport {
@@ -673,7 +730,7 @@ impl RegionSetOwner {
                 excluded,
             },
             retirement: source.retirement_plan(),
-        }))
+        })
     }
 
     /// Record scalar physical backing at an owning collection checkpoint.

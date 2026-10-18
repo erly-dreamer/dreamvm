@@ -6113,3 +6113,58 @@ fn collection_admission_refusal_preserves_original_roots_and_allocates_no_destin
     assert_eq!(Some(commit.report.excluded), admitted);
     assert_eq!(test_lifecycle().relocation_commits, 1);
 }
+
+#[test]
+fn deferred_collection_retains_marks_and_rejects_other_owner_or_root_coordinates() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let young = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    let old = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+        .unwrap();
+    let mut roots = vec![young, young, old];
+    let before = owner_projection_state(&owner);
+    reset_test_lifecycle();
+    let deferred = owner
+        .compact_stopped_roots_with_retained_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            &mut roots,
+            Some(RegionSetCollectionRootRange::new(1, 2)),
+            |_| false,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(test_lifecycle().allocation_attempts, 0);
+    assert_eq!(test_lifecycle().relocation_attempts, 1);
+
+    let mut changed_roots = roots.clone();
+    changed_roots[1] = ExecutionWord::small(7).unwrap();
+    let (deferred, error) = owner
+        .resume_deferred_collection(&domain.lease, &mut changed_roots, deferred)
+        .unwrap_err();
+    assert_eq!(error, RegionSetCollectionRejection::DeferredSourceChanged);
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(test_lifecycle().allocation_attempts, 0);
+
+    let foreign_domain = Domain::new();
+    let mut foreign = RegionSetOwner::build(&foreign_domain.lease, inhabited_input()).unwrap();
+    let foreign_before = owner_projection_state(&foreign);
+    reset_test_lifecycle();
+    let (deferred, error) = foreign
+        .resume_deferred_collection(&foreign_domain.lease, &mut roots, deferred)
+        .unwrap_err();
+    assert_eq!(error, RegionSetCollectionRejection::DeferredSourceChanged);
+    assert_eq!(owner_projection_state(&foreign), foreign_before);
+    assert_eq!(test_lifecycle().allocation_attempts, 0);
+    let commit = owner
+        .resume_deferred_collection(&domain.lease, &mut roots, deferred)
+        .unwrap();
+    assert_eq!(commit.report.excluded.old_direct_words_before, 2);
+    assert_eq!(commit.report.excluded.young_direct_words_before, 0);
+    assert_eq!(test_lifecycle().relocation_attempts, 0);
+    assert_eq!(test_lifecycle().relocation_commits, 1);
+}

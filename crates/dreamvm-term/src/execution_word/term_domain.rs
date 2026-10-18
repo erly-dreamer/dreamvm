@@ -1218,6 +1218,10 @@ impl PublicationTargetReceipt {
         self.epoch
     }
 
+    pub(super) fn same_owner_generation(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.domain, &other.domain) && self.generation == other.generation
+    }
+
     pub(super) fn same_publication(&self, other: &Self) -> bool {
         Weak::ptr_eq(&self.domain, &other.domain)
             && self.generation == other.generation

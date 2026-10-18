@@ -2148,6 +2148,7 @@ enum B5CollectionOutcome {
     Refused {
         owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
+        trace: Option<PreparedB5CollectionTrace>,
     },
 }
 
@@ -2467,6 +2468,8 @@ pub enum RegionSetCollectionRejection {
         /// Number of roots in the complete mutable view.
         roots: usize,
     },
+    /// A deferred collection no longer names the exact original source.
+    DeferredSourceChanged,
     /// Scratch or replacement allocation failed before publication.
     AllocationFailure,
     /// A uniquely owned published RegionSet violated its storage invariant.
@@ -6434,6 +6437,41 @@ struct PreparedB5Relocation {
     retirement: B5RetirementPlan,
 }
 
+struct PreparedB5CollectionTrace {
+    generation: RegionOwnerGeneration,
+    descriptor: CanonicalDescriptor,
+    mode: B5CollectionMode,
+    minor_roots: Vec<ExecutionWord>,
+    reachability: B5Reachability,
+    excluded: RegionSetCollectionExcludedReachability,
+}
+
+enum PreparedB5CollectionAttempt {
+    Ready(PreparedB5Collection),
+    Deferred(PreparedB5CollectionTrace),
+}
+
+/// A one-use original collection trace awaiting admission. It holds only
+/// validated coordinates and planning scratch, never a second heap owner.
+/// The original complete roots must remain retained until it is consumed.
+#[doc(hidden)]
+pub struct RegionSetDeferredCollection {
+    identity: RegionRootScanIdentity,
+    kind: RegionSetCollectionKind,
+    roots: Box<[ExecutionWord]>,
+    trace: Option<PreparedB5CollectionTrace>,
+}
+
+impl core::fmt::Debug for RegionSetDeferredCollection {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegionSetDeferredCollection")
+            .field("identity", &self.identity)
+            .field("root_count", &self.roots.len())
+            .finish_non_exhaustive()
+    }
+}
+
 struct PreparedB5Collection {
     candidate: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
@@ -10315,6 +10353,28 @@ impl RegionSetOwner {
         excluded: Option<RegionSetCollectionRootRange>,
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
     ) -> Result<Option<RegionSetCollectionCommit>, RegionSetCollectionRejection> {
+        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded, admit)
+            .map(Result::ok)
+    }
+
+    /// Retain the original trace on admission refusal so the same collection
+    /// can resume without another reachability walk.
+    ///
+    /// # Errors
+    /// Returns original domain, root, allocation and storage refusals before
+    /// publication. A deferred result leaves source ownership unchanged.
+    #[doc(hidden)]
+    pub fn compact_stopped_roots_with_retained_admission(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootRange>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
         if let Some(range) = excluded
             && range.checked_end(roots.len()).is_none()
         {
@@ -10373,7 +10433,7 @@ impl RegionSetOwner {
                     old_binary_leases: success.report.binary_vheap.old_leases,
                     excluded: success.report.excluded,
                 };
-                Ok(Some(RegionSetCollectionCommit {
+                Ok(Ok(RegionSetCollectionCommit {
                     report,
                     retirement_incident: success.retirement_incident.is_some(),
                 }))
@@ -10381,16 +10441,127 @@ impl RegionSetOwner {
             Ok(B5CollectionOutcome::Refused {
                 mut owner,
                 roots: original_roots,
+                trace,
             }) => {
                 self.handle = owner.handle.take();
                 debug_assert_eq!(roots, original_roots.as_ref());
-                Ok(None)
+                Ok(Err(RegionSetDeferredCollection {
+                    identity,
+                    kind,
+                    roots: original_roots,
+                    trace,
+                }))
             }
             Err(mut failure) => {
                 self.handle = failure.owner.handle.take();
                 Err(map_production_collection_rejection(failure.rejection))
             }
         }
+    }
+
+    /// Consume the same original mark state after collection admission.
+    ///
+    /// # Errors
+    /// Returns the unchanged deferred plan on domain, changed-source,
+    /// allocation or storage refusal. Caller roots remain unchanged.
+    #[doc(hidden)]
+    pub fn resume_deferred_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        deferred: RegionSetDeferredCollection,
+    ) -> Result<
+        RegionSetCollectionCommit,
+        (RegionSetDeferredCollection, RegionSetCollectionRejection),
+    > {
+        let identity = match self.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => return Err((deferred, RegionSetCollectionRejection::TermDomain(error))),
+        };
+        if !deferred.identity.same_owner_generation(&identity) || roots != deferred.roots.as_ref() {
+            return Err((
+                deferred,
+                RegionSetCollectionRejection::DeferredSourceChanged,
+            ));
+        }
+        let prepared = if let Some(trace) = deferred.trace.as_ref() {
+            let source = match LiveB5Source::open(self) {
+                Ok(source) => source,
+                Err(error) => return Err((deferred, map_production_collection_rejection(error))),
+            };
+            if trace.descriptor != source.descriptor
+                || trace.generation != source.marker().generation()
+            {
+                return Err((
+                    deferred,
+                    RegionSetCollectionRejection::DeferredSourceChanged,
+                ));
+            }
+            match self.finish_stopped_collection_trace(
+                Some(lease),
+                roots,
+                source,
+                trace,
+                &RelocationFaultSelector::default(),
+            ) {
+                Ok(prepared) => Some(prepared),
+                Err(error) => return Err((deferred, map_production_collection_rejection(error))),
+            }
+        } else {
+            if self.is_empty() != Ok(true) {
+                return Err((
+                    deferred,
+                    RegionSetCollectionRejection::DeferredSourceChanged,
+                ));
+            }
+            None
+        };
+        let handle = self
+            .handle
+            .take()
+            .expect("the deferred source retains its original owner");
+        let owner = Self {
+            handle: Some(handle),
+        };
+        let mut success = if let Some(prepared) = prepared {
+            owner.commit_prepared_collection(prepared)
+        } else {
+            // Header-only owners have no reachability walk or destination.
+            owner
+                .collect_stopped_inner_with_admission(
+                    Some(lease),
+                    deferred.roots,
+                    deferred.kind.into(),
+                    None,
+                    RelocationFaultSelector::default(),
+                    |_| true,
+                )
+                .map(|outcome| match outcome {
+                    B5CollectionOutcome::Collected(success) => success,
+                    B5CollectionOutcome::Refused { .. } => {
+                        unreachable!("unconditional empty collection admission")
+                    }
+                })
+                .unwrap_or_else(|_| unreachable!("the exact header-only source remains valid"))
+        };
+        self.handle = success.owner.handle.take();
+        roots.copy_from_slice(&success.roots);
+        Ok(RegionSetCollectionCommit {
+            report: RegionSetCollectionReport {
+                reachable_young_objects: success.report.reachable_young_objects,
+                reachable_young_words: success.report.reachable_young_words,
+                reachable_old_objects: success.report.reachable_old_objects,
+                reachable_old_words: success.report.reachable_old_words,
+                reachable_descriptors: success.report.reachable_descriptors,
+                roots_rewritten: success.report.roots_rewritten,
+                young_binary_words: success.report.binary_vheap.young_words,
+                old_binary_words: success.report.binary_vheap.old_words,
+                young_binary_leases: success.report.binary_vheap.young_leases,
+                old_binary_leases: success.report.binary_vheap.old_leases,
+                excluded: success.report.excluded,
+            },
+            retirement_incident: success.retirement_incident.is_some(),
+        })
     }
 
     fn commit_active_writable_alias(

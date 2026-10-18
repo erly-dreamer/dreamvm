@@ -214,6 +214,16 @@ impl RegionRootScanIdentity {
         self.stamp.same_publication(&other.stamp)
     }
 
+    /// Compare the exact original owner across lexical scope changes.
+    ///
+    /// This grants no access or mutation. Deferred collection additionally
+    /// validates its original descriptor and complete root coordinates.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn same_owner_generation(&self, other: &Self) -> bool {
+        self.stamp.same_owner_generation(&other.stamp)
+    }
+
     #[cfg(test)]
     fn domain_strong_count_for_test(&self) -> usize {
         self.stamp.domain_strong_count()
