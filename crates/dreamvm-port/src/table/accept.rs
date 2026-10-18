@@ -383,7 +383,7 @@ impl PendingClassicAsyncAccept {
             delivery,
             runtime,
             state,
-            deadline,
+            deadline: _,
             queue: _,
             prepared_input,
             completion_credit,
@@ -418,10 +418,6 @@ impl PendingClassicAsyncAccept {
         PortTable::retain_first_incident(
             &mut first,
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
-        );
-        PortTable::retain_first_incident(
-            &mut first,
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deadline))),
         );
         PortTable::retain_first_incident(
             &mut first,
@@ -810,19 +806,18 @@ impl PreparedClassicOperationWork {
                 );
                 return true;
             }
-            Some(ClassicTcpInputEvent::Active { alive }) => {
-                if alive {
-                    let wake = self
-                        .operations
-                        .tcp_wake
-                        .as_ref()
-                        .expect("original input wake");
-                    wake.nominated.store(true, Ordering::Release);
-                    wake.notify.notify_one();
-                }
-                // Active delivery does not consume a token. Its ready input
-                // must not postpone the same descriptor's already-due alarm.
+            // Active delivery does not consume a token. Its ready input
+            // must not postpone the same descriptor's already-due alarm.
+            Some(ClassicTcpInputEvent::Active { alive: true }) => {
+                let wake = self
+                    .operations
+                    .tcp_wake
+                    .as_ref()
+                    .expect("original input wake");
+                wake.nominated.store(true, Ordering::Release);
+                wake.notify.notify_one();
             }
+            Some(ClassicTcpInputEvent::Active { alive: false }) => {}
             Some(ClassicTcpInputEvent::Bytes(bytes)) => {
                 // A complete frame wins over a due timeout in this same input
                 // attempt. Pending buffer admission retains these exact bytes.
@@ -1130,6 +1125,10 @@ impl PreparedClassicAsyncAcceptWork {
 
 /// Reserved storage for a classic socket before its host effect.
 /// This is not a live port until the exact caller publishes its result.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the original Port seat retains its operation bank without another allocation"
+)]
 pub(super) enum ClassicPortSeat {
     Pending {
         port: DreamPort,
@@ -2132,10 +2131,10 @@ impl PortTable {
                         // driver_read_timer followed by add_multi_timer keeps
                         // the admitted remaining deadline, with a 1ms floor.
                         original.deadline.arm(now);
-                        if let ClassicAcceptDeadline::Armed(deadline) = &mut original.deadline {
-                            if *deadline <= now {
-                                *deadline = now + std::time::Duration::from_millis(1);
-                            }
+                        if let ClassicAcceptDeadline::Armed(deadline) = &mut original.deadline
+                            && *deadline <= now
+                        {
+                            *deadline = now + std::time::Duration::from_millis(1);
                         }
                     }
                 }
