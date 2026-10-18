@@ -1,0 +1,97 @@
+use super::*;
+use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner};
+
+#[test]
+fn refused_target_install_returns_exact_original_heap_without_new_admission() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (owner, source_lease) = runtime.claim_term_domain_owner().unwrap();
+    let target_lease = owner.acquire_scheduler_lease().unwrap();
+    let heap = ProcessHeap::new_in_term_domain(&source_lease).unwrap();
+    let original = heap.region_set.root_scan_identity(&source_lease).unwrap();
+    let transfer = heap
+        .prepare_owner_transfer(&source_lease, |_| Ok::<_, ()>(()))
+        .unwrap_or_else(|_| panic!("the intact empty source inventory admits"));
+    let transfer = std::thread::spawn(move || {
+        let (heap, receipt) = transfer
+            .install(&target_lease)
+            .unwrap_or_else(|_| panic!("the exact heap installs for target preflight"));
+        let sibling = ProcessHeap::new_in_term_domain(&target_lease).unwrap();
+        let (error, sibling, receipt) = match receipt.undo_install(sibling, &target_lease) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("an unrelated heap cannot join original flight custody"),
+        };
+        assert!(matches!(
+            error,
+            ProcessHeapOwnerTransferFailure::PublicationChanged
+        ));
+        drop(sibling);
+        receipt
+            .undo_install(heap, &target_lease)
+            .unwrap_or_else(|_| panic!("refused target preflight returns original custody"))
+    })
+    .join()
+    .unwrap();
+    let (mut heap, receipt) = transfer
+        .install(&source_lease)
+        .unwrap_or_else(|_| panic!("original heap returns to its source seat"));
+    heap.with_term_scope(|scope| receipt.validate(&scope, &source_lease).unwrap());
+    assert!(original.same_publication(&heap.region_set.root_scan_identity(&source_lease).unwrap()));
+    drop(receipt);
+}
+
+#[test]
+fn original_heap_transfer_retains_refusals_and_joins_only_same_publication() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let foreign_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_foreign_owner, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let root = heap.with_term_scope(|scope| scope.nil());
+    let original = heap.region_set.root_scan_identity(&lease).unwrap();
+
+    let (error, heap) = match heap.prepare_owner_transfer(&foreign_lease, |_| Ok::<_, ()>(())) {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("a foreign lease cannot withdraw the original heap"),
+    };
+    assert!(matches!(
+        error,
+        ProcessHeapOwnerTransferFailure::TermDomain(_)
+    ));
+    let (error, heap) = match heap.prepare_owner_transfer(&lease, |_| Err("unsealed holder")) {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("failed complete inventory admission must retain the heap"),
+    };
+    assert!(matches!(
+        error,
+        ProcessHeapOwnerTransferFailure::Inventory("unsealed holder")
+    ));
+    assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
+
+    let transfer = heap
+        .prepare_owner_transfer(&lease, |admission| admission.admit(root).map(|_| ()))
+        .unwrap_or_else(|_| panic!("the original nil root qualifies"));
+    let transfer = match transfer.install(&foreign_lease) {
+        Err((ProcessHeapOwnerTransferFailure::TermDomain(_), transfer)) => transfer,
+        _ => panic!("foreign installation must return intact custody"),
+    };
+    let worker_lease = owner.acquire_scheduler_lease().unwrap();
+    let heap = std::thread::spawn(move || {
+        let (mut heap, receipt) = transfer
+            .install(&worker_lease)
+            .unwrap_or_else(|_| panic!("the original heap installs on its destination"));
+        let mut sibling = ProcessHeap::new_in_term_domain(&worker_lease).unwrap();
+        sibling.with_term_scope(|scope| {
+            assert!(matches!(
+                receipt.validate(&scope, &worker_lease),
+                Err(ProcessHeapOwnerTransferFailure::PublicationChanged)
+            ));
+        });
+        heap.with_term_scope(|scope| receipt.validate(&scope, &worker_lease).unwrap());
+        drop(receipt);
+        heap
+    })
+    .join()
+    .unwrap();
+    assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
+    drop(heap);
+}
