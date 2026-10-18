@@ -164,7 +164,7 @@ pub struct ClassicTcpInput {
     inner: SocketInner,
     // Withdraw the selection before lending the actual half to another owner.
     selection: Option<ClassicReadSelection>,
-    output_selection: Option<(ClassicConnectSelection, PreparedSocketOutputClear)>,
+    output_selection: Option<(ClassicConnectSelection, Option<PreparedSocketOutputClear>)>,
     half: Option<InputHalf>,
     stopped: Notification,
     rearmed: Notification,
@@ -248,7 +248,7 @@ impl ClassicTcpInput {
                 erly_symbols::Atom::known(crate::classic_error::classic_error_name(&error))
             })?;
         let immediate = output.is_none();
-        self.output_selection = output.map(|output| (output, clear));
+        self.output_selection = output.map(|output| (output, Some(clear)));
         *role = if immediate {
             crate::TcpRole::Connected
         } else {
@@ -299,7 +299,7 @@ impl ClassicTcpInput {
             // refusal path. Only its current-FD withdrawal happens here.
             let completion = ClassicTcpOutputCompletion {
                 selection: Some(output),
-                clear: Some(clear),
+                clear,
                 closed: self.inner.closed.clone(),
                 input_wake: Some(cx.waker().clone()),
                 read_wake: wake,
@@ -310,6 +310,52 @@ impl ClassicTcpInput {
             output.release(false);
             Poll::Ready(ClassicTcpOutputEvent::Writer)
         }
+    }
+
+    /// Clear a prebound Connecting driver without closing its donor or role.
+    /// The same alarm remains pending while the original buffer loan settles.
+    /// Owned descriptor retirement remains a distinct current-owner transition.
+    pub fn poll_prebound_connect_timeout(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        if !self.inner.socket_fd.prebound() {
+            return Poll::Ready(false);
+        }
+        if self.active_publication.is_some() {
+            let _ = std::task::ready!(self.poll_active_publication(cx));
+        }
+        if self.passive_framing.is_none() {
+            self.passive_framing = Some(Box::pin(self.inner.recv_buf.clone().lock_owned()));
+        }
+        let mut buffered = std::task::ready!(
+            self.passive_framing
+                .as_mut()
+                .expect("original input buffer loan")
+                .as_mut()
+                .poll(cx)
+        );
+        self.passive_framing = None;
+        buffered.clear();
+        drop(buffered);
+        let role = self.inner.role.lock().expect("TCP role mutex poisoned");
+        if *role != crate::TcpRole::Connecting {
+            return Poll::Ready(false);
+        }
+        let read_wake = self.inner.socket_fd.set_read_interest(false, false);
+        let clear = if let Some((output, clear)) = self.output_selection.as_mut() {
+            output.withdraw_current();
+            clear.take()
+        } else {
+            None
+        };
+        drop(role);
+        // History precedes role/selection at ordinary output admission. Never
+        // reverse that order while clearing the accepted queue.
+        if let Some(clear) = clear {
+            clear.clear();
+        }
+        if let Some(wake) = read_wake {
+            wake.wake();
+        }
+        Poll::Ready(true)
     }
 
     /// Observe the current framing budget under the original socket owner.

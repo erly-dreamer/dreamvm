@@ -632,11 +632,33 @@ impl PreparedClassicOperationWork {
             .tcp_input
             .as_mut()
             .expect("original input lender");
-        let receive_length = self.operations.io.first().and_then(|operation| {
-            operation
-                .banked_tcp_receive()
-                .map(|(request, _)| request.length())
-        });
+        if let Poll::Ready(dreamvm_bif_inet::ClassicTcpOutputEvent::Connect {
+            result,
+            completion,
+        }) = input.poll_output(&mut context)
+        {
+            // tcp_inet_output cancels the actual driver alarm, including an
+            // inherited multi alarm. It does not reconstruct pending deadlines.
+            self.operations.tcp_alarm = None;
+            if let Some(operation) = self
+                .operations
+                .io
+                .first_mut()
+                .filter(|operation| operation.is_banked_tcp())
+            {
+                operation.complete_banked_tcp_connect(result, completion);
+                return true;
+            }
+            // A previous current-role input or timeout may already consume the
+            // single token. No recipient remains; settle that absent result in
+            // this same callback before returning the original writer.
+            completion.activate(true);
+        }
+        let receive_length = self
+            .operations
+            .io
+            .first()
+            .and_then(PendingClassicAsyncIo::banked_tcp_length);
         let single_accept = self.operations.operations.iter().position(|operation| {
             operation.queue == ClassicAcceptQueue::Single && !operation.is_complete()
         });
@@ -887,8 +909,26 @@ impl PreparedClassicOperationWork {
         if !expired {
             return false;
         }
-        self.operations.tcp_alarm = None;
         let role = input.current_role();
+        if role == TcpRole::Connecting {
+            match input.poll_prebound_connect_timeout(&mut context) {
+                Poll::Pending | Poll::Ready(false) => return false,
+                Poll::Ready(true) => {}
+            }
+            self.operations.tcp_alarm = None;
+            self.operations.tcp_input_event = None;
+            if let Some(operation) = self
+                .operations
+                .io
+                .first_mut()
+                .filter(|operation| operation.is_banked_tcp())
+            {
+                operation.complete_banked_tcp_connect_timeout();
+                return true;
+            }
+            return false;
+        }
+        self.operations.tcp_alarm = None;
         let now = tokio::time::Instant::now();
         let expired_request = self
             .operations

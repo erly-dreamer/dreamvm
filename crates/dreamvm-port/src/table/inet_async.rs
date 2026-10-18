@@ -176,6 +176,15 @@ impl PendingClassicAsyncIo {
         }));
     }
 
+    pub(super) fn complete_banked_tcp_connect_timeout(&mut self) {
+        assert!(self.is_banked_tcp(), "same original single TCP token");
+        drop(self.future.take());
+        self.status = Some(Err(erly_symbols::Atom::known("timeout")));
+        self.outcome = Some(ClassicIoOutcome::Connect(
+            InetDriverConnectOutcome::TimedOut,
+        ));
+    }
+
     pub(super) fn arm_banked_tcp_receive(&mut self, now: tokio::time::Instant) -> bool {
         match self.future.as_mut() {
             Some(ClassicIoWait::BankedTcpReceive { deadline, .. })

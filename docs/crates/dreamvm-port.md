@@ -21,6 +21,16 @@ history cohort. Neither delayed activation nor Drop withdraws a later FDOPEN
 source. The current-role output and timer bank consumers remain unfinished;
 this receipt alone does not qualify the full CONNECT lifecycle.
 
+The original cohort now polls selected output before current-role input. A
+Connecting callback completes the same single token and cancels the current
+driver alarm without reconstructing retained multi deadlines. If input or an
+earlier timeout already consumed that token, its absent result settles in the
+same callback. Prebound Connecting timeout clears the same input buffer and
+ordinary output cohort, withdraws current selection, and preserves donor and
+Connecting state. Pending active publication or the original buffer loan must
+settle before this clear. Owned descriptor absence/reOPEN and complete retained
+multi-alarm mutation rules remain unfinished; no whole-role claim follows.
+
 Canonical INET_REQ_ACCEPT operations retain the original TCP Resource,
 descriptor-local reference, caller generation, child admission and completion
 credit in the same Port operation bank. Requests retain deadline data; that
