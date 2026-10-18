@@ -130,6 +130,13 @@ fn main() {
     }
 
     fn run(case: String) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("create the host-sink Tokio runtime");
+        let _runtime_context = runtime.enter();
+
         let (function_name, mode, chars, codepoints) = workload(&case);
         let mut scheduler =
             Scheduler::new(AtomTable::default(), BifTable::new()).expect("construct scheduler");
@@ -137,6 +144,7 @@ fn main() {
         for fixture in [
             "otp/lists",
             "otp/io_lib",
+            "otp/proplists",
             "otp/string",
             "otp/unicode",
             "otp/unicode_util",
@@ -182,8 +190,28 @@ fn main() {
             .expect("prepare probe call");
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
 
+        let mut drained_results = 0;
+        let mut last_result = "not run";
         for _ in 0..DRIVE_BUDGET {
-            match scheduler.run_one() {
+            let result = scheduler.run_one();
+            last_result = match &result {
+                RunResult::Drained => "Drained",
+                RunResult::ProcessCapacityWait(_) => "ProcessCapacityWait",
+                RunResult::ResidentActionWait(_) => "ResidentActionWait",
+                RunResult::ProfileDeliveryWait => "ProfileDeliveryWait",
+                RunResult::TraceLifecycleWait => "TraceLifecycleWait",
+                RunResult::Yielded(_) => "Yielded",
+                RunResult::Exited(_, _, _) => "Exited",
+                RunResult::Exception(_, _) => "Exception",
+                RunResult::Waiting(_) => "Waiting",
+                RunResult::NodeTerminated(_) => "NodeTerminated",
+                RunResult::HaltRequested(_) => "HaltRequested",
+            };
+            match result {
+                RunResult::Drained => {
+                    drained_results += 1;
+                    scheduler.park_for_io_public(1);
+                }
                 RunResult::Exited(pid_out, SchedulerExitReason::Normal, result)
                     if pid_out == pid =>
                 {
@@ -193,16 +221,57 @@ fn main() {
                         "fixture requires every io_request reply to match the expected behavior"
                     );
                     eprintln!(
-                        "case={case} codepoints={codepoints} mode={mode} write_requests=1 setopts_requests={} result=ok",
-                        usize::from(function_name == "unicode_control")
+                        "case={case} codepoints={codepoints} mode={mode} write_requests=1 setopts_requests={} drained_results={drained_results} last_result={last_result} result=ok",
+                        usize::from(function_name == "unicode_control"),
                     );
                     return;
                 }
                 RunResult::Exited(pid_out, reason, _) if pid_out == pid => {
                     panic!("requester exited abnormally: {reason:?}")
                 }
+                RunResult::Exception(
+                    pid_out,
+                    dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                ) if pid_out == pid => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    let snapshot = scheduler.render_process_snapshot();
+                    panic!(
+                        "requester raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}; drained_results={drained_results} last_result={last_result} runnable={}\n{snapshot}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace),
+                        scheduler.has_runnable_work(),
+                    )
+                }
                 RunResult::Exception(pid_out, exception) if pid_out == pid => {
-                    panic!("requester raised: {exception:?}")
+                    panic!(
+                        "requester interpreter fault: {exception:?}; drained_results={drained_results} last_result={last_result} runnable={}",
+                        scheduler.has_runnable_work(),
+                    )
+                }
+                RunResult::Exited(pid_out, reason, result) => {
+                    let snapshot = scheduler.render_process_snapshot();
+                    panic!(
+                        "unexpected background process exit: pid={pid_out:?} reason={reason:?} result={:?}; drained_results={drained_results} last_result={last_result}\n{snapshot}",
+                        dreamvm_etf::owned_to_etf(result),
+                    )
+                }
+                RunResult::Exception(
+                    pid_out,
+                    dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+                ) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    let snapshot = scheduler.render_process_snapshot();
+                    panic!(
+                        "unexpected background process exception: pid={pid_out:?} class={class:?} flags={flags:?} reason={:?} stacktrace={:?}; drained_results={drained_results} last_result={last_result}\n{snapshot}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace),
+                    )
+                }
+                RunResult::Exception(pid_out, exception) => {
+                    let snapshot = scheduler.render_process_snapshot();
+                    panic!(
+                        "unexpected background process interpreter fault: pid={pid_out:?} error={exception:?}; drained_results={drained_results} last_result={last_result}\n{snapshot}"
+                    )
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                     panic!("scheduler terminated during user I/O consumer")
@@ -210,7 +279,10 @@ fn main() {
                 _ => {}
             }
         }
-        panic!("user I/O requester exceeded {DRIVE_BUDGET} scheduler steps");
+        panic!(
+            "user I/O requester exceeded {DRIVE_BUDGET} scheduler steps; drained_results={drained_results} last_result={last_result} runnable={}",
+            scheduler.has_runnable_work()
+        );
     }
 
     let case = std::env::var("DREAM_F202_CASE").expect("DREAM_F202_CASE is required");
