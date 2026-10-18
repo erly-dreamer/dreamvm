@@ -954,6 +954,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } else {
                 Vec::new()
             };
+            // A parked external BIF reports its selected export as current,
+            // while stack frames keep the original caller PC and call stack.
+            let current = if wants_current {
+                if let Some((bif, _)) = self.inspected_stateless_bif_prebody()? {
+                    let entry = self
+                        .bif_table
+                        .as_ref()
+                        .and_then(|table| table.entry_view(bif))
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    Some((
+                        Atom::from_utf8(entry.module.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                        Atom::from_utf8(entry.function.as_bytes())
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                        u32::from(entry.arity),
+                    ))
+                } else {
+                    current
+                }
+            } else {
+                current
+            };
             (current, frames, backtrace)
         };
         let dictionary =

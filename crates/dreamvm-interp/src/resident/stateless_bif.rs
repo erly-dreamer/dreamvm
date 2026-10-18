@@ -942,10 +942,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    pub(crate) fn take_stateless_bif_prebody(
-        &mut self,
+    fn validated_stateless_bif_prebody(
+        &self,
         owner: &ExecutionModuleOwner,
-    ) -> Result<Option<ResidentStatelessBifRequest>, ResidentStatelessBifFailure> {
+    ) -> Result<Option<&ResidentStatelessBifCohort>, ResidentStatelessBifFailure> {
         let Some(holder) = self.resident_stateless_bif.as_ref() else {
             return Ok(None);
         };
@@ -966,6 +966,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.exception.is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(Some(holder))
+    }
+
+    // Borrow the original admitted arguments only for actual external BIF
+    // calls. Inline Bif/GcBif and compatibility recipes have different saved
+    // context contracts and cannot use this external-call view.
+    pub(crate) fn inspected_stateless_bif_prebody(
+        &self,
+    ) -> Result<Option<(BifRef, &[ProcessWord])>, ResidentStatelessBifFailure> {
+        let Some(owner) = self.dispatch_module.as_ref() else {
+            return Ok(None);
+        };
+        let Some(holder) = self.validated_stateless_bif_prebody(owner)? else {
+            return Ok(None);
+        };
+        let ResidentBifTarget::Stateless(bif) = holder.target else {
+            return Ok(None);
+        };
+        if !matches!(
+            holder.site,
+            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+        ) {
+            return Ok(None);
+        }
+        let entry = self
+            .bif_table
+            .as_ref()
+            .and_then(|table| table.entry_view(bif))
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.arguments.len() != entry.arity as usize || !holder.opcode_paid {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(Some((bif, &holder.arguments)))
+    }
+
+    pub(crate) fn take_stateless_bif_prebody(
+        &mut self,
+        owner: &ExecutionModuleOwner,
+    ) -> Result<Option<ResidentStatelessBifRequest>, ResidentStatelessBifFailure> {
+        if self.validated_stateless_bif_prebody(owner)?.is_none() {
+            return Ok(None);
         }
         Ok(self
             .resident_stateless_bif

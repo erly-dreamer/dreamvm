@@ -238,6 +238,9 @@ fn pin_slot(
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn debugger_x_count(&self) -> Result<usize, ResidentStatelessBifFailure> {
+        if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
+            return Ok(arguments.len());
+        }
         if self.hibernate_park == Some(HibernateParkKind::Mfa) {
             return Ok(3);
         }
@@ -290,6 +293,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<Option<Slot>, ResidentStatelessBifFailure> {
         if index >= self.debugger_x_count()? {
             return Ok(None);
+        }
+        if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
+            return pin_slot(scope, arguments[index], maximum_words, pins).map(Some);
         }
         if self.hibernate_park != Some(HibernateParkKind::Mfa) {
             let word = self
@@ -540,19 +546,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         suspended: bool,
         pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
     ) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
-        if matches!(query, DebuggerInspection::XCount)
-            && std::env::var_os("DREAM_DEBUGGER_DIAGNOSTIC").is_some()
-        {
-            eprintln!(
-                "DEBUGGER BIF count pid={:?} suspended={suspended} ip={} fcalls={} paid={} stateless={:?} process={:?}",
-                self.pid,
-                self.ip,
-                self.fcalls,
-                self.paid_call_source.is_some(),
-                self.resident_stateless_bif.as_ref().map(|holder| (holder.target, holder.site, holder.generation, holder.arguments.len(), holder.prebody_request.is_some(), holder.opcode_paid, holder.terminal.is_some())),
-                self.parked_direct_process_bif_trap.as_ref().map(|holder| holder.stage)
-            );
-        }
         if !suspended {
             return Answer::Atom("running").plan(pins.len());
         }

@@ -2569,8 +2569,12 @@ inline admission structurally, avoiding recursive ownership of its own holder.
 The holder retains the original paid opcode receipt through callback and
 terminal retry; ready replay does not debit that source again. Slot entry
 processes original signals before consuming the packet, and rejects a stale
-owner or IP without consuming it. This phase does not by itself establish a
-BIF debugger frame.
+owner or IP without consuming it. Inspection of an external stateless BIF
+borrows that validated holder's admitted argument slice and original table
+descriptor. Its current function names the selected BIF, while the stack
+keeps the actual caller PC and Y slots without an invented BIF frame. Inline
+Bif/GcBif, process-BIF, compatibility and asynchronous trap contexts still
+need their own authored save contract.
 
 An exhausted external, fun or apply call retains its already paid source
 through the original same-IP preparation services. The receipt owns only its
