@@ -1,0 +1,487 @@
+//! Portable hash tests.
+
+use super::*;
+
+#[test]
+fn resident_portable_hash_capacity_refusal_and_cancel_preserve_exact_source() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let source = ExecutionWord::small(-37).unwrap();
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let first = owner
+        .advance_portable_hash_session(&domain.lease, &mut session, 1)
+        .unwrap();
+    assert!(matches!(
+        first,
+        RegionSetPortableHashProgress::NeedCapacity {
+            work_charged: 0,
+            need: RegionSetPortableHashCapacityNeed::Traversal { required: 1 },
+        }
+    ));
+    let repeated = owner
+        .advance_portable_hash_session(&domain.lease, &mut session, 1)
+        .unwrap();
+    assert!(matches!(
+        repeated,
+        RegionSetPortableHashProgress::NeedCapacity {
+            work_charged: 0,
+            need: RegionSetPortableHashCapacityNeed::Traversal { required: 1 },
+        }
+    ));
+    assert_eq!(session.root_count(), 1);
+    assert_eq!(session.into_source(), source);
+
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let actual = finish_resident_portable_hash_for_test(&owner, &domain.lease, &mut session);
+    let expected = expected_portable_hash(
+        PortableHashAlgorithm::Hash2,
+        [PortableHashEvent::Integer(-37)],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(session.into_source(), source);
+    owner.close();
+}
+
+#[test]
+fn resident_portable_hash_preserves_repeated_native_record_occurrences() {
+    let domain = Domain::new();
+    let first = atom_registry::intern_atom(&Atom::known("portable_hash_field_first"));
+    let second = atom_registry::intern_atom(&Atom::known("portable_hash_field_second"));
+    let (low, low_value, high, high_value) = if first.index() < second.index() {
+        (first, 20, second, 10)
+    } else {
+        (second, 10, first, 20)
+    };
+    assert!(low.index() < high.index());
+    let module = atom_registry::intern_atom(&Atom::known("portable_hash_module"));
+    let name = atom_registry::intern_atom(&Atom::known("portable_hash_record"));
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::NativeRecord(
+                ResidentNativeRecordDescriptor::new(
+                    module.clone(),
+                    name.clone(),
+                    true,
+                    vec![high.clone(), low.clone(), high.clone(), low.clone()].into_boxed_slice(),
+                    vec![
+                        ExecutionWord::small(high_value).unwrap(),
+                        ExecutionWord::small(low_value).unwrap(),
+                        ExecutionWord::small(high_value + 1).unwrap(),
+                        ExecutionWord::small(low_value + 1).unwrap(),
+                    ]
+                    .into_boxed_slice(),
+                )
+                .unwrap(),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let source = external_word(1);
+    let mut cancelled = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    loop {
+        match owner
+            .advance_portable_hash_session(&domain.lease, &mut cancelled, 1)
+            .unwrap()
+        {
+            RegionSetPortableHashProgress::Pending { .. } if cancelled.root_count() > 1 => {
+                break;
+            }
+            RegionSetPortableHashProgress::Pending { .. } => {}
+            RegionSetPortableHashProgress::NeedCapacity { need, .. } => {
+                cancelled.try_reserve_capacity(need).unwrap();
+            }
+            other => panic!("native-record cancellation setup returned {other:?}"),
+        }
+    }
+    assert!(cancelled.root_count() > 1);
+    assert_eq!(cancelled.into_source(), source);
+
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let actual = finish_resident_portable_hash_for_test(&owner, &domain.lease, &mut session);
+    let expected = expected_portable_hash(
+        PortableHashAlgorithm::Hash2,
+        [
+            PortableHashEvent::BeginNativeRecord {
+                module: module.atom().as_bytes(),
+                name: name.atom().as_bytes(),
+                exported: true,
+                field_count: 4,
+            },
+            PortableHashEvent::NativeRecordField {
+                name: high.atom().as_bytes(),
+                atom_table_index: high.index(),
+            },
+            PortableHashEvent::NativeRecordField {
+                name: low.atom().as_bytes(),
+                atom_table_index: low.index(),
+            },
+            PortableHashEvent::NativeRecordField {
+                name: high.atom().as_bytes(),
+                atom_table_index: high.index(),
+            },
+            PortableHashEvent::NativeRecordField {
+                name: low.atom().as_bytes(),
+                atom_table_index: low.index(),
+            },
+            PortableHashEvent::NativeRecordValue {
+                atom_table_index: low.index(),
+            },
+            PortableHashEvent::Integer(low_value),
+            PortableHashEvent::NativeRecordValue {
+                atom_table_index: low.index(),
+            },
+            PortableHashEvent::Integer(low_value + 1),
+            PortableHashEvent::NativeRecordValue {
+                atom_table_index: high.index(),
+            },
+            PortableHashEvent::Integer(high_value),
+            PortableHashEvent::NativeRecordValue {
+                atom_table_index: high.index(),
+            },
+            PortableHashEvent::Integer(high_value + 1),
+            PortableHashEvent::End,
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(session.into_source(), source);
+    let mut projected = ExecutionWord::small(99).unwrap();
+    assert!(
+        owner
+            .project_owner_native_record_value_into(source, 3, &mut projected)
+            .unwrap()
+    );
+    assert_eq!(projected, ExecutionWord::small(low_value + 1).unwrap());
+    assert!(
+        !owner
+            .project_owner_native_record_value_into(source, 4, &mut projected)
+            .unwrap()
+    );
+    assert_eq!(projected, ExecutionWord::small(low_value + 1).unwrap());
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &[source])
+        .unwrap();
+    let mut roots = detached.fragment.into_owned_roots().unwrap().into_terms();
+    let mut cursor = OwnedTermVisitCursor::new_for_portable_hash(roots.next().unwrap());
+    owner.close();
+    let mut hash = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+    hash.try_reserve_events(16).unwrap();
+    loop {
+        match cursor
+            .resume(&mut PortableHashVisitor { hash: &mut hash }, 1)
+            .unwrap()
+        {
+            OwnedTermVisitCursorProgress::Pending { work_charged } => {
+                assert_eq!(work_charged, 1)
+            }
+            OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                cursor.reserve_work_capacity(required).unwrap()
+            }
+            OwnedTermVisitCursorProgress::Ready { .. } => break,
+        }
+    }
+    assert_eq!(hash.finish().unwrap(), expected);
+    drop(cursor.into_source());
+}
+
+#[test]
+fn resident_portable_hash_hybrid_survives_collection_and_reuses_snapshot_state() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::small(8).unwrap(),
+                    ExecutionWord::small(80).unwrap(),
+                ]),
+            ))]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(&domain, 1, 1)]
+                .into_boxed_slice(),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    let source = external_word(2);
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let mut collected_semantic = false;
+    let mut collected_descendants = false;
+    let mut capacity_needs = Vec::new();
+    let actual = loop {
+        match owner
+            .advance_portable_hash_session(&domain.lease, &mut session, 1)
+            .unwrap()
+        {
+            RegionSetPortableHashProgress::Pending { work_charged } => {
+                assert_eq!(work_charged, 1);
+                if collected_semantic
+                    && !collected_descendants
+                    && session.maps.first().is_some_and(|frame| frame.ready)
+                    && !session.descendants.is_empty()
+                {
+                    collect_resident_portable_hash_for_test(
+                        &mut owner,
+                        &domain.lease,
+                        &mut session,
+                    );
+                    collected_descendants = true;
+                }
+            }
+            RegionSetPortableHashProgress::NeedCapacity { work_charged, need } => {
+                assert_eq!(work_charged, 0);
+                capacity_needs.push(need);
+                let root_count = session.root_count();
+                let repeated = owner
+                    .advance_portable_hash_session(&domain.lease, &mut session, 1)
+                    .unwrap();
+                assert!(matches!(
+                    repeated,
+                    RegionSetPortableHashProgress::NeedCapacity {
+                        work_charged: 0,
+                        need: repeated_need,
+                    } if repeated_need == need
+                ));
+                assert_eq!(session.root_count(), root_count);
+                session.try_reserve_capacity(need).unwrap();
+            }
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot {
+                work_charged,
+                frame,
+                need,
+                placeholder_prepared,
+            } => {
+                assert_eq!(work_charged, 0);
+                if !placeholder_prepared {
+                    continue;
+                }
+                if !collected_semantic {
+                    collect_resident_portable_hash_for_test(
+                        &mut owner,
+                        &domain.lease,
+                        &mut session,
+                    );
+                    collected_semantic = true;
+                }
+                owner
+                    .fulfill_portable_hash_resident_semantic_root(
+                        &domain.lease,
+                        &mut session,
+                        frame,
+                        &need,
+                    )
+                    .unwrap();
+            }
+            RegionSetPortableHashProgress::Ready { hash, .. } => break hash,
+        }
+    };
+    assert!(collected_semantic);
+    assert!(collected_descendants);
+    assert_eq!(session.maps.len(), 1);
+    assert!(session.maps[0].ready);
+    assert!(session.maps[0].workspace.is_clear());
+    assert!(session.maps[0].semantic_roots.is_empty());
+    for expected in [
+        "Traversal",
+        "ResidentRoots",
+        "MapFrames",
+        "MapEntries",
+        "MapSemanticRoots",
+        "MapSchedule",
+    ] {
+        assert!(
+            capacity_needs.iter().any(|need| matches!(
+                (expected, need),
+                (
+                    "Traversal",
+                    RegionSetPortableHashCapacityNeed::Traversal { .. }
+                ) | (
+                    "ResidentRoots",
+                    RegionSetPortableHashCapacityNeed::ResidentRoots { .. }
+                ) | (
+                    "MapFrames",
+                    RegionSetPortableHashCapacityNeed::MapFrames { .. }
+                ) | (
+                    "MapEntries",
+                    RegionSetPortableHashCapacityNeed::MapEntries { .. }
+                ) | (
+                    "MapSemanticRoots",
+                    RegionSetPortableHashCapacityNeed::MapSemanticRoots { .. },
+                ) | (
+                    "MapSchedule",
+                    RegionSetPortableHashCapacityNeed::MapSchedule { .. }
+                )
+            )),
+            "Hybrid progression must expose the {expected} capacity boundary"
+        );
+    }
+    let expected = expected_portable_hash(
+        PortableHashAlgorithm::Hash2,
+        [
+            PortableHashEvent::BeginMap { pair_count: 2 },
+            PortableHashEvent::Integer(1),
+            PortableHashEvent::Integer(10),
+            PortableHashEvent::Integer(8),
+            PortableHashEvent::Integer(80),
+            PortableHashEvent::End,
+        ],
+    );
+    assert_eq!(actual, expected);
+    owner.close();
+}
+
+#[test]
+fn resident_portable_hash_visits_a_shared_nested_hybrid_for_each_occurrence() {
+    let domain = Domain::new();
+    let child_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+    let child_hash = child_base
+        .map_update_hash_for_test(&persistent_small(3))
+        .unwrap();
+    let parent_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new([
+                        ExecutionWord::small(3).unwrap(),
+                        ExecutionWord::small(30).unwrap(),
+                    ]),
+                )),
+                Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new([external_word(3), external_word(3)]),
+                )),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: vec![
+                hybrid_hamt_descriptor_for_store_origin_hash(child_base, 2, 1, child_hash),
+                hybrid_hamt_descriptor_for_store_origin_hash(parent_base, 3, 2, 17),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let source = external_word(4);
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let actual = finish_resident_portable_hash_for_test(&owner, &domain.lease, &mut session);
+    assert_eq!(
+        session.maps.len(),
+        3,
+        "the shared child is a value occurrence twice"
+    );
+    let expected = expected_portable_hash(
+        PortableHashAlgorithm::Hash2,
+        [
+            PortableHashEvent::BeginMap { pair_count: 1 },
+            PortableHashEvent::BeginMap { pair_count: 1 },
+            PortableHashEvent::Integer(3),
+            PortableHashEvent::Integer(30),
+            PortableHashEvent::End,
+            PortableHashEvent::BeginMap { pair_count: 1 },
+            PortableHashEvent::Integer(3),
+            PortableHashEvent::Integer(30),
+            PortableHashEvent::End,
+            PortableHashEvent::End,
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(session.into_source(), source);
+    owner.close();
+}
+
+#[test]
+fn resident_portable_hash_crosses_an_immutable_fragment_without_detaching_it() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (store, backing_probe) = fragment_persistent_store(&domain, &fragments);
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let source = external_word(1);
+    let mut session = owner
+        .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
+        .unwrap();
+    let mut saw_immutable_capacity = false;
+    let actual = loop {
+        match owner
+            .advance_portable_hash_session(&domain.lease, &mut session, 1)
+            .unwrap()
+        {
+            RegionSetPortableHashProgress::Pending { work_charged } => {
+                assert_eq!(work_charged, 1);
+            }
+            RegionSetPortableHashProgress::NeedCapacity { work_charged, need } => {
+                assert_eq!(work_charged, 0);
+                saw_immutable_capacity |= matches!(
+                    need,
+                    RegionSetPortableHashCapacityNeed::ImmutableSource { .. }
+                );
+                session.try_reserve_capacity(need).unwrap();
+            }
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot { .. } => {
+                panic!("a detached Store must not request a resident semantic root")
+            }
+            RegionSetPortableHashProgress::Ready { hash, .. } => break hash,
+        }
+    };
+    assert!(saw_immutable_capacity);
+    assert_eq!(
+        actual,
+        expected_portable_hash(
+            PortableHashAlgorithm::Hash2,
+            [
+                PortableHashEvent::BeginMap { pair_count: 1 },
+                PortableHashEvent::BeginTuple { arity: 3 },
+                PortableHashEvent::Integer(1),
+                PortableHashEvent::Integer(2),
+                PortableHashEvent::Integer(3),
+                PortableHashEvent::End,
+                PortableHashEvent::Integer(10),
+                PortableHashEvent::End,
+            ],
+        )
+    );
+    assert!(backing_probe.upgrade().is_some());
+    assert_eq!(session.into_source(), source);
+    owner.close();
+}
