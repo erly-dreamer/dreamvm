@@ -6523,6 +6523,7 @@ pub fn admit_selected_call_profiles(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rows = Vec::new();
     rows.try_reserve_exact(sessions.sessions.len())?;
+    #[cfg(not(feature = "selected-call-profile-demand-marks"))]
     marks.try_reserve_exact(sessions.sessions.len().saturating_mul(2))?;
     for (session, registry) in &mut sessions.sessions {
         let count = if profile_pattern_is_active(&registry.call_count_patterns, &concrete) {
@@ -6556,6 +6557,8 @@ pub fn admit_selected_call_profiles(
                         .map(|mfa| (mfa, frame.incarnation))
                 })
                 .transpose()?;
+            #[cfg(feature = "selected-call-profile-demand-marks")]
+            marks.try_reserve(1)?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,
                 kind: SelectedCallProfileKind::Time,
@@ -6596,6 +6599,8 @@ pub fn admit_selected_call_profiles(
                         .map(|mfa| (mfa, frame.incarnation))
                 })
                 .transpose()?;
+            #[cfg(feature = "selected-call-profile-demand-marks")]
+            marks.try_reserve(1)?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,
                 kind: SelectedCallProfileKind::Memory,
@@ -7067,5 +7072,67 @@ mod selected_profile_tests {
         let registry = sessions.get(SESSION_DEFAULT).expect("default session");
         assert!(!registry.call_time_cursors.contains_key(&pid));
         assert_eq!(registry.call_times[&key][&pid].count, 1);
+    }
+
+    #[test]
+    fn count_only_profile_admits_without_tracee_association_or_return_marks() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(1, 0).expect("local caller");
+        let vm = crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::default()),
+            domain,
+        )
+        .expect("qualified test VM clock");
+        let module = Atom::known("selected_profile_count_only_probe");
+        let function = Atom::known("work");
+        let key = MfaKey {
+            module: module.as_str().to_owned(),
+            function: function.as_str().to_owned(),
+            arity: 0,
+        };
+        let mut preparation = SelectedTraceCallPatternPreparation::default();
+        assert!(preparation
+            .resume(&[(module.clone(), function.clone(), 0)], 64, |_| {})
+            .expect("function-row preparation"));
+        assert!(publish_selected_call_pattern_options_if_generation(
+            &vm,
+            selected_trace_pattern_generation(&vm),
+            SESSION_DEFAULT,
+            (
+                key.clone(),
+                SelectedTraceCallPatternOptions {
+                    call_count: Some(SelectedCallCountOperation::Enable),
+                    ..Default::default()
+                },
+                None,
+            ),
+            &mut preparation,
+            SelectedTracePatternPublication::Enable,
+            |_| {},
+        )
+        .is_ok());
+
+        // Count profiles are independent of process trace association. This
+        // caller has no selected tracee row and enters without TRACE_CALLS.
+        let marks = admit_selected_call_profiles(
+            &vm,
+            &pid,
+            0,
+            module.as_str(),
+            function.as_str(),
+            0,
+            (core::num::NonZeroU64::new(1).expect("first invocation"), 0),
+        )
+        .expect("count-only profile admission");
+        assert!(marks.is_empty());
+
+        let sessions = vm.trace.read().expect("count-only profile snapshot");
+        let registry = sessions.get(SESSION_DEFAULT).expect("default session");
+        assert_eq!(registry.call_counts[&key], 1);
+        assert!(registry.call_times.is_empty());
+        assert!(registry.call_time_cursors.is_empty());
+        assert!(registry.call_memories.is_empty());
+        assert!(registry.call_memory_cursors.is_empty());
     }
 }
