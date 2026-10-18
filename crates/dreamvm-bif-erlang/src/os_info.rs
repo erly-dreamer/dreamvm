@@ -28,8 +28,8 @@ fn get_number(s: &str) -> (i64, &str) {
 /// C `atoi`-style prefix parse: leading ASCII digits, stop at the first
 /// non-digit. Returns 0 when there is no leading digit.
 fn atoi_prefix(s: &str) -> i64 {
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().unwrap_or(0)
+    let digit_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    s[..digit_len].parse().unwrap_or(0)
 }
 
 /// The host OS kernel version as `{Major, Minor, Release}`, derived from the
