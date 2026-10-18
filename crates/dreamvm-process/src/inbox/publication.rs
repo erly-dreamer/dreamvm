@@ -1347,9 +1347,15 @@ impl PrevalidatedResidentInboxPublication {
             if term.tuple_arity().ok().flatten() != Some(2) {
                 return None;
             }
-            let first = term.tuple_element_word(0).ok().flatten()?;
-            let second = term.tuple_element_word(1).ok().flatten()?;
-            Some(first == second)
+            term.with_tuple_element(0, |first| {
+                term.with_tuple_element(1, |second| first.same_tagged_word(&second).ok())
+                    .ok()
+                    .flatten()
+                    .flatten()
+            })
+            .ok()
+            .flatten()
+            .flatten()
         });
         if let Ok(Some(same_child)) = diagnostic_pair {
             eprintln!(
