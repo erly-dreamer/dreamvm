@@ -7724,6 +7724,37 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
 }
 
 #[test]
+fn real_recursive_external_entry_charges_each_invocation_once() {
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let module = activate_test_module(
+        lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("debugger_inspection_probe"),
+            &bifs,
+        ),
+        &atoms,
+    );
+    let entry = module.module().resolve_function(&Atom::known("recursive_external"), 0)
+        .expect("the committed remote recursive entry");
+    let mut process = make_process();
+    process.ip = entry;
+    process.seed_activated_dispatch_module(&module);
+    for _ in 0..3 {
+        process.fcalls = 1;
+        let result = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+            .run_slot();
+        assert!(matches!(result, Err(InterpError::Yielded { resume_ip }) if resume_ip == entry),
+            "each invocation admits the same actual target: {result:?}");
+        assert_eq!(process.fcalls, 0, "one original remote-call debit per invocation");
+        assert!(process.paid_call_source.is_none());
+        let pending = process.admitted_beam_call_entry.as_ref()
+            .expect("the original callee's remaining entry hooks");
+        assert_eq!(pending.ip, entry);
+        assert_eq!(pending.arity, 0);
+    }
+}
+
+#[test]
 fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
     let atoms = Arc::new(make_atom_table());
     let bifs = BifTable::new();
