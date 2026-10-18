@@ -1023,7 +1023,7 @@ fn translate_ascii_classes(pat: &str) -> String {
             let positive = matches!(n, b'w' | b'd' | b's');
             let negative = matches!(n, b'W' | b'D' | b'S');
             if (positive || negative) && !(in_class && negative) {
-                push_ascii_class(&mut out, n, in_class);
+                out.push_str(ascii_class_for(n, in_class));
                 i += 2;
                 continue;
             }
@@ -1055,33 +1055,34 @@ fn translate_ascii_classes(pat: &str) -> String {
     out
 }
 
-/// The ASCII expansion of a `\w`/`\d`/`\s` (or negation) escape. `in_class`
-/// selects the bare set body (for use inside `[...]`) vs the standalone
-/// bracketed form. A negated class with `in_class` is never requested (the
-/// caller leaves it engine-default).
-fn push_ascii_class(out: &mut String, esc: u8, in_class: bool) {
-    let (body, negated) = match esc {
-        b'w' => ("0-9A-Za-z_", false),
-        b'W' => ("0-9A-Za-z_", true),
-        b'd' => ("0-9", false),
-        b'D' => ("0-9", true),
+/// The static ASCII expansion of a `\w`/`\d`/`\s` (or negation) escape.
+/// `in_class` selects the bare set body (for use inside `[...]`) vs the
+/// standalone bracketed form. A negated class with `in_class` is never
+/// requested (the caller leaves it engine-default).
+fn ascii_class_for(esc: u8, in_class: bool) -> &'static str {
+    let (body, standalone, negated) = match esc {
+        b'w' => ("0-9A-Za-z_", "[0-9A-Za-z_]", false),
+        b'W' => ("0-9A-Za-z_", "[^0-9A-Za-z_]", true),
+        b'd' => ("0-9", "[0-9]", false),
+        b'D' => ("0-9", "[^0-9]", true),
         // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
-        b's' => (r" \t\n\x0b\x0c\r", false),
-        b'S' => (r" \t\n\x0b\x0c\r", true),
-        _ => unreachable!("push_ascii_class called with non-class escape"),
+        b's' => (
+            r" \t\n\x0b\x0c\r",
+            r"[ \t\n\x0b\x0c\r]",
+            false,
+        ),
+        b'S' => (
+            r" \t\n\x0b\x0c\r",
+            r"[^ \t\n\x0b\x0c\r]",
+            true,
+        ),
+        _ => unreachable!("ascii_class_for called with non-class escape"),
     };
     if in_class {
         debug_assert!(!negated, "negated class inside [...] not representable");
-        out.reserve(body.len());
-        out.push_str(body);
+        body
     } else {
-        out.reserve(body.len() + 2 + usize::from(negated));
-        out.push('[');
-        if negated {
-            out.push('^');
-        }
-        out.push_str(body);
-        out.push(']');
+        standalone
     }
 }
 
