@@ -160,3 +160,13 @@ fn persistent_snapshot_copies_keys_and_borrows_values() {
         "{{false,false,false,false,true,true},true,1024,1024,41,41}",
     );
 }
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_value_retains_identity_and_survives_binding_retirement() {
+    compare_entry(
+        "persistent_retained_value_origin",
+        "[{replace,{{true,true},{true,true},true,true,1024,41}},\
+         {erase,{{true,true},{true,true},true,true,1024,41}}]",
+    );
+}

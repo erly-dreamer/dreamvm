@@ -11,7 +11,8 @@
          sequence_boundaries/0, boundary_churn_loop/2,
          integer_identity/0, rebuild_integer/1, shared_map_binary_age/0,
          copied_map_aliases/0, persistent_map_binary_origin/0, remote_kill_phase/0,
-         persistent_snapshot_binary_origin/0]).
+         persistent_snapshot_binary_origin/0,
+         persistent_retained_value_origin/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -366,3 +367,76 @@ persistent_snapshot_binary_origin() ->
 
 persistent_snapshot_pair([{{?MODULE, snapshot_key, _}, _} = Pair | _]) -> Pair;
 persistent_snapshot_pair([_ | Rest]) -> persistent_snapshot_pair(Rest).
+
+%% A no-op put and an unrelated update retain the original global value.
+%% Replacing or erasing the binding cannot invalidate a reader's old value.
+persistent_retained_value_origin() ->
+    [{Mode, persistent_retained_value(Mode)} || Mode <- [replace, erase]].
+
+persistent_retained_value(Mode) ->
+    Key = {?MODULE, retained_value, Mode},
+    OtherKey = {?MODULE, unrelated_value, Mode},
+    ok = persistent_term:put(Key, persistent_retained_map(7)),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(fun() ->
+        First = persistent_term:get(Key),
+        Second = persistent_term:get(Key),
+        A = maps:get(bin, First),
+        B = maps:get(bin, Second),
+        Before = {erts_debug:same(First, Second), erts_debug:same(A, B)},
+        Parent ! {retained_ready, self()},
+        receive stable -> ok after 5000 -> error(retained_stable_timeout) end,
+        Third = persistent_term:get(Key),
+        C = maps:get(bin, Third),
+        Stable = {erts_debug:same(First, Third), erts_debug:same(A, C)},
+        Parent ! {retained_stable, self()},
+        receive mutated -> ok after 5000 -> error(retained_mutation_timeout) end,
+        Current = persistent_term:get(Key, missing),
+        Parent ! {retained_mutated, self()},
+        receive inspect -> ok after 5000 -> error(retained_inspect_timeout) end,
+        OldComplete = First =:= persistent_retained_map(7)
+            andalso First =:= Second andalso First =:= Third
+            andalso A =:= binary:copy(<<7>>, 1024) andalso A =:= B
+            andalso A =:= C,
+        CurrentComplete = case Mode of
+            replace -> Current =:= persistent_retained_map(8)
+                andalso not erts_debug:same(First, Current)
+                andalso not erts_debug:same(A, maps:get(bin, Current));
+            erase -> Current =:= missing
+        end,
+        Parent ! {retained_report, self(),
+                  {Before, Stable, OldComplete, CurrentComplete,
+                   byte_size(A), map_size(First)}},
+        receive stop -> {First, Second, Third, Current} end
+    end, [monitor, {min_heap_size, 10000}]),
+    receive {retained_ready, Pid} -> ok
+    after 5000 -> error(retained_ready_timeout) end,
+    ok = persistent_term:put(OtherKey, unrelated),
+    ok = persistent_term:put(Key, persistent_retained_map(7)),
+    Pid ! stable,
+    receive {retained_stable, Pid} -> ok
+    after 5000 -> error(retained_stable_report_timeout) end,
+    case Mode of
+        replace -> ok = persistent_term:put(Key, persistent_retained_map(8));
+        erase -> true = persistent_term:erase(Key)
+    end,
+    Pid ! mutated,
+    receive {retained_mutated, Pid} -> ok
+    after 5000 -> error(retained_mutated_timeout) end,
+    true = erlang:garbage_collect(Pid),
+    Pid ! inspect,
+    Report = receive {retained_report, Pid, Value} -> Value
+    after 5000 -> error(retained_report_timeout) end,
+    Pid ! stop,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(retained_down_timeout) end,
+    case Mode of
+        replace -> true = persistent_term:erase(Key);
+        erase -> false = persistent_term:erase(Key)
+    end,
+    true = persistent_term:erase(OtherKey),
+    Report.
+
+persistent_retained_map(Byte) ->
+    maps:put(bin, binary:copy(<<Byte>>, 1024),
+             maps:from_list([{I, I} || I <- lists:seq(1, 40)])).
