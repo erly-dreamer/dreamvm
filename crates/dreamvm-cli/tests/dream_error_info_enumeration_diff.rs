@@ -104,6 +104,7 @@ fn dream_bif_error_info_maps_match_otp() {
         "*** argument 4: invalid options",
         "*** argument 1: invalid packet type",
         "*** argument 1: invalid system flag",
+        "*** argument 1: invalid monitor type",
         "*** argument 2: invalid value for this system flag",
         // Validation the enumeration found missing outright.
         r#"*** argument 1: "=" characters is not allowed in environment variable names"#,

@@ -72,8 +72,7 @@ re_cases() ->
      {split, [{a,b}, ".*", [bad_option]]},
      {split, ["abc", ".*", [bad_option]]}].
 
-%% atomics_SUITE / counters_SUITE:error_info/1, minus the `new/2` option and
-%% system-limit entries.
+%% atomics_SUITE / counters_SUITE:error_info/1.
 atomics_cases(Ref) ->
     [{add, [Ref, bad_index, bad_value]},
      {add, [Ref, 0, 99]},
@@ -140,6 +139,24 @@ erlang_cases() ->
      {system_flag, [trace_control_word, -1]},
      {system_flag, [error_logger, false]}].
 
+%% Original exception_SUITE monitor arguments and mixed-invalid controls.
+%% monitor/3 validates its options before admitting either type or target.
+monitor_cases() ->
+    [{monitor, [moon, whatever]},
+     {monitor, [port, self()]},
+     {monitor, [moon, whatever, []]},
+     {monitor, [port, self(), []]},
+     {monitor, [process, self(), [bad_option]]},
+     {monitor, [process, self(), not_a_list]},
+     {monitor, [42, whatever]},
+     {monitor, [42, whatever, []]},
+     {monitor, [moon, whatever, [bad_option]]},
+     {monitor, [moon, whatever, not_a_list]},
+     {monitor, [port, self(), [bad_option]]},
+     {monitor, [time_offset, not_clock_service, []]},
+     {monitor, [time_offset, not_clock_service, [bad_option]]},
+     {monitor, [process, not_a_pid, [bad_option | improper]]}].
+
 %% The rendered exception: what a user sees, and what the error_info map's
 %% marker and cause unlock.
 render(M, F, Args) ->
@@ -162,10 +179,13 @@ prune(_, Stk) -> Stk.
 %% An opaque identity prints differently on every run of ONE engine, so it
 %% cannot take part in a cross-engine diff. Nothing else is normalised.
 scrub(Bin) ->
-    re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]).
+    Refs = re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]),
+    re:replace(Refs, "<[0-9]+\\.[0-9]+\\.[0-9]+>", "#Pid",
+               [global, unicode, {return, binary}]).
 
 main() ->
     [render(erlang, F, A) || {F, A} <- erlang_cases()],
+    [render(erlang, F, A) || {F, A} <- monitor_cases()],
     [render(unicode, F, A) || {F, A} <- unicode_cases()],
     [render(os, F, A) || {F, A} <- os_cases()],
     [render(re, F, A) || {F, A} <- re_cases()],
