@@ -26,6 +26,12 @@ const RUN_TURN_LIMIT: usize = 10_000;
 /// repeats the real driver entry, checks every returned depth, and verifies
 /// artifact retirement before printing one stable digest and elapsed-time
 /// field.
+///
+/// # Panics
+///
+/// Panics if JIT execution is unavailable, fixture preparation or publication
+/// fails, or an invocation exceeds the scheduler bound or violates its result
+/// and lifecycle assertions.
 pub fn run_nested_native_callers_benchmark(
     first_bytes: &[u8],
     second_bytes: &[u8],
