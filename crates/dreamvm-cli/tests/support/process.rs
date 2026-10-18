@@ -90,7 +90,7 @@ impl Drop for BoundedChild {
 
 /// Spawn `cmd` with stdin null, stdout and stderr piped and drained, in its
 /// own process group.
-pub fn spawn_bounded(mut cmd: Command) -> BoundedChild {
+pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
 
@@ -127,8 +127,8 @@ pub fn spawn_bounded(mut cmd: Command) -> BoundedChild {
 }
 
 /// Run `cmd` to completion or until `wall`, whichever comes first.
-pub fn run_bounded(cmd: Command, wall: Duration) -> Run {
-    spawn_bounded(cmd).wait(wall)
+pub fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
+    spawn_bounded(&mut cmd).wait(wall)
 }
 
 /// Poll `path` every 25 ms for a positive port number until `timeout`.

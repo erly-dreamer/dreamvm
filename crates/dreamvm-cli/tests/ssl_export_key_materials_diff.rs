@@ -25,10 +25,9 @@ mod support;
 
 use support::{TempFile, executable_tempfile, tempfile};
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
@@ -77,57 +76,6 @@ impl Vm {
     }
 }
 
-/// Run a child to completion (or a hard timeout), returning `(stdout, stderr)`.
-/// Reader threads drain the pipes so a full buffer never deadlocks; a watchdog
-/// kills the child if it overruns.
-fn wait_capture(mut child: Child, timeout: Duration) -> (String, String) {
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut err = child.stderr.take().expect("piped stderr");
-    let oh = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let eh = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = child.wait();
-    (oh.join().unwrap_or_default(), eh.join().unwrap_or_default())
-}
-
-/// Poll `path` until it holds a parseable port, or the deadline passes.
-fn read_port_file(path: &Path, timeout: Duration) -> Option<u16> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(s) = std::fs::read_to_string(path)
-            && let Ok(port) = s.trim().parse::<u16>()
-            && port > 0
-        {
-            return Some(port);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
 fn labelled<'a>(stdout: &'a str, tag: &str) -> Option<&'a str> {
     stdout
         .lines()
@@ -153,36 +101,39 @@ fn run_exchange(
     let port_file = tempfile("ssl-ekm-port", ".port", "");
     let len_s = len.to_string();
 
-    let server = server_vm
-        .escript_cmd(otp_root, script)
-        .args([
-            "server",
-            version,
-            &cert.to_string_lossy(),
-            &key.to_string_lossy(),
-            &port_file.to_string_lossy(),
-            label,
-            context,
-            &len_s,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server escript");
+    let server = support::spawn_bounded(server_vm.escript_cmd(otp_root, script).args([
+        "server",
+        version,
+        &cert.to_string_lossy(),
+        &key.to_string_lossy(),
+        &port_file.to_string_lossy(),
+        label,
+        context,
+        &len_s,
+    ]));
 
-    let port = read_port_file(&port_file, Duration::from_secs(20))
+    let port = support::wait_for_port_file(&port_file, Duration::from_secs(20))
         .unwrap_or_else(|| panic!("server ({version}) never published a port"));
 
-    let client_out = client_vm
-        .escript_cmd(otp_root, script)
-        .args(["client", version, &port.to_string(), label, context, &len_s])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn client escript");
+    let client_out = support::spawn_bounded(client_vm.escript_cmd(otp_root, script).args([
+        "client",
+        version,
+        &port.to_string(),
+        label,
+        context,
+        &len_s,
+    ]));
 
-    let (client_stdout, client_stderr) = wait_capture(client_out, Duration::from_secs(20));
-    let (server_stdout, server_stderr) = wait_capture(server, Duration::from_secs(20));
+    let support::Run {
+        stdout: client_stdout,
+        stderr: client_stderr,
+        ..
+    } = client_out.wait(Duration::from_secs(20));
+    let support::Run {
+        stdout: server_stdout,
+        stderr: server_stderr,
+        ..
+    } = server.wait(Duration::from_secs(20));
 
     let server_ekm = labelled(&server_stdout, "server_EKM")
         .unwrap_or_else(|| {

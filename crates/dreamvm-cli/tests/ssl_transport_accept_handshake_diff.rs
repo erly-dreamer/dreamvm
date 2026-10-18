@@ -15,10 +15,9 @@ mod support;
 
 use support::{TempFile, executable_tempfile, tempfile};
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
@@ -61,47 +60,6 @@ impl Vm {
                 c
             }
         }
-    }
-}
-
-fn wait_capture(mut child: Child, timeout: Duration) -> String {
-    let mut out = child.stdout.take().expect("piped stdout");
-    let oh = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = child.wait();
-    oh.join().unwrap_or_default()
-}
-
-fn read_port_file(path: &Path, timeout: Duration) -> Option<u16> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(s) = std::fs::read_to_string(path)
-            && let Ok(port) = s.trim().parse::<u16>()
-            && port > 0
-        {
-            return Some(port);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -180,33 +138,25 @@ fn run_two_step(
 ) -> (String, String) {
     let port_file = tempfile("ssl-twostep-port", ".port", "");
 
-    let server = server_vm
-        .escript_cmd(otp_root, script)
-        .args([
-            "server",
-            hs_arity,
-            &cert.to_string_lossy(),
-            &key.to_string_lossy(),
-            &port_file.to_string_lossy(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn server escript");
+    let server = support::spawn_bounded(server_vm.escript_cmd(otp_root, script).args([
+        "server",
+        hs_arity,
+        &cert.to_string_lossy(),
+        &key.to_string_lossy(),
+        &port_file.to_string_lossy(),
+    ]));
 
-    let port = read_port_file(&port_file, Duration::from_secs(20))
+    let port = support::wait_for_port_file(&port_file, Duration::from_secs(20))
         .unwrap_or_else(|| panic!("two-step server never published a port"));
 
-    let client = client_vm
-        .escript_cmd(otp_root, script)
-        .args(["client", &port.to_string()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn client escript");
+    let client = support::spawn_bounded(
+        client_vm
+            .escript_cmd(otp_root, script)
+            .args(["client", &port.to_string()]),
+    );
 
-    let client_stdout = wait_capture(client, Duration::from_secs(20));
-    let server_stdout = wait_capture(server, Duration::from_secs(20));
+    let client_stdout = client.wait(Duration::from_secs(20)).stdout;
+    let server_stdout = server.wait(Duration::from_secs(20)).stdout;
     (server_stdout, client_stdout)
 }
 
