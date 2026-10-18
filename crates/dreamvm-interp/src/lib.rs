@@ -17307,7 +17307,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // is active (the overwhelmingly common case). See OTP
         // `lib/kernel/src/erts_debug.erl:50` + `error_handler.erl:133`.
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-            && let Some(res) = self.try_reroute_breakpoint(module_name, func_name, arity, site)
+            && let Some(res) = self.try_reroute_breakpoint(module, func_name, arity, site)
         {
             return res;
         }

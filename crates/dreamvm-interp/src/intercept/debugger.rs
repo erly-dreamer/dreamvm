@@ -575,15 +575,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (int()):eval(M,F,A)`), `lib/debugger/src/dbg_ieval.erl`.
     pub(crate) fn try_reroute_breakpoint(
         &mut self,
-        module_name: &str,
+        module: &erly_symbols::Atom,
         _func_name: &str,
         dest_arity: u32,
         _site: DispatchSite,
     ) -> Option<MfaDispatchOutcome> {
-        // Only the module-keyed registry matters here; building the Atom is
-        // paid only when a debug session is active (the caller's gate).
-        let module_atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
-        if !dreamvm_bif_erlang::breakpoint::is_interpreted(&module_atom) {
+        // Only the module-keyed registry matters here; the resolved Atom is
+        // already available from the shared MFA funnel.
+        if !dreamvm_bif_erlang::breakpoint::is_interpreted(module) {
             return None;
         }
 
@@ -598,7 +597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let (target_module, target_function) = (
             ctx.atom_table
-                .intern(module_name)
+                .intern(module.as_str())
                 .expect("a resolved MFA module atom remains interned"),
             ctx.atom_table
                 .intern(_func_name)
