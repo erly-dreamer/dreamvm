@@ -816,7 +816,7 @@ fn linked_prim_inet_active_rearm_retains_original_accept_selection() {
     ));
     assert_eq!(
         stock,
-        "ACTIVE_REARM_ACCEPT={{tcp,<<\"fresh\">>},{ok,<<\"retained\">>},{ok,<<\"donor\">>}}"
+        "ACTIVE_REARM_ACCEPT={{tcp,<<\"fresh\">>},quiet,{ok,<<\"retained\">>},{ok,<<\"donor\">>}}"
     );
     assert_eq!(
         verdict(&run_descriptor_fixture("active_rearm_pending_accept", true)),

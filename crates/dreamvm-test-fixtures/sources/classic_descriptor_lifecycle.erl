@@ -304,16 +304,17 @@ active_rearm_pending_accept() ->
     ok=gen_tcp:send(A,<<"fresh">>),
     Fresh=receive {tcp,W,B0} -> {tcp,B0}; Other0 -> {other,Other0}
         after 3000 -> missing end,
-    {ok,OldC}=gen_tcp:connect({127,0,0,1},P0,[binary,{active,false}],3000),
     ok=prim_inet:setopts(W,[{active,false}]),
     [0|"ealready"]=port_control(W,16#03f1a32a,<<0:32,0:32>>),
     ok=gen_tcp:send(A,<<"retained">>),
+    Quiet=receive Early -> {early,Early} after 100 -> quiet end,
+    {ok,OldC}=gen_tcp:connect({127,0,0,1},P0,[binary,{active,false}],3000),
     Retained=receive {inet_async,W,Ref,V} -> V; Other1 -> {other,Other1}
         after 3000 -> missing end,
     [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
     prim_inet:close(W),
     ok=gen_tcp:send(A,<<"donor">>),Donor=gen_tcp:recv(C,0,3000),
-    io:format("ACTIVE_REARM_ACCEPT=~0p~n",[{Fresh,Retained,Donor}]),
+    io:format("ACTIVE_REARM_ACCEPT=~0p~n",[{Fresh,Quiet,Retained,Donor}]),
     gen_tcp:close(OldC),clean(L,C,A).
 
 %% Multi-accept timers retain their own callbacks after current-role FDOPEN.
