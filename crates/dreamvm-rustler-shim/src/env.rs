@@ -10,7 +10,7 @@ use std::sync::Arc;
 ///
 /// This surface is narrower than Rustler's general environment: it carries the
 /// live call arena used by the documented term helpers and the scheduling
-/// capability needed by [`schedule::consume_timeslice`]. The `#[nif]` macro
+/// capability needed by [`crate::schedule::consume_timeslice`]. The `#[nif]` macro
 /// constructs it for one call; application code cannot construct or retain one.
 /// Fresh reference creation, caller identity, local-pid codecs/liveness,
 /// registered-process lookup, and same-VM [`LocalPid`] delivery through

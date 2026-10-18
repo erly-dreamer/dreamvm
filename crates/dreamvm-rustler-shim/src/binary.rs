@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// # }
 /// ```
 ///
-/// Like Rustler 0.37, `NewBinary` is neither an [`Encoder`] nor a [`Decoder`]
+/// Like Rustler 0.37, `NewBinary` is neither an [`crate::Encoder`] nor a [`Decoder`]
 /// and cannot be resized or retained after its call. Consuming conversion is
 /// the ownership boundary: DREAM keeps the bytes mutable only in this builder,
 /// then freezes and roots an immutable term after mutable access has ended.

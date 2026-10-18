@@ -10,7 +10,7 @@ use std::sync::Arc;
 ///
 /// The handle points into a safe call-scoped root arena. Its invariant
 /// lifetime prevents it from escaping the call or crossing threads. A term
-/// may be returned directly, through [`NifResult`], or through [`Return`]; the
+/// may be returned directly, through [`NifResult`], or through [`crate::Return`]; the
 /// generated wrapper promotes one immutable document after the brand ends.
 /// [`get_env`](Self::get_env) and [`in_env`](Self::in_env) support the same arena.
 ///
