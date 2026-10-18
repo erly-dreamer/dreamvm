@@ -11109,11 +11109,8 @@ impl ProcessState {
             return None;
         };
         self.pending_dist_monitors.remove(monitor_index);
-        Some(
-            self.pending_owned_dist_sends
-                .remove(send_index)
-                .into_entry(),
-        )
+        let send = self.pending_owned_dist_sends.remove(send_index);
+        Some(send.into_entry())
     }
 
     /// Cancel one selected mailbox-await request while its distinct monitor
@@ -11148,11 +11145,8 @@ impl ProcessState {
             return None;
         };
         self.pending_dist_monitors.remove(monitor_index);
-        Some(
-            self.pending_owned_dist_sends
-                .remove(send_index)
-                .into_entry(),
-        )
+        let send = self.pending_owned_dist_sends.remove(send_index);
+        Some(send.into_entry())
     }
 
     /// Cancel one selected off-VM request while it remains unpublished in
@@ -11174,11 +11168,8 @@ impl ProcessState {
                 }) if send_ref == reply_ref
             )
         })?;
-        Some(
-            self.pending_owned_dist_sends
-                .remove(send_index)
-                .into_entry(),
-        )
+        let send = self.pending_owned_dist_sends.remove(send_index);
+        Some(send.into_entry())
     }
 
     /// Retain a PID only when its provenance belongs to this VM.
