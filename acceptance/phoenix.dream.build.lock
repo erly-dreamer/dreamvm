@@ -1480,6 +1480,8 @@ dependencies = [
  "erly-erldist-tokio",
  "erly-etf",
  "erly-symbols",
+ "indexmap",
+ "rustc-hash",
  "rustls",
  "rustls-pemfile",
  "thiserror",
