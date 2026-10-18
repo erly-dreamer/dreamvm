@@ -373,10 +373,7 @@ pub(crate) fn run_from_env() {
                                 || matches!(result, erly_etf::Term::SmallInteger(count) if usize::from(count) == total),
                             "the real Port echo/trace consumer returns its exact fixed count: {result:?}"
                         );
-                        let trace_mode = port_trace_mode.expect("fixed port trace mode");
-                        format!(
-                            "owner=0:port-command-echo-receipts={total}:trace-mode={trace_mode}"
-                        )
+                        format!("owner=0:port-command-echo-receipts={total}")
                     }
                 };
                 if matches!(work, Work::Monitor | Work::Port | Work::PortRead) {

@@ -7898,7 +7898,7 @@ mod tests {
                 schedule("out"),
             ];
             let mut observed = Vec::new();
-            let mut completed = false;
+            let mut completion = None;
             for _ in 0..1000 {
                 let _ = sched.run_one();
                 match sched.test_take_mailbox_message(&tracer) {
@@ -7925,19 +7925,60 @@ mod tests {
                     )) => {}
                     Err(error) => panic!("original connect trace observation failed: {error:?}"),
                 }
-                completed |= connect_reply_rx.try_recv().is_ok();
-                if completed && observed.len() == expected.len() {
+                if completion.is_none() {
+                    completion = connect_reply_rx.try_recv().ok();
+                }
+                if completion.is_some() && observed.len() == expected.len() {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
             assert_eq!(observed, expected, "connect preserves SCHEDULE/RECEIVE order");
-            assert!(completed, "original connect completes after its trace");
+            let dreamvm_node_substrate::HostOp::Resident {
+                subject,
+                op: dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
+                ..
+            } = completion.expect("original non-bang connect completion")
+            else {
+                panic!("the original caller receives its connect completion");
+            };
+            assert_eq!(subject, tracer);
+            assert!(completion.incident.is_none());
+            assert!(matches!(
+                completion.result,
+                dreamvm_node_substrate::selected_port_home::SelectedPortHomeResult::Call(Ok(_))
+            ));
             assert_eq!(
                 sched.io.port_table.owner_snapshot(&port).unwrap(),
                 Some(tracer.clone()),
                 "original connect installs its target owner"
             );
+            let identity =
+                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+                    .expect("original connect Port identity");
+            let displaced = {
+                let mut sessions = registries.trace.write().unwrap();
+                let reservation = sessions
+                    .reserve_selected_port_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
+                    .unwrap();
+                sessions
+                    .publish_selected_port_tracee(
+                        &reservation,
+                        &identity,
+                        &domain,
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                            association:
+                                dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                    dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                        tracer.clone(),
+                                    ),
+                                ),
+                        },
+                    )
+                    .unwrap()
+            };
+            drop(displaced);
         }
         let source_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
             let nil = builder.nil()?;
