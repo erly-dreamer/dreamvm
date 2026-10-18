@@ -765,3 +765,19 @@ fn linked_prim_inet_descriptor_roles_inherit_current_accept_options() {
         stock
     );
 }
+
+#[test]
+fn linked_prim_inet_descriptor_roles_preserve_actual_read_selection() {
+    let stock = verdict(&run_descriptor_fixture("active_roles", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "ACTIVE_LISTENER_ROLE={true,quiet,quiet,<<\"replacement\">>}\n",
+            "ACTIVE_OPEN_ROLE={quiet,true,<<\"original\">>}"
+        )
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("active_roles", true)),
+        stock
+    );
+}

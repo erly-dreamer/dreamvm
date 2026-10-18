@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0]).
+-export([replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -231,3 +231,31 @@ accept_options() ->
     ok=gen_tcp:send(C,<<0,3,"one">>),Read=prim_inet:recv(S,0,3000),
     io:format("ACCEPT_OPTIONS=~0p~n",[{Options,Read}]),
     prim_inet:close(S),gen_tcp:close(C),gen_tcp:close(L).
+
+active_roles() -> active_listener_role(),active_open_role().
+active_listener_role() ->
+    {ok,W}=gen_tcp:listen(0,[binary,{active,true}]),{L,C,A,F}=pair(),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    {ok,[{active,Active}]}=prim_inet:getopts(W,[active]),
+    ok=gen_tcp:send(A,<<"replacement">>),
+    Before=receive {tcp,W,V0} -> {early,V0} after 100 -> quiet end,
+    %% An unchanged active setting does not create a new READ selection.
+    ok=prim_inet:setopts(W,[{active,true}]),
+    Same=receive {tcp,W,V1} -> {early,V1} after 100 -> quiet end,
+    ok=prim_inet:setopts(W,[{active,false}]),ok=prim_inet:setopts(W,[{active,true}]),
+    Read=receive {tcp,W,V2} -> V2 after 3000 -> missing end,
+    io:format("ACTIVE_LISTENER_ROLE=~0p~n",[{Active,Before,Same,Read}]),
+    prim_inet:close(W),clean(L,C,A).
+active_open_role() ->
+    {L,W,A,F}=pair(),ok=prim_inet:setopts(W,[{active,true}]),
+    {ok,Open}=prim_inet:open(tcp,inet,stream,[binary,{active,false}]),{ok,F0}=prim_inet:getfd(Open),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F0:32,1:32>>),
+    ok=gen_tcp:send(A,<<"original">>),
+    Before=receive
+        {tcp,W,V0} -> {early,V0}; {tcp_error,W,Why} -> {error,Why}; {tcp_closed,W} -> closed
+    after 100 -> quiet end,
+    Live=is_list(erlang:port_info(W)),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F:32,1:32>>),
+    Read=receive {tcp,W,V1} -> V1 after 3000 -> missing end,
+    io:format("ACTIVE_OPEN_ROLE=~0p~n",[{Before,Live,Read}]),
+    prim_inet:close(Open),clean(L,W,A).
