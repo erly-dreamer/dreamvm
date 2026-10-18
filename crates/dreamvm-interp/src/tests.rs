@@ -7698,6 +7698,31 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
     }
 }
 
+/// The committed target boundary distinguishes invocations even when an
+/// external recursive tail call returns to the exact same owner and IP.
+#[test]
+fn committed_beam_entry_consumes_same_coordinate_paid_source() {
+    let module = minimal_module(vec![Instruction::Return]);
+    let bifs = BifTable::new();
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+    process.fcalls = 17;
+    let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
+        .with_preemptible(false);
+    let original_ip = dispatcher.process.ip;
+    dispatcher.process.paid_call_source = Some(PaidCallSource {
+        owner: Arc::clone(&dispatcher.cur_module.owner().record),
+        ip: original_ip,
+    });
+    assert!(matches!(
+        dispatcher.finish_resolved_beam_entry(0, original_ip, None),
+        Ok(DispatchStep::Continue)
+    ));
+    assert_eq!(dispatcher.process.ip, original_ip);
+    assert_eq!(dispatcher.process.fcalls, 17);
+    assert!(dispatcher.process.paid_call_source.is_none());
+}
+
 #[test]
 fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
     let atoms = Arc::new(make_atom_table());

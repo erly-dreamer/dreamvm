@@ -14512,6 +14512,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         entry_ip: usize,
         native: Option<NativeLocalCallKind>,
     ) -> Result<DispatchStep, InterpError> {
+        // Committing the target consumes this invocation's source receipt even
+        // when a recursive tail call keeps the same generation and coordinate.
+        self.process.paid_call_source = None;
         if self.prebody_budget_due() {
             let arity = self
                 .cur_module
