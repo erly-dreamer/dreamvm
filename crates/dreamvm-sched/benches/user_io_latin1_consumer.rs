@@ -27,7 +27,7 @@ fn main() {
     }
 
     fn integer(value: i32) -> Term {
-        u8::try_from(value).map_or_else(|_| Term::Integer(value), |value| Term::SmallInteger(value))
+        u8::try_from(value).map_or_else(|_| Term::Integer(value), Term::SmallInteger)
     }
 
     fn repeated_codepoint(codepoint: i32, count: usize) -> Term {
