@@ -230,7 +230,10 @@ layout preparation. Admission refusal allocates no destination and restores
 the same source owner and root coordinates. Resumption consumes that move-only
 plan after owner-generation, descriptor and complete-root validation. The
 scheduler must keep all source mutators quiescent across restored lexical
-loans; scalar equality is not a substitute for that freeze. A proven terminal
+loans; scalar equality is not a substitute for that freeze. This is a semantic
+requirement for the retained admission and selection, not an unsafe caller
+precondition. Current checked layout and candidate validation remain the
+memory-safety authority. A proven terminal
 can discard the marks without performing collection or rewriting roots.
 
 Partial selected build sessions also have inert transfer custody. It moves

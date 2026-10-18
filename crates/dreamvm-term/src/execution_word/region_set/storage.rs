@@ -10364,6 +10364,8 @@ impl RegionSetOwner {
     /// or is discarded, the caller must keep the source heap and its complete
     /// root inventory quiescent. Scalar source validation does not authorize
     /// in-place mutation between these operations.
+    /// This preserves admission and reachability semantics; resumption still
+    /// uses the original checked layout and complete candidate validation.
     ///
     /// # Errors
     /// Returns original domain, root, allocation and storage refusals before

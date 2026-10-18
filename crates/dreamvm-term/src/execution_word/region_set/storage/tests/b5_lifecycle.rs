@@ -2284,6 +2284,7 @@ fn collection_exclusion_counts_only_graphs_private_to_the_selected_range_before_
         commit.report.excluded,
         RegionSetCollectionExcludedReachability {
             young_heap_words_before: 0,
+            young_fragment_words_before: 0,
             old_heap_words_before: 2,
             young_survivor_words_before: 0,
             young_heap_words_after: 0,
