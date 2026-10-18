@@ -143,6 +143,8 @@ mod process_heap_owner_transfer_tests;
 mod provided_stacktrace_normalization_tests;
 #[cfg(test)]
 mod replacement_owner_exit_fanout_tests;
+#[cfg(test)]
+mod semantic_collection_size_tests;
 
 #[cfg(test)]
 std::thread_local! {

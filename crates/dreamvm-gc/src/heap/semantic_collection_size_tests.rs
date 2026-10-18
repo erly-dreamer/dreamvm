@@ -1,0 +1,123 @@
+//! Semantic occupancy and original-block sizing at the owning GC boundary.
+
+use core::convert::Infallible;
+
+use super::*;
+
+fn build(
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    plan: PreparedTermBuildPlan,
+) -> ExecutionWord {
+    let mut result = heap.with_term_scope(|scope| scope.nil());
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut result);
+    });
+    result
+}
+
+fn collect(
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    kind: RegionSetCollectionKind,
+    root: Option<&mut ExecutionWord>,
+) {
+    heap.with_term_scope(|mut scope| {
+        scope
+            .collect_with_region_root_inventory(lease, kind, |admission| {
+                let mut roots = Rootset::with_capacity(usize::from(root.is_some()));
+                if let Some(root) = root {
+                    admission.admit(*root).unwrap();
+                    roots.push(root);
+                }
+                Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+            })
+            .unwrap();
+    });
+}
+
+#[test]
+fn semantic_minor_reserves_old_space_for_a_dead_original_survivor() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let head = builder.small(7)?;
+        let mut tail = builder.nil()?;
+        for _ in 0..128 {
+            tail = builder.cons(head, tail)?;
+        }
+        builder.select_result(tail)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Minor,
+        Some(&mut root),
+    );
+    assert_eq!(heap.observation().max_heap_old_limit, 0);
+
+    // OTP erl_gc.c:1396..1440 allocates potential old space from the original
+    // mature prefix before tracing can discover that this list is dead.
+    collect(&mut heap, &lease, RegionSetCollectionKind::Minor, None);
+    let after = heap.observation();
+    assert_eq!((after.young_len, after.old_len), (0, 0));
+    assert_eq!(after.max_heap_old_limit, sizing::next_heap_size(256, 1));
+}
+
+#[test]
+fn semantic_full_sizes_boxed_integers_once_per_original_descriptor() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut fields = Vec::new();
+        for low in 0..60 {
+            let integer = builder.integer_from_magnitude(false, &[low, 1 << 16])?;
+            fields.push(integer);
+            fields.push(integer);
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    assert_eq!(
+        heap.observation().young_len,
+        121,
+        "direct extents stay physical"
+    );
+
+    collect(
+        &mut heap,
+        &lease,
+        RegionSetCollectionKind::Full,
+        Some(&mut root),
+    );
+    let after = heap.observation();
+    assert_eq!(
+        after.max_heap_young_limit, 376,
+        "121 direct words plus 60 three-word bignums fit 376; repeated edges add no second box"
+    );
+    assert_eq!(after.max_heap_old_limit, 0);
+
+    // Current occupancy disappears with the objects. The existing cumulative
+    // construction report cannot select the next collection's block size.
+    collect(&mut heap, &lease, RegionSetCollectionKind::Full, None);
+    assert_eq!(heap.observation().max_heap_young_limit, INITIAL_HEAP_SIZE);
+}
