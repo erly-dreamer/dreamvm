@@ -1,0 +1,162 @@
+//! Full sequence-trace streams for distributed spawn acceptance and refusal.
+//! Each engine talks to the same OTP peer. The committed helper compares each
+//! tracer's ordered stream separately and retains exact known identity roles.
+
+mod support;
+
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
+
+use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use support::{otp_root, tempdir, tool_bin};
+
+struct Peer(Child);
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn run(
+    otp: &Path,
+    directory: &Path,
+    epmd: u16,
+    peer: &str,
+    direction: &str,
+    dream: bool,
+) -> Output {
+    let mut command = Command::new("timeout");
+    command.arg("30s");
+    if dream {
+        command.arg(env!("CARGO_BIN_EXE_dreamvm")).arg("erl");
+    } else {
+        command.arg(tool_bin(otp, "erl"));
+    }
+    command
+        .env("ERL_EPMD_PORT", epmd.to_string())
+        .env("DREAM_OTP_ROOT", otp)
+        .args([
+            "+S",
+            "2",
+            "-noshell",
+            "-setcookie",
+            "spawn_seq_cookie",
+            "-sname",
+        ])
+        .arg(if dream {
+            "seq_subject_dream"
+        } else {
+            "seq_subject_stock"
+        })
+        .arg("-pa")
+        .arg(directory)
+        .arg("-eval")
+        .arg(format!(
+            "dist_spawn_seq_probe:main(['{peer}',{direction}])."
+        ))
+        .output()
+        .expect("run bounded distributed spawn trace probe")
+}
+
+fn rows(output: &Output, who: &str) -> Vec<String> {
+    assert!(
+        output.status.success(),
+        "{who} exited {:?}\nstdout:{}\nstderr:{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let text = String::from_utf8(output.stdout.clone()).expect("probe emits UTF-8");
+    let rows = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("SPAWN_SEQ="))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        4,
+        "{who} must retain every original case: {text}"
+    );
+    rows
+}
+
+fn check(direction: &str) {
+    let Some(otp) = otp_root() else {
+        eprintln!("pinned OTP unavailable; distributed spawn trace excluded precisely");
+        return;
+    };
+    let directory = tempdir("dist-spawn-seq-trace");
+    std::fs::write(
+        directory.path().join("dist_spawn_seq_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dist_spawn_seq_probe")
+            .expect("committed trace helper"),
+    )
+    .expect("write only original trace fixture");
+    let port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp, port).expect("start private pinned EPMD");
+    let hostname = Command::new("timeout")
+        .arg("5s")
+        .arg(tool_bin(&otp, "erl"))
+        .args([
+            "+S",
+            "2",
+            "-noshell",
+            "-eval",
+            "{ok,H}=inet:gethostname(),io:format(\"~s\",[H]),halt().",
+        ])
+        .output()
+        .expect("read original short hostname");
+    assert!(hostname.status.success());
+    let host = String::from_utf8(hostname.stdout).expect("hostname UTF-8");
+    let peer_short = format!("seq_peer_{direction}");
+    let peer_name = format!("{peer_short}@{host}");
+    let _peer = Peer(
+        Command::new(tool_bin(&otp, "erl"))
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args([
+                "+S",
+                "2",
+                "-noshell",
+                "-setcookie",
+                "spawn_seq_cookie",
+                "-sname",
+            ])
+            .arg(&peer_short)
+            .arg("-pa")
+            .arg(directory.path())
+            .args(["-eval", "receive stop -> ok end."])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the constant OTP peer"),
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let stock_output = run(&otp, directory.path(), port, &peer_name, direction, false);
+    let stock = rows(&stock_output, "pinned OTP");
+    assert!(
+        stock.iter().all(|row| !row.contains("caught")),
+        "original full-stream arithmetic must pass: {stock:?}"
+    );
+    let dream_output = run(&otp, directory.path(), port, &peer_name, direction, true);
+    let dream = rows(&dream_output, "DREAM");
+    assert_eq!(
+        dream,
+        stock,
+        "full ordered per-node trace streams differ\nDREAM stderr:{}",
+        String::from_utf8_lossy(&dream_output.stderr)
+    );
+}
+
+#[test]
+fn outgoing_distributed_spawn_trace_matches_otp() {
+    check("outgoing");
+}
+
+#[test]
+fn incoming_distributed_spawn_trace_matches_otp() {
+    check("incoming");
+}

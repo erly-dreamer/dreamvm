@@ -123,6 +123,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "context_reductions",
     // Original per-call public reduction model differential.
     "dream_reduction_model_probe",
+    "dist_spawn_seq_probe",
     // Public-MFA differential for bounded os_mon/prim_file/prim_net edge semantics.
     "bounded_io_parity",
     // Public os:cmd framing, bounded reads, ordered merged output, status,
