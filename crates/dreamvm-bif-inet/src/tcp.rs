@@ -1883,21 +1883,26 @@ fn prepare_selected_tcp_listen(config: SelectedTcpListenOptions) -> SelectedTcpL
     )
 }
 
-fn prepare_classic_tcp_listen(
-    config: SelectedTcpListenOptions,
-    owner: Option<dreamvm_term::Pid>,
-    accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
-    identity: Option<socket_delivery::SocketIdentity>,
-    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
-) -> SelectedTcpListenResult {
+enum SelectedTcpListenOpenFailure {
+    Error(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+// Keep the actual owned descriptor until the selected consumer constructs
+// its native listener view or canonical mutable-role stream backing.
+fn open_selected_tcp_listener(
+    config: &SelectedTcpListenOptions,
+) -> Result<(socket2::Socket, Endpoint), SelectedTcpListenOpenFailure> {
     if tokio::runtime::Handle::try_current().is_err() {
-        return SelectedTcpListenResult::Raise(ExceptionSpec::NoRuntime);
+        return Err(SelectedTcpListenOpenFailure::Raise(
+            ExceptionSpec::NoRuntime,
+        ));
     }
     let endpoint = match config.bind_address() {
         Ok(endpoint) => endpoint,
-        Err(reason) => return SelectedTcpListenResult::Raise(reason),
+        Err(reason) => return Err(SelectedTcpListenOpenFailure::Raise(reason)),
     };
-    let opened: std::io::Result<(ListenerKind, Endpoint)> = (|| {
+    let opened: std::io::Result<(socket2::Socket, Endpoint)> = (|| {
         if matches!(
             config.family,
             Some(crate::classic_birth::ClassicTcpFamily::Local)
@@ -1918,13 +1923,9 @@ fn prepare_classic_tcp_listen(
                 rustix::net::bind(&socket, &rustix::net::SocketAddrUnix::new_unnamed())?;
             }
             socket.listen(config.backlog)?;
-            let std_listener: std::os::unix::net::UnixListener = socket.into();
-            let listener = tokio::net::UnixListener::from_std(std_listener)?;
-            let bound = crate::resource::unix_addr_path(&listener.local_addr()?);
-            return Ok((
-                ListenerKind::Unix(Arc::new(listener)),
-                Endpoint::Unix(bound),
-            ));
+            let bound = crate::resource::socket2_endpoint(socket.local_addr()?)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            return Ok((socket, bound));
         }
         let address = endpoint.expect("inet selected listen has bind address");
         let domain = socket2::Domain::for_address(address);
@@ -1961,13 +1962,45 @@ fn prepare_classic_tcp_listen(
         socket.bind(&address.into())?;
         socket.listen(config.backlog)?;
         socket.set_nonblocking(true)?;
-        let std_listener: std::net::TcpListener = socket.into();
-        let listener = TcpListener::from_std(std_listener)?;
-        let bound = listener.local_addr().unwrap_or(address);
-        Ok((ListenerKind::Tcp(Arc::new(listener)), Endpoint::Inet(bound)))
+        let bound = socket
+            .local_addr()
+            .ok()
+            .and_then(crate::resource::socket2_endpoint)
+            .unwrap_or(Endpoint::Inet(address));
+        Ok((socket, bound))
     })();
-    let (kind, bound) = match opened {
+    opened.map_err(|error| SelectedTcpListenOpenFailure::Error(classic_error_atom(&error)))
+}
+
+fn prepare_classic_tcp_listen(
+    config: SelectedTcpListenOptions,
+    owner: Option<dreamvm_term::Pid>,
+    accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    identity: Option<socket_delivery::SocketIdentity>,
+    activity: Option<dreamvm_resources::port_profile::PortActivitySource>,
+) -> SelectedTcpListenResult {
+    let (socket, bound) = match open_selected_tcp_listener(&config) {
         Ok(opened) => opened,
+        Err(SelectedTcpListenOpenFailure::Error(reason)) => {
+            return SelectedTcpListenResult::Error(reason);
+        }
+        Err(SelectedTcpListenOpenFailure::Raise(reason)) => {
+            return SelectedTcpListenResult::Raise(reason);
+        }
+    };
+    let kind = match &bound {
+        Endpoint::Unix(_) => {
+            let listener: std::os::unix::net::UnixListener = socket.into();
+            tokio::net::UnixListener::from_std(listener)
+                .map(|listener| ListenerKind::Unix(Arc::new(listener)))
+        }
+        Endpoint::Inet(_) => {
+            let listener: std::net::TcpListener = socket.into();
+            TcpListener::from_std(listener).map(|listener| ListenerKind::Tcp(Arc::new(listener)))
+        }
+    };
+    let kind = match kind {
+        Ok(kind) => kind,
         Err(error) => return SelectedTcpListenResult::Error(classic_error_atom(&error)),
     };
     let state = ListenerState::new(kind, bound, owner.clone(), config.soft, accounting);

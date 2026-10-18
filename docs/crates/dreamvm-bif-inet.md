@@ -1405,6 +1405,8 @@ claims that the behavior is permanently out of scope.
   and automatic I/O termination leave the donor open and do not implicitly
   shut it down; explicit shutdown still affects the shared descriptor.
   Unconnected attachments retain OPEN until actual bind/connect/listen.
+  Selected listen retains its opened Socket2 through the original option,
+  bind and listen sequence before constructing the native listener view.
   Connected stream halves lend one descriptor/selection source. Its current
   owned or prebound disposition controls close and terminal I/O policy.
   Owned sources lend one direct reactor registration; prebound donors use
