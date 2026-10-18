@@ -1301,6 +1301,7 @@ impl RegionSetOwner {
                 if let Some((tail, starts, literal_origins)) = publication {
                     self.commit_prepared_term_tail_with_origin_append(
                         PreparedTermBuildTail {
+                            placement: HeapObjectPlacement::Heap,
                             starts: PreparedTermTailStarts::Borrowed(&starts),
                             ..tail
                         },
@@ -1647,6 +1648,7 @@ impl RegionSetOwner {
                         .expect("a successful fit consumes the original batch"),
                 );
                 self.commit_prepared_term_tail(PreparedTermBuildTail {
+                    placement: HeapObjectPlacement::Heap,
                     starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
                 });
@@ -2788,6 +2790,7 @@ impl RegionSetOwner {
             ))) => {
                 self.commit_prepared_term_tail_with_origin_append(
                     PreparedTermBuildTail {
+                        placement: HeapObjectPlacement::Heap,
                         starts: PreparedTermTailStarts::Borrowed(&starts),
                         ..tail
                     },
@@ -3228,6 +3231,7 @@ impl RegionSetOwner {
             })?;
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
         let tail = PreparedTermBuildTail {
+            placement: HeapObjectPlacement::Heap,
             base: source.base,
             allocation: source.allocation,
             direct: source.direct,

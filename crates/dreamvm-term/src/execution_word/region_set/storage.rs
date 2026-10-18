@@ -9737,6 +9737,7 @@ enum PreparedTermBuildTailRecord {
 // Exact immutable preflight output. It stays private and is consumed by the
 // original owner commit immediately after its source loan ends.
 struct PreparedTermBuildTailStage {
+    placement: HeapObjectPlacement,
     base: NonNull<u8>,
     allocation: Layout,
     direct: DirectLayout,
@@ -9789,6 +9790,7 @@ impl PreparedTermTailStarts<'_> {
 }
 
 struct PreparedSingleTupleTail {
+    placement: HeapObjectPlacement,
     base: NonNull<u8>,
     allocation: Layout,
     direct: DirectLayout,
@@ -9798,6 +9800,7 @@ struct PreparedSingleTupleTail {
 }
 
 struct PreparedTermBuildTail<'plan, Words = BuildVec<ObjectStorageWord>> {
+    placement: HeapObjectPlacement,
     base: NonNull<u8>,
     allocation: Layout,
     direct: DirectLayout,
@@ -11069,6 +11072,7 @@ impl RegionSetOwner {
                 DirectStartShape::Interior,
             ];
             let prepared_tail = PreparedTermBuildTail {
+                placement: HeapObjectPlacement::Heap,
                 base: source.base,
                 allocation: source.allocation,
                 direct: source.direct,
@@ -11464,6 +11468,7 @@ impl RegionSetOwner {
         append: Vec<(usize, ResidentLiteralOrigin)>,
     ) {
         let PreparedTermBuildTail {
+            placement,
             base,
             allocation,
             direct,
@@ -11487,7 +11492,17 @@ impl RegionSetOwner {
             assert_eq!(cold_end, descriptor.cold_len);
             return;
         }
-        for (ordinal, (plan, record, slot)) in records.into_iter().enumerate() {
+        let young_fragment_words = descriptor
+            .young_fragment_words
+            .checked_add(if placement == HeapObjectPlacement::Fragment {
+                young_end - descriptor.young_len
+            } else {
+                0
+            })
+            .expect("the checked vacant tail fits its original direct extent");
+        for (ordinal, (plan, record, mut slot)) in records.into_iter().enumerate() {
+            assert_eq!(slot.age, HeapObjectAge::Fresh);
+            slot.placement = placement;
             let record = record.expect("every prepared tail record is filled before publication");
             match record {
                 PreparedTermBuildTailRecord::Resident(record) => {
@@ -11534,13 +11549,15 @@ impl RegionSetOwner {
                     .as_ptr()
                     .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
                 let shift = (index % STARTS_PER_BYTE) * START_BITS;
-                packed.write(packed.read() | ((shape as u8) << shift));
+                let metadata = DirectStartMetadata::allocated(shape, placement);
+                packed.write(packed.read() | (metadata.bits() << shift));
             }
             base.as_ptr()
                 .add(direct.descriptor_offset)
                 .cast::<CanonicalDescriptor>()
                 .write(CanonicalDescriptor {
                     young_len: young_end,
+                    young_fragment_words,
                     cold_len: cold_end,
                     ..descriptor
                 });

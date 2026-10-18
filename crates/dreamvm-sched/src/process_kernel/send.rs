@@ -483,7 +483,14 @@ pub(crate) fn commit_owner_local_send_copy(
         let result = context.residents.with_stopped_send_peer_terms(
             &target_pid,
             action,
-            |peer, mut target, front_publication_ready| {
+            |peer, mut target, stopped_stack_words, front_publication_ready| {
+                let Some(stack_words) = stopped_stack_words else {
+                    return (false, false);
+                };
+                let incoming = target.incoming_message_allocation(
+                    !peer.flags.message_queue_data_off_heap,
+                    stack_words,
+                );
                 let placeholder = target.nil();
                 let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
                     match try_commit_owner_local_direct_message(
@@ -494,6 +501,7 @@ pub(crate) fn commit_owner_local_send_copy(
                         message,
                         priority,
                         placeholder,
+                        incoming,
                         front_publication_ready,
                         sender,
                         receive_vm,
@@ -521,31 +529,38 @@ pub(crate) fn commit_owner_local_send_copy(
                     return (false, false);
                 };
                 let accepted = target
-                    .with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
-                        let Some(copy) = copy else {
-                            return false;
-                        };
-                        peer.commit_owner_local_arrival_prepared_with_inbox(
-                            batch,
-                            &mut storage,
-                            |inbox| {
-                                let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator)
-                                else {
-                                    return false;
-                                };
-                                let Ok(built) = copy.commit() else {
-                                    return false;
-                                };
-                                if slot.install(built).is_err() {
-                                    unreachable!(
-                                        "one prequalified copy fills its original receiver row"
-                                    );
-                                }
-                                true
-                            },
-                        )
-                        .is_ok()
-                    })
+                    .with_prepared_resident_graph_copy(
+                        source,
+                        lease,
+                        &[message],
+                        incoming,
+                        |copy| {
+                            let Some(copy) = copy else {
+                                return false;
+                            };
+                            peer.commit_owner_local_arrival_prepared_with_inbox(
+                                batch,
+                                &mut storage,
+                                |inbox| {
+                                    let Some(slot) =
+                                        inbox.prepare_same_owner_arrival_install(&locator)
+                                    else {
+                                        return false;
+                                    };
+                                    let Ok(built) = copy.commit() else {
+                                        return false;
+                                    };
+                                    if slot.install(built).is_err() {
+                                        unreachable!(
+                                            "one prequalified copy fills its original receiver row"
+                                        );
+                                    }
+                                    true
+                                },
+                            )
+                            .is_ok()
+                        },
+                    )
                     .unwrap_or(false);
                 if !accepted {
                     peer.inbox.cancel_same_owner_arrival(&locator);
@@ -618,6 +633,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
     message: dreamvm_term::ExecutionWord,
     priority: bool,
     placeholder: dreamvm_term::ExecutionWord,
+    incoming: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
     front_publication_ready: bool,
     sender: &DreamPid,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
@@ -659,7 +675,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         })
     };
     let completes_without_trace = receive_trace.is_none();
-    match target.with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
+    match target.with_prepared_resident_graph_copy(source, lease, &[message], incoming, |copy| {
         let copy = copy?;
         let Ok(built) = copy.commit() else {
             return None;

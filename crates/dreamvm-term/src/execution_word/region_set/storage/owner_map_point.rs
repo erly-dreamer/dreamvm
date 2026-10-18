@@ -1795,6 +1795,7 @@ impl RegionSetOwner {
                     .map_err(map_map_update_point_relocation_rejection)?;
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
+                        placement: HeapObjectPlacement::Heap,
                         base: source.base,
                         allocation: source.allocation,
                         direct: source.direct,
@@ -2369,6 +2370,7 @@ impl RegionSetOwner {
                     .map_err(map_map_update_point_relocation_rejection)?;
                 return Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
                     tail: PreparedTermBuildTail {
+                        placement: HeapObjectPlacement::Heap,
                         base: source.base,
                         allocation: source.allocation,
                         direct: source.direct,

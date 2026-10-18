@@ -11677,9 +11677,20 @@ impl ActiveBeamResidentScope<'_> {
     pub(crate) fn with_stopped_peer_terms<R>(
         &mut self,
         pid: &Pid,
-        visit: impl for<'heap> FnOnce(&mut Process, dreamvm_gc::ProcessTermScope<'heap>, bool) -> R,
+        visit: impl for<'heap> FnOnce(
+            &mut Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+            Option<usize>,
+            bool,
+        ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         self.with_peer_body_mut(pid, |_, peer| {
+            let stopped_stack_words = match &peer.execution {
+                ResidentExecution::Active(ActiveExecution::Beam(task)) => {
+                    Some(task.interp.stack_words)
+                }
+                _ => None,
+            };
             let front_publication_ready = matches!(
                 &peer.execution,
                 ResidentExecution::Active(ActiveExecution::Beam(task))
@@ -11690,8 +11701,9 @@ impl ActiveBeamResidentScope<'_> {
                 .contents
                 .as_mut()
                 .expect("a withdrawn peer retains its original body");
-            let value =
-                heap.with_term_scope(|scope| visit(process, scope, front_publication_ready));
+            let value = heap.with_term_scope(|scope| {
+                visit(process, scope, stopped_stack_words, front_publication_ready)
+            });
             (value, PeerDisposition::Restore)
         })
     }
@@ -11706,6 +11718,7 @@ impl ActiveBeamResidentScope<'_> {
         visit: impl for<'heap> FnOnce(
             &mut Process,
             dreamvm_gc::ProcessTermScope<'heap>,
+            Option<usize>,
             bool,
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
@@ -11726,6 +11739,10 @@ impl ActiveBeamResidentScope<'_> {
                 .members
                 .contains(&address.slot);
         let body = peer.body_mut();
+        let stopped_stack_words = match &body.execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => Some(task.interp.stack_words),
+            _ => None,
+        };
         let ready = !pending_special
             && action.insert
             && action.address == address
@@ -11744,7 +11761,8 @@ impl ActiveBeamResidentScope<'_> {
             .contents
             .as_mut()
             .expect("a withdrawn peer retains its body");
-        let (value, completed) = heap.with_term_scope(|scope| visit(process, scope, ready));
+        let (value, completed) =
+            heap.with_term_scope(|scope| visit(process, scope, stopped_stack_words, ready));
         let disposition = if completed && ready && !queued {
             PeerDisposition::Queued { front: false }
         } else {

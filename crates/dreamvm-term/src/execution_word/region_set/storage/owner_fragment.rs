@@ -1326,6 +1326,7 @@ impl RegionSetOwner {
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
+                    placement: HeapObjectPlacement::Heap,
                     starts: PreparedTermTailStarts::Borrowed(&prepared.starts),
                     ..prepared.tail
                 };
@@ -2051,6 +2052,7 @@ impl RegionSetOwner {
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
         Ok((
             PreparedTermBuildTail {
+                placement: HeapObjectPlacement::Heap,
                 base: source.base,
                 allocation: source.allocation,
                 direct: source.direct,
@@ -2270,12 +2272,6 @@ impl RegionSetOwner {
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-        if std::env::var_os("DREAM_HEAP_PLACEMENT_DIAGNOSTIC").is_some() {
-            eprintln!(
-                "HEAP_MULTI incoming={incoming_message_allocation:?} placement={new_placement:?} original={:?} next={descriptor:?}",
-                source.descriptor,
-            );
-        }
         // Imported roles stay unpublished until this single canonical tail
         // commit. Supported generated nodes use staged coordinates and do not
         // semantically project an uninstalled imported object.
@@ -2748,6 +2744,7 @@ impl RegionSetOwner {
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(1))?;
                 copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
                 let tail = PreparedTermBuildTail {
+                    placement: HeapObjectPlacement::Heap,
                     base: source.base,
                     allocation: source.allocation,
                     direct: source.direct,

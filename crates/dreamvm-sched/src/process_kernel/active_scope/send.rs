@@ -830,7 +830,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut published = false;
                 let result = owner.residents.with_stopped_peer_terms(
                     target_pid,
-                    |peer, mut target, _| {
+                    |peer, mut target, stopped_stack_words, _| {
+                        let Some(stack_words) = stopped_stack_words else {
+                            return false;
+                        };
+                        let incoming = target.incoming_message_allocation(
+                            !peer.flags.message_queue_data_off_heap,
+                            stack_words,
+                        );
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
                             target.nil(),
                             priority,
@@ -846,6 +853,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     source,
                                     lease,
                                     &[message],
+                                    incoming,
                                     |copy| {
                                         let Some(copy) = copy else {
                                             return false;

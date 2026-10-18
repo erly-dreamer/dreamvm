@@ -1033,6 +1033,7 @@ impl RegionSetOwner {
         stage: PreparedTermBuildTailStage,
     ) -> RegionSetTermBuildCommit {
         let PreparedTermBuildTailStage {
+            placement,
             base,
             allocation,
             direct,
@@ -1067,6 +1068,7 @@ impl RegionSetOwner {
                 ));
         }
         self.commit_prepared_term_tail(PreparedTermBuildTail {
+            placement,
             base,
             allocation,
             direct,
@@ -1865,6 +1867,7 @@ impl RegionSetOwner {
             .checked_add(plan.young_binary_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         Ok(Some(PreparedTermBuildTailStage {
+            placement: HeapObjectPlacement::Heap,
             base: source.base,
             allocation: source.allocation,
             direct: source.direct,
@@ -1983,6 +1986,7 @@ impl RegionSetOwner {
         let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         Ok(Some(PreparedSingleTupleTail {
+            placement: HeapObjectPlacement::Heap,
             base: source.base,
             allocation: source.allocation,
             direct: source.direct,
@@ -2000,6 +2004,7 @@ impl RegionSetOwner {
     ) -> RegionSetTermBuildCommit {
         let words = initialized.as_ref().len();
         self.commit_prepared_term_tail(PreparedTermBuildTail {
+            placement: stage.placement,
             base: stage.base,
             allocation: stage.allocation,
             direct: stage.direct,
@@ -2267,6 +2272,7 @@ impl RegionSetOwner {
         ));
         Ok(Some((
             PreparedTermBuildTail {
+                placement: HeapObjectPlacement::Heap,
                 base: source.base,
                 allocation: source.allocation,
                 direct: source.direct,

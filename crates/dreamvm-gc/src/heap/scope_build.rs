@@ -661,6 +661,7 @@ impl ProcessTermScope<'_> {
         source: &ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+        incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         let base = self.heap.region_set_binary_vheap_base();
@@ -675,6 +676,7 @@ impl ProcessTermScope<'_> {
             lease,
             roots,
             base,
+            incoming_message_allocation,
             |loan| {
                 callback(loan.map(|term| ProcessGraphCopyCommitLoan {
                     term,

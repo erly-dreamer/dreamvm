@@ -530,11 +530,17 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
         .exported_root;
     let source_before = owner_projection_state(&sender);
     let target_before = owner_projection_state(&receiver);
-    let dropped =
-        receiver.with_prepared_resident_graph_copy(&sender, &domain.lease, &[root], base, |loan| {
+    let dropped = receiver.with_prepared_resident_graph_copy(
+        &sender,
+        &domain.lease,
+        &[root],
+        base,
+        None,
+        |loan| {
             assert!(loan.is_some());
             drop(loan);
-        });
+        },
+    );
     assert!(dropped.is_ok());
     assert_eq!(owner_projection_state(&receiver), target_before);
     assert_eq!(owner_projection_state(&sender), source_before);
@@ -572,6 +578,103 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
     assert_eq!(owner_projection_state(&receiver), full);
     sender.close();
     receiver.close();
+}
+
+#[test]
+fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
+    let domain = Domain::new();
+    let build = || {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap()
+    };
+    let mut sender = build();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let item = builder.small(7)?;
+        let mut list = builder.nil()?;
+        for _ in 0..10 {
+            list = builder.cons(item, list)?;
+        }
+        let pair = builder.tuple(&[list, list])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    assert_eq!(sender.heap_word_observation().young_words, 23);
+    assert_eq!(
+        sender
+            .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+            .unwrap(),
+        Ok(43),
+    );
+    let source_before = owner_projection_state(&sender);
+    for (roots, free, expected_fragment) in [
+        (&[root][..], 24, 23),
+        (&[root][..], 43, 23),
+        (&[root][..], 44, 0),
+        (&[root, root][..], 44, 23),
+    ] {
+        let mut receiver = build();
+        let before = owner_projection_state(&receiver);
+        let incoming = Some(RegionSetIncomingMessageAllocation::new(free));
+        receiver
+            .with_prepared_resident_graph_copy(
+                &sender,
+                &domain.lease,
+                roots,
+                base,
+                incoming,
+                |loan| {
+                    drop(
+                        loan.expect("the physical tail fits independently of the message decision"),
+                    );
+                },
+            )
+            .unwrap();
+        assert_eq!(owner_projection_state(&receiver), before);
+        receiver
+            .with_prepared_resident_graph_copy(
+                &sender,
+                &domain.lease,
+                roots,
+                base,
+                incoming,
+                |loan| loan.unwrap().commit().unwrap(),
+            )
+            .unwrap();
+        let after = receiver.heap_word_observation();
+        assert_eq!(after.young_words, 23);
+        assert_eq!(after.young_fragment_words, expected_fragment);
+        assert_eq!(after.young_survivor_words, 0);
+        assert_eq!(receiver.young_heap_word_len(), 23 - expected_fragment);
+        assert_eq!(
+            owner_projection_state(&receiver).base_address,
+            before.base_address
+        );
+        assert_eq!(owner_projection_state(&sender), source_before);
+        receiver.close();
+    }
+    sender.close();
 }
 
 #[test]

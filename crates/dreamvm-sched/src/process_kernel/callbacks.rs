@@ -130,6 +130,7 @@ impl ResidentAccess<'_> {
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
             dreamvm_gc::ProcessTermScope<'heap>,
+            Option<usize>,
             bool,
         ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
@@ -147,6 +148,7 @@ impl ResidentAccess<'_> {
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
             dreamvm_gc::ProcessTermScope<'heap>,
+            Option<usize>,
             bool,
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {

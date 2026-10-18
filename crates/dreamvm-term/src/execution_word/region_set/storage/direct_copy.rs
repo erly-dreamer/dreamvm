@@ -242,6 +242,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
         binary_base: RegionSetFragmentInstallVHeapBase,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         let source_identity = source_owner
@@ -263,10 +264,23 @@ impl RegionSetOwner {
             ScalarTupleCopyPreparation::OtherGraph => {}
             ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
             ScalarTupleCopyPreparation::Ready {
-                stage,
+                mut stage,
                 words,
                 outputs,
             } => {
+                if incoming_message_allocation.is_some()
+                    && source
+                        .literal_origins
+                        .iter()
+                        .any(|origin| origin.word == roots[0])
+                {
+                    // Retain the original provenance-aware import for literals.
+                    return Ok(callback(None));
+                }
+                stage.placement =
+                    incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+                        allocation.placement(Some(if words.len() == 1 { 0 } else { words.len() }))
+                    });
                 drop(source);
                 return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
                     destination: self,
@@ -364,6 +378,32 @@ impl RegionSetOwner {
         if has_literal {
             return Ok(callback(None));
         }
+        // This admission has proved that every supported child is nonliteral.
+        // The borrowed copied-word observer therefore has the same purpose as
+        // the original incoming copy, including repeated child occurrences.
+        let placement = if let Some(allocation) = incoming_message_allocation {
+            let mut words = 0usize;
+            for root in roots {
+                let copied = source_owner
+                    .with_term_ref(lease, *root, |term| term.flat_copy_words())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .map_err(|failure| match failure {
+                        RegionSetTermProjectionRejection::Allocation => {
+                            RegionSetTermBuildRejection::Allocation
+                        }
+                        _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
+                    })?;
+                words = words
+                    .checked_add(
+                        usize::try_from(copied)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    )
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            }
+            allocation.placement(Some(words))
+        } else {
+            HeapObjectPlacement::Heap
+        };
         let reader = RegionSetTermReadLoan {
             owner: source_owner,
             source: std::cell::OnceCell::from(source),
@@ -534,7 +574,7 @@ impl RegionSetOwner {
         // the original tail writer mutates the target after all checks pass.
         let target = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
-        let stage = Self::prepare_term_tail_in_source(
+        let mut stage = Self::prepare_term_tail_in_source(
             lease,
             &[],
             &mut plan,
@@ -543,6 +583,9 @@ impl RegionSetOwner {
             None,
             None,
         )?;
+        if let Some(stage) = &mut stage {
+            stage.placement = placement;
+        }
         drop(target);
         drop(reader);
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
@@ -566,8 +609,13 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        self.with_prepared_resident_graph_copy(source_owner, lease, roots, binary_base, |loan| {
-            loan.map(RegionSetGraphCopyCommitLoan::commit).transpose()
-        })?
+        self.with_prepared_resident_graph_copy(
+            source_owner,
+            lease,
+            roots,
+            binary_base,
+            None,
+            |loan| loan.map(RegionSetGraphCopyCommitLoan::commit).transpose(),
+        )?
     }
 }

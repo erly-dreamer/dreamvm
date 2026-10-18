@@ -2213,7 +2213,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let result = self.context.residents.with_stopped_send_peer_terms(
                 &target_pid,
                 action,
-                |peer, mut target, ready| {
+                |peer, mut target, stopped_stack_words, ready| {
+                    let Some(stack_words) = stopped_stack_words else {
+                        return (false, false);
+                    };
+                    let incoming = target.incoming_message_allocation(
+                        !peer.flags.message_queue_data_off_heap,
+                        stack_words,
+                    );
                     if !ready {
                         return (false, false);
                     }
@@ -2232,6 +2239,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     source,
                                     lease,
                                     &[message],
+                                    incoming,
                                     |copy| {
                                         let copy = copy?;
                                         let built = copy.commit().ok()?;
