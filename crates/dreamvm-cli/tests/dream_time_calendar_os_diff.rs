@@ -77,7 +77,7 @@
 
 mod support;
 
-use support::{otp_root, tempfile};
+use support::{otp_root, tempdir};
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -596,6 +596,36 @@ cmd(C, O) -> try {ok, os:cmd(C, O)} catch Class:Reason -> {Class, Reason} end.
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Compile an escript-shaped driver once with the pinned `erlc` and return the
+/// directory holding its `.beam`. Both engines then run the same bytes, so the
+/// comparison measures the time, calendar and `os` surfaces rather than each
+/// engine's compiler.
+fn precompile_driver(otp_root: &std::path::Path, module: &str, escript: &str) -> support::TempDir {
+    let body = escript
+        .split_once("\n%%! -noshell\n")
+        .expect("driver carries an escript header")
+        .1;
+    let source = format!("-module({module}).\n-export([main/1]).\n{body}");
+    let dir = tempdir(module);
+    support::erlc(
+        &otp_root.join("bin").join("erlc"),
+        &dir,
+        &[(module, &source)],
+    );
+    dir
+}
+
+/// The `erl` argument list that runs `Module:main([])` from `dir`.
+fn run_driver_args(dir: &std::path::Path, module: &str) -> Vec<String> {
+    vec![
+        "-noshell".to_owned(),
+        "-pa".to_owned(),
+        dir.to_string_lossy().into_owned(),
+        "-eval".to_owned(),
+        format!("{module}:main([]), halt(0)."),
+    ]
+}
+
 /// Run the DRIVER escript on both OTP 29.0.5 and DREAM, then diff line by line.
 ///
 /// Variable values (timestamps, monotonic, TZ-dependent) have been normalised
@@ -608,11 +638,12 @@ fn time_calendar_os_diff_matches_otp() {
         return;
     };
 
-    let script = tempfile("time-cal-diff-main", ".escript", DRIVER);
+    let dir = precompile_driver(&otp_root, "time_cal_diff_main", DRIVER);
+    let args = run_driver_args(&dir, "time_cal_diff_main");
 
     // --- Run on OTP 29.0.5 ---
-    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
-    otp_cmd.arg(&script);
+    let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "erl"));
+    otp_cmd.args(&args);
     let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");
     if !otp_stderr.is_empty() {
         // Warnings from the deprecated `catch` form in OTP 29 go to stderr;
@@ -622,9 +653,9 @@ fn time_calendar_os_diff_matches_otp() {
 
     // --- Run on DREAM ---
     let mut dream_cmd = Command::new(support::dream_bin());
-    dream_cmd.args(["escript", &script.to_string_lossy()]);
+    dream_cmd.arg("erl").args(&args);
     let (dream_stdout, dream_stderr) =
-        run(dream_cmd, Duration::from_secs(60)).expect("DREAM escript run");
+        run(dream_cmd, Duration::from_secs(60)).expect("DREAM erl run");
     if !dream_stderr.is_empty() {
         eprintln!("[DREAM stderr] {dream_stderr}");
     }
@@ -687,18 +718,17 @@ fn localtime_dst_and_large_year_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let script = tempfile("time-cal-dst-diff", ".escript", LOCALTIME_DST_DRIVER);
+    let dir = precompile_driver(&otp_root, "time_cal_dst_diff", LOCALTIME_DST_DRIVER);
+    let args = run_driver_args(&dir, "time_cal_dst_diff");
     for zone in ["America/New_York", "Africa/Casablanca", "UTC"] {
-        let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "escript"));
-        otp_cmd.arg(&script).env("TZ", zone);
+        let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "erl"));
+        otp_cmd.args(&args).env("TZ", zone);
         let (otp_stdout, otp_stderr) =
             run(otp_cmd, Duration::from_secs(20)).expect("OTP localtime escript");
         assert!(otp_stderr.is_empty(), "OTP {zone}: {otp_stderr}");
 
         let mut dream_cmd = Command::new(support::dream_bin());
-        dream_cmd
-            .args(["escript", &script.to_string_lossy()])
-            .env("TZ", zone);
+        dream_cmd.arg("erl").args(&args).env("TZ", zone);
         let (dream_stdout, dream_stderr) =
             run(dream_cmd, Duration::from_secs(20)).expect("DREAM localtime escript");
         assert!(dream_stderr.is_empty(), "DREAM {zone}: {dream_stderr}");
