@@ -24,6 +24,10 @@ multi timeout/caller-exit/close dispatch, active first-selection admission and
 output role gating remain unfinished. This checkpoint does not qualify the
 complete FDOPEN role boundary or replace its real differential obligations.
 Native Resource listen and accept bodies remain separate current consumers.
+Linked setup promotion prepares that same bank input before replacing its
+original row. If input preparation refuses, the existing setup receipt retains
+the completed unpublished Resource for retry; it does not reconstruct the host
+operation or create another token.
 
 
 Home RAM command preparation releases its table loan before observer activation.

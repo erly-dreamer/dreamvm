@@ -1556,14 +1556,17 @@ impl PortTable {
                 Arc::clone(&operation.deliveries),
                 operation.runtime.clone(),
             );
-            let prepared_result = {
-                let _runtime = operation.runtime.enter();
-                match &operation.registry {
-                    dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) => {
-                        driver.prepare_stream_backing(context, Arc::clone(registry))
-                    }
-                    dreamvm_bif_inet::ClassicBirthRegistry::Udp(_) => {
-                        driver.prepare_bound_datagram_backing(context)
+            let prepared_result = match operation.prepared.take() {
+                Some(prepared) => Ok(prepared),
+                None => {
+                    let _runtime = operation.runtime.enter();
+                    match &operation.registry {
+                        dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) => {
+                            driver.prepare_stream_backing(context, Arc::clone(registry))
+                        }
+                        dreamvm_bif_inet::ClassicBirthRegistry::Udp(_) => {
+                            driver.prepare_bound_datagram_backing(context)
+                        }
                     }
                 }
             };
@@ -1586,6 +1589,24 @@ impl PortTable {
             .expect("prepared connected backing has original typed resource");
             let port = port.clone();
             let next_reference = driver.async_reference();
+            let tcp_input =
+                match resource.prepare_current_tcp_input(Some(operation.runtime.clone())) {
+                    Ok(input) => input,
+                    Err(_) => {
+                        // The completed host source has already moved into this
+                        // same unpublished Resource. Keep it across preparation
+                        // refusal instead of constructing or connecting again.
+                        operation.prepared = Some(prepared);
+                        self.restore_linked_async_io(key, false, operation);
+                        return;
+                    }
+                };
+            let tcp_wake = tcp_input.as_ref().map(|_| {
+                Arc::new(ClassicAsyncAcceptWake {
+                    nominated: std::sync::atomic::AtomicBool::new(true),
+                    notify: Arc::clone(&self.data_notify),
+                })
+            });
             // Replace only the backing. Canonical Port membership, owner links,
             // monitors and opaque port data remain at their original identity.
             let old = self.inet_drivers.remove(&key).expect("same original row");
@@ -1596,6 +1617,8 @@ impl PortTable {
                     resource,
                     accepts: Some(ClassicPortOperations {
                         next_reference,
+                        tcp_input,
+                        tcp_wake,
                         ..Default::default()
                     }),
                 },
