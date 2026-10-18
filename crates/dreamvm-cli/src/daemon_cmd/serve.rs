@@ -1269,11 +1269,12 @@ pub(super) async fn run_until_signal(
                 () = tokio::task::yield_now() => {}
             }
         } else if busy {
-            // 1ms sleep: gives the tokio IO driver a real wakeup
-            // window so spawned trap futures get polled and mio
-            // readiness fires before the next reduction batch.
-            // `yield_now` alone (zero-delay) re-schedules this task
-            // immediately, leaving the IO driver unrun.
+            // 1ms sleep: a real wakeup window so spawned trap futures get
+            // polled and mio readiness fires before the next reduction batch,
+            // without spinning a core while work stays runnable. (tokio's
+            // `yield_now` defers the wake until the worker has polled the IO
+            // driver once, so it also lets readiness through, but it returns at
+            // once and so cannot pace a long-running batch loop.)
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
