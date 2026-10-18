@@ -4127,8 +4127,10 @@ fn dispatch_pdict_with_retirement(
     }
 }
 
-/// External and dynamic pdict requests refund their first opcode charge;
-/// the ready-holder replay and final return each charge exactly once.
+/// Pdict settlement refunds the first opcode admission. A direct light-BIF
+/// replay pays ingress once; exported Apply ingress adds no debit. Both
+/// paths pay their final return, and this ready-holder proof adds no body
+/// work on behalf of the separately charged dictionary commit.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
@@ -4238,7 +4240,7 @@ fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
         dispatch_dynamic(&mut dynamic_process).expect("ready Apply pdict holder must replay"),
         key
     );
-    assert_eq!(dynamic_budget - dynamic_process.fcalls, 2);
+    assert_eq!(dynamic_budget - dynamic_process.fcalls, 1);
 }
 
 /// A ready CallExtOnly pdict holder consumes the existing caller frame and
