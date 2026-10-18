@@ -822,12 +822,14 @@ fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
         )
         .unwrap()
         .exported_roots[0];
+    let source = LiveB5Source::open_region_set_detach(&sender).unwrap();
     assert!(
-        sender
+        source
             .literal_origins
             .iter()
             .any(|origin| origin.word == root)
     );
+    drop(source);
     let source_before = owner_projection_state(&sender);
     let before = owner_projection_state(&receiver);
     receiver
