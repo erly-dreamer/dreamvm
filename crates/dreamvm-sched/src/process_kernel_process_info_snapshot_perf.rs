@@ -1,7 +1,7 @@
 // Owning real-BEAM process_info consumer; no synthetic Task or relationship writes.
 #![allow(
     clippy::mutable_key_type,
-    reason = "this benchmark stores only local PIDs from one VM identity domain; equality short-circuits there and hashing uses immutable serial/id",
+    reason = "this benchmark stores only local PIDs from one VM identity domain; equality short-circuits there and hashing uses immutable serial/id"
 )]
 
 use super::*;
