@@ -19128,54 +19128,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
-    #[cfg(not(feature = "bif0-dispatch-hints"))]
-    fn op_bif0(
-        &mut self,
-        dest: &ExtFunc,
-        dst: &Register,
-        module: &ExecutionModuleDispatchBorrow,
-    ) -> Result<DispatchStep, InterpError> {
-        let module_name = module.atom(dest.module).atom().as_str();
-        let function_name = module.atom(dest.function).atom().as_str();
-        if let Some(bif) = self.bif_table.lookup(module_name, function_name, 0) {
-            return self.dispatch_resident_stateless_opcode(
-                bif,
-                &[],
-                *dst,
-                Label::NO_FAIL,
-                false,
-                0,
-            );
-        }
-        let selected = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.process_bif_table.lookup(module_name, function_name, 0))
-            .and_then(|idx| {
-                self.proc_ctx
-                    .as_deref()
-                    .and_then(|ctx| ctx.process_bif_table.selected_index(idx))
-            })
-            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-        trace_dispatch(
-            "Bif0",
-            module_name,
-            function_name,
-            0,
-            DispatchOutcome::ProcessBif,
-        );
-        self.dispatch_direct_process_bif_x_prefix(
-            selected,
-            ResidentStatelessBifSite::Bif,
-            *dst,
-            Label::NO_FAIL,
-            false,
-            self.cur_module.owner().dispatch_borrow(),
-            0,
-        )
-    }
-
-    #[cfg(feature = "bif0-dispatch-hints")]
     fn op_bif0(
         &mut self,
         dest: &ExtFunc,

@@ -3780,9 +3780,6 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
         .locus_of(&erly_symbols::Atom::known("self"))
         .unwrap();
     for mode in 0..3 {
-        if mode == 2 && !cfg!(feature = "bif0-dispatch-hints") {
-            continue;
-        }
         let mut process = make_process();
         let original = (process.ip, process.fcalls, process.x_regs.clone());
         let mut table = ProcessTable::new(Arc::clone(&atoms));

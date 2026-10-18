@@ -2,8 +2,10 @@
 
 This private Linux consumer drives compiled `self/0` and `node/0` loops through
 ordinary Sched/Interp libraries. Enable `dreamvm-sched/bif0-dispatch-bench` and
-build `--release --bench bif0_dispatch`. The sole comparison delta is the direct
-`dreamvm-interp/bif0-dispatch-hints` feature; neither Lists experiment is enabled.
+build `--release --bench bif0_dispatch`. The current interpreter consumes
+lowered static-BIF and process-BIF indices when present and validates process
+indices before dispatch. Hint-stripped rows exercise the existing name-lookup
+fallback. This benchmark no longer selects between dispatch implementations.
 Observer-enabled or test-library compositions are rejected.
 
 Inputs are fixed in `docs/perf/experiments/bif0-dispatch-hints-inputs-2026-10-16.json`.
@@ -43,8 +45,8 @@ Whole-command measurements include loading, lowering/hint checks, setup, threads
 control publication, complete validation and teardown. Four homes share a VM;
 this is neither an isolated lookup measurement nor an application/scaling claim.
 
-The fixture source is registered, and its generated BEAM bytes and provenance
-entry are present in the workspace. Before measurement, verify current fixture
-provenance, run the pinned OTP differential and focused semantic controls, then
-build and compare matched ordinary-library artifacts/profiles. No timing result
-is recorded yet.
+The fixture source, generated BEAM bytes, and provenance entry are present in
+the workspace. Its pinned OTP 29.0.5 differential and focused semantic controls
+are qualified. The accepted bounded A/B result selected the current lowered-
+index dispatch; its measurements and limits are in the selection commit. This
+file documents the retained fixed-work consumer for future current-code runs.

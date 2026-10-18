@@ -5,5 +5,5 @@ fn main() {
 }
 #[cfg(not(all(target_os = "linux", not(loom))))]
 fn main() {
-    panic!("Bif0 comparison requires Linux without loom");
+    panic!("Bif0 benchmark requires Linux without loom");
 }

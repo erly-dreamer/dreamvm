@@ -1,5 +1,6 @@
 //! Real compiled Bif0 loops on actual same-VM scheduler homes.
-//! Fixture bytes and pinned-OTP qualification are pending.
+//! The registered fixture bytes and pinned OTP 29.0.5 differential are
+//! qualified.
 use super::*;
 use erly_etf::Term;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};

@@ -15,8 +15,6 @@ map-update-effective-operands-consumer = []
 selected-call-trace-and-or-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
-# Private Bif0 consumer of original lowered table hints; no forwarding.
-bif0-dispatch-hints = []
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []

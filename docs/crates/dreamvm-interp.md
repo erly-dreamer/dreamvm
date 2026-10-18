@@ -1144,13 +1144,12 @@ methods and its owner-transfer types), the intercepted OTP modules in
 the unit tests in `src/tests.rs` and four sibling `*_tests.rs` files. A new
 module that needs the crate's shared names starts with `use crate::*;`.
 
-The private default-off `bif0-dispatch-hints` comparison consumes the original
-lowered static/process table slot for zero-argument BIF instructions. Unhinted
-operands retain ordinary name lookup, and process slots still qualify through
-`selected_index` before the original direct process-BIF dispatch. It retains
-no new cache or process state. Extra hint-selection branches require matched
-normal-library measurements, including unhinted and provider-composition
-controls; this is not a selected policy.
+Zero-argument `Bif0` dispatch uses the lowered static BIF reference when
+present. Otherwise, a lowered process-provider index is qualified with
+`selected_index` before direct process-BIF dispatch. When no process index is
+present, the existing module/function/arity lookup resolves the static BIF or
+process provider. A stale process index is refused rather than replaced by a
+fresh lookup.
 
 The standalone `bs_get_binary2`, `bs_get_integer2`, `bs_get_float2`, and
 `bs_skip_bits2` instructions share one match-side field-size classifier with
