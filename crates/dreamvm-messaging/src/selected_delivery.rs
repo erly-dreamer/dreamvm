@@ -629,6 +629,8 @@ enum NodeReasonDraft {
     SendNetTickFailed,
     ConnectionClosed,
     Foreign(usize),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    ForeignOwned(OwnedTerm),
 }
 
 #[derive(Debug, Default)]
@@ -648,6 +650,10 @@ impl NodeInfoDraft {
             Some(NodeReasonDraft::ConnectionClosed) => Some(NodeDownReason::ConnectionClosed),
             Some(NodeReasonDraft::Foreign(role)) => {
                 Some(NodeDownReason::Foreign(roles.get_mut(role)?.take()?))
+            }
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            Some(NodeReasonDraft::ForeignOwned(reason)) => {
+                Some(NodeDownReason::Foreign(reason))
             }
         };
         Some(NodeInfo {
@@ -1023,6 +1029,10 @@ enum MetadataTask {
     NodeStart(OwnedTermRolePath),
     NodeList(OwnedTermRolePath),
     NodePair(OwnedTermRolePath),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    NodeListCursor(OwnedTerm),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    NodePairCursor(OwnedTerm),
     NodeMap {
         root: OwnedTermRolePath,
         index: usize,
@@ -1032,12 +1042,28 @@ enum MetadataTask {
         key: OwnedTermRolePath,
         value: OwnedTermRolePath,
     },
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    NodeKeyCursor {
+        pair: OwnedTerm,
+        key: OwnedTerm,
+    },
     NodeValue {
         key: Atom,
-        value: OwnedTermRolePath,
+        value: MetadataValueSource,
     },
     PgList(OwnedTermRolePath),
     PgHead(OwnedTermRolePath),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    PgListCursor(OwnedTerm),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    PgHeadCursor(OwnedTerm),
+}
+
+#[derive(Clone)]
+enum MetadataValueSource {
+    Path(OwnedTermRolePath),
+    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+    Owned(OwnedTerm),
 }
 
 struct SelectedMetadata {
@@ -1115,8 +1141,18 @@ impl SelectedMetadata {
             | MetadataTask::PgList(path)
             | MetadataTask::PgHead(path) => Some(path.clone()),
             MetadataTask::NodeKey { key, .. } => Some(key.clone()),
-            MetadataTask::NodeValue { value, .. } => Some(value.clone()),
+            MetadataTask::NodeValue { value, .. } => match value {
+                MetadataValueSource::Path(path) => Some(path.clone()),
+                #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                MetadataValueSource::Owned(_) => None,
+            },
             MetadataTask::NodeMap { .. } => None,
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::NodeListCursor(_)
+            | MetadataTask::NodePairCursor(_)
+            | MetadataTask::NodeKeyCursor { .. }
+            | MetadataTask::PgListCursor(_)
+            | MetadataTask::PgHeadCursor(_) => None,
         };
         let header = if let Some(path) = path {
             match read_metadata_header(source, path).map_err(|()| MetadataRejection::Projection)? {
@@ -1124,7 +1160,26 @@ impl SelectedMetadata {
                 None => return Ok(MetadataStep::Storage),
             }
         } else {
-            None
+            match &task {
+                MetadataTask::NodeMap { .. } => None,
+                #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                MetadataTask::NodeListCursor(owner)
+                | MetadataTask::NodePairCursor(owner)
+                | MetadataTask::PgListCursor(owner)
+                | MetadataTask::PgHeadCursor(owner) => {
+                    Some(read_metadata_root_header(owner)?)
+                }
+                #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                MetadataTask::NodeKeyCursor { key, .. } => {
+                    Some(read_metadata_root_header(key)?)
+                }
+                #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                MetadataTask::NodeValue {
+                    value: MetadataValueSource::Owned(owner),
+                    ..
+                } => Some(read_metadata_root_header(owner)?),
+                _ => unreachable!("metadata task without a source path has an owned cursor"),
+            }
         };
         let storage = |_| MetadataRejection::Storage;
         // Prepare every successor path before changing the pending task.
@@ -1149,8 +1204,18 @@ impl SelectedMetadata {
             MetadataTask::NodeList(root) => match header.unwrap() {
                 EnvelopeHeader::Nil => {}
                 EnvelopeHeader::Cons => {
-                    next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
-                    next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
+                    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                    {
+                        let tail_path = root.cons_tail().map_err(storage)?;
+                        let [tail] = select_metadata_roles(source, [tail_path])?;
+                        next.push(MetadataTask::NodeListCursor(tail));
+                        next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
+                    }
+                    #[cfg(not(feature = "selected-metadata-list-tail-cursor"))]
+                    {
+                        next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
+                        next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
+                    }
                 }
                 _ => return Ok(MetadataStep::Mismatch),
             },
@@ -1162,6 +1227,32 @@ impl SelectedMetadata {
                     key: root.tuple_field(0).map_err(storage)?,
                     value: root.tuple_field(1).map_err(storage)?,
                 });
+            }
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::NodeListCursor(root) => match header.unwrap() {
+                EnvelopeHeader::Nil => {}
+                EnvelopeHeader::Cons => {
+                    let root_path = OwnedTermRolePath::root();
+                    let [head, tail] = select_metadata_roles(
+                        &root,
+                        [
+                            root_path.cons_head().map_err(storage)?,
+                            root_path.cons_tail().map_err(storage)?,
+                        ],
+                    )?;
+                    next.push(MetadataTask::NodeListCursor(tail));
+                    next.push(MetadataTask::NodePairCursor(head));
+                }
+                _ => return Ok(MetadataStep::Mismatch),
+            },
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::NodePairCursor(pair) => {
+                if !matches!(header.unwrap(), EnvelopeHeader::Tuple(2)) {
+                    return Ok(MetadataStep::Mismatch);
+                }
+                let key_path = OwnedTermRolePath::root().tuple_field(0).map_err(storage)?;
+                let [key] = select_metadata_roles(&pair, [key_path])?;
+                next.push(MetadataTask::NodeKeyCursor { pair, key });
             }
             MetadataTask::NodeMap { root, index, count } => {
                 if index < count {
@@ -1182,8 +1273,28 @@ impl SelectedMetadata {
                         "connection_id" | "node_type" | "nodedown_reason"
                     )
                 {
-                    next.push(MetadataTask::NodeValue { key, value });
+                    next.push(MetadataTask::NodeValue {
+                        key,
+                        value: MetadataValueSource::Path(value),
+                    });
                 }
+            }
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::NodeKeyCursor { pair, key } => {
+                if let EnvelopeHeader::Atom(key_name) = header.unwrap()
+                    && matches!(
+                        key_name.as_str(),
+                        "connection_id" | "node_type" | "nodedown_reason"
+                    )
+                {
+                    let value_path = OwnedTermRolePath::root().tuple_field(1).map_err(storage)?;
+                    let [value] = select_metadata_roles(&pair, [value_path])?;
+                    next.push(MetadataTask::NodeValue {
+                        key: key_name,
+                        value: MetadataValueSource::Owned(value),
+                    });
+                }
+                drop(key);
             }
             MetadataTask::NodeValue { key, value } => {
                 let MetadataKind::Node { info, .. } = &mut self.kind else {
@@ -1224,9 +1335,17 @@ impl SelectedMetadata {
                                 NodeReasonDraft::ConnectionClosed
                             }
                             _ => {
-                                let role = self.roles.len();
-                                self.roles.push(value);
-                                NodeReasonDraft::Foreign(role)
+                                match value {
+                                    MetadataValueSource::Path(path) => {
+                                        let role = self.roles.len();
+                                        self.roles.push(path);
+                                        NodeReasonDraft::Foreign(role)
+                                    }
+                                    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                                    MetadataValueSource::Owned(reason) => {
+                                        NodeReasonDraft::ForeignOwned(reason)
+                                    }
+                                }
                             }
                         })
                     }
@@ -1236,12 +1355,49 @@ impl SelectedMetadata {
             MetadataTask::PgList(root) => match header.unwrap() {
                 EnvelopeHeader::Nil => {}
                 EnvelopeHeader::Cons => {
-                    next.push(MetadataTask::PgList(root.cons_tail().map_err(storage)?));
-                    next.push(MetadataTask::PgHead(root.cons_head().map_err(storage)?));
+                    #[cfg(feature = "selected-metadata-list-tail-cursor")]
+                    {
+                        let tail_path = root.cons_tail().map_err(storage)?;
+                        let [tail] = select_metadata_roles(source, [tail_path])?;
+                        next.push(MetadataTask::PgListCursor(tail));
+                        next.push(MetadataTask::PgHead(root.cons_head().map_err(storage)?));
+                    }
+                    #[cfg(not(feature = "selected-metadata-list-tail-cursor"))]
+                    {
+                        next.push(MetadataTask::PgList(root.cons_tail().map_err(storage)?));
+                        next.push(MetadataTask::PgHead(root.cons_head().map_err(storage)?));
+                    }
                 }
                 _ => return Ok(MetadataStep::Mismatch),
             },
             MetadataTask::PgHead(_) => {
+                let EnvelopeHeader::Pid(pid) = header.unwrap() else {
+                    return Ok(MetadataStep::Mismatch);
+                };
+                let MetadataKind::Pg { pids, .. } = &mut self.kind else {
+                    unreachable!("pg metadata task");
+                };
+                pids.push(pid);
+            }
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::PgListCursor(root) => match header.unwrap() {
+                EnvelopeHeader::Nil => {}
+                EnvelopeHeader::Cons => {
+                    let root_path = OwnedTermRolePath::root();
+                    let [head, tail] = select_metadata_roles(
+                        &root,
+                        [
+                            root_path.cons_head().map_err(storage)?,
+                            root_path.cons_tail().map_err(storage)?,
+                        ],
+                    )?;
+                    next.push(MetadataTask::PgListCursor(tail));
+                    next.push(MetadataTask::PgHeadCursor(head));
+                }
+                _ => return Ok(MetadataStep::Mismatch),
+            },
+            #[cfg(feature = "selected-metadata-list-tail-cursor")]
+            MetadataTask::PgHeadCursor(_) => {
                 let EnvelopeHeader::Pid(pid) = header.unwrap() else {
                     return Ok(MetadataStep::Mismatch);
                 };
@@ -1279,6 +1435,39 @@ fn read_metadata_header(
         HeaderRead::Storage => Ok(None),
         HeaderRead::Failed => Err(()),
     }
+}
+
+#[cfg(feature = "selected-metadata-list-tail-cursor")]
+fn read_metadata_root_header(source: &OwnedTerm) -> Result<EnvelopeHeader, MetadataRejection> {
+    read_metadata_header(source, OwnedTermRolePath::root())
+        .map_err(|()| MetadataRejection::Projection)?
+        .ok_or(MetadataRejection::Storage)
+}
+
+#[cfg(feature = "selected-metadata-list-tail-cursor")]
+fn select_metadata_roles<const N: usize>(
+    source: &OwnedTerm,
+    roles: [OwnedTermRolePath; N],
+) -> Result<[OwnedTerm; N], MetadataRejection> {
+    let mut paths = Vec::new();
+    if paths.try_reserve_exact(N).is_err() {
+        return Err(MetadataRejection::Storage);
+    }
+    paths.extend(roles);
+    let selection = source
+        .clone()
+        .select_same_backing_roles(paths.into_boxed_slice())
+        .map_err(|failure| {
+            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage {
+                MetadataRejection::Storage
+            } else {
+                MetadataRejection::Projection
+            }
+        })?;
+    selection
+        .into_roles()
+        .try_into()
+        .map_err(|_| MetadataRejection::Projection)
 }
 
 enum HeaderRead {
