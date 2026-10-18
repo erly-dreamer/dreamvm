@@ -2767,6 +2767,25 @@ impl ProcessKernel {
                     }
                 };
                 drop(retained_zero_roots);
+                let before_fallback = if kind == dreamvm_term::RegionSetCollectionKind::Full
+                    && requested_mode == dreamvm_process::GcRequest::Minor
+                    && before.minor_gcs < before.max_minor_gcs
+                {
+                    dreamvm_gc::minor_collection_max_heap_words(
+                        commit.heap_before.young_words,
+                        commit.heap_before.young_survivor_words,
+                        before.max_heap_young_limit,
+                        before.max_heap_old_limit,
+                        min_heap_size,
+                        dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                            reserved_young_words,
+                            reserved_young_words,
+                            0,
+                        ),
+                    )
+                } else {
+                    0
+                };
                 let after = heap_scope.observation();
                 let excluded = commit.excluded;
                 let excluded_before = if message_queue_data_off_heap {
@@ -2807,7 +2826,7 @@ impl ProcessKernel {
                         ),
                     )
                 } else {
-                    commit.max_heap_words
+                    commit.max_heap_words.max(before_fallback)
                 };
                 let flags = &resident.process().flags;
                 if flags.max_heap_size_include_shared_binaries {

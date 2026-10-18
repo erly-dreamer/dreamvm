@@ -10552,7 +10552,23 @@ impl Scheduler {
                                 gc_excluded_cell.set(commit.excluded);
                                 gc_peak_cell.set(commit.heap_before.young_words.saturating_add(commit.heap_before.old_words));
                                 gc_heap_words_after.set(Some(commit.heap_after));
-                                gc_max_heap_words.set(Some(commit.max_heap_words));
+                                // OTP checks Minor admission before an old-space
+                                // refusal falls through to Full. Explicit major
+                                // and the fullsweep counter bypass that attempt.
+                                let before_fallback = if kind == dreamvm_term::RegionSetCollectionKind::Full
+                                    && !explicit_major
+                                    && observation.minor_gcs < observation.max_minor_gcs
+                                {
+                                    dreamvm_gc::minor_collection_max_heap_words(
+                                        commit.heap_before.young_words,
+                                        commit.heap_before.young_survivor_words,
+                                        observation.max_heap_young_limit,
+                                        observation.max_heap_old_limit,
+                                        gc_snapshot.min_heap_size,
+                                        capacity,
+                                    )
+                                } else { 0 };
+                                gc_max_heap_words.set(Some(commit.max_heap_words.max(before_fallback)));
                                 gc_reds_cell.set(commit.stats.reduction_cost());
                                 did_gc_cell.set(true);
                                 Ok(true)

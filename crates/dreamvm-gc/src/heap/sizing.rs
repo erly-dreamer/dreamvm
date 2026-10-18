@@ -377,7 +377,9 @@ pub fn minor_collection_exceeds_old_space(
 /// OTP minor_collection checks the original unused interval, not just stack.
 /// The potential old block depends on the original mature prefix, even when
 /// tracing will drop every object in that prefix.
-pub(super) fn minor_collection_max_heap_words(
+#[doc(hidden)]
+#[must_use]
+pub fn minor_collection_max_heap_words(
     young_before: usize,
     mature_before: usize,
     young_capacity: usize,
@@ -754,6 +756,26 @@ mod selected_max_heap_limit_tests {
             limits.old, 233,
             "dead mature words still require the original old block"
         );
+    }
+
+    #[test]
+    fn minor_admission_can_exceed_the_full_charge_after_old_space_refusal() {
+        // Original old free space is 33, below the mature prefix of 100.
+        // Minor's unused-interval-plus-request block crosses the limit even
+        // though the later Full charge fits. Full cannot erase that attempt.
+        let before = dreamvm_term::RegionSetHeapWordObservation {
+            young_words: 100,
+            old_words: 200,
+            young_survivor_words: 100,
+        };
+        assert!(minor_collection_exceeds_old_space(before, 233));
+        let capacity = ProcessRegionCollectionCapacity::new(2, 1_002, 1_000);
+        let minor = minor_collection_max_heap_words(100, 100, 1_598, 233, 233, capacity);
+        let full =
+            100 + 200 + 2 + full_collection_max_heap_extra_words(100, 200, 1_598, 233, 1, 233);
+        assert_eq!(minor, 2_919);
+        assert_eq!(full, 2_207);
+        assert!(full < 2_500 && minor > 2_500);
     }
 
     #[test]

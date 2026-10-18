@@ -78,7 +78,7 @@ pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
     ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer, ProcessHeapOwnerTransferFailure,
     full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
-    next_bin_vheap_size_with_floor,
+    minor_collection_max_heap_words, next_bin_vheap_size_with_floor,
 };
 #[doc(hidden)]
 pub use heap::{

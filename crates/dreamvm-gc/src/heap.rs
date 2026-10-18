@@ -119,7 +119,7 @@ mod sizing;
 pub use sizing::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessRegionCollectionCapacity,
     full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
-    next_bin_vheap_size_with_floor,
+    minor_collection_max_heap_words, next_bin_vheap_size_with_floor,
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,

@@ -877,9 +877,10 @@ construction capacity cadence remain unfinished. Discarded small-list churn
 can still exceed the limit where OTP survives. Max-heap refusal currently
 follows completed collection; OTP instead rejects the first over-limit phase
 before completing it, emits no GC-end trace and does not count a completed
-collection. A refused Minor admission can also precede Full fallback. This
-admission, trace and completed-accounting boundary remains unfinished; a
-combined post-collection charge does not establish its ordering. These source
+collection. A refused Minor admission can also precede Full fallback. The
+shared threshold retains both original phase charges when fallback runs, but
+that post-collection maximum does not establish the first-refused-phase
+admission, trace or completed-accounting ordering. These source
 changes do not qualify the complete max-heap contract.
 
 Process heap observation carries the exact requested layout extent of the
