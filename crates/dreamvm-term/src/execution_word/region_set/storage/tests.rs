@@ -7247,7 +7247,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .rewritten_existing_roots
         .as_ref()
         .map_or(value, |roots| roots[0]);
-    let mut roots = [built.exported_root, value];
+    let mut roots = [built.exported_root, value, value];
     let before = owner.young_word_len();
     let fragment_before = owner.heap_word_observation().young_fragment_words;
     let (_, release) = version
@@ -7260,7 +7260,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .copy_retired_message_literals_with_fault(
             &domain.lease,
             &mut roots,
-            &[(0, None)],
+            &[(0, Some(2))],
             &mut RegionSetFragmentInstallVHeapBase::default(),
             &release,
             1,
@@ -7276,12 +7276,12 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .copy_retired_message_literals(
             &domain.lease,
             &mut roots,
-            &[(0, None)],
+            &[(0, Some(2))],
             &mut RegionSetFragmentInstallVHeapBase::default(),
             &release,
         )
         .unwrap();
-    assert_eq!(owner.young_word_len(), before + 4);
+    assert_eq!(owner.young_word_len(), before + 6);
     assert!(
         owner
             .contains_retired_persistent_literal_references(&domain.lease, &roots, &release)
@@ -7294,8 +7294,35 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     );
     assert_eq!(
         owner.heap_word_observation().young_fragment_words,
-        fragment_before + 4
+        fragment_before + 6
     );
+    let (visible, fragments, binary) = owner
+        .heap_word_observation_for_roots(
+            &domain.lease,
+            &roots,
+            Some(RegionSetCollectionRootRange::new(0, 1)),
+        )
+        .unwrap();
+    assert_eq!(
+        visible.young_fragment_words, 2,
+        "the separate live label retains its own copied graph"
+    );
+    assert_eq!(fragments, fragment_before + 6);
+    assert_eq!(binary, [0, 0]);
+    let shared = [roots[0], roots[1], roots[2], roots[0]];
+    let (visible, _, _) = owner
+        .heap_word_observation_for_roots(
+            &domain.lease,
+            &shared,
+            Some(RegionSetCollectionRootRange::new(0, 1)),
+        )
+        .unwrap();
+    assert_eq!(
+        visible.young_fragment_words,
+        fragment_before + 6,
+        "an ordinary root retains a graph shared with Inbox"
+    );
+
     let fields = {
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let DecodedExecutionWord::Direct(reference) = roots[0].decode().unwrap() else {
@@ -7347,14 +7374,14 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .copy_retired_message_literals(
             &domain.lease,
             &mut roots,
-            &[(0, None)],
+            &[(0, Some(2))],
             &mut RegionSetFragmentInstallVHeapBase::default(),
             &release,
         )
         .unwrap();
     assert_eq!(
         owner.young_word_len(),
-        before + 4,
+        before + 6,
         "retry must not copy the completed prefix again"
     );
 }
@@ -7462,6 +7489,27 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             9 + if length == 1024 { 512 } else { 0 }
         );
         assert_eq!(vheap.old_binary_words, 11);
+        let per_copy = if length == 4 { 9 } else { 19 };
+        let (visible, fragments, excluded_binary) = owner
+            .heap_word_observation_for_roots(
+                &domain.lease,
+                &roots,
+                Some(RegionSetCollectionRootRange::new(0, 2)),
+            )
+            .unwrap();
+        assert_eq!(visible.young_words, 0);
+        assert_eq!(fragments, 2 * per_copy);
+        assert_eq!(excluded_binary, [if length == 1024 { 512 } else { 0 }, 0]);
+        let shared = [roots[0], roots[1], roots[0]];
+        let (visible, _, excluded_binary) = owner
+            .heap_word_observation_for_roots(
+                &domain.lease,
+                &shared,
+                Some(RegionSetCollectionRootRange::new(0, 2)),
+            )
+            .unwrap();
+        assert_eq!(visible.young_words, per_copy);
+        assert_eq!(excluded_binary, [if length == 1024 { 256 } else { 0 }, 0]);
         let physical_window_words = if length == 4 { 4 } else { 6 };
         assert_eq!(
             owner.young_word_len(),
@@ -7544,7 +7592,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             )
             .unwrap();
         let value = imported.exported_roots[0];
-        let copies = if kind == 1 { 33 } else { 2 };
+        let copies = if kind == 1 { 1 } else { 2 };
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let value = builder.existing(roots.get(0).unwrap())?;
             let result = if kind == 3 {
@@ -7593,11 +7641,75 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 plan,
             )
             .unwrap();
-        let value = built
+        let mut value = built
             .rewritten_existing_roots
             .as_ref()
             .map_or(value, |roots| roots[0]);
-        let mut roots = [built.exported_root, value, built.exported_root];
+        let mut message = built.exported_root;
+        if kind == 1 {
+            // Construct the actual Store-backed Message map source. A flat
+            // descriptor remains flat when detached, regardless of its arity.
+            let global = version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap();
+            let super::super::super::fragment_lifecycle::OwnedTermStorage::PersistentTermValue(
+                source,
+            ) = global.storage
+            else {
+                panic!()
+            };
+            let pairs = (0..33)
+                .map(|key| {
+                    (
+                        persistent_small(key as i64),
+                        if key == 0 {
+                            PersistentRoot::from_persistent_term_source(Arc::clone(&source))
+                        } else {
+                            persistent_small(key as i64)
+                        },
+                    )
+                })
+                .collect();
+            let store = Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+            );
+            drop(source);
+            let edge = PersistentNestedStoreEdge::from_shared(store);
+            let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+            drop(edge);
+            let fragment = fragment.into_shared().unwrap();
+            let message_owned =
+                PersistentRoot::from_fragment_group(fragment.publish_roots().unwrap(), 0)
+                    .unwrap()
+                    .into_persistent_term_owned()
+                    .unwrap();
+            drop(fragment);
+            owner.close();
+            owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![message_owned],
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap()
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+            let imported = owner
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            message = imported.exported_roots[0];
+            let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            value = source
+                .literal_origins
+                .first()
+                .expect("the published value retains its original origin")
+                .word;
+        }
+        let mut roots = [message, value, message];
         let (_, release) = version
             .erase(OwnedTerm::portable_small(1).unwrap())
             .unwrap()

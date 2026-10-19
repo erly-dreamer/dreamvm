@@ -141,8 +141,10 @@ impl RegionSetOwner {
     /// Resident Heap shells remain for the ordinary literal-release Major.
     /// A successful append immediately rewrites the complete roots and grafts
     /// its prevalidated edge. Later refusal retains that safe completed prefix.
-    /// The caller must publish the supplied roots even when this returns an error.
-    /// No process collection or binary-policy counter is settled here.
+    /// The caller must publish the supplied roots and settle the supplied
+    /// original virtual-heap base even when this returns an error. Each
+    /// successful append advances that base through its actual install report.
+    /// No process collection or policy limit is settled here.
     ///
     /// # Errors
     /// Returns source, root, graph, or allocation refusal with the owner installed.

@@ -1856,6 +1856,15 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
         }
+        if let Some(range) = excluded
+            && range.checked_end(roots.len()).is_none()
+        {
+            return Err(RegionSetCollectionRejection::RootRange {
+                start: range.start,
+                len: range.len,
+                roots: roots.len(),
+            });
+        }
         let result = (|| {
             let (mut visible, _) = semantic_heap_observation(self, None, false, None)?;
             let mut excluded_binary = [0usize; 2];
