@@ -382,10 +382,22 @@ main(_) ->
     halt(0).
 udp() ->
     {ok,S} = gen_udp:open(0, [binary,{active,false}]), S.
-parked(P, 0) -> erlang:error({not_parked,P});
-parked(P, N) ->
+waiting(P, 0) -> erlang:error({not_parked,P});
+waiting(P, N) ->
     case process_info(P, status) of
         {status,waiting} -> ok;
+        _ -> timer:sleep(1), waiting(P, N-1)
+    end.
+%% A process is parked on the receive slot once it waits inside prim_inet's
+%% reply receive: its control call has returned, so the slot is taken. Status
+%% alone is not that state. DREAM also reports `waiting` for a process that is
+%% still in inet_db:lookup_socket/1 or in the port control itself, and a probe
+%% that raced ahead of it took the slot instead.
+parked(P, 0) -> erlang:error({not_parked,P});
+parked(P, N) ->
+    case process_info(P, [status,current_function]) of
+        [{status,waiting},{current_function,{prim_inet,F,3}}]
+          when F =:= recv0; F =:= recvfrom0 -> ok;
         _ -> timer:sleep(1), parked(P, N-1)
     end.
 exercise(Tag, _S, Transfer, Recv, Send) ->
@@ -430,9 +442,9 @@ concurrent_accepts() ->
         Parent ! {Tag,Result}
     end,
     First = spawn(fun() -> Accept(accept_first) end),
-    parked(First, 1000),
+    waiting(First, 1000),
     Second = spawn(fun() -> Accept(accept_second) end),
-    parked(Second, 1000),
+    waiting(Second, 1000),
     {ok,C1} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
     {ok,C2} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
     A = receive {accept_first,R1} -> R1 after 3000 -> no_first end,
@@ -446,7 +458,7 @@ sctp_slot() ->
             ok = gen_sctp:listen(S, true),
             Parent = self(),
             First = spawn(fun() -> Parent ! {sctp_first,gen_sctp:recv(S)} end),
-            parked(First, 1000),
+            waiting(First, 1000),
             Busy = gen_sctp:recv(S, 100),
             gen_sctp:close(S),
             Original = receive {sctp_first,V} -> V after 3000 -> no_close end,
