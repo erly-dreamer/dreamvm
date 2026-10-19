@@ -15,7 +15,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -139,25 +139,75 @@ impl Table {
 
 static TABLE: Mutex<Table> = Mutex::new(Table::new(1, MAX_ORIGINS));
 
-static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+// Bit `i` is set while stripe `i` has no owner. Stripes keep their counts when
+// a thread gives one back, so the next owner continues from them and the sums
+// stay exact. Taking a stripe acquires what the previous owner released.
+static FREE_STRIPES: AtomicU64 = AtomicU64::new((1 << SHARED_STRIPE) - 1);
+
+const UNASSIGNED: usize = usize::MAX;
 
 thread_local! {
     // No destructor, so it stays readable during thread teardown.
-    static STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
+    static STRIPE: Cell<usize> = const { Cell::new(UNASSIGNED) };
+    // Gives the thread's stripe back when the thread exits.
+    static OWNER: StripeOwner = const { StripeOwner };
+}
+
+struct StripeOwner;
+
+impl Drop for StripeOwner {
+    fn drop(&mut self) {
+        let index = STRIPE.with(Cell::get);
+        if index < SHARED_STRIPE {
+            // Whatever still runs on this thread charges the shared stripe,
+            // so nothing writes the owned one after it is handed on.
+            STRIPE.with(|stripe| stripe.set(SHARED_STRIPE));
+            FREE_STRIPES.fetch_or(1 << index, Ordering::Release);
+        }
+    }
+}
+
+fn take_free_stripe() -> Option<usize> {
+    let mut free = FREE_STRIPES.load(Ordering::Relaxed);
+    while free != 0 {
+        let index = free.trailing_zeros() as usize;
+        match FREE_STRIPES.compare_exchange_weak(
+            free,
+            free & !(1 << index),
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(index),
+            Err(observed) => free = observed,
+        }
+    }
+    None
 }
 
 #[inline]
 fn stripe() -> usize {
-    STRIPE.with(|stripe| {
-        let mut index = stripe.get();
-        if index == usize::MAX {
-            index = NEXT_STRIPE
-                .fetch_add(1, Ordering::Relaxed)
-                .min(SHARED_STRIPE);
-            stripe.set(index);
-        }
-        index
-    })
+    let index = STRIPE.with(Cell::get);
+    if index == UNASSIGNED {
+        return assign_stripe();
+    }
+    index
+}
+
+#[cold]
+fn assign_stripe() -> usize {
+    // Registering the exit hook may allocate, and that allocation charges
+    // through here: it uses the shared stripe.
+    STRIPE.with(|stripe| stripe.set(SHARED_STRIPE));
+    let Some(index) = take_free_stripe() else {
+        return SHARED_STRIPE;
+    };
+    if OWNER.try_with(|_| ()).is_err() {
+        // Thread teardown: no hook can be registered, so no owned stripe.
+        FREE_STRIPES.fetch_or(1 << index, Ordering::Release);
+        return SHARED_STRIPE;
+    }
+    STRIPE.with(|stripe| stripe.set(index));
+    index
 }
 
 #[inline]
@@ -350,5 +400,33 @@ mod tests {
         assert_eq!(table.lease(), None, "the one with live bytes does not");
         release(slots[0], 1);
         assert_eq!(table.lease(), Some(slots[0]));
+    }
+
+    #[test]
+    fn threads_that_exit_give_their_stripe_back_and_the_sums_stay_exact() {
+        let mut table = Table::new(FIRST + 30, FIRST + 31);
+        let slot = table.lease().unwrap();
+        // Far more short-lived threads than there are owned stripes. Each
+        // charges, and a later one releases what an earlier one charged.
+        for round in 0..200_usize {
+            std::thread::spawn(move || {
+                charge(slot, 100 + round);
+                release(slot, round);
+            })
+            .join()
+            .unwrap();
+        }
+        assert_eq!(live_bytes(slot), 200 * 100);
+        // The stripes were returned, so a new thread still owns one.
+        let owned = std::thread::spawn(move || {
+            charge(slot, 1);
+            stripe() < SHARED_STRIPE
+        })
+        .join()
+        .unwrap();
+        assert!(owned, "a new thread gets an owned stripe");
+        assert_eq!(live_bytes(slot), 200 * 100 + 1);
+        release(slot, 200 * 100 + 1);
+        assert_eq!(live_bytes(slot), 0);
     }
 }
