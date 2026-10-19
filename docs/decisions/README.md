@@ -67,6 +67,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (accepted bounded default-off evaluation; implementation and promotion pending)
 
 - [0058: Deliver Rust interop and performance together](0058-deliver-interop-and-performance-together.md) (accepted planning direction; gives both equal shipping priority, establishes an early interpreted same-pid consumer, reopens measured physical choices, and retains current ownership and safety evidence without selecting a new layout)
+- [0060: Qualify process storage per segment and per mint](0060-slot-scoped-storage-access.md) (accepted; one storage segment per exclusive scope, holder words qualified once when they enter it, fitting cons and tuple construction without root admission, one per-instruction obligations word; amends ADR 0041's projection sentence)
 
 ## How to add an ADR
 

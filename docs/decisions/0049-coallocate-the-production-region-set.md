@@ -9,6 +9,9 @@ Amends: ADR 0009 (unsafe performance paths), ADR 0013 (canonical tagged-word
 kernel), ADR 0024 (default-on legacy JIT), and ADR 0041 (execution words and
 separate storage ownership).
 
+Clarifies: ADR 0060 (the audited B5 module hosts the storage segment and
+its append writer, with no new unsafe block).
+
 Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture), ADR
 0048 (direct runtime authority cutovers), and the
 [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).

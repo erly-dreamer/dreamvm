@@ -1627,6 +1627,26 @@ This is deliberately not a universal module-execution lease. Ordinary MFA
 routes stay Direct, and spawn(Fun), `HostOp::ApplyFunNative`, native binding,
 and generated callable-generation binding remain outside this C1 boundary.
 
+## Dispatch obligations
+
+`DispatchGates` owns the process fields the loop used to test before every
+instruction: a pending code-mutation retirement, a completed or admitted call,
+a paid call source, a stateless BIF holder, a saved-call refresh and a
+debugger context. It keeps one summary word. A mutable accessor raises the
+gate before a field can become `Some`; three conditions the gates do not own
+(a native return trace, a trace-pattern compile holder and native call state)
+raise theirs through `note_*` calls beside the sites that publish them. The
+loop tests the word once. A nonzero word rebuilds itself from the live state
+and runs the full checks, so a gate raised too long costs one slow iteration.
+Debug builds assert at every fast instruction that a clear word means no
+condition holds. Test-observability builds can force every instruction down
+the full path with `dispatch_observation::force_all_slow` or
+`DREAM_FORCE_ALL_SLOW_DISPATCH`.
+
+A fitting `put_list` or `put_tuple` whose operands are registers, smalls, nil
+or module atoms builds in place under the scope segment with no request
+object; any other operand or a capacity miss takes the request path.
+
 ## Scheduling and reductions
 
 `SchedulingPolicy` supplies compile-time cost and yield behavior. The normal

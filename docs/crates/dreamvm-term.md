@@ -1027,6 +1027,30 @@ one-word encoding and coallocated B5 owner are governed by
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
 and [ADR 0049](../decisions/0049-coallocate-the-production-region-set.md).
 
+## Storage segment
+
+An exclusive scope opens its `RegionSetOwner` as one `RegionSetSegment`. The
+segment keeps the owner's qualified geometry (allocation layout, descriptor
+copy and direct layout) and a strong edge to its term domain, both taken at
+the first read, and every read and append in the scope uses them instead of
+reopening the owner. The only route to the mutable owner is a guard that
+discards the geometry when it drops, so the next read qualifies again and no
+view outlives a mutation. A reborrowed segment shares the state of the one it
+came from.
+
+A holder word (register, stack slot, mailbox entry, pin, BIF argument) is
+qualified once when it enters the segment: a direct word for range, alignment,
+exact object start and shape, an external word for slot bound, root offset,
+kind and record locator. A child projected from a qualified object is checked
+for range, with its exact start a debug assertion. Immediates are canonical by
+decode. VM wire identity is read lazily, once per identity-bearing operation.
+
+`try_append_cons` and `try_append_tuple` write a fitting cell under the
+segment, qualify the operand words, and publish the young length and the new
+descriptor into the cached geometry. A capacity miss changes nothing. The
+test-observability counters in `storage_access_observation` count source
+openings, domain upgrades and wire-identity reads for the scheduler laws.
+
 ## Ownership and safety
 
 `dreamvm-gc::ProcessHeap` embeds one `RegionSetOwner`. Its nonescaping

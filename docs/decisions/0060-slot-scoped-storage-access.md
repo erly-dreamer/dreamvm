@@ -1,6 +1,6 @@
 # 0060: Qualify process storage per segment and per mint
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-18
 
 Amends: ADR 0041 (`execution-word-v1` projection sentence only). Clarifies:
@@ -47,8 +47,8 @@ cannot change except through that scope.
 
 A `ProcessTermScope` opens its owner as one `RegionSetSegment`. The opening
 validates the owner's allocation, descriptor and direct layout, the owner
-generation, and that the owner's term domain is the scheduler lease's domain.
-While the segment exists, the only route to the mutable owner is a guard that
+generation, and takes a strong edge to the owner's term domain at the first
+read. While the segment exists, the only route to the mutable owner is a guard that
 re-qualifies the segment when it drops. Growth, collection, moving
 installation and cold-slot installation all go through that guard. Views
 borrow the segment, so none survives a mutation.
@@ -67,8 +67,9 @@ borrow the segment, so none survives a mutation.
   re-checks become debug assertions.
 - Cold descriptor payloads are qualified at installation. Per-read payload
   re-validation becomes a debug assertion.
-- Term-domain liveness is established once at segment open and implied by the
-  scheduler lease thereafter. No read performs a reference-count operation.
+- Term-domain liveness is established once, when the segment takes its strong
+  edge to the owner's term domain. No read performs a reference-count
+  operation.
 - VM wire identity remains a dynamic observation. It is read once per
   identity-bearing operation (identity compare, hash, format, ETF), lazily,
   and never by class, shape, element or immediate reads.
@@ -85,23 +86,23 @@ contract is now met rather than amended.
 ### Fitting construction
 
 Direct cons and tuple cells are written under the segment: capacity is
-checked once (from a `test_heap` reservation when one covers the write),
-words and start bytes are written, and the young length is published once
-per instruction. Register and immediate operands are not re-admitted as
+checked against the cached young capacity, words and start bytes are written,
+and the young length is published once per instruction. Register and
+immediate operands are qualified as holder words and are not re-admitted as
 roots. A capacity miss, a compound literal operand, or any other family takes
-the existing transaction before any write. A reservation is a capacity fact,
-not claimed storage, so no exit path flushes or rolls back.
+the existing transaction before any write, so no exit path rolls back.
 
 ### One obligations word
 
 The interpreter keeps its per-instruction gate state behind one private
 structure whose setters maintain a summary word. The dispatch loop tests that
-word and the slot's self-request cell once per instruction, and it runs the
-complete existing checks only when either is nonzero. The scheduler's
-self-request flags become one owner-thread cell lent to the operation facade,
-replacing the cross-crate action callback. Yield and signal-drain decisions
-move from one instruction's postlude to the next instruction's prologue, with
-no work between them.
+word once per instruction and runs the complete existing checks only when it
+is nonzero. The scheduler's self-request flags then become one owner-thread
+cell lent to the operation facade, replacing the cross-crate action callback;
+the loop tests that cell beside the word, and the yield and signal-drain
+decisions move from one instruction's postlude to the next instruction's
+prologue, with no work between them. The word is in place; the cell follows
+the lease work.
 
 ### Accounting
 
@@ -109,9 +110,11 @@ Scheduler microstate transitions record their phase per home and lock only
 while accounting is enabled or a reader gathers. This does not change
 observable `msacc` results.
 
-The VM clock is observed once per slot for accounting only. Timer deadlines,
-receive timeouts and time BIFs keep their own clock reads, so a virtual clock
-advanced within a slot is seen by the next timer or time read in that slot.
+A scheduler pass reads the VM clock only for work that needs it. Timer
+deadlines, receive timeouts and time BIFs keep their own clock reads, so a
+virtual clock advanced within a slot is seen by the next timer or time read
+in that slot; a test advances the clock and then arms a timer in one slot and
+in two slots and sees the same deadline.
 
 ### Safety posture
 
@@ -150,21 +153,64 @@ The implementation lands with:
   followed by identity operations in the same slot, exceptions between
   `test_heap` and the last write, and trace on busy loops.
 
+## As implemented
+
+Two parts of the decision changed in implementation, and one measured claim
+did not hold.
+
+- **No scheduler-lease comparison.** The segment takes a strong edge to the
+  owner's term domain at its first read (`DomainPin`) and then reads without
+  a `Weak` upgrade or payload re-check. This gives the same guarantee as the
+  lease comparison the decision names, without threading the lease through
+  `ProcessTermScope` construction. The scope signature is unchanged.
+- **Qualification is lazy.** A scope that never reads its owner never
+  qualifies it. A run of mutations through the guard qualifies once, at the
+  next read. An append publishes its new descriptor into the cached geometry.
+- **No `test_heap` reservation.** Fitting construction checks capacity per
+  cell under the segment. A reservation would add state the interpreter
+  carries across instructions for no measured gain, because the per-cell
+  check is a compare against the cached young capacity.
+- **Child exact-start** is a debug assertion, as decided. A holder word is
+  qualified when it enters a construction as well as when it is read.
+- **Obligations word.** The gated fields are private to `DispatchGates`. Three
+  conditions the gates do not own (a native return trace, a trace-pattern
+  compile holder, native call state) raise their bit through a `note_*` call
+  beside the few sites that publish them. Debug builds assert at every fast
+  instruction that a clear word means no condition holds.
+  `force_all_slow` (or `DREAM_FORCE_ALL_SLOW_DISPATCH`) sends every
+  instruction down the full path in test-observability builds. The
+  self-request cell and the callback deletion wait for S1's lease work.
+- **Accounting.** The microstate phase fast path is inline, a move to the
+  phase already held publishes nothing, and a home scope holds one `Arc`
+  where it held two. A scheduler pass reads the clock for resident services
+  only when one is waiting. The trace-retirement check already tested a
+  pending count before taking the registry lock. The cold-product-entry
+  saturation bit is not done: it sits in the native code service, behind a
+  JIT feature, and needs S4's agreement.
+
+Measured against the structural baseline (instructions:u, same workloads,
+interleaved): ring 4.25x to 3.89x of the v0.8 binary (-8.5%), gen_server
+7.05x to 6.76x (-4.0%), parse -1%, counters, ETF and boot unchanged. The
+projection in this decision (ring about 3.1x, gen_server about 3.5x) assumed
+the send, ingress and install paths read through the segment too. They do
+not: they call term functions that open the owner afresh. A ring hop still
+opens storage 45 times, down from about 60, and only about 4 of those are
+the first open of a scope. The remaining opens belong to the effect-commit
+work (ADR 0061), and the custody and copy costs that dominate gen_server
+belong to S1 and S3. The fitting cons law is met: 1.0 opening per cell
+(was 3.0), 0 construction requests, 0.004 slow prologues per instruction.
+
 ## Consequences
 
-- Reads and fitting construction cost what ADR 0041 and the operation-cost
-  boundary already specify. Projected instructions per op against baseline,
-  S2 alone: ring 4.18x to about 3.1x, gen_server 4.68x to about 3.5x,
-  selective receive 4.0x to about 2.3x, parser 3.67x to about 3.2x. With
-  ADR 0059: ring about 2.3x, gen_server about 2.6x, selective receive about
-  1.4x. Native-call and ETF rows move under 10 percent; their costs are
-  native linking and rooted engines.
+- Reads and fitting construction through the segment cost what ADR 0041 and
+  the operation-cost boundary specify. The send, ingress and install paths
+  reach it as their term functions take the segment's geometry (ADR 0061).
 - A missing-root bug is still caught when the stale holder is read. A
   corrupted heap interior that passes the range test yields a wrong value
   rather than a rejection in release builds. It cannot cause an
   out-of-bounds read.
-- `ProcessTermScope` construction takes the scheduler term lease.
-  `ProcessHeap` regroups its policy fields without changing its size.
+- `ProcessHeap` regroups its policy fields without changing its size.
 - The `take_instruction_action` callback, its table entry and the lease's
-  self-request accessors are deleted.
+  self-request accessors are deleted when the slot-request cell lands with
+  the lease work.
 - No new unsafe, crate, layer edge or BEAM-visible behavior change.

@@ -1,6 +1,6 @@
 # 0041: Separate execution words from term ownership
 
-Status: Accepted (amended by ADRs 0046 and 0049; planning amended by ADR 0058)
+Status: Accepted (amended by ADRs 0046, 0049 and 0060; planning amended by ADR 0058)
 Date: 2026-08-08
 
 Amends: ADR 0013 (narrow `Term` representation).
@@ -263,8 +263,12 @@ qualifies a cold descriptor payload and references to it. It is neutral with
 respect to attachment occupancy and is not `AttachmentGeneration`.
 
 A direct word contains a numeric address candidate, not dereference authority.
-Projection validates an exact object start in a live process block and derives
-the pointer from that block's provenance. In Slice 5b, an external word
+Projection of a holder word (register, stack slot, mailbox entry, pin, BIF
+argument) validates an exact object start in a live process block and derives
+the pointer from that block's provenance. Projection of a child of a qualified
+object validates its range in that block, and its exact start is a debug
+assertion, because heap interiors are admitted when written and validated at
+every relocation ([ADR 0060](0060-slot-scoped-storage-access.md)). In Slice 5b, an external word
 validates its owner generation, scope epoch, slot,
 `DescriptorSlotGeneration`, qualified descriptor payload kind, segment bound,
 object start, and shape before projection. Bit 48 and every other address bit

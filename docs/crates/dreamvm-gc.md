@@ -407,6 +407,18 @@ the complete contract and evidence. The
 owns conversion and deletion prerequisites. No production word constructor
 lands while those documents or the `dreamvm-term` scope disagree.
 
+## Scope segment
+
+`ProcessHeap` holds its `RegionSet` owner and a `ProcessHeapPolicy`.
+`ProcessTermScope` pairs a `RegionSetSegment` (see the `dreamvm-term` storage
+segment section) with the policy, so every read in a scope shares one
+qualification. Growth, collection, moving installation and cold-slot
+installation go through the segment's mutation guard. `try_put_list` and
+`try_put_tuple` append a fitting cell and account its words; a capacity miss
+returns `None` for the caller's existing build path. Scope methods for the send,
+ingress and install paths still call term functions that qualify the owner
+themselves.
+
 ## Collector configurations
 
 The sole collector uses the process's B5 RegionSet. Its root transaction
