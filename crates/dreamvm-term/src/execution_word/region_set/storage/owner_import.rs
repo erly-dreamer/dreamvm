@@ -1798,11 +1798,16 @@ impl RegionSetOwner {
                 root_count,
                 &copy_faults,
             )?;
-            if let Some(allocation) = incoming_message_copy.and_then(|message| message.allocation) {
-                let copied_words = plans.iter().try_fold(0_usize, |words, plan| {
-                    words.checked_add(plan.direct_message_copy_words()?)
-                });
-                tail.placement = allocation.placement(copied_words);
+            if let Some(message) = incoming_message_copy {
+                tail.placement =
+                    message
+                        .allocation
+                        .map_or(HeapObjectPlacement::Fragment, |allocation| {
+                            let copied_words = plans.iter().try_fold(0_usize, |words, plan| {
+                                words.checked_add(plan.direct_message_copy_words()?)
+                            });
+                            allocation.placement(copied_words)
+                        });
             }
             for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                 if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
