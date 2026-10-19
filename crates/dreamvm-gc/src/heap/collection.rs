@@ -215,7 +215,9 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         source: &dreamvm_term::ResidentPersistentTermRelease,
     ) -> Result<bool, RegionSetCollectionRejection> {
-        self.heap.region_set.contains_retired_persistent_literals(lease, source)
+        self.heap
+            .region_set
+            .contains_retired_persistent_literals(lease, source)
     }
 
     /// Copy the retired source under the original complete root admission.
@@ -238,23 +240,34 @@ impl ProcessTermScope<'_> {
             (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
             InventoryError,
         >,
-    ) -> Result<dreamvm_term::RegionSetLiteralReleaseCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        let identity = self.heap.region_set.root_scan_identity(lease)
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralReleaseCommit,
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
-        let mut admission = ProcessRegionRootAdmission::new(
-            self.heap.region_set.root_admission_view(), identity,
-        );
-        let (mut roots, post) = build(&mut admission)
-            .map_err(ProcessRegionCollectionFailure::Inventory)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+        let (mut roots, post) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
         let mut words = Vec::new();
         words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionCollectionFailure::Collection(RegionSetCollectionRejection::AllocationFailure)
+            ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::AllocationFailure,
+            )
         })?;
         words.extend(roots.iter().copied());
-        let commit = self.heap.region_set.copy_retired_persistent_literals(lease, &mut words, source)
+        let commit = self
+            .heap
+            .region_set
+            .copy_retired_persistent_literals(lease, &mut words, source)
             .map_err(ProcessRegionCollectionFailure::Collection)?;
-        self.heap.cold_collection_baseline_words = self.heap.region_set.occupied_cold_record_words();
+        self.heap.cold_collection_baseline_words =
+            self.heap.region_set.occupied_cold_record_words();
         roots.publish_rewritten(&self.heap.region_set, lease, &words);
         post.run(&self.heap.region_set, lease, Some(capability), &words);
         Ok(commit)

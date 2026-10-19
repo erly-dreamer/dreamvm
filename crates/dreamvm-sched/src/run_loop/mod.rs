@@ -641,9 +641,13 @@ pub(crate) enum PendingSelectedGcPhase {
 
 impl PendingGc {
     pub(crate) fn is_literal_release(&self) -> bool {
-        matches!(self, Self::SystemTask(PendingSystemTaskGc {
-            purpose: PendingSystemTaskGcPurpose::LiteralRelease { .. }, ..
-        }))
+        matches!(
+            self,
+            Self::SystemTask(PendingSystemTaskGc {
+                purpose: PendingSystemTaskGcPurpose::LiteralRelease { .. },
+                ..
+            })
+        )
     }
 
     pub(crate) fn freezes_source(&self) -> bool {
@@ -6586,9 +6590,14 @@ impl Scheduler {
                     }
 
                     let service_retry_pending = active_kernel.has_pending_resident_service();
-                    let literal_dependency_can_run = task.interp.resident_persistent_term_generation()
-                        .is_some_and(|generation| active_kernel.process()
-                            .persistent_literal_release_waits_for(generation));
+                    let literal_dependency_can_run = task
+                        .interp
+                        .resident_persistent_term_generation()
+                        .is_some_and(|generation| {
+                            active_kernel
+                                .process()
+                                .persistent_literal_release_waits_for(generation)
+                        });
                     let retained_load_binary_barrier =
                         task.interp.has_retained_load_binary_signal_barrier()
                             || active_kernel

@@ -13,7 +13,9 @@ impl ProcessKernel {
     /// Advance the original table cursor through its captured target set.
     pub(crate) fn drive_persistent_literal_releases(&mut self) -> bool {
         use dreamvm_persistent_term::PersistentTermReleaseFanout as Step;
-        let Some(table) = self.persistent_term_table.clone() else { return false };
+        let Some(table) = self.persistent_term_table.clone() else {
+            return false;
+        };
         let count = table.pending_retired_value_count();
         let owner = std::cell::RefCell::new(self);
         for _ in 0..count {
@@ -34,12 +36,16 @@ impl ProcessKernel {
                         };
                         let delivery = match route.prepare_persistent_term_release_request(source) {
                             Ok(delivery) => delivery,
-                            Err(source) => return LiteralReleaseTargetAttempt::Source(false, source),
+                            Err(source) => {
+                                return LiteralReleaseTargetAttempt::Source(false, source);
+                            }
                         };
                         let mut committed = false;
                         let outcome = owner.with_resident_owner(|context| {
                             dreamvm_process::commit_prepared_resident_literal_release_with(
-                                context, delivery, |_| {
+                                context,
+                                delivery,
+                                |_| {
                                     accepted();
                                     committed = true;
                                 },
@@ -48,7 +54,9 @@ impl ProcessKernel {
                         match outcome {
                             Ok(Ok(())) => LiteralReleaseTargetAttempt::Accepted,
                             Ok(Err(delivery)) => LiteralReleaseTargetAttempt::Delivery(delivery),
-                            Err(incident) => LiteralReleaseTargetAttempt::Incident(committed, incident),
+                            Err(incident) => {
+                                LiteralReleaseTargetAttempt::Incident(committed, incident)
+                            }
                         }
                     },
                 );
@@ -69,12 +77,17 @@ impl ProcessKernel {
                         }
                         true
                     }
-                    Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(committed, incident))) => {
+                    Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(
+                        committed,
+                        incident,
+                    ))) => {
                         crate::host_attachment::retire_panic_contained(incident);
                         !committed
                     }
                 };
-                if retry { return true; }
+                if retry {
+                    return true;
+                }
             }
         }
         table.pending_retired_value_count() != 0
@@ -3633,7 +3646,9 @@ impl ProcessKernel {
     }
 }
 
-pub(super) fn retire_persistent_literal_release(source: dreamvm_term::ResidentPersistentTermRelease) {
+pub(super) fn retire_persistent_literal_release(
+    source: dreamvm_term::ResidentPersistentTermRelease,
+) {
     let (key, value) = source.into_original_roots();
     for root in [key, value] {
         if let Some(incident) = retire_selected_send_values(root) {

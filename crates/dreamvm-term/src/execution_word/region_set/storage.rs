@@ -10365,7 +10365,10 @@ impl RegionSetOwner {
         self.root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
         if release.is_published()
-            || !release.source().root.belongs_to_vm(&lease.vm_identity_domain())
+            || !release
+                .source()
+                .root
+                .belongs_to_vm(&lease.vm_identity_domain())
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
@@ -10373,9 +10376,10 @@ impl RegionSetOwner {
             return Ok(false);
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
-        Ok(source.literal_origins.iter().any(|entry| {
-            entry.origin.matches_persistent_source(release.source())
-        }))
+        Ok(source
+            .literal_origins
+            .iter()
+            .any(|entry| entry.origin.matches_persistent_source(release.source())))
     }
 
     /// Copy this retired binding's resident literal objects into OLD.

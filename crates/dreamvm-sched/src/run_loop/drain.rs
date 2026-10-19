@@ -1837,25 +1837,45 @@ impl Scheduler {
             .kernel
             .with_resident(pid, dreamvm_process::Process::has_pending_system_gc)
             .unwrap_or(false);
-        let literal_gc = self.kernel.with_beam_task(pid, |task| {
-            task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref())
-                .is_some_and(crate::run_loop::PendingGc::is_literal_release)
-        }).unwrap_or(false);
+        let literal_gc = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.pending_post_dispatch_gc
+                    .as_ref()
+                    .and_then(|seat| seat[0].as_ref())
+                    .is_some_and(crate::run_loop::PendingGc::is_literal_release)
+            })
+            .unwrap_or(false);
         if pending_gc || literal_gc {
             let requested = self
                 .kernel
-                .with_beam_task(pid, |task| match task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()) {
-                    Some(crate::run_loop::PendingGc::SystemTask(pending)) => Some(pending.requested_mode),
-                    _ => None,
-                }).flatten().or_else(|| self.kernel.with_resident(pid, |process| process.flags.gc_request).flatten());
+                .with_beam_task(pid, |task| {
+                    match task
+                        .pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                    {
+                        Some(crate::run_loop::PendingGc::SystemTask(pending)) => {
+                            Some(pending.requested_mode)
+                        }
+                        _ => None,
+                    }
+                })
+                .flatten()
+                .or_else(|| {
+                    self.kernel
+                        .with_resident(pid, |process| process.flags.gc_request)
+                        .flatten()
+                });
             if let Some(mode) = requested {
                 let outcome = if literal_gc {
-                    self.kernel.collect_parked_persistent_literals(pid, &mut self.io.port_table)
+                    self.kernel
+                        .collect_parked_persistent_literals(pid, &mut self.io.port_table)
                 } else {
-                    self.kernel.collect_parked_beam_process(pid, mode, &mut self.io.port_table)
+                    self.kernel
+                        .collect_parked_beam_process(pid, mode, &mut self.io.port_table)
                 };
-                let Ok(Some((gc_reductions, kill, incident))) = outcome
-                else {
+                let Ok(Some((gc_reductions, kill, incident))) = outcome else {
                     return false;
                 };
                 self.charge_parked_system_reductions(pid, gc_reductions);
@@ -1922,21 +1942,35 @@ impl Scheduler {
             }
         }
 
-        let generation = self.kernel.with_beam_task(pid, |task| {
-            task.interp.resident_persistent_term_generation()
-        }).flatten();
-        let literal_ready = self.kernel.with_resident_mut(pid, |process| {
-            process.advance_persistent_literal_release_dependency(generation)
-        }).unwrap_or(false);
+        let generation = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.interp.resident_persistent_term_generation()
+            })
+            .flatten();
+        let literal_ready = self
+            .kernel
+            .with_resident_mut(pid, |process| {
+                process.advance_persistent_literal_release_dependency(generation)
+            })
+            .unwrap_or(false);
         if literal_ready {
-            let Ok(Some((reductions, kill, incident))) = self.kernel
-                .collect_parked_persistent_literals(pid, &mut self.io.port_table) else {
+            let Ok(Some((reductions, kill, incident))) = self
+                .kernel
+                .collect_parked_persistent_literals(pid, &mut self.io.port_table)
+            else {
                 return false;
             };
             self.charge_parked_system_reductions(pid, reductions);
             if let Some(incident) = incident {
                 self.terminate_process_immediately_with_incident(
-                    pid, if kill { ExitReason::Killed } else { ExitReason::SystemLimit }, incident,
+                    pid,
+                    if kill {
+                        ExitReason::Killed
+                    } else {
+                        ExitReason::SystemLimit
+                    },
+                    incident,
                 );
                 return true;
             }
@@ -1944,9 +1978,13 @@ impl Scheduler {
                 self.terminate_process_immediately(pid, ExitReason::Killed);
                 return true;
             }
-        } else if generation.is_some_and(|generation| self.kernel.with_resident(pid, |process| {
-            process.persistent_literal_release_waits_for(generation)
-        }).unwrap_or(false)) {
+        } else if generation.is_some_and(|generation| {
+            self.kernel
+                .with_resident(pid, |process| {
+                    process.persistent_literal_release_waits_for(generation)
+                })
+                .unwrap_or(false)
+        }) {
             // The release is accepted and unmarked. Let exactly its captured
             // continuation finish its original rooted result or capacity GC.
             self.kernel.with_rescheduled_resident_mut(pid, |process| {

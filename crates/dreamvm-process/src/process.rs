@@ -10050,11 +10050,16 @@ impl Process {
     /// Borrow the ready source without consuming its retry or FIFO position.
     #[must_use]
     #[doc(hidden)]
-    pub fn ready_persistent_literal_release(&self) -> Option<&dreamvm_term::ResidentPersistentTermRelease> {
+    pub fn ready_persistent_literal_release(
+        &self,
+    ) -> Option<&dreamvm_term::ResidentPersistentTermRelease> {
         match self.rare_opt()?.pending_internal_system_tasks.first()? {
             PendingInternalSystemTask::LiteralRelease(request)
                 if request.public_predecessors == 0
-                    && request.dependency == PersistentLiteralReleaseDependency::Ready => Some(&request.source),
+                    && request.dependency == PersistentLiteralReleaseDependency::Ready =>
+            {
+                Some(&request.source)
+            }
             _ => None,
         }
     }

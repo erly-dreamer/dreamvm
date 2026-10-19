@@ -4297,10 +4297,24 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
     assert!(matches!(
+        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        Err(RegionSetCollectionRejection::LiteralSourceNotReady)
+    ));
+    assert!(matches!(
         owner.copy_retired_persistent_literals(&domain.lease, &mut roots, &release),
         Err(RegionSetCollectionRejection::LiteralSourceNotReady)
     ));
     release.retire();
+    assert_eq!(
+        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        Ok(true)
+    );
+    let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    assert_eq!(
+        empty.contains_retired_persistent_literals(&domain.lease, &release),
+        Ok(false)
+    );
+    empty.close();
     assert!(matches!(
         owner.copy_retired_persistent_literals(&domain.lease, &mut roots, &release),
         Err(RegionSetCollectionRejection::LiteralSourceNotReady)
@@ -4376,6 +4390,10 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         );
     }
     let physical = owner.scan_binary_vheap(&roots).unwrap();
+    assert_eq!(
+        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        Ok(false)
+    );
     assert_eq!(
         (
             physical.young_words,

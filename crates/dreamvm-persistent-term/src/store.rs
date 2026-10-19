@@ -472,9 +472,15 @@ impl PersistentTermTable {
         let mut committed = false;
         let mut commit = || {
             assert!(!committed, "one original release target commits once");
-            current.as_mut().expect("the original publication loan is held")
-                .releases.front_mut().expect("the original source remains first")
-                .targets.as_mut().expect("the original target snapshot is retained")
+            current
+                .as_mut()
+                .expect("the original publication loan is held")
+                .releases
+                .front_mut()
+                .expect("the original source remains first")
+                .targets
+                .as_mut()
+                .expect("the original target snapshot is retained")
                 .next += 1;
             committed = true;
             // Reconciliation and wakes follow the accepted ingress tail.
@@ -661,6 +667,10 @@ mod tests {
                 |pid, _source, commit| {
                     assert_eq!(pid, &pids[0]);
                     commit();
+                    assert!(
+                        table.current.try_read().is_ok(),
+                        "accepted wake effects no longer hold the table publication loan"
+                    );
                     panic!("post-publication wake incident");
                 },
             );

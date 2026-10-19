@@ -2500,7 +2500,12 @@ impl ProcessKernel {
         pid: &DreamPid,
         port_table: &mut dreamvm_port::PortTable,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
-        self.collect_parked_beam_process_purpose(pid, dreamvm_process::GcRequest::Major, port_table, true)
+        self.collect_parked_beam_process_purpose(
+            pid,
+            dreamvm_process::GcRequest::Major,
+            port_table,
+            true,
+        )
     }
 
     fn collect_parked_beam_process_purpose(
@@ -2510,8 +2515,10 @@ impl ProcessKernel {
         port_table: &mut dreamvm_port::PortTable,
         literal_release: bool,
     ) -> Result<Option<ParkedBeamGcOutcome>, TasklessGcBlock> {
-        use crate::run_loop::{PendingGc, PendingSelectedGcPhase as Phase, PendingSystemTaskGc,
-            PendingSystemTaskGcPurpose as Purpose};
+        use crate::run_loop::{
+            PendingGc, PendingSelectedGcPhase as Phase, PendingSystemTaskGc,
+            PendingSystemTaskGcPurpose as Purpose,
+        };
         if self
             .with_beam_task(pid, |task| {
                 matches!(
@@ -2551,13 +2558,20 @@ impl ProcessKernel {
                 .with_active_beam(|scope| {
                     let (task, heap, _, mut resident) = scope.into_parts();
                     let process = resident.process();
-                    if !literal_release && (process.flags.gc_request.is_none() || !process.has_pending_system_gc()) {
+                    if !literal_release
+                        && (process.flags.gc_request.is_none() || !process.has_pending_system_gc())
+                    {
                         return None;
                     }
                     if literal_release {
                         let source = process.ready_persistent_literal_release()?;
-                        if !heap.contains_retired_persistent_literals(state.term_domain_lease(), source).ok()? {
-                            let request = resident.process_mut().take_ready_persistent_literal_release()
+                        if !heap
+                            .contains_retired_persistent_literals(state.term_domain_lease(), source)
+                            .ok()?
+                        {
+                            let request = resident
+                                .process_mut()
+                                .take_ready_persistent_literal_release()
                                 .expect("the same original source remains ready");
                             return Some(Some(request.source));
                         }
@@ -2608,11 +2622,16 @@ impl ProcessKernel {
                     };
                     let purpose = if literal_release {
                         Purpose::LiteralRelease {
-                            source: resident.process_mut().take_ready_persistent_literal_release()
-                                .expect("the original ready request moves after admission").source,
+                            source: resident
+                                .process_mut()
+                                .take_ready_persistent_literal_release()
+                                .expect("the original ready request moves after admission")
+                                .source,
                             copied: false,
                         }
-                    } else { Purpose::Requests };
+                    } else {
+                        Purpose::Requests
+                    };
                     let process = resident.process();
                     seat[0] = Some(PendingGc::SystemTask(PendingSystemTaskGc {
                         purpose,
@@ -2681,9 +2700,15 @@ impl ProcessKernel {
                     let copied = self.copy_parked_retired_persistent_literals(pid)?;
                     match copied {
                         None => return Ok(None),
-                        Some(true) => return Ok(Some((reductions, false, Some(Box::new(
-                            "persistent literal copy retired a contained destructor panic"
-                        ))))),
+                        Some(true) => {
+                            return Ok(Some((
+                                reductions,
+                                false,
+                                Some(Box::new(
+                                    "persistent literal copy retired a contained destructor panic",
+                                )),
+                            )));
+                        }
                         Some(false) => {}
                     }
                 }
@@ -2705,7 +2730,9 @@ impl ProcessKernel {
                 {
                     retain_first_panic(trace.retire(), &mut first);
                 }
-                if let Some(PendingGc::SystemTask(pending)) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
+                if let Some(PendingGc::SystemTask(pending)) =
+                    seat.as_mut().and_then(|seat| seat[0].as_mut())
+                {
                     if let Purpose::LiteralRelease { source, .. } =
                         std::mem::replace(&mut pending.purpose, Purpose::Requests)
                     {
@@ -2895,62 +2922,90 @@ impl ProcessKernel {
     ) -> Result<Option<bool>, TasklessGcBlock> {
         use crate::run_loop::{PendingGc, PendingSystemTaskGcPurpose as Purpose};
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
-        let Some(mut lease) = residents.lease_pid(pid).expect("the original literal GC owner") else {
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("the original literal GC owner")
+        else {
             return Ok(None);
         };
-        lease.prevalidate_gc_root_scope().map_err(|_| TasklessGcBlock::NotBeam)?;
+        lease
+            .prevalidate_gc_root_scope()
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
         let term_lease = state.term_domain_lease();
-        let copied = lease.with_active_beam(|scope| {
-            let (task, mut heap, store, mut resident) = scope.into_parts();
-            let mut seat = task.pending_post_dispatch_gc.take().expect("the retained Major purpose");
-            let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
-                panic!("literal copy keeps the original system GC seat");
-            };
-            let Purpose::LiteralRelease { source, copied } = &mut pending.purpose else {
-                panic!("only the original literal purpose selects this copy");
-            };
-            if *copied {
-                task.pending_post_dispatch_gc = Some(seat);
-                return Some(false);
-            }
-            let root_plan = RootCountPlan::running(
-                resident.process(), &task.interp, pending.x_extent, pending.y_extent,
-                task.parked_apply_task(),
-            );
-            let Some(authority) = task.interp.current_dispatch_literal_semantic_authority() else {
-                task.pending_post_dispatch_gc = Some(seat);
-                return None;
-            };
-            let mut task_roots = task.split_gc_roots();
-            let roots = RootScope::split_running(
-                resident.process_mut(), &mut task_roots, TaskNativeOwnerAuthority { absence },
-                pending.x_extent, pending.y_extent,
-                BeamResidentRootAuthorities { state: state.gc_root_authorities(), store },
-            );
-            let inventory = RunningRootInventory::new(roots, root_plan);
-            let mut zero = None;
-            let outcome = authority.consume(|capability| {
-                heap.copy_retired_persistent_literals_lexical(
-                    term_lease, &capability, source, |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
-                        zero = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post))
-                    },
-                )
-            });
-            drop(zero);
-            let result = match outcome {
-                Ok(commit) => {
-                    *copied = true;
-                    Some(commit.retirement_incident)
+        let copied = lease
+            .with_active_beam(|scope| {
+                let (task, mut heap, store, mut resident) = scope.into_parts();
+                let mut seat = task
+                    .pending_post_dispatch_gc
+                    .take()
+                    .expect("the retained Major purpose");
+                let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
+                    panic!("literal copy keeps the original system GC seat");
+                };
+                let Purpose::LiteralRelease { source, copied } = &mut pending.purpose else {
+                    panic!("only the original literal purpose selects this copy");
+                };
+                if *copied {
+                    task.pending_post_dispatch_gc = Some(seat);
+                    return Some(false);
                 }
-                Err(_) => None,
-            };
-            task.pending_post_dispatch_gc = Some(seat);
-            result
-        }).map_err(|_| TasklessGcBlock::NotBeam)?;
-        lease.restore_origin().expect("literal copy restores original membership");
+                let root_plan = RootCountPlan::running(
+                    resident.process(),
+                    &task.interp,
+                    pending.x_extent,
+                    pending.y_extent,
+                    task.parked_apply_task(),
+                );
+                let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
+                else {
+                    task.pending_post_dispatch_gc = Some(seat);
+                    return None;
+                };
+                let mut task_roots = task.split_gc_roots();
+                let roots = RootScope::split_running(
+                    resident.process_mut(),
+                    &mut task_roots,
+                    TaskNativeOwnerAuthority { absence },
+                    pending.x_extent,
+                    pending.y_extent,
+                    BeamResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store,
+                    },
+                );
+                let inventory = RunningRootInventory::new(roots, root_plan);
+                let mut zero = None;
+                let outcome = authority.consume(|capability| {
+                    heap.copy_retired_persistent_literals_lexical(
+                        term_lease,
+                        &capability,
+                        source,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots, post) =
+                                inventory.into_process_region_collection_parts();
+                            zero = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots, post,
+                            ))
+                        },
+                    )
+                });
+                drop(zero);
+                let result = match outcome {
+                    Ok(commit) => {
+                        *copied = true;
+                        Some(commit.retirement_incident)
+                    }
+                    Err(_) => None,
+                };
+                task.pending_post_dispatch_gc = Some(seat);
+                result
+            })
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
+        lease
+            .restore_origin()
+            .expect("literal copy restores original membership");
         Ok(copied)
     }
 
