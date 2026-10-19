@@ -412,6 +412,8 @@ pub use selected_rustler_call::{ResidentRustlerCallCompletion, ResidentRustlerCa
 pub mod code_service_observation;
 pub mod cpu_topology;
 mod dispatch;
+mod dispatch_gates;
+use dispatch_gates::{DispatchGateParts, DispatchGates};
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub mod dispatch_observation;
@@ -4478,9 +4480,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// A negative correction preserves already completed ordinary overshoot
     /// when virtual work restores the normalized exhausted-budget floor.
     virtual_reduction_adjustment: i64,
-    debugger_x_context: Option<SavedDebuggerXContext>,
-    paid_call_source: Option<PaidCallSource>,
-    admitted_beam_call_entry: Option<AdmittedBeamCallEntry>,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -4724,7 +4723,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     next_map_update_generation: Option<core::num::NonZeroU64>,
 
     resident_nif_init: Option<ResidentNifInitHolder>,
-    resident_code_mutation_retirement: Option<ResidentCodeMutationRetirement>,
 
     resident_rustler_call: Option<ResidentRustlerCallHolder>,
 
@@ -4768,8 +4766,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     next_selected_match_spec_generation: Option<core::num::NonZeroU64>,
 
-    selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
-
     selected_send: Option<SelectedSendState>,
 
     /// Next nonwrapping selected trace compiler generation.
@@ -4780,9 +4776,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     next_selected_send_generation: Option<core::num::NonZeroU64>,
 
-    /// Complete ordered argument and terminal holder for selected stateless
-    /// BIF dispatch.
-    resident_stateless_bif: Option<ResidentStatelessBifOwner>,
+    /// The fields the dispatch loop tests before every instruction, and the
+    /// one word that says whether any of them needs the full checks.
+    gates: DispatchGates,
     stateless_vacant: Option<StatelessVacantStorage>,
 
     /// Exact direct process-BIF continuation paired with `Process::pending_trap`.
@@ -4925,9 +4921,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// service turns until the original call or receive scheduling checkpoint.
     /// Remote mutation is synchronized at ordinary execution entry.
     pub save_calls_depth: Option<usize>,
-    // A self mutation exhausts its original scheduling route at the next
-    // call/receive checkpoint, not at an implementation service replay.
-    saved_call_refresh_pending: bool,
 
     /// Most recent `live` operand observed from a BEAM op that emits one
     /// (`gc_bif1`, `gc_bif2`, `gc_bif3`, `allocate`, `test_heap`).
@@ -6024,9 +6017,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             call_stack: _call_stack,
             fcalls: _fcalls,
             virtual_reduction_adjustment: _virtual_reduction_adjustment,
-            debugger_x_context: _debugger_x_context,
-            paid_call_source: _paid_call_source,
-            admitted_beam_call_entry: _admitted_beam_call_entry,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6092,7 +6082,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: _next_map_update_generation,
 
             resident_nif_init: _resident_nif_init,
-            resident_code_mutation_retirement: _resident_code_mutation_retirement,
 
             resident_rustler_call: _resident_rustler_call,
 
@@ -6122,8 +6111,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             next_selected_match_spec_generation: _next_selected_match_spec_generation,
 
-            selected_completed_call_trace_entry: _selected_completed_call_trace_entry,
-
             selected_send: _selected_send,
 
             next_selected_trace_pattern_generation: _next_selected_trace_pattern_generation,
@@ -6132,7 +6119,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             next_selected_send_generation: _next_selected_send_generation,
 
-            resident_stateless_bif: _resident_stateless_bif,
+            gates: _gates,
             stateless_vacant: _,
 
             parked_direct_process_bif_trap: _parked_direct_process_bif_trap,
@@ -6166,21 +6153,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_class: _caught_class,
             trace_flags: _trace_flags,
             save_calls_depth: _save_calls_depth,
-            saved_call_refresh_pending: _saved_call_refresh_pending,
             gc_live_hint: _gc_live_hint,
 
             _policy,
         } = self;
         let _ = _policy;
-        if let Some(entry) = _admitted_beam_call_entry {
-            entry.assert_detached_root_contract();
-        }
-        if let Some(source) = _paid_call_source {
-            source.assert_detached_root_contract();
-        }
-        if let Some(context) = _debugger_x_context {
-            context.assert_detached_root_contract();
-        }
+        _gates.assert_detached_root_contracts();
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
             _pending_on_load_trace_retirement;
         let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
@@ -6197,7 +6175,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
-        let _: &Option<ResidentCodeMutationRetirement> = _resident_code_mutation_retirement;
         if let Some(holder) = _selected_call_trace.as_ref() {
             // The transport owns detached documents and its callback cohort,
             // never an execution word or an unvisited resident source.
@@ -6480,9 +6457,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             module_catch_stack: Vec::new(),
             fcalls: P::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
-            debugger_x_context: None,
-            paid_call_source: None,
-            admitted_beam_call_entry: None,
             ip: 0,
             pid,
             exception: None,
@@ -6549,7 +6523,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next_map_update_generation: Some(core::num::NonZeroU64::MIN),
 
             resident_nif_init: None,
-            resident_code_mutation_retirement: None,
 
             resident_rustler_call: None,
 
@@ -6579,8 +6552,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             next_selected_match_spec_generation: Some(core::num::NonZeroU64::MIN),
 
-            selected_completed_call_trace_entry: None,
-
             selected_send: None,
 
             next_selected_trace_pattern_generation: Some(core::num::NonZeroU64::MIN),
@@ -6589,7 +6560,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
             next_selected_send_generation: Some(core::num::NonZeroU64::MIN),
 
-            resident_stateless_bif: None,
+            gates: DispatchGates::default(),
             stateless_vacant: None,
 
             parked_direct_process_bif_trap: None,
@@ -6620,7 +6591,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             caught_class: dreamvm_error::Class::Error,
             trace_flags: 0,
             save_calls_depth: None,
-            saved_call_refresh_pending: false,
             gc_live_hint: None,
 
             _policy: std::marker::PhantomData,
@@ -7344,7 +7314,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     );
                 }
 
-                if let Some(holder) = self.resident_stateless_bif.as_mut() {
+                if let Some(holder) = self.gates.resident_stateless_bif_mut().as_mut() {
                     let holder = &mut **holder;
                     if let Some(detach) = holder
                         .init_notification
@@ -7444,7 +7414,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     "hibernate root scope excludes module-info materialization"
                 );
                 assert!(
-                    self.resident_stateless_bif.is_none(),
+                    self.gates.resident_stateless_bif().is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
                 assert!(
@@ -7762,8 +7732,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .map_or(0, |holder| holder.values.len());
                     counts[InterpreterExecutionRootRole::ResidentModuleInfo as usize] =
                         usize::from(self.resident_module_info.is_some());
-                    counts[InterpreterExecutionRootRole::ResidentStatelessBif as usize] =
-                        self.resident_stateless_bif.as_ref().map_or(0, |holder| {
+                    counts[InterpreterExecutionRootRole::ResidentStatelessBif as usize] = self
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .map_or(0, |holder| {
                             holder
                                 .arguments
                                 .len()
@@ -7876,7 +7849,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     "hibernate root scope excludes module-info materialization"
                 );
                 assert!(
-                    self.resident_stateless_bif.is_none(),
+                    self.gates.resident_stateless_bif().is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
                 assert!(
@@ -9014,19 +8987,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Preserve the current recording route until its original scheduling boundary.
     #[doc(hidden)]
     pub fn defer_saved_call_refresh(&mut self) {
-        self.saved_call_refresh_pending = true;
+        self.gates.set_saved_call_refresh_pending(true);
     }
 
     /// Release a deferred recording route at an actual execution handoff.
     #[doc(hidden)]
     pub fn release_saved_call_refresh(&mut self) -> bool {
-        std::mem::take(&mut self.saved_call_refresh_pending)
+        self.gates.take_saved_call_refresh_pending()
     }
 
     /// Synchronize the recording cache without treating Service as schedule-in.
     #[doc(hidden)]
     pub fn sync_saved_call_recording(&mut self, depth: Option<usize>) {
-        if !self.saved_call_refresh_pending {
+        if !self.gates.saved_call_refresh_pending() {
             self.save_calls_depth = depth;
         }
     }
@@ -9164,7 +9137,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .debugger_saved_x
                 .is_some_and(|bank| bank.entry_pending)
         }) || self
-            .selected_completed_call_trace_entry
+            .gates
+            .selected_completed_call_trace_entry()
             .as_ref()
             .is_some_and(|entry| {
                 entry.trace_frame_depth.is_some_and(|depth| {
@@ -9422,7 +9396,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
-        if self.process.resident_code_mutation_retirement.is_some() {
+        if self
+            .process
+            .gates
+            .resident_code_mutation_retirement()
+            .is_some()
+        {
             self.save_dispatch_module();
             return Err(InterpError::ResidentSourceRetirementRequired {
                 resume_ip: self.process.ip,
@@ -9733,7 +9712,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.call_prebody_stop_due()
             && self
                 .process
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| holder.prebody_request.is_some())
         {
@@ -9835,42 +9815,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Slot-length safety valve, counted in dispatched instructions rather
         // than reductions. See `SLOT_STEP_CAP`.
         let mut steps: u32 = self.slot_steps;
+        // Gates raised since the slot's owner last ran are rebuilt from the
+        // live state, so a transfer or a settlement between slots is seen.
+        self.process.refresh_dispatch_obligations();
         loop {
-            if self.process.resident_code_mutation_retirement.is_some() {
-                self.process.ip = ip;
-                self.process.fcalls = fcalls;
-                self.save_dispatch_module();
-                return Err(InterpError::ResidentSourceRetirementRequired { resume_ip: ip });
-            }
-            if self.selected_native_trace_completion_ready(ip) {
-                self.process.ip = ip;
-                self.process.fcalls = fcalls;
-                let step = match self.op_return() {
-                    Ok(step) => step,
-                    Err(error) => {
-                        self.save_dispatch_module();
-                        return Err(error);
-                    }
-                };
-                ip = self.process.ip;
-                fcalls = self.process.fcalls;
-                match step {
-                    DispatchStep::Continue => continue,
-                    other => return self.finalize_step(other),
+            // One word says whether any per-instruction obligation can hold.
+            // The ordinary instruction takes the fast path through this test.
+            let gated = self.instruction_is_gated();
+            if gated {
+                if self
+                    .process
+                    .gates
+                    .resident_code_mutation_retirement()
+                    .is_some()
+                {
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    self.save_dispatch_module();
+                    return Err(InterpError::ResidentSourceRetirementRequired { resume_ip: ip });
                 }
-            }
+                if self.selected_native_trace_completion_ready(ip) {
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    let step = match self.op_return() {
+                        Ok(step) => step,
+                        Err(error) => {
+                            self.save_dispatch_module();
+                            return Err(error);
+                        }
+                    };
+                    ip = self.process.ip;
+                    fcalls = self.process.fcalls;
+                    match step {
+                        DispatchStep::Continue => continue,
+                        other => return self.finalize_step(other),
+                    }
+                }
 
-            if self
-                .process
-                .selected_completed_call_trace_entry
-                .as_ref()
-                .is_some_and(|entry| {
-                    entry.ip != ip || !entry.owner.same_owner(self.cur_module.owner())
-                })
-            {
-                // The actual native frame owns pending terminal marks. This
-                // completed admission record owns no roots or body effects.
-                self.process.selected_completed_call_trace_entry = None;
+                if self
+                    .process
+                    .gates
+                    .selected_completed_call_trace_entry()
+                    .as_ref()
+                    .is_some_and(|entry| {
+                        entry.ip != ip || !entry.owner.same_owner(self.cur_module.owner())
+                    })
+                {
+                    // The actual native frame owns pending terminal marks. This
+                    // completed admission record owns no roots or body effects.
+                    *self.process.gates.selected_completed_call_trace_entry_mut() = None;
+                }
             }
 
             // Refresh the loop-local only when an opcode actually switched the
@@ -9881,7 +9875,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 module_arc = self.cur_module.owner().dispatch_borrow();
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            if let Some(request) = self.selected_native_term_effect_resume(ip, fcalls, steps) {
+            if gated
+                && let Some(request) = self.selected_native_term_effect_resume(ip, fcalls, steps)
+            {
                 return Err(InterpError::NativeLocalCallEntryRequested(request));
             }
             let instr = match module_arc.instructions.get(ip) {
@@ -9895,96 +9891,130 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
             };
-            let resumed_local_entry =
-                self.process
-                    .admitted_beam_call_entry
+            let mut fcalls_before_instruction = fcalls;
+            let (
+                resumed_local_entry,
+                paid_call_source,
+                paid_stateless_source,
+                semantic_continuation,
+                mut cost,
+            ) = if gated {
+                let resumed_local_entry = self
+                    .process
+                    .gates
+                    .admitted_beam_call_entry()
                     .as_ref()
                     .is_some_and(|entry| {
                         entry.ip == ip && Arc::ptr_eq(&entry.owner, &self.cur_module.owner().record)
                     });
-            assert!(
-                self.process.admitted_beam_call_entry.is_none() || resumed_local_entry,
-                "unfinished local entry retains its exact admitted owner and IP"
-            );
-            let paid_call_source = self
-                .process
-                .paid_call_source
-                .as_ref()
-                .is_some_and(|source| source.matches(self.cur_module.owner(), ip));
-            assert!(
-                self.process.paid_call_source.is_none() || paid_call_source,
-                "unfinished call admission retains its exact paid source"
-            );
-            let mut fcalls_before_instruction = fcalls;
-            let semantic_continuation = matches!(
-                instr,
-                Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
-            ) && self
-                .proc_ctx
-                .as_ref()
-                .and_then(|context| context.lexical_semantics.as_ref())
-                .is_some_and(|context| {
-                    context.workspace.instruction_barrier_matches(
-                        ip,
-                        PreparedLexicalSemanticPurpose::ExactEquality,
-                    )
-                })
-                || self
+                assert!(
+                    self.process.gates.admitted_beam_call_entry().is_none() || resumed_local_entry,
+                    "unfinished local entry retains its exact admitted owner and IP"
+                );
+                let paid_call_source = self
                     .process
-                    .selected_trace_pattern_call_cost_already_paid(ip)
-                || self
-                    .process
-                    .native_instruction_already_paid(ip, self.cur_module.owner());
+                    .gates
+                    .paid_call_source()
+                    .as_ref()
+                    .is_some_and(|source| source.matches(self.cur_module.owner(), ip));
+                assert!(
+                    self.process.gates.paid_call_source().is_none() || paid_call_source,
+                    "unfinished call admission retains its exact paid source"
+                );
+                let semantic_continuation = matches!(
+                    instr,
+                    Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
+                ) && self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|context| context.lexical_semantics.as_ref())
+                    .is_some_and(|context| {
+                        context.workspace.instruction_barrier_matches(
+                            ip,
+                            PreparedLexicalSemanticPurpose::ExactEquality,
+                        )
+                    })
+                    || self
+                        .process
+                        .selected_trace_pattern_call_cost_already_paid(ip)
+                    || self
+                        .process
+                        .native_instruction_already_paid(ip, self.cur_module.owner());
 
-            let retained_binary_match_debit = self
-                .process
-                .resident_stateless_bif
-                .as_ref()
-                .filter(|holder| {
-                    holder.resume_ip == ip
-                        && holder.target == ResidentBifTarget::BinaryMatch
-                        && holder.owner.same_owner(self.cur_module.owner())
-                })
-                .and_then(|holder| holder.binary_match.as_ref())
-                .and_then(|answer| match answer.operation {
-                    ResidentBinaryMatchOperation::Match {
-                        instruction_ip,
-                        opcode_debit,
-                    } if instruction_ip == ip => opcode_debit,
-                    _ => None,
-                });
-            let paid_stateless_source =
-                self.process
-                    .resident_stateless_bif
+                let retained_binary_match_debit = self
+                    .process
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .filter(|holder| {
+                        holder.resume_ip == ip
+                            && holder.target == ResidentBifTarget::BinaryMatch
+                            && holder.owner.same_owner(self.cur_module.owner())
+                    })
+                    .and_then(|holder| holder.binary_match.as_ref())
+                    .and_then(|answer| match answer.operation {
+                        ResidentBinaryMatchOperation::Match {
+                            instruction_ip,
+                            opcode_debit,
+                        } if instruction_ip == ip => opcode_debit,
+                        _ => None,
+                    });
+                let paid_stateless_source = self
+                    .process
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .is_some_and(|holder| {
                         holder.opcode_paid
                             && holder.resume_ip == ip
                             && holder.owner.same_owner(self.cur_module.owner())
                     });
-            let mut cost = if semantic_continuation
-                || resumed_local_entry
-                || paid_stateless_source
-                || paid_call_source
-            {
-                0
+                let cost = if semantic_continuation
+                    || resumed_local_entry
+                    || paid_stateless_source
+                    || paid_call_source
+                {
+                    0
+                } else {
+                    retained_binary_match_debit
+                        .unwrap_or_else(|| self.selected_instruction_cost(instr, &module_arc, ip))
+                };
+                (
+                    resumed_local_entry,
+                    paid_call_source,
+                    paid_stateless_source,
+                    semantic_continuation,
+                    cost,
+                )
             } else {
-                retained_binary_match_debit
-                    .unwrap_or_else(|| self.selected_instruction_cost(instr, &module_arc, ip))
+                // No obligation holds: the instruction pays its static cost,
+                // unless an exact comparison resumes a semantic continuation.
+                let semantic_continuation = matches!(
+                    instr,
+                    Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
+                ) && self
+                    .proc_ctx
+                    .as_ref()
+                    .and_then(|context| context.lexical_semantics.as_ref())
+                    .is_some_and(|context| {
+                        context.workspace.instruction_barrier_matches(
+                            ip,
+                            PreparedLexicalSemanticPurpose::ExactEquality,
+                        )
+                    });
+                let cost = if semantic_continuation {
+                    0
+                } else {
+                    self.selected_instruction_cost(instr, &module_arc, ip)
+                };
+                (false, false, false, semantic_continuation, cost)
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
             #[cfg(feature = "test-observability")]
             {
                 dispatch_observation::note_instruction();
-                if self.process.selected_completed_call_trace_entry.is_some()
-                    || self.process.admitted_beam_call_entry.is_some()
-                    || self.process.paid_call_source.is_some()
-                    || self.process.resident_stateless_bif.is_some()
-                    || self.process.saved_call_refresh_pending
-                    || self.process.has_native_call_state()
-                    || self.process.debugger_x_context.is_some()
-                {
+                if gated {
                     dispatch_observation::note_gate_check();
                 }
             }
@@ -10038,7 +10068,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // budget. OTP's Move uses Goto(dis_next), not DISPATCH.
                 // Internal pressure and instruction-limit stops need their own
                 // authored context. A callsite's target arity is not its frame.
-                self.process.debugger_x_context = None;
+                self.process.gates.expire_debugger_x_context();
 
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
@@ -10059,8 +10089,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && (P::YieldStrategy::should_yield(fcalls)
                             || self.original_call_has_pending_controls())))
             {
-                if self.process.paid_call_source.is_none() {
-                    self.process.paid_call_source = Some(PaidCallSource {
+                if self.process.gates.paid_call_source().is_none() {
+                    *self.process.gates.paid_call_source_mut() = Some(PaidCallSource {
                         owner: Arc::clone(&self.cur_module.owner().record),
                         ip,
                     });
@@ -10070,11 +10100,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 fcalls_before_instruction = fcalls;
                 cost = 0;
             }
-            let deferred_saved_call_refresh = self.process.saved_call_refresh_pending;
+            let deferred_saved_call_refresh = self.process.gates.saved_call_refresh_pending();
             // The retirement record is a large by-value struct. With no native
             // call state published there is nothing to retire, so skip building
             // and moving it on every instruction.
-            let consumed_native_debit = self.process.has_native_call_state().then(|| {
+            let consumed_native_debit = (self.process.gates.bits() & dispatch_gates::NATIVE_STATE
+                != 0
+                && self.process.has_native_call_state())
+            .then(|| {
                 self.process.consume_native_instruction_debit(
                     ip,
                     self.cur_module.owner(),
@@ -10083,7 +10116,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
             // The stopped view expires before the original register bank can
             // change. A later park must publish its own exact context.
-            self.process.debugger_x_context = None;
+            self.process.gates.expire_debugger_x_context();
             match self.dispatch_instr(
                 instr,
                 &module_arc,
@@ -10106,7 +10139,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                 Err(DispatchStop::Error(e @ InterpError::Yielded { resume_ip }))
                     if deferred_saved_call_refresh
-                        && !self.process.saved_call_refresh_pending
+                        && !self.process.gates.saved_call_refresh_pending()
                         && resume_ip == ip
                         && module_arc.same_owner(self.cur_module.owner()) =>
                 {
@@ -10271,7 +10304,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process
                             .park_stateless_bif_prebody(request)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;
-                        self.process.paid_call_source = None;
+                        *self.process.gates.paid_call_source_mut() = None;
                         self.save_dispatch_module();
                         return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
                     }
@@ -10403,7 +10436,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady { .. })) => {
                     // The completed original call owns its destination and
                     // continuation; it never re-executes this source opcode.
-                    self.process.paid_call_source = None;
+                    *self.process.gates.paid_call_source_mut() = None;
                     self.save_dispatch_module();
                     return Err(e);
                 }
@@ -11456,11 +11489,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // than the trivial/guard path, so the flush/reload they pay is off the
         // hottest path.
 
-        if self.process.admitted_beam_call_entry.is_some() {
+        if self.process.gates.admitted_beam_call_entry().is_some() {
             return self.with_canonical_dispatch(ip, fcalls, |s| {
                 let entry = s
                     .process
-                    .admitted_beam_call_entry
+                    .gates
+                    .admitted_beam_call_entry_mut()
                     .take()
                     .expect("validated original local entry");
                 match entry.hooks {
@@ -11490,7 +11524,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::Label { .. } => {
                 if self
                     .process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .is_some_and(|holder| {
                         holder.resume_ip == *ip
@@ -12160,7 +12195,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let owner = self.cur_module.owner().dispatch_borrow();
             self.finish_debugger_entry(&owner)?;
         }
-        if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+        if let Some(holder) = self.process.gates.resident_stateless_bif().as_ref()
             && holder.resume_ip == self.process.ip
             && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
         {
@@ -12177,7 +12212,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .try_intercept_local_runtime_debugger(arity, entry, self.process.ip)
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         }
-        if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+        if let Some(holder) = self.process.gates.resident_stateless_bif().as_ref()
             && holder.resume_ip == self.process.ip
             && holder.site == ResidentStatelessBifSite::NifStartBifIntercept
         {
@@ -12303,6 +12338,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         false
+    }
+
+    /// Whether the next instruction must run the full per-instruction checks.
+    /// A clear word means no gated condition holds; debug builds prove it.
+    #[inline(always)]
+    fn instruction_is_gated(&mut self) -> bool {
+        #[cfg(feature = "test-observability")]
+        if dispatch_observation::all_slow() {
+            return true;
+        }
+        if self.process.gates.bits() == 0 {
+            debug_assert_eq!(
+                self.process.dispatch_obligations(),
+                0,
+                "a dispatch obligation holds with its gate clear"
+            );
+            return false;
+        }
+        self.process.refresh_dispatch_obligations();
+        true
     }
 
     /// A normal native result reached its exact caller CP. The frame retains
@@ -12527,11 +12582,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if let Some(origin) = marks.native_origin.as_ref()
                     && self
                         .process
-                        .selected_completed_call_trace_entry
+                        .gates
+                        .selected_completed_call_trace_entry()
                         .as_ref()
                         .is_some_and(|entry| entry.generation == origin.generation)
                 {
-                    self.process.selected_completed_call_trace_entry = None;
+                    *self.process.gates.selected_completed_call_trace_entry_mut() = None;
                 }
                 let vm = self
                     .proc_ctx
@@ -12664,11 +12720,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if let Some(origin) = mark.native_origin.as_ref()
                         && self
                             .process
-                            .selected_completed_call_trace_entry
+                            .gates
+                            .selected_completed_call_trace_entry()
                             .as_ref()
                             .is_some_and(|entry| entry.generation == origin.generation)
                     {
-                        self.process.selected_completed_call_trace_entry = None;
+                        *self.process.gates.selected_completed_call_trace_entry_mut() = None;
                     }
                 }
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
@@ -12795,7 +12852,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && P::YieldStrategy::should_yield(self.process.fcalls)
         {
             // OTP DISPATCH_RETURN saves X0 after restoring the caller's CP.
-            self.process.debugger_x_context = Some(SavedDebuggerXContext {
+            *self.process.gates.debugger_x_context_mut() = Some(SavedDebuggerXContext {
                 owner: Arc::clone(&self.cur_module.owner().record),
                 ip: self.process.ip,
                 live: 1,
@@ -13155,7 +13212,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     // A retained evaluation or completed entry always uses the original path.
     fn selected_call_trace_is_idle(&self) -> bool {
         if self.process.selected_call_trace.is_some()
-            || self.process.selected_completed_call_trace_entry.is_some()
+            || self
+                .process
+                .gates
+                .selected_completed_call_trace_entry()
+                .is_some()
         {
             return false;
         }
@@ -13236,7 +13297,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
-        if let Some(entry) = self.process.selected_completed_call_trace_entry.take()
+        if let Some(entry) = self
+            .process
+            .gates
+            .selected_completed_call_trace_entry_mut()
+            .take()
             && entry.ip == self.process.ip
             && entry.owner.same_owner(self.cur_module.owner())
             && entry.module == module
@@ -14070,7 +14135,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )? {
             return Ok(());
         }
-        if let Some(entry) = self.process.selected_completed_call_trace_entry.as_ref()
+        if let Some(entry) = self
+            .process
+            .gates
+            .selected_completed_call_trace_entry()
+            .as_ref()
             && entry.ip == self.process.ip
             && entry.owner.same_owner(self.cur_module.owner())
             && &entry.module == module
@@ -14136,6 +14205,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ip = self.process.ip;
         let prior_depth = self.process.call_stack.len();
         if let Some(mark) = mark.as_mut() {
+            self.process.gates.note_native_return_trace();
             mark.native_origin = Some(SelectedNativeTraceOrigin {
                 generation,
                 owner: self.cur_module.owner().catch_owner(),
@@ -14160,17 +14230,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 native_caller: None,
             });
         }
-        self.process.selected_completed_call_trace_entry = Some(SelectedCompletedCallTraceEntry {
-            generation,
-            owner,
-            ip,
-            module: module.clone(),
-            function: function.clone(),
-            arity,
-            tail: tail_call,
-            trace_frame_depth: (self.process.call_stack.len() != prior_depth)
-                .then_some(prior_depth),
-        });
+        *self.process.gates.selected_completed_call_trace_entry_mut() =
+            Some(SelectedCompletedCallTraceEntry {
+                generation,
+                owner,
+                ip,
+                module: module.clone(),
+                function: function.clone(),
+                arity,
+                tail: tail_call,
+                trace_frame_depth: (self.process.call_stack.len() != prior_depth)
+                    .then_some(prior_depth),
+            });
         Ok(())
     }
 
@@ -14525,7 +14596,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // The exact target generation, trace admission, frame and argument bank
         // are already committed. Resume only the remaining original entry hooks.
-        self.process.admitted_beam_call_entry = Some(AdmittedBeamCallEntry {
+        *self.process.gates.admitted_beam_call_entry_mut() = Some(AdmittedBeamCallEntry {
             owner: Arc::clone(&self.cur_module.owner().record),
             ip: target_ip,
             arity,
@@ -14546,7 +14617,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let stop_before_hooks = self.call_prebody_stop_due();
         // Committing the target consumes this invocation's source receipt even
         // when a recursive tail call keeps the same generation and coordinate.
-        self.process.paid_call_source = None;
+        *self.process.gates.paid_call_source_mut() = None;
         if stop_before_hooks {
             let arity = self
                 .cur_module
@@ -14559,7 +14630,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     kind,
                 }
             });
-            self.process.admitted_beam_call_entry = Some(AdmittedBeamCallEntry {
+            *self.process.gates.admitted_beam_call_entry_mut() = Some(AdmittedBeamCallEntry {
                 owner: Arc::clone(&self.cur_module.owner().record),
                 ip: entry_ip,
                 arity,
@@ -14577,7 +14648,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn retire_paid_call_source_after_transition(&mut self) {
-        if let Some(source) = &self.process.paid_call_source {
+        if let Some(source) = &self.process.gates.paid_call_source() {
             let owner = self
                 .cur_module
                 .0
@@ -14585,13 +14656,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .or(self.process.dispatch_module.as_ref())
                 .expect("call admission retains its actual active or saved owner");
             if !source.matches(owner, self.process.ip) {
-                self.process.paid_call_source = None;
+                *self.process.gates.paid_call_source_mut() = None;
             }
         }
     }
 
     fn paid_call_prebody_yield(&self, step: &Result<DispatchStep, InterpError>) -> bool {
-        matches!(step, Err(InterpError::Yielded { resume_ip }) if self.process.paid_call_source.as_ref().is_some_and(|source| source.matches(self.cur_module.owner(), *resume_ip)))
+        matches!(step, Err(InterpError::Yielded { resume_ip }) if self.process.gates.paid_call_source().as_ref().is_some_and(|source| source.matches(self.cur_module.owner(), *resume_ip)))
     }
 
     fn drain_admitted_stop_signals(&mut self) -> Result<(), InterpError> {
@@ -14720,7 +14791,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let installed = self
                 .process
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| holder.target == ResidentBifTarget::CodeAtomicLoad);
             let inputs = if installed {
@@ -15751,7 +15823,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
         let target = self
             .process
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .and_then(|holder| {
                 if holder.resume_ip != ip || !holder.owner.same_dispatch_owner(owner) {
@@ -17026,7 +17099,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(NativeEntryInterceptKind::Apply2 | NativeEntryInterceptKind::Apply3)
             );
         if self.call_prebody_stop_due()
-            && self.process.paid_call_source.is_some()
+            && self.process.gates.paid_call_source().is_some()
             && !is_apply_instruction
             && Self::module_may_intercept(module_name)
             // File claimants retain their original prebody holders, or stop
@@ -17038,7 +17111,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resume_ip: self.process.ip,
             }));
         }
-        if self.process.saved_call_refresh_pending
+        if self.process.gates.saved_call_refresh_pending()
             && self
                 .bif_table
                 .resolve_bif(module, function, arity)
@@ -17786,7 +17859,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn original_call_has_pending_controls(&self) -> bool {
         self.preemptible
             && P::ALLOW_PREEMPTION
-            && (self.process.paid_call_source.is_some()
+            && (self.process.gates.paid_call_source().is_some()
                 || self
                     .process
                     .pending_native_external_call_matches(self.cur_module.owner(), self.process.ip))
@@ -17949,7 +18022,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());
-            self.process.paid_call_source = None;
+            *self.process.gates.paid_call_source_mut() = None;
             self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
                 call: retained.take().expect("validated original prebody call"),
                 stage: ParkedResidentProcessBifTrapStage::BeforeBody,
@@ -18308,7 +18381,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
     ) -> Result<DispatchStep, InterpError> {
-        if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+        if let Some(holder) = self.process.gates.resident_stateless_bif().as_ref()
             && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
             && holder.runtime_debugger_notify.is_some()
             && matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return))
@@ -18324,7 +18397,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // The ready result and destination are admitted before registry effects.
         // Keep the sole registry loan through its allocation-free mutation; a
         // capacity refusal leaves the original ready holder completely intact.
-        let mut line_breakpoint = if let Some(holder) = self.process.resident_stateless_bif.as_ref()
+        let mut line_breakpoint = if let Some(holder) =
+            self.process.gates.resident_stateless_bif().as_ref()
             && matches!(holder.terminal, Some(ResidentStatelessBifTerminal::Return))
             && let Some(ErlDebuggerBreakpointVerdict::Accepted { install, .. }) =
                 holder.erl_debugger_breakpoint.as_ref()
@@ -18347,7 +18421,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let holder = self
             .process
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let mut owner = Some(holder);
@@ -18432,7 +18507,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(DispatchStep::Continue)
                 }
                 ResidentStatelessBifTerminal::MailboxAwait => {
-                    self.process.resident_stateless_bif = owner.take();
+                    *self.process.gates.resident_stateless_bif_mut() = owner.take();
                     Err(ResidentStatelessBifFailure::StaleRequest.into())
                 }
                 ResidentStatelessBifTerminal::Exception => {
@@ -18654,9 +18729,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && func_name == "add"
             && !is_tail
             && self.bif_table.is_selected_counters_add(bif_ref)
-            && self.process.resident_stateless_bif.is_none()
+            && self.process.gates.resident_stateless_bif().is_none()
             && self.process.selected_call_trace.is_none()
-            && self.process.selected_completed_call_trace_entry.is_none()
+            && self
+                .process
+                .gates
+                .selected_completed_call_trace_entry()
+                .is_none()
             && self.process.resident_lexical_semantic.identity.is_none()
             && self.proc_ctx.as_deref().is_some_and(|ctx| {
                 self.cur_module
@@ -18674,7 +18753,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name == "erlang"
             && func_name == "++"
             && arg_count == 2
-            && self.process.resident_stateless_bif.is_none()
+            && self.process.gates.resident_stateless_bif().is_none()
             && self.process.selected_call_trace.is_none()
             && self.process.resident_lexical_semantic.identity.is_none()
             && self.proc_ctx.as_deref().is_some_and(|ctx| {
@@ -18858,7 +18937,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if native_boundary_scope.is_some()
             && !self
                 .process
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| {
                     self.process
@@ -19218,7 +19298,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if native_boundary_scope.is_some()
             && !self
                 .process
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| {
                     self.process
@@ -19531,7 +19612,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(None);
         };
         let semantic = &self.process.resident_lexical_semantic;
-        let clear = self.process.resident_stateless_bif.is_none()
+        let clear = self.process.gates.resident_stateless_bif().is_none()
             && self.process.selected_call_trace.is_none()
             && semantic.identity.is_none()
             && semantic.roots.is_empty()
@@ -19631,7 +19712,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // materializing and invoking the process provider again.
             if self
                 .process
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| holder.terminal.is_some())
             {
@@ -20880,7 +20962,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if environment_len != env.len() || *arity > u32::from(u8::MAX) {
                 return Err(InterpError::MalformedLexicalOperand);
             }
-            if self.process.resident_stateless_bif.is_some() {
+            if self.process.gates.resident_stateless_bif().is_some() {
                 // The original holder already retains the qualified FunT answer.
                 // Replay validates that same owner and request before consuming
                 // its terminal; it does not reconstruct creation metadata.

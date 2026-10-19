@@ -181,8 +181,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.retain_resident_code_mutation_retirement(
                 ResidentCodeMutationRetirement::Permission(permission),
             );
-            let Some(ResidentCodeMutationRetirement::Permission(permission)) =
-                self.process.resident_code_mutation_retirement.as_ref()
+            let Some(ResidentCodeMutationRetirement::Permission(permission)) = self
+                .process
+                .gates
+                .resident_code_mutation_retirement()
+                .as_ref()
             else {
                 unreachable!("purge preparation owns its mutation permission")
             };
@@ -524,8 +527,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut guard = server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
-            self.process.resident_code_mutation_retirement.as_ref()
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) = self
+            .process
+            .gates
+            .resident_code_mutation_retirement()
+            .as_ref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
@@ -546,8 +552,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut guard = server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
-            self.process.resident_code_mutation_retirement.as_ref()
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) = self
+            .process
+            .gates
+            .resident_code_mutation_retirement()
+            .as_ref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
@@ -593,8 +602,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut guard = server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(ResidentCodeMutationRetirement::Permission(permission)) =
-            self.process.resident_code_mutation_retirement.as_ref()
+        let Some(ResidentCodeMutationRetirement::Permission(permission)) = self
+            .process
+            .gates
+            .resident_code_mutation_retirement()
+            .as_ref()
         else {
             unreachable!("purge settlement owns its mutation permission")
         };

@@ -1541,12 +1541,16 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
     let guarded = Arc::new(AtomicBool::new(false));
     let callback_drops = Arc::new(AtomicUsize::new(0));
     let source_drops = Arc::new(AtomicUsize::new(0));
-    process.resident_stateless_bif.as_mut().unwrap().terminal =
-        Some(ResidentStatelessBifTerminal::Trap(Box::pin(CallbackDrop {
-            drops: Arc::clone(&callback_drops),
-            in_scope: Arc::clone(&in_scope),
-            guarded: Arc::clone(&guarded),
-        })));
+    process
+        .gates
+        .resident_stateless_bif_mut()
+        .as_mut()
+        .unwrap()
+        .terminal = Some(ResidentStatelessBifTerminal::Trap(Box::pin(CallbackDrop {
+        drops: Arc::clone(&callback_drops),
+        in_scope: Arc::clone(&in_scope),
+        guarded: Arc::clone(&guarded),
+    })));
     let resource = dreamvm_term::ResourceRef::from_erased(
         Arc::new(ResourceDrop {
             drops: Arc::clone(&source_drops),
@@ -1579,14 +1583,14 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
     );
     let retirement = heap.with_term_scope(|_| {
         in_scope.store(true, Ordering::SeqCst);
-        let owner = process.resident_stateless_bif.take().unwrap();
+        let owner = process.gates.resident_stateless_bif_mut().take().unwrap();
         let owner = match owner.try_retire_nonfinal(process.dispatch_module.as_ref().unwrap()) {
             Err(owner) => owner,
             Ok(_) => panic!("a callback-bearing cohort must retain postlease retirement"),
         };
-        process.resident_stateless_bif = Some(owner);
+        *process.gates.resident_stateless_bif_mut() = Some(owner);
         let retirement = process.take_resident_nif_init_cancellation().unwrap();
-        assert!(process.resident_stateless_bif.is_none());
+        assert!(process.gates.resident_stateless_bif().is_none());
         assert_eq!(process.ip, ip);
         assert_eq!(process.x_regs[0], original);
         assert_eq!(callback_drops.load(Ordering::SeqCst), 0);
@@ -1624,7 +1628,7 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
     };
     process.prepare_resident_stateless_bif(&request).unwrap();
     drop(request);
-    let owner = process.resident_stateless_bif.take().unwrap();
+    let owner = process.gates.resident_stateless_bif_mut().take().unwrap();
     let mismatch = ExecutionModuleOwner::activated(Arc::clone(&module));
     let owner = match owner.try_retire_nonfinal(&mismatch) {
         Err(owner) => owner,
@@ -1816,6 +1820,7 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
         owner.plan.session_handle = weak.upgrade();
         drop(handle);
         process.selected_trace_pattern_compile = Some(owner);
+        process.gates.note_trace_pattern();
         let retirement = process.take_resident_nif_init_cancellation().unwrap();
         assert!(process.selected_trace_pattern_compile.is_none());
         assert_eq!(process.ip, ip);
@@ -2055,7 +2060,7 @@ fn binary_match_admission_preserves_spilled_alias_roots_and_refusal_precedence()
         ),
         Err(InterpError::StatelessBifDispatchRequested { .. })
     ));
-    let holder = process.resident_stateless_bif.as_ref().unwrap();
+    let holder = process.gates.resident_stateless_bif().as_ref().unwrap();
     let answer = holder.binary_match.as_ref().unwrap();
     assert_eq!(answer.input_count, 1);
     assert_eq!(answer.destinations.as_slice(), destinations.as_slice());
@@ -2114,7 +2119,7 @@ fn binary_match_admission_preserves_spilled_alias_roots_and_refusal_precedence()
                 ))
             ));
         }
-        assert!(process.resident_stateless_bif.is_none());
+        assert!(process.gates.resident_stateless_bif().is_none());
         assert_eq!(
             (
                 process.ip,
@@ -3263,7 +3268,7 @@ fn dynamic_apply_captures_stateless_arguments_before_outer_restore() {
         // The enclosing apply restores its own inputs before the BIF
         // callback and exception materializer consume the target cohort.
         process.x_regs[..outer_arity].copy_from_slice(&outer[..outer_arity]);
-        let holder = process.resident_stateless_bif.as_ref().unwrap();
+        let holder = process.gates.resident_stateless_bif().as_ref().unwrap();
         assert_eq!(&*holder.arguments, &target);
     }
 }
@@ -3617,7 +3622,8 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
     );
     assert_eq!(zero_request.destination, Register::X(7));
     assert!(
-        zero.resident_stateless_bif
+        zero.gates
+            .resident_stateless_bif()
             .as_ref()
             .unwrap()
             .arguments
@@ -3642,7 +3648,8 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
     let one_request = resident_pdict_request(one_error);
     assert_eq!(one_request.destination, Register::X(3));
     assert_eq!(
-        one.resident_stateless_bif
+        one.gates
+            .resident_stateless_bif()
             .as_ref()
             .unwrap()
             .arguments
@@ -3671,7 +3678,7 @@ fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
     let two_request = resident_pdict_request(two_error);
     assert_eq!(two_request.destination, Register::Y(0));
     assert_eq!(two_request.literal_slots.as_ref(), &[0]);
-    let holder = two.resident_stateless_bif.as_ref().unwrap();
+    let holder = two.gates.resident_stateless_bif().as_ref().unwrap();
     assert_eq!(holder.arguments[0], two.nil_word);
     assert_eq!(holder.arguments[1], original_destination);
     assert_eq!(two.y_stack[0], original_destination);
@@ -3737,7 +3744,8 @@ fn selected_bif0_static_hint_preserves_dictionary_route_and_xy_destination() {
             assert!(!request.tail);
             assert!(
                 process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .unwrap()
                     .arguments
@@ -3817,7 +3825,7 @@ fn selected_bif0_process_hint_validates_slot_before_destination_or_effects() {
             (process.ip, process.fcalls, process.x_regs.clone()),
             original
         );
-        assert!(process.resident_stateless_bif.is_none());
+        assert!(process.gates.resident_stateless_bif().is_none());
         assert!(process.y_stack.is_empty());
     }
 }
@@ -3894,7 +3902,8 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
             assert!(process.take_stateless_bif_prebody(&foreign_owner).is_err());
             assert!(
                 process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .unwrap()
                     .prebody_request
@@ -3904,7 +3913,8 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
             assert!(process.take_stateless_bif_prebody(&original_owner).is_err());
             assert!(
                 process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .unwrap()
                     .prebody_request
@@ -3955,7 +3965,7 @@ fn stateless_prebody_keeps_the_original_packet_and_paid_entry() {
             "only an unpaid source charges CallExt before Return"
         );
         assert!(
-            process.resident_stateless_bif.is_none(),
+            process.gates.resident_stateless_bif().is_none(),
             "terminal consumes the same receipt"
         );
     }
@@ -4191,7 +4201,8 @@ fn selected_local_replacement_fallback_preserves_entry_and_rejects_terminal() {
             );
             assert!(
                 process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .unwrap()
                     .terminal
@@ -4203,7 +4214,7 @@ fn selected_local_replacement_fallback_preserves_entry_and_rejects_terminal() {
                 .finish_resident_stateless_local_fallback(&request)
                 .unwrap();
             assert_eq!(process.ip, 1);
-            assert!(process.resident_stateless_bif.is_none());
+            assert!(process.gates.resident_stateless_bif().is_none());
             assert!(
                 process
                     .finish_resident_stateless_local_fallback(&request)
@@ -4304,7 +4315,7 @@ fn selected_process_alias_consumes_ready_terminal_once() {
             process.next_resident_stateless_bif_generation,
             original_generation
         );
-        assert!(process.resident_stateless_bif.is_none());
+        assert!(process.gates.resident_stateless_bif().is_none());
         let actual = match destination {
             Register::X(index) => process.x_regs[usize::from(index)],
             Register::Y(_) => process.y_stack[0],
@@ -4316,7 +4327,8 @@ fn selected_process_alias_consumes_ready_terminal_once() {
 #[cfg(target_pointer_width = "64")]
 fn arm_test_pdict_return(process: &mut Process, result: ProcessWord) {
     let holder = process
-        .resident_stateless_bif
+        .gates
+        .resident_stateless_bif_mut()
         .as_mut()
         .expect("the fresh pdict request retains its generic holder");
     holder.result = result;
@@ -7711,7 +7723,7 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
     let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None)
         .with_preemptible(false);
     let original_ip = dispatcher.process.ip;
-    dispatcher.process.paid_call_source = Some(PaidCallSource {
+    *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
         owner: Arc::clone(&dispatcher.cur_module.owner().record),
         ip: original_ip,
     });
@@ -7721,7 +7733,7 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
     ));
     assert_eq!(dispatcher.process.ip, original_ip);
     assert_eq!(dispatcher.process.fcalls, 17);
-    assert!(dispatcher.process.paid_call_source.is_none());
+    assert!(dispatcher.process.gates.paid_call_source().is_none());
 }
 
 #[test]
@@ -7778,9 +7790,10 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
             process.fcalls, 0,
             "one original remote-call debit per invocation"
         );
-        assert!(process.paid_call_source.is_none());
+        assert!(process.gates.paid_call_source().is_none());
         let pending = process
-            .admitted_beam_call_entry
+            .gates
+            .admitted_beam_call_entry()
             .as_ref()
             .expect("the original callee's remaining entry hooks");
         assert_eq!(pending.ip, entry);
@@ -7982,11 +7995,16 @@ fn real_embedded_file_call_retains_its_original_prebody_cohort() {
             "complete original bank stays rooted"
         );
         assert!(
-            dispatcher.process.paid_call_source.is_none(),
+            dispatcher.process.gates.paid_call_source().is_none(),
             "the cohort owns its receipt"
         );
         assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
-        let holder = dispatcher.process.resident_stateless_bif.as_ref().unwrap();
+        let holder = dispatcher
+            .process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .unwrap();
         assert_eq!(holder.target, ResidentBifTarget::CompatibilityBuild);
         assert_eq!(holder.resume_ip, dispatcher.process.ip);
         assert!(
@@ -8161,7 +8179,12 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
         "the rooted build promotes to its holder"
     );
     assert_eq!(process.x_regs[0], original_input);
-    let before_holder_input = process.resident_stateless_bif.as_ref().unwrap().arguments[0];
+    let before_holder_input = process
+        .gates
+        .resident_stateless_bif()
+        .as_ref()
+        .unwrap()
+        .arguments[0];
     assert_eq!(before_holder_input, original_input);
     let target = process
         .prepare_resident_stateless_bif(&request)
@@ -8223,7 +8246,12 @@ fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
             .into_parts()
             .0
     });
-    let moved_holder_input = process.resident_stateless_bif.as_ref().unwrap().arguments[0];
+    let moved_holder_input = process
+        .gates
+        .resident_stateless_bif()
+        .as_ref()
+        .unwrap()
+        .arguments[0];
     assert_ne!(process.x_regs[0], original_input, "the source list moved");
     assert_ne!(
         moved_holder_input, before_holder_input,
@@ -8454,7 +8482,8 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
                 ));
                 assert!(
                     process
-                        .resident_stateless_bif
+                        .gates
+                        .resident_stateless_bif()
                         .as_ref()
                         .unwrap()
                         .terminal
@@ -9187,7 +9216,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             Err(DispatchStop::Error(InterpError::ResidentYieldingBifReady))
         ));
         assert!(dispatcher.process.has_resident_yielding_bif());
-        assert!(dispatcher.process.resident_stateless_bif.is_none());
+        assert!(dispatcher.process.gates.resident_stateless_bif().is_none());
     }
     for target_accepts in [false, true] {
         let atoms = Arc::new(make_atom_table());
@@ -9288,7 +9317,8 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             .unwrap();
         drop(vacant_request);
         let vacant = process
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .take()
             .unwrap()
             .try_retire_nonfinal(process.dispatch_module.as_ref().unwrap())
@@ -9343,15 +9373,26 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             .finish_resident_stateless_bif_yielding(target, start)
             .unwrap();
         process.stateless_vacant = Some(vacant);
-        let identity = process.resident_stateless_bif.as_ref().unwrap().generation;
+        let identity = process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .unwrap()
+            .generation;
         assert!(matches!(
-            process.resident_stateless_bif.as_ref().unwrap().terminal,
+            process
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .unwrap()
+                .terminal,
             Some(ResidentStatelessBifTerminal::Yielding(_))
         ));
         let original_ip = process.ip;
         let original_fcalls = process.fcalls;
         let original_roots = process
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .unwrap()
             .arguments
@@ -9407,11 +9448,21 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                 assert_eq!(process.ip, original_ip);
                 assert_eq!(process.fcalls, original_fcalls);
                 assert_eq!(
-                    process.resident_stateless_bif.as_ref().unwrap().generation,
+                    process
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .unwrap()
+                        .generation,
                     identity
                 );
                 assert_eq!(
-                    process.resident_stateless_bif.as_ref().unwrap().arguments,
+                    process
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .unwrap()
+                        .arguments,
                     original_roots
                 );
                 assert_eq!(
@@ -9424,7 +9475,12 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                     original_counts
                 );
                 assert!(matches!(
-                    process.resident_stateless_bif.as_ref().unwrap().terminal,
+                    process
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .unwrap()
+                        .terminal,
                     Some(ResidentStatelessBifTerminal::Yielding(_))
                 ));
                 resume_original_seed(&mut process, &target_module, &target_bifs);
@@ -9465,11 +9521,21 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             assert_eq!(process.ip, original_ip);
             assert_eq!(process.fcalls, original_fcalls);
             assert_eq!(
-                process.resident_stateless_bif.as_ref().unwrap().generation,
+                process
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .unwrap()
+                    .generation,
                 identity
             );
             assert_eq!(
-                process.resident_stateless_bif.as_ref().unwrap().arguments,
+                process
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .unwrap()
+                    .arguments,
                 original_roots
             );
             assert_eq!(
@@ -9482,7 +9548,12 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                 original_counts
             );
             assert!(matches!(
-                process.resident_stateless_bif.as_ref().unwrap().terminal,
+                process
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .unwrap()
+                    .terminal,
                 Some(ResidentStatelessBifTerminal::Yielding(_))
             ));
             resume_original_seed(&mut process, &module, &bifs);

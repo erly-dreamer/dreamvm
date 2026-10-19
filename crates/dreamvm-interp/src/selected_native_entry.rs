@@ -375,6 +375,7 @@ impl ConsumedNativeInstructionDebit {
             return false;
         }
         if let Some(active) = self.active {
+            process.gates.note_native_state();
             process.native_local_call.active = Some(active);
         }
         if let Some((_, paid)) = self.pending_external {
@@ -1969,7 +1970,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         self.validate_native_local_call_entry(request)?;
-        self.debugger_x_context = None;
+        self.gates.expire_debugger_x_context();
         Ok(callback(NativeLocalCallLoan {
             process: self,
             heap: scope,
@@ -2112,6 +2113,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_resume: true,
             slot_steps: 0,
         };
+        self.gates.note_native_state();
         self.native_local_call.active = Some(state);
         if let Some(mut retirement) = attachment.retirement.take() {
             retirement.returned();
@@ -2167,9 +2169,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// attempt, so it must service those controls rather than defer again.
     #[doc(hidden)]
     pub fn has_unadmitted_native_external_call(&self) -> bool {
-        self.paid_call_source.is_none()
+        self.gates.paid_call_source().is_none()
             && self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_none_or(|holder| holder.prebody_request.is_none())
             && !self
@@ -2611,6 +2614,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             },
             offset: InstructionOffset::new(target_ip),
         };
+        self.process.gates.note_native_state();
         self.process.native_local_call.active = Some(NativeLocalCallState {
             owner: owner.shared_dispatch_borrow(),
             generation,
@@ -2753,6 +2757,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
         attachment.state = self.process.native_local_call.active.take();
         attachment.successor = action.target.map(|target| target.source());
+        self.process.gates.note_native_state();
         self.process.native_local_call.pending_external = Some(attachment);
         Ok(())
     }
@@ -3176,7 +3181,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         // The original source and complete current bank now agree. Preserve
         // the same authored call/result prefix as an interpreted stop, without
         // treating the native transport bank or root inventory as an extent.
-        self.process.debugger_x_context = SavedDebuggerXContext::at_source(
+        *self.process.gates.debugger_x_context_mut() = SavedDebuggerXContext::at_source(
             &self.request.owner.0,
             frame.source.offset.index(),
             &module.instructions[frame.source.offset.index()],
@@ -3581,9 +3586,13 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
     ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
         if !matches!(arguments[1], NativeIntegerSlot::Small(_))
             || !matches!(arguments[2], NativeIntegerSlot::Small(_))
-            || self.process.resident_stateless_bif.is_some()
+            || self.process.gates.resident_stateless_bif().is_some()
             || self.process.selected_call_trace.is_some()
-            || self.process.selected_completed_call_trace_entry.is_some()
+            || self
+                .process
+                .gates
+                .selected_completed_call_trace_entry()
+                .is_some()
             || self.process.resident_lexical_semantic.identity.is_some()
         {
             return Ok(None);
@@ -3869,6 +3878,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 offset: InstructionOffset::new(success_ip),
             });
             attachment.state = self.process.native_local_call.active.take();
+            self.process.gates.note_native_state();
             self.process.native_local_call.pending_external = Some(attachment);
         }
         let call_ext = self.op_call_ext_with_prepared_scope(
@@ -4804,8 +4814,10 @@ mod deferred_history_debit_tests {
             if external {
                 let mut attachment = NativeExternalCallerAttachmentBox::try_new(None).unwrap();
                 attachment.state = Some(state(mode));
+                process.gates.note_native_state();
                 process.native_local_call.pending_external = Some(attachment);
             } else {
+                process.gates.note_native_state();
                 process.native_local_call.active = Some(state(mode));
             }
             assert!(matches!(
@@ -4813,7 +4825,7 @@ mod deferred_history_debit_tests {
                 Err(InterpError::Yielded { resume_ip: 0 }),
             ));
             assert_eq!(process.fcalls, 100);
-            assert!(!process.saved_call_refresh_pending);
+            assert!(!process.gates.saved_call_refresh_pending());
             assert!(process.native_instruction_already_paid(0, &owner));
             let retained = if external {
                 process

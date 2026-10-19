@@ -32,14 +32,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_direct_process_bif_invocation(call, current_owner)?;
         let Self {
             x_regs,
-            resident_stateless_bif,
+            gates,
             fcalls,
-            resident_code_mutation_retirement,
             ..
         } = self;
         let (arguments, mut call_backend) = match call.materialized_target {
             Some(target) => {
-                let holder = resident_stateless_bif
+                let holder = gates
+                    .resident_stateless_bif_mut()
                     .as_mut()
                     .filter(|holder| holder.generation == target.generation)
                     .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
@@ -57,7 +57,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .get(..call.argument_count)
                     .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
                 let mut backend = ResidentStatelessBifCallBackend::new(true);
-                backend.direct_retirement = Some(resident_code_mutation_retirement);
+                backend.direct_retirement = Some(gates.lend_resident_code_mutation_retirement());
                 (arguments, backend)
             }
         };
@@ -151,38 +151,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         prior: None,
                     };
             }
-            return Ok((
-                match call_backend.terminal.take() {
-                    Some(terminal) => ResidentStatelessBifInvocation::Synchronous {
-                        terminal,
-                        retained_pins: std::mem::take(&mut call_backend.retained_pins),
-                    },
-                    None => ResidentStatelessBifInvocation::NotHandled,
+            let invocation = match call_backend.terminal.take() {
+                Some(terminal) => ResidentStatelessBifInvocation::Synchronous {
+                    terminal,
+                    retained_pins: std::mem::take(&mut call_backend.retained_pins),
                 },
+                None => ResidentStatelessBifInvocation::NotHandled,
+            };
+            drop(call_backend);
+            gates.settle_retirement_gate();
+            return Ok((
+                invocation,
                 Some(dreamvm_process::SelectedProcessBifEffect::Apply(request)),
             ));
         }
+        drop(call_backend);
+        gates.settle_retirement_gate();
         transaction
     }
 
     fn direct_process_bif_state_matches(&self, call: &ResidentProcessBifCall) -> bool {
         let operands_match = match call.materialized_target {
-            Some(target) => self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-                holder.generation == target.generation
-                    && holder.target == ResidentBifTarget::InlineProcessBif(call.bif)
-                    && holder.resume_ip == call.resume_ip
-                    && holder.site == call.site
-                    && holder.destination == call.destination
-                    && holder.fail == call.fail
-                    && holder.tail == call.tail
-                    && holder.owner.same_dispatch_owner(&call.owner)
-                    && holder.arguments.len() == call.argument_count
-                    && holder.literals_ready
-                    && holder.terminal.is_none()
-                    && holder.exception.is_none()
-            }),
+            Some(target) => self
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .is_some_and(|holder| {
+                    holder.generation == target.generation
+                        && holder.target == ResidentBifTarget::InlineProcessBif(call.bif)
+                        && holder.resume_ip == call.resume_ip
+                        && holder.site == call.site
+                        && holder.destination == call.destination
+                        && holder.fail == call.fail
+                        && holder.tail == call.tail
+                        && holder.owner.same_dispatch_owner(&call.owner)
+                        && holder.arguments.len() == call.argument_count
+                        && holder.literals_ready
+                        && holder.terminal.is_none()
+                        && holder.exception.is_none()
+                }),
             None => {
-                self.resident_stateless_bif.is_none() && call.argument_count <= self.x_regs.len()
+                self.gates.resident_stateless_bif().is_none()
+                    && call.argument_count <= self.x_regs.len()
             }
         };
         self.ip == call.resume_ip && operands_match
@@ -275,7 +285,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_direct_process_bif_call(call)?;
         if let Some(target) = call.materialized_target {
             return self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .filter(|holder| holder.generation == target.generation)
                 .and_then(|holder| holder.arguments.get(index))
@@ -532,7 +543,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     pub(crate) fn withdraw_resident_init_notification(&mut self) {
         if let Some(mut owner) = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .and_then(|holder| holder.init_notification.take())
         {
@@ -558,7 +570,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("validated request");
         let Some(call) = holder.init_notification.as_ref() else {
@@ -592,7 +605,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
         Ok(self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .and_then(|holder| holder.init_notification.as_ref())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?
@@ -613,7 +627,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     > {
         self.validate_resident_stateless_bif_request(request)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("validated request");
         let holder = &mut **holder;
@@ -642,7 +657,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<R, ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
         Ok(use_detach(
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .and_then(|holder| holder.init_notification.as_mut())
                 .and_then(|call| call.detach.as_mut())
@@ -657,7 +673,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentStatelessBifRequest,
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
-        self.resident_stateless_bif
+        self.gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .and_then(|holder| holder.init_notification.as_mut())
             .and_then(|call| call.detach.take())
@@ -673,7 +690,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
         let call = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .and_then(|holder| holder.init_notification.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;

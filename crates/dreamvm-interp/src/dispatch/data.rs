@@ -423,7 +423,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls_before_instruction: i32,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if self.process.resident_stateless_bif.is_none() {
+        if self.process.gates.resident_stateless_bif().is_none() {
             // A cons whose operands are registers and immediates, and that
             // fits, is built here: no request object, no root admission.
             if let Some(context) = self.proc_ctx.as_deref()
@@ -490,7 +490,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls_before_instruction: i32,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if self.process.resident_stateless_bif.is_none() {
+        if self.process.gates.resident_stateless_bif().is_none() {
             // A tuple whose operands are registers and immediates, and that
             // fits, is built here: no request object, no root admission.
             if let Some(context) = self.proc_ctx.as_deref()

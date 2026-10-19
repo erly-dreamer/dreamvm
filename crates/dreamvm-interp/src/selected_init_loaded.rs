@@ -104,7 +104,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentStatelessBifRequest,
     ) -> Result<bool, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != request.generation
@@ -113,11 +114,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        Ok(self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            matches!(
-                holder.compatibility_build.as_ref(),
-                Some(ResidentCompatibilityBuildAnswer::FetchLoaded(_))
-            )
-        }))
+        Ok(self
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                matches!(
+                    holder.compatibility_build.as_ref(),
+                    Some(ResidentCompatibilityBuildAnswer::FetchLoaded(_))
+                )
+            }))
     }
 }

@@ -255,7 +255,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
-        if let Some(entry) = &self.admitted_beam_call_entry
+        if let Some(entry) = &self.gates.admitted_beam_call_entry()
             && entry.ip == self.ip
             && self
                 .dispatch_module
@@ -264,7 +264,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Ok(entry.arity as usize);
         }
-        if let Some(context) = &self.debugger_x_context
+        if let Some(context) = &self.gates.debugger_x_context()
             && context.ip == self.ip
             && self
                 .dispatch_module

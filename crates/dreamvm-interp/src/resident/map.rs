@@ -7268,9 +7268,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
-            || self.paid_call_source.as_ref().is_some_and(|source| {
-                source.ip != request.resume_ip || !Arc::ptr_eq(&source.owner, &request.owner.0)
-            })
+            || self
+                .gates
+                .paid_call_source()
+                .as_ref()
+                .is_some_and(|source| {
+                    source.ip != request.resume_ip || !Arc::ptr_eq(&source.owner, &request.owner.0)
+                })
             || holder.live != request.live
             || holder.y_extent != request.y_extent
             || !holder.owner.same_dispatch_owner(&request.owner)
@@ -7321,7 +7325,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         } = holder.completion
         {
             let stateless = self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
             let stateless = &mut **stateless;
@@ -7343,7 +7348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ip = next_ip;
         // The original call is complete even when settlement bypasses the
         // dispatcher's canonical-state bridge. Retry paths retain its debit.
-        self.paid_call_source = None;
+        *self.gates.paid_call_source_mut() = None;
         self.resident_map_update = None;
         // The next interpreter entry consumes the ordinary tail-return path.
         // Arm it only after publication, never while a point retry is pending.

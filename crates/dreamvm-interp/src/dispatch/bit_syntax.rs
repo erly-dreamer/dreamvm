@@ -603,7 +603,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 name: "bs_match context operand was a literal",
             });
         }
-        if self.process.resident_stateless_bif.is_none() {
+        if self.process.gates.resident_stateless_bif().is_none() {
             let mut request = ResidentBinaryMatchRequest {
                 generation: self.process.next_resident_stateless_bif_generation,
                 resume_ip: self.process.ip,

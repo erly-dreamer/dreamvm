@@ -2725,10 +2725,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // typed failure edge that could strand already committed state.
         // This actual terminal supersedes the admitted callee before any
         // handler register/IP publication. Unfinished entry hooks must not run.
-        self.admitted_beam_call_entry = None;
-        self.paid_call_source = None;
+        *self.gates.admitted_beam_call_entry_mut() = None;
+        *self.gates.paid_call_source_mut() = None;
         if self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .is_some_and(|holder| holder.prebody_request.is_some())
         {
@@ -2747,7 +2748,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             self.parked_direct_process_bif_trap = None;
         }
-        self.debugger_x_context = None;
+        self.gates.expire_debugger_x_context();
         if self.call_stack[crossed_depth..].iter().any(|frame| {
             frame
                 .return_trace
@@ -2775,7 +2776,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .expect("a validated unwind request retains its installed exception");
         // A caught retry can revisit the same owner and IP. Its entry is a
         // new invocation, while crossed trace marks belong only to this unwind.
-        self.selected_completed_call_trace_entry = None;
+        *self.gates.selected_completed_call_trace_entry_mut() = None;
         // The caught registers below are a new execution frontier. A `live`
         // hint recorded by the abandoned instruction stream cannot describe
         // X0 through X3 after unwind, and retaining it can exclude the newly

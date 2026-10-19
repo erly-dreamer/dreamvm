@@ -887,7 +887,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentPortSettlementRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         if self.ip != request.resume_ip
-            || self.resident_stateless_bif.is_some()
+            || self.gates.resident_stateless_bif().is_some()
             || request.argument_count > self.x_regs.len()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
@@ -1201,13 +1201,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(());
         };
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
             || holder.target != ResidentBifTarget::InlineProcessBif(call.bif)
         {
-            self.resident_stateless_bif = Some(holder);
+            *self.gates.resident_stateless_bif_mut() = Some(holder);
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         self.retire_stateless_owner(holder);

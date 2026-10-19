@@ -17,7 +17,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         argument_count: usize,
     ) -> Result<(), InterpError> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.resume_ip == self.ip
@@ -45,7 +46,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(admission) = request.inline_admission.as_ref() else {
             return Ok(());
         };
-        if self.resident_stateless_bif.is_some()
+        if self.gates.resident_stateless_bif().is_some()
             || request.site != ResidentStatelessBifSite::CallExt
             || request.tail
             || request.resume_ip != self.ip
@@ -106,7 +107,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminal: None,
             once_terminal: None,
         });
-        self.resident_stateless_bif = Some(owner);
+        *self.gates.resident_stateless_bif_mut() = Some(owner);
         Ok(())
     }
 
@@ -123,7 +124,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if request.site != ResidentStatelessBifSite::CallExt
             || request.tail
             || request.resume_ip != self.ip
-            || self.resident_stateless_bif.is_some()
+            || self.gates.resident_stateless_bif().is_some()
             || self.stateless_vacant.is_some()
             || !admission.is_rootless_and_unmodified(self.nil_word)
         {
@@ -187,7 +188,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         init_get_argument: Option<InitGetArgumentAnswer>,
     ) -> Result<(), InterpError> {
         let resume_ip = self.ip;
-        if self.resident_stateless_bif.is_some() {
+        if self.gates.resident_stateless_bif().is_some() {
             return self.validate_resident_stateless_bif_replay(
                 target,
                 site,
@@ -252,7 +253,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             terminal: None,
             once_terminal: None,
         });
-        self.resident_stateless_bif = Some(admitted);
+        *self.gates.resident_stateless_bif_mut() = Some(admitted);
         Err(InterpError::StatelessBifDispatchRequested {
             request: ResidentStatelessBifRequest {
                 generation,
@@ -287,7 +288,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         I: ExactSizeIterator + Clone,
         I::Item: std::borrow::Borrow<Operand>,
     {
-        if self.resident_stateless_bif.is_some() {
+        if self.gates.resident_stateless_bif().is_some() {
             return self.validate_resident_stateless_bif_replay(
                 target,
                 site,
@@ -506,7 +507,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the make_fun3 request installs its holder")
                 .make_fun3 = Some(answer);
@@ -629,7 +631,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
-            || self.resident_stateless_bif.is_some()
+            || self.gates.resident_stateless_bif().is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
@@ -730,7 +732,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
-            || self.resident_stateless_bif.is_some()
+            || self.gates.resident_stateless_bif().is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
@@ -827,7 +829,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<Option<ResidentBinaryMatchAnswer>, InterpError> {
         if self.next_resident_stateless_bif_generation != request.generation
             || self.ip != request.resume_ip
-            || self.resident_stateless_bif.is_some()
+            || self.gates.resident_stateless_bif().is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
@@ -1146,7 +1148,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the data-construction request installs its holder")
                 .data_construction = Some(answer);
@@ -1205,7 +1208,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the binary-match request installs its holder")
                 .binary_match = Some(answer);
@@ -1227,7 +1231,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if argument_count > self.x_regs.len() {
             return Err(ResidentStatelessBifFailure::ForeignOperand.into());
         }
-        if self.resident_stateless_bif.is_some() {
+        if self.gates.resident_stateless_bif().is_some() {
             return self.validate_resident_stateless_bif_replay(
                 target,
                 site,
@@ -1280,7 +1284,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // ordinary rooted holder before those registers change.
         if site == ResidentStatelessBifSite::CallExt
             && !tail
-            && self.resident_stateless_bif.is_none()
+            && self.gates.resident_stateless_bif().is_none()
             && self.pending_dynamic_apply_outer.is_empty()
         {
             return self.prepare_resident_stateless_bif_inline_x_prefix(

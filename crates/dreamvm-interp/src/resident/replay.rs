@@ -32,17 +32,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::InitGetArgument
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && Arc::ptr_eq(&holder.owner.0, owner)
-                && holder.arguments.is_empty()
-                && holder.init_get_argument.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::InitGetArgument
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && Arc::ptr_eq(&holder.owner.0, owner)
+                    && holder.arguments.is_empty()
+                    && holder.init_get_argument.is_some()
+            })
     }
 
     pub(crate) fn selected_system_info_sequential_tracer_replay_ready(
@@ -51,18 +54,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::SystemInfoSequentialTracer
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && Arc::ptr_eq(&holder.owner.0, owner)
-                && holder.arguments.is_empty()
-                && holder.system_info_sequential_tracer.is_some()
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::SystemInfoSequentialTracer
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && Arc::ptr_eq(&holder.owner.0, owner)
+                    && holder.arguments.is_empty()
+                    && holder.system_info_sequential_tracer.is_some()
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_system_info_sequential_tracer(
@@ -88,7 +94,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the sequential tracer request installs its holder")
                 .system_info_sequential_tracer = Some(answer);
@@ -122,18 +129,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::SystemLoggerSwap
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.is_empty()
-                && holder.system_logger_next.is_some()
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::SystemLoggerSwap
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.is_empty()
+                    && holder.system_logger_next.is_some()
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_system_logger_swap(
@@ -159,7 +169,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("system logger request installs its holder")
                 .system_logger_next = Some(next);
@@ -177,7 +188,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ResidentStatelessBifFailure,
     > {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -199,18 +211,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::NetKernelStartStopResult
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.is_empty()
-                && holder.net_kernel_result.is_some()
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::NetKernelStartStopResult
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.is_empty()
+                    && holder.net_kernel_result.is_some()
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_net_kernel_result(
@@ -236,7 +251,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the net-kernel result request installs its holder")
                 .net_kernel_result = Some(answer);
@@ -270,17 +286,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &Arc<ExecutionModuleOwnerRecord>,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::CompatibilityBuild
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && Arc::ptr_eq(&holder.owner.0, owner)
-                && holder.arguments.is_empty()
-                && holder.compatibility_build.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::CompatibilityBuild
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && Arc::ptr_eq(&holder.owner.0, owner)
+                    && holder.arguments.is_empty()
+                    && holder.compatibility_build.is_some()
+            })
     }
 
     pub(crate) fn selected_compatibility_build_replay_ready(
@@ -291,7 +310,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> bool {
         self.selected_compatibility_build_request_retained(site, tail, owner)
             && self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .is_some_and(|holder| holder.terminal.is_some())
     }
@@ -309,7 +329,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if request.target() != ResidentBifTarget::CompatibilityBuild {
             return Ok(false);
         }
-        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+        let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
             return Ok(false);
         };
         if !matches!(
@@ -339,7 +359,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentStatelessBifRequest,
     ) -> Result<Option<SelectedInitStopPublication>, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != request.generation
@@ -382,7 +403,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the compatibility request installs its holder")
                 .compatibility_build = Some(answer);
@@ -416,17 +438,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::ReleaseInstallMismatch
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.is_empty()
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::ReleaseInstallMismatch
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.is_empty()
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_release_install_mismatch(
@@ -455,17 +480,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.len() == 3
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::RuntimeDebuggerNotify
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.len() == 3
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_runtime_debugger_notify(
@@ -499,7 +527,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the runtime debugger request installs its holder")
                 .runtime_debugger_notify = Some(answer);
@@ -513,21 +542,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.is_empty()
-                && holder
-                    .erl_debugger_breakpoint
-                    .as_ref()
-                    .is_some_and(ErlDebuggerBreakpointVerdict::is_erl_debugger_verdict)
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.is_empty()
+                    && holder
+                        .erl_debugger_breakpoint
+                        .as_ref()
+                        .is_some_and(ErlDebuggerBreakpointVerdict::is_erl_debugger_verdict)
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_erl_debugger_breakpoint_verdict(
@@ -553,7 +585,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the debugger verdict request installs its holder")
                 .erl_debugger_breakpoint = Some(verdict);
@@ -587,21 +620,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
-                && holder.site == site
-                && holder.destination == Register::X(0)
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.is_empty()
-                && holder
-                    .erl_debugger_breakpoint
-                    .as_ref()
-                    .is_some_and(ErlDebuggerBreakpointVerdict::is_match_count)
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::ErlDebuggerBreakpointVerdict
+                    && holder.site == site
+                    && holder.destination == Register::X(0)
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.is_empty()
+                    && holder
+                        .erl_debugger_breakpoint
+                        .as_ref()
+                        .is_some_and(ErlDebuggerBreakpointVerdict::is_match_count)
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn prepare_selected_erts_debug_breakpoint_verdict(
@@ -628,7 +664,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the debugger count request installs its holder")
                 .erl_debugger_breakpoint = Some(verdict);
@@ -664,17 +701,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: &ExecutionModuleDispatchBorrow,
         arity: usize,
     ) -> bool {
-        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
-            holder.resume_ip == self.ip
-                && holder.target == ResidentBifTarget::ErlDebuggerRerouteArgs
-                && holder.site == site
-                && holder.destination == destination
-                && holder.fail == Label::NO_FAIL
-                && holder.tail == tail
-                && holder.owner.same_dispatch_owner(owner)
-                && holder.arguments.len() == arity
-                && holder.terminal.is_some()
-        })
+        self.gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.resume_ip == self.ip
+                    && holder.target == ResidentBifTarget::ErlDebuggerRerouteArgs
+                    && holder.site == site
+                    && holder.destination == destination
+                    && holder.fail == Label::NO_FAIL
+                    && holder.tail == tail
+                    && holder.owner.same_dispatch_owner(owner)
+                    && holder.arguments.len() == arity
+                    && holder.terminal.is_some()
+            })
     }
 
     pub(crate) fn reserve_selected_erl_debugger_reroute_args(
@@ -715,7 +755,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         destination: Register,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let mut holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .take()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.target != ResidentBifTarget::ErlDebuggerRerouteArgs

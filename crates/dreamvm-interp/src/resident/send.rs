@@ -632,7 +632,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &RuntimeDebuggerSendRequest,
     ) -> Result<&ResidentStatelessBifCohort, SelectedSendFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(SelectedSendFailure::StaleRequest)?;
         if holder.generation != request.generation
@@ -704,7 +705,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_runtime_debugger_send_request(&request)
             .expect("a published debugger send retains its prevalidated holder");
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("a validated debugger request retains its holder");
         holder.result = result;

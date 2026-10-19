@@ -311,7 +311,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         }
                     }
                     Instruction::PutTuple { dst, elements } => {
-                        if process.resident_stateless_bif.is_some() {
+                        if process.gates.resident_stateless_bif().is_some() {
                             return Err(ResidentStatelessBifFailure::StaleRequest.into());
                         }
                         let request = ResidentPutTupleRequest {
@@ -1149,7 +1149,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             let debugger_entry = self.loan.with_process(|process, _request, _published| {
                 process.debugger_entry_pending()
                     || process
-                        .resident_stateless_bif
+                        .gates
+                        .resident_stateless_bif()
                         .as_ref()
                         .is_some_and(|holder| {
                             holder.resume_ip == source_ip

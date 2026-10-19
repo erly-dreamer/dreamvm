@@ -134,7 +134,8 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
         target: super::PreparedResidentStatelessBifTarget,
     ) -> Result<&mut RemoteFlagInputs, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || !holder.literals_ready {
@@ -154,7 +155,8 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
         target: super::PreparedResidentStatelessBifTarget,
     ) -> Result<bool, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation {
@@ -193,7 +195,8 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("the target remains admitted");
         match scope.start_owned_term_cohort_detach(lease, &holder.arguments[1..3]) {
@@ -275,7 +278,8 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
         let purpose = RemoteFlagInputs::prepare(request).map_err(|(failure, _)| failure)?;
         self.install_resident_stateless_bif_once_terminal(target, terminal, retained_pins)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.remote_flag.is_some() || holder.arguments.len() != 3 {
@@ -314,7 +318,8 @@ impl<P: super::SchedulingPolicy> super::ProcessImpl<P> {
             return Ok(None);
         };
         let Some(purpose) = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .and_then(|holder| holder.remote_flag.as_mut())
         else {

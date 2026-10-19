@@ -16,7 +16,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         let target = ResidentBifTarget::InitConfigFd { set };
         let count = if set { 2 } else { 1 };
-        if let Some(holder) = self.resident_stateless_bif.as_ref() {
+        if let Some(holder) = self.gates.resident_stateless_bif().as_ref() {
             if holder.resume_ip != self.ip
                 || holder.target != target
                 || holder.site != site
@@ -77,7 +77,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the configuration request installs its holder")
                 .config_fd = Some(config_fd);
@@ -90,7 +91,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<&mut selected_config_fd::ConfigFdCall, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -123,7 +125,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ResidentStatelessBifFailure,
     > {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let holder = &mut **holder;
@@ -472,7 +475,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // The exclusive process borrow preserves the validated holder
                 // throughout credit, terminal assignment, and cache publication.
                 let holder = self
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif_mut()
                     .as_mut()
                     .expect("the credited cache retains its caller");
                 terminal.publish_into(&mut holder.result);
@@ -527,7 +531,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Ok(retained.into_boxed_slice())
         }
         let stateless = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         let call = stateless

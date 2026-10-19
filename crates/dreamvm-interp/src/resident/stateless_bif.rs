@@ -936,7 +936,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.publish_resident_stateless_bif_inline_admission(&mut request)?;
         self.validate_resident_stateless_bif_request(&request)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("validated original callback holder");
         assert!(holder.prebody_request.is_none());
@@ -952,7 +953,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         owner: &ExecutionModuleOwner,
     ) -> Result<Option<&ResidentStatelessBifCohort>, ResidentStatelessBifFailure> {
-        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+        let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
             return Ok(None);
         };
         let Some(request) = holder.prebody_request.as_ref() else {
@@ -1016,7 +1017,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(None);
         }
         Ok(self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("validated original callback holder")
             .prebody_request
@@ -1029,7 +1031,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != request.generation
@@ -1072,7 +1075,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<bool, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -1090,7 +1094,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         results: dreamvm_gc::ProcessBuiltTermCohort,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1123,7 +1128,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1176,7 +1182,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1217,7 +1224,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<Option<ResidentStatelessBifOnceTerminal>, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -1231,7 +1239,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_resident_stateless_bif_once_terminal_root_count(&mut self) -> Option<usize> {
-        self.resident_stateless_bif
+        self.gates
+            .resident_stateless_bif_mut()
             .as_mut()?
             .once_terminal
             .as_mut()
@@ -1242,7 +1251,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn test_resident_map_size_badmap_argument_root_count(&self) -> Option<usize> {
-        let holder = self.resident_stateless_bif.as_ref()?;
+        let holder = self.gates.resident_stateless_bif().as_ref()?;
         matches!(
             holder.once_terminal,
             Some(ResidentStatelessBifOnceTerminal::MapSizeBadmap)
@@ -1258,7 +1267,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         terminal: ResidentStatelessBifOnceTerminal,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1279,7 +1289,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &'call mut dreamvm_gc::ProcessTermScope<'heap>,
     ) -> Result<ResidentStatelessBifTermBackend<'call, 'heap>, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -1301,12 +1312,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         table: &dreamvm_bif_erlang::BifTable,
         bif: BifRef,
     ) -> Result<dreamvm_bif_erlang::SelectedRaise3Decision, ResidentStatelessBifFailure> {
-        let Self {
-            resident_stateless_bif,
-            fcalls,
-            ..
-        } = self;
-        let holder = resident_stateless_bif
+        let Self { gates, fcalls, .. } = self;
+        let holder = gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1357,7 +1365,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ResidentStatelessBifFailure,
     > {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1386,7 +1395,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         normalized_trace: Option<dreamvm_gc::ProcessBuiltTerm>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -1423,12 +1433,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
-        let Self {
-            resident_stateless_bif,
-            fcalls,
-            ..
-        } = self;
-        let holder = resident_stateless_bif
+        let Self { gates, fcalls, .. } = self;
+        let holder = gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let holder: &mut ResidentStatelessBifCohort = holder;
@@ -1911,7 +1918,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if request.site != ResidentStatelessBifSite::CallExt
                 || request.tail
                 || request.resume_ip != self.ip
-                || self.resident_stateless_bif.is_some()
+                || self.gates.resident_stateless_bif().is_some()
                 || arity != Some(admission.arguments.len())
                 || admission
                     .arguments
@@ -1974,7 +1981,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         } else {
             let holder = self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
             let holder: &mut ResidentStatelessBifCohort = holder;
@@ -2044,7 +2052,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         for index in arguments.iter() {
             let holder = self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .filter(|holder| {
                     holder.generation == target.generation && holder.terminal.is_none()
@@ -2110,7 +2119,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         index: usize,
     ) -> Result<dreamvm_term::RegionSetPinnedTerm, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let word = self
@@ -2133,7 +2143,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         index: usize,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let value = self
@@ -2141,7 +2152,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .filter(|_| holder.generation == target.generation && holder.terminal.is_none())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         holder.result = value;
@@ -2157,7 +2169,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         value: dreamvm_term::ExecutionWord,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -2176,7 +2189,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -2197,7 +2211,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let current_ip = self.ip;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let holder = &mut **holder;
@@ -2243,7 +2258,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -2261,7 +2277,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         exception: ResidentException,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -2295,7 +2312,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -2323,7 +2341,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         exception: ResidentException,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let saved_matches = match holder.once_terminal.as_ref() {
@@ -2352,7 +2371,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         future: dreamvm_error::TrapFuture,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -2370,7 +2390,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         start: dreamvm_error::YieldingBifStart,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation || holder.terminal.is_some() {
@@ -2395,7 +2416,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         awaiting_return: bool,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let site_matches = match holder.site {
@@ -2450,7 +2472,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_mailbox_await(target)?;
-        self.resident_stateless_bif
+        self.gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("a validated mailbox start retains its stateless holder")
             .terminal = Some(ResidentStatelessBifTerminal::MailboxAwait);
@@ -2462,7 +2485,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn validate_resident_stateless_mailbox_return_prepublication(
         &self,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        let Some(holder) = self.resident_stateless_bif.as_ref() else {
+        let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
             return Ok(false);
         };
         self.validate_resident_stateless_mailbox_destination(
@@ -2482,7 +2505,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: dreamvm_gc::ProcessBuiltTerm,
     ) {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .take()
             .expect("a validated mailbox return retains its stateless holder");
         result.publish_into(
@@ -2523,7 +2547,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_resident_stateless_bif_request(request)?;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if request.site != ResidentStatelessBifSite::NifStartBifIntercept

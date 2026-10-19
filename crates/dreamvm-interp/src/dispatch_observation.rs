@@ -60,3 +60,21 @@ pub(crate) fn note_construction_request() {
         counts.set(value);
     });
 }
+
+thread_local! {
+    static FORCE_ALL_SLOW: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Make every instruction on this thread take the full per-instruction
+/// checks, as if every gate were raised. Also on for every thread when the
+/// environment sets `DREAM_FORCE_ALL_SLOW_DISPATCH`, so a whole test run can
+/// be compared against the ordinary one.
+pub fn force_all_slow(on: bool) {
+    FORCE_ALL_SLOW.with(|flag| flag.set(on));
+}
+
+pub(crate) fn all_slow() -> bool {
+    static ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    FORCE_ALL_SLOW.with(Cell::get)
+        || *ENVIRONMENT.get_or_init(|| std::env::var_os("DREAM_FORCE_ALL_SLOW_DISPATCH").is_some())
+}

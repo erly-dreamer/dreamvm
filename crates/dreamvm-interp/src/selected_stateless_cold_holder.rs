@@ -376,7 +376,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ));
     }
     pub(super) fn clear_resident_stateless_bif(&mut self) {
-        if let Some(owner) = self.resident_stateless_bif.take() {
+        if let Some(owner) = self.gates.resident_stateless_bif_mut().take() {
             self.retire_stateless_owner(owner);
         }
     }

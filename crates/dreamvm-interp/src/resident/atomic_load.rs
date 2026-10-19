@@ -19,7 +19,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code,
         } = context;
         let target = ResidentBifTarget::CodeAtomicLoad;
-        if let Some(holder) = self.resident_stateless_bif.as_ref() {
+        if let Some(holder) = self.gates.resident_stateless_bif().as_ref() {
             if holder.resume_ip != self.ip
                 || holder.target != target
                 || holder.site != site
@@ -84,7 +84,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &result,
             Err(InterpError::StatelessBifDispatchRequested { .. })
         ) {
-            self.resident_stateless_bif
+            self.gates
+                .resident_stateless_bif_mut()
                 .as_mut()
                 .expect("the atomic-load request installs its holder")
                 .code_atomic_load = Some(call);
@@ -97,7 +98,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<&mut selected_atomic_load::AtomicLoadCall, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -167,7 +169,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .expect("the target remains admitted");
         match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {

@@ -691,19 +691,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         retirement: ResidentCodeMutationRetirement,
     ) {
-        if let Some(previous) = self.resident_code_mutation_retirement.take() {
+        if let Some(previous) = self.gates.resident_code_mutation_retirement_mut().take() {
             let mut combined = ResidentTraceRetirement::empty();
             combined.absorb(previous);
             combined.absorb(retirement);
-            self.resident_code_mutation_retirement =
+            *self.gates.resident_code_mutation_retirement_mut() =
                 Some(ResidentCodeMutationRetirement::TraceCleanup(combined));
             return;
         }
         assert!(
-            self.resident_code_mutation_retirement.is_none(),
+            self.gates.resident_code_mutation_retirement().is_none(),
             "one slot owns one code mutation retirement"
         );
-        self.resident_code_mutation_retirement = Some(retirement);
+        *self.gates.resident_code_mutation_retirement_mut() = Some(retirement);
     }
 
     pub(crate) fn withdraw_selected_meta_callback(&mut self) {
@@ -754,7 +754,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_resident_code_mutation_retirement(
         &mut self,
     ) -> Option<ResidentCodeMutationRetirement> {
-        self.resident_code_mutation_retirement.take()
+        self.gates.resident_code_mutation_retirement_mut().take()
     }
 
     /// Withdraw only source-free NIF authority for selected owner terminal cleanup.
@@ -790,7 +790,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentCodeMutationRetirement::TraceAdmission(admission),
             );
         }
-        if let Some(retirement) = self.resident_code_mutation_retirement.take() {
+        if let Some(retirement) = self.gates.resident_code_mutation_retirement_mut().take() {
             return Some(retirement);
         }
         let holder = self.resident_nif_init.as_mut()?;
@@ -813,7 +813,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     pub(crate) fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
-        if self.resident_nif_init.is_some() || self.resident_code_mutation_retirement.is_some() {
+        if self.resident_nif_init.is_some()
+            || self.gates.resident_code_mutation_retirement().is_some()
+        {
             return Err(ResidentNifInitFailure::HolderOccupied);
         }
         self.next_resident_nif_init_generation

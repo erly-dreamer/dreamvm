@@ -366,6 +366,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
                 self.process.selected_trace_pattern_compile = Some(owner);
+                self.process.gates.note_trace_pattern();
             }
             if offset == 1
                 && self
@@ -931,6 +932,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                 }
                 self.process.selected_trace_pattern_compile = Some(holder);
+                self.process.gates.note_trace_pattern();
                 self.process.clear_selected_trace_pattern_compile();
                 return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
             }
@@ -989,6 +991,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
             self.process.selected_trace_pattern_compile = Some(holder);
+            self.process.gates.note_trace_pattern();
             self.process.clear_selected_trace_pattern_compile();
             return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
         }
@@ -1007,6 +1010,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let dispatch = holder.plan.dispatch;
                 let match_count = holder.plan.match_count;
                 self.process.selected_trace_pattern_compile = Some(holder);
+                self.process.gates.note_trace_pattern();
                 self.process.clear_selected_trace_pattern_compile();
                 if let Some(barrier) = ctx.resident_ops.trace_code_barrier() {
                     barrier();
@@ -1014,7 +1018,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 match self.finish_selected_trace_pattern(module, arity, dispatch, match_count) {
                     Ok(DispatchStep::Continue)
                         if self.process.pending_on_load_trace_retirement.is_some()
-                            || self.process.resident_code_mutation_retirement.is_some() =>
+                            || self
+                                .process
+                                .gates
+                                .resident_code_mutation_retirement()
+                                .is_some() =>
                     {
                         Ok(DispatchStep::Yield {
                             resume_ip: self.process.ip,
@@ -1038,6 +1046,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         );
                     }
                     self.process.selected_trace_pattern_compile = Some(holder);
+                    self.process.gates.note_trace_pattern();
                     self.process.clear_selected_trace_pattern_compile();
                     return Err(self.selected_trace_pattern_session_error());
                 }
@@ -1063,6 +1072,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 );
                             }
                             self.process.selected_trace_pattern_compile = Some(holder);
+                            self.process.gates.note_trace_pattern();
                             self.process.clear_selected_trace_pattern_compile();
                             return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
                         };
@@ -1072,6 +1082,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 };
                 holder.state = state;
                 self.process.selected_trace_pattern_compile = Some(holder);
+                self.process.gates.note_trace_pattern();
                 Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: conflict.storage_refused,

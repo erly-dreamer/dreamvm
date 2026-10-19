@@ -19,7 +19,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if argument_count > self.x_regs.len() {
             return Err(ResidentStatelessBifFailure::ForeignOperand);
         }
-        if self.resident_stateless_bif.is_some() {
+        if self.gates.resident_stateless_bif().is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let prepared_destination = self
@@ -69,7 +69,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         expected_arguments: usize,
     ) -> Result<ResidentProcessBifCall, ResidentStatelessBifFailure> {
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.resume_ip != self.ip
@@ -144,7 +145,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         module_name: &str,
         function_name: &str,
     ) -> Result<ResidentPortSettlementRequest, ResidentStatelessBifFailure> {
-        if argument_count > self.x_regs.len() || self.resident_stateless_bif.is_some() {
+        if argument_count > self.x_regs.len() || self.gates.resident_stateless_bif().is_some() {
             return Err(ResidentStatelessBifFailure::ForeignOperand);
         }
         if tail && (self.direct_tail_return_pending || self.direct_tail_return_after_yielding) {

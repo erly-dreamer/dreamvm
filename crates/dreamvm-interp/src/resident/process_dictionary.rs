@@ -76,7 +76,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentStatelessBifFailure> {
         let raw_cost = {
             let holder = self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
             let ResidentBifTarget::ProcessDictionary { bif, .. } = holder.target else {
@@ -112,7 +113,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<PreparedResidentProcessDictionary, ResidentStatelessBifFailure> {
         let (bif, operation, argument0) = {
             let holder = self
-                .resident_stateless_bif
+                .gates
+                .resident_stateless_bif()
                 .as_ref()
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
             let ResidentBifTarget::ProcessDictionary { bif, operation } = holder.target else {
@@ -228,7 +230,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<Option<Vec<RegionSetPinnedTerm>>, ResidentStatelessBifFailure> {
         let credit = &prepared.target;
         let holder = self
-            .resident_stateless_bif
+            .gates
+            .resident_stateless_bif()
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
@@ -286,12 +289,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         prepared: PreparedResidentProcessDictionaryTarget,
         result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        let Self {
-            pdict,
-            resident_stateless_bif,
-            ..
-        } = self;
-        let holder = resident_stateless_bif
+        let Self { pdict, gates, .. } = self;
+        let holder = gates
+            .resident_stateless_bif_mut()
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation

@@ -354,7 +354,7 @@ pub(crate) fn do_hibernate3<P: SchedulingPolicy>(
     // owner is replaced with the direct resume module below.
 
     {
-        process.selected_completed_call_trace_entry = None;
+        *process.gates.selected_completed_call_trace_entry_mut() = None;
     }
     process.call_stack.clear();
     process.y_stack.clear();
@@ -1310,7 +1310,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // and build retries before consulting the current composition.
                 let retained = self
                     .process
-                    .resident_stateless_bif
+                    .gates
+                    .resident_stateless_bif()
                     .as_ref()
                     .is_some_and(|holder| {
                         holder.resume_ip == self.process.ip
@@ -1353,7 +1354,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ) {
                     let holder = self
                         .process
-                        .resident_stateless_bif
+                        .gates
+                        .resident_stateless_bif_mut()
                         .as_mut()
                         .expect("notification request retains its original argument");
                     if holder.init_notification.is_none() && holder.compatibility_build.is_none() {
