@@ -555,6 +555,61 @@ pub(super) enum PreparedFragmentBinary {
     },
 }
 
+impl PreparedFragmentBinary {
+    fn message_extent(&self) -> Result<FragmentMessageExtent, FragmentHeapCopyRejection> {
+        let (words, copied_words, descriptors) = match self {
+            Self::Inline { data, .. } => (
+                data.len()
+                    .checked_add(3)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                data.len()
+                    .checked_add(2)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                0,
+            ),
+            Self::Leased { .. } => (6, 8, 1),
+        };
+        Ok(FragmentMessageExtent {
+            objects: 1,
+            words,
+            copied_words,
+            descriptors,
+            fields: 0,
+        })
+    }
+
+    fn duplicate_message_window(&self) -> Result<Self, FragmentHeapCopyRejection> {
+        Ok(match self {
+            Self::Inline {
+                kind,
+                bit_len,
+                data,
+            } => {
+                let mut copied = Vec::new();
+                copied
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                copied.extend_from_slice(data);
+                Self::Inline {
+                    kind: *kind,
+                    bit_len: *bit_len,
+                    data: finish_exact_box(copied, data.len())
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                }
+            }
+            Self::Leased {
+                kind,
+                bit_len,
+                bit_start,
+            } => Self::Leased {
+                kind: *kind,
+                bit_len: *bit_len,
+                bit_start: *bit_start,
+            },
+        })
+    }
+}
+
 enum UnplacedFragmentBinary {
     Inline {
         kind: ObjectKind,
@@ -2660,6 +2715,8 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Ref
                     | FragmentObjectShape::Port
                     | FragmentObjectShape::Pid
+                    | FragmentObjectShape::Binary
+                    | FragmentObjectShape::BitBinary
             ) && !copied_map(object)
             {
                 return Ok(false);
@@ -2715,6 +2772,10 @@ impl FragmentCopyPlan {
                         objects: 1,
                         ..Default::default()
                     });
+                    continue;
+                }
+                if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
+                    extents[index] = Some(binary.message_extent()?);
                     continue;
                 }
                 if copied_map(object) {
@@ -2868,6 +2929,10 @@ impl FragmentCopyPlan {
         for (root, selected) in self.exported.iter().copied().enumerate().rev() {
             work.push((selected, true, root));
         }
+        let mut binary_inputs = PlanVec::new_in(allocator.clone());
+        binary_inputs
+            .try_reserve_exact(total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut by_locus = plan_map(&allocator);
         by_locus
             .try_reserve(self.by_locus.len())
@@ -2888,7 +2953,57 @@ impl FragmentCopyPlan {
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)? = Some(index);
             }
             first_fields.push(children.len());
-            if object.reused.is_none() && copied_map(&object) {
+            let mut binary_input = None;
+            if object.reused.is_none()
+                && self
+                    .binary_inputs
+                    .get(original)
+                    .and_then(Option::as_ref)
+                    .is_some()
+            {
+                let binary = self.binary_inputs[original]
+                    .as_ref()
+                    .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                let extent = binary.message_extent()?;
+                let start = starts.len();
+                object.placement = FragmentCopyPlacement::Direct {
+                    index: first_direct
+                        .checked_add(start)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    kind: DirectKind::Boxed,
+                };
+                starts.resize(
+                    start
+                        .checked_add(extent.words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    DirectStartShape::Interior,
+                );
+                starts[start] = DirectStartShape::Boxed;
+                if let Some(slot) = object.binary_lease_slot {
+                    let Some(Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::BinaryLease(lease),
+                    ))) = slot
+                        .checked_sub(first_descriptor)
+                        .and_then(|slot| self.descriptor_inputs.get(slot))
+                    else {
+                        return Err(FragmentHeapCopyRejection::InvalidBinary);
+                    };
+                    let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                        BinaryLeaseGeneration::Young,
+                        lease.owner.clone_exact(),
+                    );
+                    object.binary_lease_slot = Some(
+                        first_descriptor
+                            .checked_add(descriptors.len())
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    );
+                    object.initializes_binary_lease = true;
+                    descriptors.push(Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::BinaryLease(descriptor),
+                    )));
+                }
+                binary_input = Some(binary.duplicate_message_window()?);
+            } else if object.reused.is_none() && copied_map(&object) {
                 let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 };
@@ -2989,6 +3104,7 @@ impl FragmentCopyPlan {
                 .entry(FragmentLocus::from(object.root))
                 .or_insert(index);
             objects.push(object);
+            binary_inputs.push(binary_input);
         }
         first_fields.push(children.len());
         if objects.len() != total.objects
@@ -2999,11 +3115,6 @@ impl FragmentCopyPlan {
         {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }
-        let mut binary_inputs = PlanVec::new_in(allocator);
-        binary_inputs
-            .try_reserve_exact(total.objects)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        binary_inputs.resize_with(total.objects, || None);
         let objects = finish_exact_plan_box(objects, total.objects)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let children = finish_exact_plan_box(children, total.fields)
@@ -3185,6 +3296,8 @@ impl FragmentCopyPlan {
                             | FragmentObjectShape::Ref
                             | FragmentObjectShape::Port
                             | FragmentObjectShape::Pid
+                            | FragmentObjectShape::Binary
+                            | FragmentObjectShape::BitBinary
                     )
             })
             .then_some(self.imported_allocation_words)

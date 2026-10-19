@@ -7320,3 +7320,120 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         "retry must not copy the completed prefix again"
     );
 }
+
+#[test]
+fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
+    for length in [4, 1024] {
+        let domain = Domain::new();
+        let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let binary = builder.binary(crate::OwnedBinaryBytes::from_vec(vec![7; length]))?;
+            let tuple = builder.tuple(&[binary, binary])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let built = seed
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let detached = seed
+            .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+            .unwrap();
+        let fragment = detached.fragment.into_shared().unwrap();
+        let value = PersistentRoot::from_fragment_group(fragment.publish_roots().unwrap(), 0)
+            .unwrap()
+            .into_persistent_term_owned()
+            .unwrap();
+        drop(fragment);
+        drop(seed);
+        let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let value = version
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![value],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let imported = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut roots = [imported.exported_roots[0]];
+        let (_, release) = version
+            .erase(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .into_parts();
+        let release = release.unwrap();
+        release.retire();
+        let before = owner.young_word_len();
+        owner
+            .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+            .unwrap();
+        let physical_window_words = if length == 4 { 4 } else { 6 };
+        assert_eq!(
+            owner.young_word_len(),
+            before + 3 + 2 * physical_window_words
+        );
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = roots[0].decode().unwrap() else {
+            panic!()
+        };
+        let (space, index, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let mut windows = Vec::new();
+        for index in index + 1..index + 3 {
+            let word = source
+                .word(space, index)
+                .unwrap()
+                .decode_execution()
+                .unwrap();
+            let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                panic!()
+            };
+            let (space, index, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            let Ok(ObjectStorageControl::Header(header)) =
+                source.word(space, index).unwrap().decode_control()
+            else {
+                panic!()
+            };
+            windows.push((
+                word,
+                source.validate_binary_window(space, index, header).unwrap(),
+            ));
+        }
+        assert_ne!(windows[0].0, windows[1].0);
+        assert_eq!(windows[0].1.bit_len, (length * 8) as u64);
+        if length == 1024 {
+            let a = windows[0].1.lease.unwrap();
+            let b = windows[1].1.lease.unwrap();
+            assert_ne!(a.slot_index, b.slot_index);
+            assert_eq!(a.root_identity, b.root_identity);
+            assert!(!a.borrowed_immutable && !b.borrowed_immutable);
+        } else {
+            assert!(windows[0].1.lease.is_none() && windows[1].1.lease.is_none());
+        }
+    }
+}
