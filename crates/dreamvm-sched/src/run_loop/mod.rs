@@ -14639,7 +14639,7 @@ mod persistent_literal_birth_tests {
                             plan,
                             |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
                         )
-                        .unwrap();
+                        .unwrap_or_else(|_| panic!("the original source tuple builds"));
                     assert!(!incident);
                     let table = Arc::clone(&environment.persistent_term_table);
                     table
@@ -14747,7 +14747,7 @@ mod persistent_literal_birth_tests {
                                                         child
                                                             .with_tuple_element(0, |n| n.as_small())
                                                             .unwrap(),
-                                                        Some(Ok(Some(7)))
+                                                        Some(Some(7))
                                                     );
                                                 })
                                                 .unwrap()
