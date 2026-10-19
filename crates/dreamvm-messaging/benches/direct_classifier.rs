@@ -14,7 +14,7 @@ use dreamvm_term::{
 };
 use erly_symbols::{Atom, NodeName};
 
-const OPERATIONS: u64 = 65_536;
+const OPERATIONS: u64 = 1_048_576;
 const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
 
