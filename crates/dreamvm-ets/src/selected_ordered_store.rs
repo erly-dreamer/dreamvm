@@ -1025,9 +1025,40 @@ impl ResidentEtsOrderedTableSnapshot {
         &self,
         reuse: bool,
     ) -> Result<ResidentEtsOrderedTraversal, ResidentEtsOrderedRejection> {
+        let required_capacity = usize::from(height(&self.version.root));
+        let mut borrowed = None;
+        if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
+            let mut current = publication
+                .write()
+                .expect("selected ETS traversal publication poisoned");
+            if current.generation == self.generation
+                && match (&current.version.root, &self.version.root) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && let ResidentEtsOrderedTraversalSeat::Available(nodes) = &mut current.traversal
+                && nodes.capacity() >= required_capacity
+            {
+                let path = std::mem::take(nodes);
+                current.traversal = ResidentEtsOrderedTraversalSeat::Borrowed;
+                borrowed = Some((path, Arc::downgrade(&publication)));
+            }
+        }
+        if let Some((mut nodes, publication_weak)) = borrowed {
+            if !reuse {
+                nodes.clear();
+            }
+            return Ok(ResidentEtsOrderedTraversal {
+                root: self.version.root.clone(),
+                nodes,
+                seat: Some((publication_weak, self.generation)),
+            });
+        }
         let mut traversal = with_ets_accounting(&self.accounting, || {
             ResidentEtsOrderedTraversal::new(self.version.root.clone())
         })?;
+        let mut retired_seat = None;
         if let Some(publication) = self.publication.as_ref().and_then(Weak::upgrade) {
             let mut current = publication
                 .write()
@@ -1043,10 +1074,14 @@ impl ResidentEtsOrderedTableSnapshot {
                 if nodes.capacity() >= traversal.nodes.capacity() {
                     std::mem::swap(nodes, &mut traversal.nodes);
                 }
-                current.traversal = ResidentEtsOrderedTraversalSeat::Borrowed;
+                retired_seat = Some(std::mem::replace(
+                    &mut current.traversal,
+                    ResidentEtsOrderedTraversalSeat::Borrowed,
+                ));
                 traversal.seat = Some((Arc::downgrade(&publication), self.generation));
             }
         }
+        drop(retired_seat);
         if !reuse {
             traversal.nodes.clear();
         }
@@ -2853,5 +2888,69 @@ mod tests {
             visited.push(object.as_portable_small().unwrap());
         }
         assert_eq!(visited, vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn warm_traversal_reuses_available_seat_buffer_without_allocation() {
+        let table = ResidentEtsOrderedTable::new(TableId(15), VmIdentityDomain::new());
+        let put1 = table
+            .snapshot()
+            .query()
+            .prepare_put(small(1), vec![small(10)])
+            .unwrap_or_else(|_| panic!("prepare put1"));
+        table.commit(put1).unwrap_or_else(|_| panic!("commit put1"));
+        let put2 = table
+            .snapshot()
+            .query()
+            .advance(Ordering::Greater)
+            .unwrap_or_else(|_| panic!("advance put2"))
+            .prepare_put(small(2), vec![small(20)])
+            .unwrap_or_else(|_| panic!("prepare put2"));
+        table.commit(put2).unwrap_or_else(|_| panic!("commit put2"));
+        let put3 = table
+            .snapshot()
+            .query()
+            .advance(Ordering::Greater)
+            .unwrap_or_else(|_| panic!("advance put3 root"))
+            .advance(Ordering::Greater)
+            .unwrap_or_else(|_| panic!("advance put3 right"))
+            .prepare_put(small(3), vec![small(30)])
+            .unwrap_or_else(|_| panic!("prepare put3"));
+        table.commit(put3).unwrap_or_else(|_| panic!("commit put3"));
+
+        let snapshot = table.snapshot();
+        // First navigation primes the traversal seat
+        let cursor = snapshot.begin_navigation_objects(false).unwrap();
+        drop(cursor);
+
+        // Publication seat should now be Available with capacity >= height
+        let (buf_ptr, buf_cap) = match &table.publication.read().unwrap().traversal {
+            ResidentEtsOrderedTraversalSeat::Available(nodes) => {
+                assert!(nodes.capacity() > 0);
+                (nodes.as_ptr(), nodes.capacity())
+            }
+            _ => panic!("seat must be available after dropping cursor"),
+        };
+
+        // Second navigation should take the warm seat without fresh allocation
+        let cursor2 = snapshot.begin_navigation_objects(false).unwrap();
+        assert_eq!(cursor2.traversal.nodes.as_ptr(), buf_ptr);
+        assert_eq!(cursor2.traversal.nodes.capacity(), buf_cap);
+
+        // While cursor2 is active, seat must be Borrowed
+        assert!(matches!(
+            table.publication.read().unwrap().traversal,
+            ResidentEtsOrderedTraversalSeat::Borrowed
+        ));
+
+        // When cursor2 drops, seat returns to Available with the same buffer
+        drop(cursor2);
+        match &table.publication.read().unwrap().traversal {
+            ResidentEtsOrderedTraversalSeat::Available(nodes) => {
+                assert_eq!(nodes.as_ptr(), buf_ptr);
+                assert_eq!(nodes.capacity(), buf_cap);
+            }
+            _ => panic!("seat must be available again after dropping cursor2"),
+        }
     }
 }
