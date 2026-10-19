@@ -1619,7 +1619,10 @@ async fn socket_completion_uses_captured_vm_accounting_off_thread() {
     .expect("worker task succeeds");
 
     assert_eq!(client_source.io_snapshot().output, command_bytes as u64);
-    assert_eq!(accounting.totals(), (expected, expected));
+    // OTP's tcp_deliver counts every complete packet with inet_input_count, term
+    // delivery included, so the two 4-byte active frames add to the passive
+    // receive. Only the port-profile source above separates driver_output.
+    assert_eq!(accounting.totals(), (expected + 8, expected));
     assert_eq!(unrelated.totals(), (0, 0));
 }
 
