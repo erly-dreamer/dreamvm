@@ -34,8 +34,6 @@ beam = [
 # Test-only forwarding for active selected scheduler composition tests. The
 # production host runtime does not inspect scheduler internals.
 test-observability = ["beam", "dreamvm/test-observability"]
-# Temporary direct-crate comparison for scoped raw-send identity reads.
-raw-send-scoped-node-name = ["beam"]
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }

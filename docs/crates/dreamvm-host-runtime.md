@@ -202,10 +202,7 @@ The crate has two additive feature levels:
 | Default `beam` | Everything above, plus eval, code paths, runtime and application bundles, BEAM environment configuration, ETS, distribution-facing hosts, native import validation, and BEAM-triggered native child registration |
 
 `beam` implies `native-processes`. Selecting neither feature is a compile
-error. The direct default-off `raw-send-scoped-node-name` selector is a
-maintainer-only comparison of raw-send identity projection; no facade forwards
-it, and the ordinary runtime behavior does not depend on it. BEAM-capable
-embedded startup constructs the scheduler on a dedicated
+error. BEAM-capable embedded startup constructs the scheduler on a dedicated
 canonical-stack startup thread before its existing worker handoff. The caller's
 Tokio handle is entered there when present; only the completed public VM handle
 returns, and construction panics and thread creation failures remain typed.

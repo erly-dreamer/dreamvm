@@ -1860,15 +1860,6 @@ impl VmIdentityDomain {
         }
     }
 
-    /// Borrow the current public node name for one synchronous projection.
-    ///
-    /// The active wire snapshot remains alive only for the duration of `f`;
-    /// the callback's result cannot borrow from that snapshot.
-    #[doc(hidden)]
-    pub fn with_node_name<R>(&self, f: impl FnOnce(&NodeName) -> R) -> R {
-        self.with_wire_identity(|wire| f(wire.node()))
-    }
-
     /// Retain the first init process admitted by an explicit runtime boot.
     ///
     /// The caller qualifies the actual live boot process. A later admission
@@ -3793,93 +3784,6 @@ mod tests {
         }
         writer.join().expect("wire-identity writer");
     }
-
-    #[test]
-    fn borrowed_node_name_survives_a_legal_identity_replacement() {
-        use std::sync::mpsc;
-
-        const OLD_CREATION: u32 = 17;
-        const NEW_CREATION: u32 = 29;
-        const WAIT: Duration = Duration::from_secs(5);
-
-        let domain = VmIdentityDomain::new();
-        let old_node = NodeName::parse("borrowed-old@host").unwrap();
-        let new_node = NodeName::parse("borrowed-new@host").unwrap();
-        let old_wire = VmWireIdentity::new(old_node.clone(), OLD_CREATION);
-        let new_wire = VmWireIdentity::new(new_node.clone(), NEW_CREATION);
-
-        // Seed the old snapshot through the ordinary first-activation path.
-        // This term-only domain has no listener, peers, or published routes,
-        // so the matching stop token can be consumed before the next start.
-        let old_token = domain.begin_distribution_incarnation().unwrap();
-        let mut old_reservation =
-            NodeIdentityReservation::exact(old_node.clone(), OLD_CREATION).unwrap();
-        domain
-            .activate_distribution(&old_token, &mut old_reservation)
-            .unwrap();
-        assert_eq!(domain.wire_identity(), old_wire);
-
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        let (published_tx, published_rx) = mpsc::sync_channel(1);
-        let reader_domain = domain.clone();
-        let reader_old_node = old_node.clone();
-        let reader = std::thread::spawn(move || {
-            reader_domain.with_node_name(|borrowed| {
-                let matched_before = borrowed == &reader_old_node;
-                let _ = entered_tx.send(());
-                let writer_finished_before_release = release_rx.recv_timeout(WAIT).unwrap_or(false);
-                let matched_after = borrowed == &reader_old_node;
-                (
-                    matched_before,
-                    writer_finished_before_release,
-                    matched_after,
-                )
-            })
-        });
-
-        // The writer follows the full stop/start transition. Releasing the
-        // reader happens on both the success and timeout paths below, so a
-        // lock-backed read fails as an assertion instead of deadlocking.
-        let reader_entered = entered_rx.recv_timeout(WAIT).is_ok();
-        let writer_domain = domain.clone();
-        let writer = std::thread::spawn(move || {
-            writer_domain
-                .finish_distribution_stop(old_token)
-                .expect("the old incarnation has no external resources to fence");
-            let new_token = writer_domain
-                .begin_distribution_incarnation()
-                .expect("the stopped domain admits a new incarnation");
-            let mut new_reservation =
-                NodeIdentityReservation::exact(new_node, NEW_CREATION).unwrap();
-            writer_domain
-                .activate_distribution(&new_token, &mut new_reservation)
-                .expect("the new identity publishes atomically");
-            let _ = published_tx.send(());
-        });
-        let writer_finished_before_release = published_rx.recv_timeout(WAIT).is_ok();
-        let _ = release_tx.send(writer_finished_before_release);
-
-        let reader_result = reader.join();
-        let writer_result = writer.join();
-
-        assert!(reader_entered, "reader reached the borrowed-name closure");
-        assert!(
-            writer_finished_before_release,
-            "identity publication completed while the old name was borrowed"
-        );
-        let (matched_before, observed_writer_completion, matched_after) =
-            reader_result.expect("borrowed-name reader completed");
-        assert!(matched_before);
-        assert!(observed_writer_completion);
-        assert!(
-            matched_after,
-            "the borrowed old name remains valid after publication"
-        );
-        writer_result.expect("identity writer completed");
-        assert_eq!(domain.wire_identity(), new_wire);
-    }
-
     #[test]
     fn qualified_node_entries_preserve_canonical_identity_and_vm_isolation() {
         use std::collections::hash_map::DefaultHasher;

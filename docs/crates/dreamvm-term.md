@@ -1000,8 +1000,7 @@ loses nested Fragment-map qualification.
 - `AtomIndex`, `Pid`, `Port`, `Ref`, and `NodeName` wrap or re-export the
   canonical identities from `erly-symbols`. `VmIdentityDomain` validates
   local authority and node incarnation; compact indices never replace the
-  canonical identity. Its doc-hidden `with_node_name` accessor lends the
-  current node name only during a scoped identity projection.
+  canonical identity.
 - `BinaryBuilder`, `BuildError`, `BuildFlags`, and `ValueFail` assemble bit
   construction through the selected owner. The builder returns offset-zero
   bits; only the owner publishes a resident binary or bitstring.
