@@ -2,6 +2,7 @@
 
 use crate::process_kernel::*;
 
+#[cfg(feature = "beam")]
 enum LiteralReleaseTargetAttempt {
     Accepted,
     Source(dreamvm_term::ResidentPersistentTermRelease),
@@ -158,6 +159,7 @@ impl ProcessKernel {
     }
 
     /// Attempt one original captured target in this scheduler service pass.
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_persistent_literal_releases(&mut self) -> bool {
         use dreamvm_persistent_term::PersistentTermReleaseFanout as Step;
         let Some(table) = self.persistent_term_table.clone() else {
@@ -3783,6 +3785,7 @@ impl ProcessKernel {
     }
 }
 
+#[cfg(feature = "beam")]
 pub(super) fn retire_persistent_literal_release(
     source: dreamvm_term::ResidentPersistentTermRelease,
 ) {
