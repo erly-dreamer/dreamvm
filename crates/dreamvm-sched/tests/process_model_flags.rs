@@ -552,7 +552,7 @@ fn assert_selected_binary_policy_case(
 #[cfg(feature = "test-observability")]
 #[test]
 fn selected_process_flag_binary_heap_policies_reach_gc_and_limit_consumers() {
-    assert_selected_binary_policy_case("min_bin_low", Some((0, 50_000)), false);
+    assert_selected_binary_policy_case("min_bin_low", Some((50_000, 0)), false);
     assert_selected_binary_policy_case("min_bin_high", Some((50_000, 0)), false);
     assert_selected_binary_policy_case("include_shared_false", None, false);
     assert_selected_binary_policy_case("include_shared_true", None, true);

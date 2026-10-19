@@ -42,8 +42,10 @@ fullsweep_escalation() ->
     true = erts_internal:garbage_collect(minor),
     ok.
 
-%% A 400000-byte refc binary is 50000 virtual words. Below the default 46422
-%% threshold it is promoted into the old binary virtual heap.
+%% A 400000-byte refc binary is 50000 virtual words. A threshold of 100 rounds
+%% to 46422, which the allocation exceeds, so a collection runs; the binary is
+%% newer than the first minor's high-water mark and stays in the young binary
+%% virtual heap, as in OTP.
 min_bin_low() ->
     _ = process_flag(min_bin_vheap_size, 100),
     true = erts_internal:garbage_collect(major),
@@ -58,7 +60,7 @@ min_bin_low(Bytes) ->
     receive stop -> Binary end.
 
 %% Raising the threshold to 50000 rounds it to 75113, so the same allocation
-%% stays in the young binary virtual heap.
+%% triggers no collection and stays in the young binary virtual heap.
 min_bin_high() ->
     _ = process_flag(min_bin_vheap_size, 50000),
     true = erts_internal:garbage_collect(major),
