@@ -7582,28 +7582,54 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         let source = source.unwrap();
         source.retire();
         drop((version, empty, source_heap));
-        // A real queued message would invoke user code if the release retry
-        // accidentally reopened the host body after its completed Major.
-        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
-            OwnedTerm::portable_small(11).unwrap(),
-        )
-        .into_local_message(
-            false,
-            dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+        // A selected receive must settle before marking, while the queued
+        // message must not start a host callback during the later copy retry.
+        let tracer = kernel.spawn_resident(SpawnOpts::default());
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                kernel.state.identity_domain().clone(),
+            )
+            .unwrap(),
         );
-        let arrival = kernel
-            .state
-            .prepare_resident_delivery_route(&pid)
+        {
+            use dreamvm_trace::registry::{
+                SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
+            };
+            let mut sessions = vm.trace.write().unwrap();
+            let reservation = sessions
+                .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                .unwrap();
+            sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    pid.clone(),
+                    dreamvm_trace::registry::SelectedTraceePublication::Set {
+                        flags: dreamvm_trace::flags::TRACE_RECEIVE,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Process(tracer.clone()),
+                        ),
+                    },
+                )
+                .unwrap();
+        }
+        kernel.set_vm_registries(vm);
+        kernel
+            .publish_selected_mailbox_payload(
+                &pid,
+                SelectedMailboxPayload::Owned(OwnedTerm::portable_small(11).unwrap()),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                false,
+                true,
+                Some(dreamvm_resources::SelectedMessageFrom::Process(pid.clone())),
+                None,
+            )
             .unwrap()
-            .unwrap()
-            .prepare_user_message_recover(message)
-            .unwrap_or_else(|_| panic!("same host route"));
-        assert!(
-            kernel
-                .with_resident_owner(|owner| {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, arrival)
-                })
-                .unwrap()
+            .unwrap();
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.has_selected_receive_trace_holder()),
+            Some(true)
         );
         let delivery = kernel
             .state
@@ -7625,6 +7651,19 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         ));
         let before = kernel.gc_accounting.totals();
         kernel.drain_native_process_signals_with_service(&pid, true, None, None, None);
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.has_selected_receive_trace_holder()),
+            Some(false),
+            "the original receive settlement precedes the release Major"
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&tracer, None),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert_eq!(
+            kernel.with_resident(&tracer, |process| process.inbox.message_len()),
+            Some(1)
+        );
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
         assert!(kernel.gc_source_is_frozen(&pid));
         assert_eq!(
