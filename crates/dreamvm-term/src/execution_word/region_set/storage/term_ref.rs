@@ -695,8 +695,8 @@ impl<'owner> RegionSetTermRef<'owner> {
     ///
     /// # Errors
     ///
-    /// Returns `OwnerStorageMalformed` if the two views belong to different
-    /// resident owners.
+    /// Returns a projection rejection if the two views belong to different
+    /// resident owners or their joined descriptor storage is malformed.
     pub fn same_tagged_word(
         &self,
         other: &RegionSetTermRef<'_>,

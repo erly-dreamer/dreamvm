@@ -1804,16 +1804,17 @@ publishes the actual copied objects with their birth placement. A failed or
 dropped preparation leaves both owners unchanged. Independently backed Message
 roles use the same retained-source nonmoving core before complete-root
 admission, with occurrence expansion independent of the optional fit. A miss
-retains the original source Vec for guarded installation. Literal, zero-word tuple and remaining unqualified cold graphs retain their
-original delivery fallback; their complete message-purpose fit and copying
-remain unfinished.
+retains the original source Vec for guarded installation. Literal, zero-word
+tuple and remaining unqualified cold graphs retain their original delivery
+fallback; their complete message-purpose fit and copying remain unfinished.
 
 Within qualified cons/tuple graphs with immediate, boxed-integer, finite-float
 or ordinary Ref/PID/Port leaves, numbers use the original fallible numeric
 constructor for each Message occurrence. Ordinary identities clone their exact
 original validated descriptor template, preserving canonical VM and external
-node leases without resolving them again. The copied quantity includes normalized integer headers and limbs
-or the float header and payload, independently of physical direct storage. Generated Message recipes
+node leases without resolving them again. The copied quantity includes
+normalized integer headers and limbs or the float header and payload,
+independently of physical direct storage. Generated Message recipes
 expand repeated source roles and recipe nodes through the original node copier
 and canonical builder before the same imported-role writer. Checked occurrence
 extents reject overflow before a destination loan. An absent on-heap fit stays

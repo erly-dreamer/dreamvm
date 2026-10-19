@@ -1083,7 +1083,8 @@ Name-based language field projection remains a separate operation.
 
 Selected GC-info and GC trace snapshots use the existing per-object age and
 placement observation for normalized boxed integers, finite floats and
-ordinary identity shells. The complete incoming copy quantity remains distinct from physical direct storage. Fresh Fragment
+ordinary identity shells. The complete incoming copy quantity remains
+distinct from physical direct storage. Fresh Fragment
 words appear only in the message-buffer quantity; actual collection incorporates
 them before publishing the mature prefix. Simple process-info requests retain
 the ordinary header observation unless they select GC-info.
