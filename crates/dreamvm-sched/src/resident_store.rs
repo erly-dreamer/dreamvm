@@ -14700,7 +14700,12 @@ mod tests {
     // (2026-10-19). All are read on hot wake, arrival and TrapWaiting paths, so
     // they stay inline; moving them behind the rare box would add an
     // allocation to those paths to save 24 bytes per process.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1272;
+    //
+    // 1280 = 1272 + 8 (`Process` 816 -> 824): `pending_process_bif_completion`,
+    // which a process-BIF settlement parks on the process instead of carrying
+    // in `InterpError` (2026-10-19). That shrank every interpreter error from
+    // 728 to 576 bytes.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1280;
 
     /// Structural density of one current resident.
     ///
