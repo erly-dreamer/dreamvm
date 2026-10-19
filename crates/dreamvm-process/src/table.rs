@@ -142,9 +142,7 @@ thread_local! {
     };
 }
 
-use crate::process::{
-    PendingInternalSystemCodeCheck, PreparedResidentSeqTraceExit, ProcessAdmission,
-};
+use crate::process::{PendingInternalSystemTask, PreparedResidentSeqTraceExit, ProcessAdmission};
 use crate::process_services::{self, ProcessServices};
 use crate::resident_owner::ResidentOwner;
 use crate::signal_queue::Signal;
@@ -4389,6 +4387,29 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Prepare the original retired literal source for one exact target.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same source when the unpublished signal storage is refused.
+    #[doc(hidden)]
+    pub fn prepare_persistent_term_release_request(
+        self,
+        source: dreamvm_term::ResidentPersistentTermRelease,
+    ) -> Result<PreparedResidentSignalDelivery, dreamvm_term::ResidentPersistentTermRelease> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity_recover(
+            crate::Signal::PersistentTermRelease { source },
+        ) {
+            Ok(batch) => batch,
+            Err((_, crate::Signal::PersistentTermRelease { source })) => return Err(source),
+            Err(_) => unreachable!("literal release preparation retains its original source"),
+        };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
     /// Bind one default-`undefined` introspection reply to this caller route.
     #[doc(hidden)]
     #[allow(
@@ -4804,7 +4825,7 @@ struct SelectedOwnerExitSnapshot {
     pending_introspect_count: usize,
     pending_system_gc_count: usize,
     pending_system_code_check_count: usize,
-    pending_internal_system_code_check_count: usize,
+    pending_internal_system_task_count: usize,
     pending_system_code_check_offset: usize,
     pending_dist_spawn_request_refs: Vec<DreamRef>,
     dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReplySnapshot>,
@@ -4850,7 +4871,7 @@ struct SelectedOwnerExitDetached {
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
     pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
-    pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
+    pending_internal_system_task_failures: Vec<PendingInternalSystemTask>,
     introspect_failures: Vec<PreparedResidentSignalDelivery>,
     exit_traces: Vec<SelectedPreparedExitTrace>,
 }
@@ -5091,7 +5112,7 @@ pub struct PreparedSelectedOwnerExit {
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
     pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
-    pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
+    pending_internal_system_task_failures: Vec<PendingInternalSystemTask>,
     introspect_failures: Vec<PreparedResidentSignalDelivery>,
     introspect_retirements: Vec<crate::inbox::RetiredSelectedIntrospectRequest>,
     trace_change_retirements: Vec<crate::SelectedTraceChangeRequest>,
@@ -5105,7 +5126,7 @@ struct PreparedSelectedOwnerExitLifecycle {
     queued_relationships: Vec<crate::inbox::SelectedQueuedExitRelationship>,
     queued_system_tasks: Vec<crate::inbox::SelectedQueuedExitSystemTask>,
     queued_process_liveness_count: usize,
-    pending_internal_system_code_check_count: usize,
+    pending_internal_system_task_count: usize,
     queued_introspect_count: usize,
     queued_trace_change_count: usize,
     pending_introspect_count: usize,
@@ -5506,9 +5527,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let pending_system_code_check_count = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_code_checks.len());
-            let pending_internal_system_code_check_count = process
+            let pending_internal_system_task_count = process
                 .rare_opt()
-                .map_or(0, |rare| rare.pending_internal_system_code_checks.len());
+                .map_or(0, |rare| rare.pending_internal_system_tasks.len());
             let pending_system_code_check_offset = queued_system_tasks
                 .len()
                 .checked_add(pending_system_gc_count)
@@ -5650,7 +5671,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 pending_introspect_count,
                 pending_system_gc_count,
                 pending_system_code_check_count,
-                pending_internal_system_code_check_count,
+                pending_internal_system_task_count,
                 pending_system_code_check_offset,
                 pending_dist_spawn_request_refs,
                 dist_spawn_replies,
@@ -6256,9 +6277,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             process_liveness_failures
                 .try_reserve_exact(snapshot.queued_process_liveness_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
-            let mut pending_internal_system_code_check_failures = Vec::new();
-            pending_internal_system_code_check_failures
-                .try_reserve_exact(snapshot.pending_internal_system_code_check_count)
+            let mut pending_internal_system_task_failures = Vec::new();
+            pending_internal_system_task_failures
+                .try_reserve_exact(snapshot.pending_internal_system_task_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             let mut introspect_failures = Vec::new();
             introspect_failures
@@ -6564,7 +6585,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 system_task_failures,
                 pending_system_code_check_failures,
                 process_liveness_failures,
-                pending_internal_system_code_check_failures,
+                pending_internal_system_task_failures,
                 introspect_failures,
                 exit_traces: exit_trace_deliveries,
             };
@@ -6636,8 +6657,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         system_task_failures: detached.system_task_failures,
         pending_system_code_check_failures: detached.pending_system_code_check_failures,
         process_liveness_failures: detached.process_liveness_failures,
-        pending_internal_system_code_check_failures: detached
-            .pending_internal_system_code_check_failures,
+        pending_internal_system_task_failures: detached.pending_internal_system_task_failures,
         introspect_failures: detached.introspect_failures,
         introspect_retirements,
         trace_change_retirements,
@@ -6653,8 +6673,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             pending_introspect_count: snapshot.pending_introspect_count,
             pending_system_gc_count: snapshot.pending_system_gc_count,
             pending_system_code_check_count: snapshot.pending_system_code_check_count,
-            pending_internal_system_code_check_count: snapshot
-                .pending_internal_system_code_check_count,
+            pending_internal_system_task_count: snapshot.pending_internal_system_task_count,
             pending_dist_spawn_request_refs: snapshot.pending_dist_spawn_request_refs,
             dist_spawn_replies: detached.dist_spawn_replies,
             selected_monitor_tag_refs: snapshot.selected_monitor_tag_refs,
@@ -6680,7 +6699,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         timer_cancellations,
         pid,
         process_liveness_failures,
-        pending_internal_system_code_check_failures,
+        pending_internal_system_task_failures,
         introspect_failures,
         introspect_retirements,
         trace_change_retirements,
@@ -6711,9 +6730,9 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
         .with_resident_mut(pid, |process| {
             process.commit_selected_exit_process_liveness(
                 lifecycle.queued_process_liveness_count,
-                lifecycle.pending_internal_system_code_check_count,
+                lifecycle.pending_internal_system_task_count,
                 process_liveness_failures,
-                pending_internal_system_code_check_failures,
+                pending_internal_system_task_failures,
             );
             process.inbox.commit_selected_exit_trace_changes(
                 lifecycle.queued_trace_change_count,
@@ -6925,7 +6944,7 @@ pub fn commit_selected_owner_exit(
         system_task_failures,
         pending_system_code_check_failures,
         process_liveness_failures,
-        pending_internal_system_code_check_failures,
+        pending_internal_system_task_failures,
         introspect_failures,
         introspect_retirements,
         trace_change_retirements,
@@ -7018,9 +7037,7 @@ pub fn commit_selected_owner_exit(
         retain_first_selected_incident(published, &mut incident);
     }
     let public_code_count = pending_system_code_check_failures.len();
-    let mut internal_code = pending_internal_system_code_check_failures
-        .into_iter()
-        .peekable();
+    let mut internal_code = pending_internal_system_task_failures.into_iter().peekable();
     for (public_index, failure) in pending_system_code_check_failures.into_iter().enumerate() {
         while internal_code
             .peek()
@@ -7029,7 +7046,7 @@ pub fn commit_selected_owner_exit(
             let request = internal_code
                 .next()
                 .expect("peeked owner-exit internal CPC");
-            let published = commit_prepared_resident_signal_delivery(owner, request.reply);
+            let published = complete_internal_system_task_on_exit(owner, request);
             retain_first_selected_incident(published, &mut incident);
         }
         if let Some(failure) = failure {
@@ -7039,7 +7056,7 @@ pub fn commit_selected_owner_exit(
     }
     for request in internal_code {
         debug_assert_eq!(request.public_predecessors(), public_code_count);
-        let published = commit_prepared_resident_signal_delivery(owner, request.reply);
+        let published = complete_internal_system_task_on_exit(owner, request);
         retain_first_selected_incident(published, &mut incident);
     }
     for publication in publications {
@@ -7091,6 +7108,30 @@ pub fn commit_selected_owner_exit(
         },
         incident.map_or(Ok(()), Err),
     )
+}
+
+fn complete_internal_system_task_on_exit(
+    owner: &mut impl ResidentOwner,
+    request: PendingInternalSystemTask,
+) -> std::thread::Result<()> {
+    match request {
+        PendingInternalSystemTask::CodeCheck(request) => {
+            commit_prepared_resident_signal_delivery(owner, request.reply).map(|_| ())
+        }
+        PendingInternalSystemTask::LiteralRelease(request) => {
+            let (key, value) = request.source.into_original_roots();
+            let mut first = None;
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(key))),
+                &mut first,
+            );
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))),
+                &mut first,
+            );
+            first.map_or(Ok(()), Err)
+        }
+    }
 }
 
 /// Retire process-owned reciprocal metadata before publishing exit carriers.
@@ -8427,6 +8468,37 @@ pub enum PreparedResidentLinkDeliveryCommit {
 /// Already queued target inheritance does not extend this sender admission.
 #[doc(hidden)]
 pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
+    owner: &mut O,
+    delivery: PreparedResidentSignalDelivery,
+    permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
+    sender_commit: impl FnOnce(&mut O),
+) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
+    commit_prepared_rootless_signal_delivery_with(owner, delivery, permit, sender_commit)
+}
+
+/// Publish one original literal release and commit its table fanout position.
+/// The cursor commit runs in the original allocation-complete ingress tail;
+/// reconciliation and wake incidents occur after that once-only acceptance.
+///
+/// # Errors
+///
+/// Returns the original delivery on ingress refusal, or a contained incident
+/// after any accepted cursor commit has already taken effect.
+#[doc(hidden)]
+pub fn commit_prepared_resident_literal_release_with<O: ResidentOwner>(
+    owner: &mut O,
+    delivery: PreparedResidentSignalDelivery,
+    accepted: impl FnOnce(&mut O),
+) -> std::thread::Result<Result<(), PreparedResidentSignalDelivery>> {
+    match commit_prepared_rootless_signal_delivery_with(owner, delivery, None, accepted)? {
+        PreparedResidentLinkDeliveryCommit::Settled => Ok(Ok(())),
+        PreparedResidentLinkDeliveryCommit::Rejected(delivery)
+        | PreparedResidentLinkDeliveryCommit::Retry(delivery)
+        | PreparedResidentLinkDeliveryCommit::Revoked(delivery) => Ok(Err(delivery)),
+    }
+}
+
+fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
     owner: &mut O,
     delivery: PreparedResidentSignalDelivery,
     permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,

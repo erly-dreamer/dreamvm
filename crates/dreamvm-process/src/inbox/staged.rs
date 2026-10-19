@@ -611,6 +611,10 @@ pub(super) enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    PersistentTermRelease {
+        source: dreamvm_term::ResidentPersistentTermRelease,
+    },
+
     IntrospectRequest {
         items: dreamvm_resources::IntrospectItems,
         reply: crate::PreparedResidentSignalDelivery,
@@ -727,6 +731,9 @@ impl StagedSignalKind {
             Self::InternalSystemTask { kind, reply } => {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            Self::PersistentTermRelease { source } => {
+                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
             }
 
             Self::IntrospectRequest {
@@ -851,6 +858,9 @@ impl StagedSignal {
             }
             StagedSignalKind::InternalSystemTask { kind, reply } => {
                 ResidentStagedSignal::Identity(Signal::InternalSystemTask { kind, reply })
+            }
+            StagedSignalKind::PersistentTermRelease { source } => {
+                ResidentStagedSignal::Identity(Signal::PersistentTermRelease { source })
             }
             StagedSignalKind::IntrospectRequest {
                 items,
@@ -991,6 +1001,9 @@ impl StagedSignal {
             }
             Signal::InternalSystemTask { kind, reply } => {
                 StagedSignalKind::InternalSystemTask { kind, reply }
+            }
+            Signal::PersistentTermRelease { source } => {
+                StagedSignalKind::PersistentTermRelease { source }
             }
             Signal::IntrospectRequest {
                 items,

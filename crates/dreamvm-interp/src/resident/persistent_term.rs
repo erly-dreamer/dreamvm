@@ -173,6 +173,20 @@ pub struct PreparedResidentPersistentTermPointTarget {
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Exact original persistent-term holder between source and result publication.
+    ///
+    /// Literal release captures this generation once before marking. Ready and
+    /// error holders remain selected until their original instruction consumes
+    /// the terminal, so their resident result roots are already in the normal
+    /// complete inventory when this identity disappears.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_persistent_term_generation(&self) -> Option<core::num::NonZeroU64> {
+        self.resident_persistent_term
+            .as_ref()
+            .map(|holder| holder.generation)
+    }
+
     fn validate_persistent_term_request(
         &self,
         request: &ResidentPersistentTermRequest,

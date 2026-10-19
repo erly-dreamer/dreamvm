@@ -1933,6 +1933,17 @@ untrappable exit, owner-local system-task service against the saved task's
 complete roots, and no wake publication while held) is stated in
 `docs/crates/dreamvm-sched.md`.
 
+Rootless code checks and retired persistent literal sources use the same
+accepted internal-task owner. A literal release retains its exact removed
+entry without inventing a requester or reply term. Code-check preparation
+reserves withdrawal storage for the prefix before that release, preserving
+public predecessor positions and every later accepted task. The release's
+unmarked dependency captures one original persistent-term holder generation;
+the same generation may finish, but later calls cannot replace that dependency
+and prolong the wait. Target exit retires each removed entry's original key
+and value independently outside the owner loan. Runtime release scheduling,
+collection execution and late-admission fences remain unfinished.
+
 Selected arrival ownership records an exact count of staged public system-task
 requests beside the ordinary message and signal counts. This is a FIFO-drain
 readiness observation, not a priority queue and not a second copy of the

@@ -1659,7 +1659,7 @@ impl ProcessKernel {
                 }
                 Some((pending_gc, pending_code, internal_modules, deliveries))
             });
-        let Ok(Some((mut pending_gc, mut pending_code, internal_modules, deliveries))) =
+        let Ok(Some((mut pending_gc, mut pending_code, mut internal_modules, deliveries))) =
             prepared_replies
         else {
             lease
@@ -1737,7 +1737,7 @@ impl ProcessKernel {
             }
             process.commit_selected_pending_system_gc(&pending_gc);
             process.commit_selected_pending_system_code_checks(&pending_code);
-            let internal = process.drain_pending_internal_system_code_checks();
+            let internal = process.drain_pending_internal_system_code_checks(&mut internal_modules);
             debug_assert_eq!(internal.len(), internal_modules.len());
             Some((stats, deliveries, internal, retirement_incident, gc_count))
         });
@@ -2905,7 +2905,7 @@ impl ProcessKernel {
                     .process()
                     .prepare_selected_pending_system_code_checks()
                     .ok()?;
-                let internal_modules = resident
+                let mut internal_modules = resident
                     .process()
                     .prepare_internal_system_code_check_modules()
                     .ok()?;
@@ -2963,7 +2963,7 @@ impl ProcessKernel {
                 if pending.is_empty() {
                     let internal = resident
                         .process_mut()
-                        .drain_pending_internal_system_code_checks();
+                        .drain_pending_internal_system_code_checks(&mut internal_modules);
                     debug_assert_eq!(internal.len(), internal_results.len());
                     return Some((reductions, Vec::new(), internal, internal_results));
                 }
@@ -3015,7 +3015,7 @@ impl ProcessKernel {
                     .commit_selected_pending_system_code_checks(&pending);
                 let internal = resident
                     .process_mut()
-                    .drain_pending_internal_system_code_checks();
+                    .drain_pending_internal_system_code_checks(&mut internal_modules);
                 debug_assert_eq!(internal.len(), internal_results.len());
                 Some((reductions, deliveries, internal, internal_results))
             })

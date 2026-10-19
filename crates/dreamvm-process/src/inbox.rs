@@ -2710,7 +2710,9 @@ impl Inbox {
         self.signal_iter().any(|signal| {
             matches!(
                 signal,
-                Signal::SystemTask { .. } | Signal::InternalSystemTask { .. }
+                Signal::SystemTask { .. }
+                    | Signal::InternalSystemTask { .. }
+                    | Signal::PersistentTermRelease { .. }
             )
         })
     }
@@ -2942,7 +2944,10 @@ impl Inbox {
     #[must_use]
     #[doc(hidden)]
     pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
-        matches!(self.front_signal(), Some(Signal::InternalSystemTask { .. }))
+        matches!(
+            self.front_signal(),
+            Some(Signal::InternalSystemTask { .. } | Signal::PersistentTermRelease { .. })
+        )
     }
 
     /// Describe the next selected incoming-monitor storage requirement.
@@ -3085,18 +3090,34 @@ impl Inbox {
     #[doc(hidden)]
     pub fn take_next_selected_internal_system_task(
         &mut self,
-    ) -> Option<(SystemTaskKind, crate::PreparedResidentSignalDelivery)> {
+    ) -> Option<crate::PendingInternalSystemTask> {
         if !self.next_signal_is_selected_internal_system_task() {
             return None;
         }
         let (index, signal) = self
             .take_next_queued_signal()
             .expect("the internal system-task probe retains its exact signal slot");
-        let Signal::InternalSystemTask { kind, reply } = signal else {
-            unreachable!("the internal system-task probe retains its exact variant")
+        let task = match signal {
+            Signal::InternalSystemTask { kind, reply } => {
+                crate::PendingInternalSystemTask::CodeCheck(crate::PendingInternalSystemCodeCheck {
+                    kind,
+                    reply,
+                    public_predecessors: usize::MAX,
+                })
+            }
+            Signal::PersistentTermRelease { source } => {
+                crate::PendingInternalSystemTask::LiteralRelease(
+                    crate::PendingPersistentLiteralRelease {
+                        source,
+                        dependency: crate::PersistentLiteralReleaseDependency::Uncaptured,
+                        public_predecessors: usize::MAX,
+                    },
+                )
+            }
+            _ => unreachable!("the internal system-task probe retains its exact variant"),
         };
         self.discard_signal_slot(index);
-        Some((kind, reply))
+        Some(task)
     }
 
     /// Take the next arrival-ordered signal only when it is a deferred-message

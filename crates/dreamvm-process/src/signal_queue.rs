@@ -449,6 +449,15 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Copy one actually retired persistent literal area under this target owner.
+    ///
+    /// This rootless internal task has no requester or process-term reply. Its
+    /// exact source remains owned through service, retry, and target exit.
+    PersistentTermRelease {
+        /// Original removed table entry, already retired at publication.
+        source: dreamvm_term::ResidentPersistentTermRelease,
+    },
+
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
     /// Draining this rootless request after every older signal proves that the
@@ -760,6 +769,9 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
+            Self::PersistentTermRelease { source } => {
+                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
+            }
             Self::SelectedTraceChange { request } => {
                 let _: &crate::SelectedTraceChangeRequest = request;
             }
@@ -898,6 +910,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
+            | Self::PersistentTermRelease { .. }
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
@@ -977,6 +990,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
+            | Self::PersistentTermRelease { .. }
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }

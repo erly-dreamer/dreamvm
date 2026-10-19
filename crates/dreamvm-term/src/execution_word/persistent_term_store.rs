@@ -236,6 +236,16 @@ impl ResidentPersistentTermRelease {
             },
         )
     }
+
+    /// Move the original release roots out for independent off-loan retirement.
+    pub fn into_original_roots(self) -> (OwnedTerm, OwnedTerm) {
+        (
+            root_into_owned(self.key),
+            OwnedTerm {
+                storage: OwnedTermStorage::PersistentTermValue(self.source),
+            },
+        )
+    }
 }
 
 /// Result of `persistent_term:put_new/2` against one immutable version.

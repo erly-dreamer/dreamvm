@@ -1026,6 +1026,110 @@ pub struct PendingSystemCodeCheck {
     pub module: AtomIndex,
 }
 
+/// One accepted rootless system task in original target arrival order.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PendingInternalSystemTask {
+    /// Code check owed to the selected purge coordinator.
+    CodeCheck(PendingInternalSystemCodeCheck),
+    /// Retired persistent literal area awaiting its original target operation.
+    LiteralRelease(PendingPersistentLiteralRelease),
+}
+
+impl PendingInternalSystemTask {
+    /// Number of public code checks accepted before this internal request.
+    #[must_use]
+    pub fn public_predecessors(&self) -> usize {
+        match self {
+            Self::CodeCheck(request) => request.public_predecessors,
+            Self::LiteralRelease(request) => request.public_predecessors,
+        }
+    }
+
+    fn set_public_predecessors(&mut self, count: usize) {
+        match self {
+            Self::CodeCheck(request) => request.public_predecessors = count,
+            Self::LiteralRelease(request) => request.public_predecessors = count,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the exhaustive detached ownership contract is compile-checked"
+    )]
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::CodeCheck(request) => request.assert_gc_field_contract(),
+            Self::LiteralRelease(request) => {
+                let PendingPersistentLiteralRelease {
+                    source,
+                    dependency,
+                    public_predecessors,
+                } = request;
+                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
+                let _: &PersistentLiteralReleaseDependency = dependency;
+                let _: &usize = public_predecessors;
+            }
+        }
+    }
+}
+
+/// The finite original-call dependency before literal collection may mark roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PersistentLiteralReleaseDependency {
+    /// The target execution owner has not yet captured its original request.
+    Uncaptured,
+    /// Let only this original persistent-term request publish or terminate.
+    PersistentTerm(std::num::NonZeroU64),
+    /// No original request remains between its source and rooted publication.
+    Ready,
+}
+
+/// Source custody retained by the original internal system-task queue.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PendingPersistentLiteralRelease {
+    /// Exact removed table entry, independent of physical source Arc lifetime.
+    pub source: dreamvm_term::ResidentPersistentTermRelease,
+    /// Captured once by the original execution owner before any marking.
+    pub dependency: PersistentLiteralReleaseDependency,
+    pub(crate) public_predecessors: usize,
+}
+
+/// Preallocated code-check prefix and its original reply withdrawal storage.
+#[doc(hidden)]
+pub struct PreparedInternalSystemCodeChecks {
+    modules: Vec<(AtomIndex, usize)>,
+    requests: Vec<PendingInternalSystemCodeCheck>,
+}
+
+impl std::ops::Deref for PreparedInternalSystemCodeChecks {
+    type Target = [(AtomIndex, usize)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.modules
+    }
+}
+
+impl<'a> IntoIterator for &'a PreparedInternalSystemCodeChecks {
+    type Item = &'a (AtomIndex, usize);
+    type IntoIter = std::slice::Iter<'a, (AtomIndex, usize)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.modules.iter()
+    }
+}
+
+impl IntoIterator for PreparedInternalSystemCodeChecks {
+    type Item = (AtomIndex, usize);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.modules.into_iter()
+    }
+}
+
 /// Rootless internal code check used by the selected purge coordinator.
 
 #[derive(Debug)]
@@ -4209,7 +4313,7 @@ pub struct ProcessRareState {
     pub pending_system_code_checks: Vec<PendingSystemCodeCheck>,
 
     /// Rootless selected purge checks waiting for this process's owner slot.
-    pub pending_internal_system_code_checks: Vec<PendingInternalSystemCodeCheck>,
+    pub pending_internal_system_tasks: Vec<PendingInternalSystemTask>,
 
     /// The park state a suspended FIBER is waiting on across trap
     /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
@@ -4320,7 +4424,7 @@ impl ProcessRareState {
             pending_system_gc,
             pending_system_code_checks,
 
-            pending_internal_system_code_checks,
+            pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
         } = self;
@@ -4411,7 +4515,7 @@ impl ProcessRareState {
         let _: &Vec<PendingSystemGc> = pending_system_gc;
         let _: &Vec<PendingSystemCodeCheck> = pending_system_code_checks;
 
-        let _: &Vec<PendingInternalSystemCodeCheck> = pending_internal_system_code_checks;
+        let _: &Vec<PendingInternalSystemTask> = pending_internal_system_tasks;
         let _: &Option<FiberPark> = fiber_park;
         let _: &Option<DreamRef> = fiber_wake_timer;
 
@@ -4447,8 +4551,7 @@ impl ProcessRareState {
         let _: fn(&PendingSystemGc) = PendingSystemGc::assert_gc_field_contract;
         let _: fn(&PendingSystemCodeCheck) = PendingSystemCodeCheck::assert_gc_field_contract;
 
-        let _: fn(&PendingInternalSystemCodeCheck) =
-            PendingInternalSystemCodeCheck::assert_gc_field_contract;
+        let _: fn(&PendingInternalSystemTask) = PendingInternalSystemTask::assert_gc_field_contract;
         let _: fn(&FiberPark) = FiberPark::assert_gc_field_contract;
     }
 
@@ -4519,7 +4622,7 @@ impl ProcessRareState {
             pending_system_gc: Vec::new(),
             pending_system_code_checks: Vec::new(),
 
-            pending_internal_system_code_checks: Vec::new(),
+            pending_internal_system_tasks: Vec::new(),
             fiber_park: None,
             fiber_wake_timer: None,
         }
@@ -5744,26 +5847,24 @@ impl Process {
         queued: usize,
         pending_internal: usize,
         replies: &mut Vec<crate::PreparedResidentSignalDelivery>,
-        internal_system_tasks: &mut Vec<PendingInternalSystemCodeCheck>,
+        internal_system_tasks: &mut Vec<PendingInternalSystemTask>,
     ) {
         let initial_internal = internal_system_tasks.len();
         let observed = self
             .rare_opt()
-            .map_or(0, |rare| rare.pending_internal_system_code_checks.len());
+            .map_or(0, |rare| rare.pending_internal_system_tasks.len());
         assert_eq!(
             observed, pending_internal,
-            "selected exit commits the exact pending internal code-check census"
+            "selected exit commits the exact pending internal task census"
         );
         if pending_internal != 0 {
             let rare = self.rare_mut();
-            internal_system_tasks.extend(std::mem::take(
-                &mut rare.pending_internal_system_code_checks,
-            ));
+            internal_system_tasks.extend(std::mem::take(&mut rare.pending_internal_system_tasks));
         }
         assert_eq!(
             internal_system_tasks.len() - initial_internal,
             pending_internal,
-            "selected exit removes every pending internal code check exactly once"
+            "selected exit removes every pending internal task exactly once"
         );
         self.inbox
             .commit_selected_exit_process_liveness(queued, replies);
@@ -9439,27 +9540,25 @@ impl Process {
         }
     }
 
-    /// Reserve one internal CPC holder while its boxed signal remains installed.
+    /// Reserve one internal task holder while its boxed signal remains installed.
     #[doc(hidden)]
     pub fn try_reserve_selected_internal_system_task(
         &mut self,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.rare_mut()
-            .pending_internal_system_code_checks
-            .try_reserve(1)
+        self.rare_mut().pending_internal_system_tasks.try_reserve(1)
     }
 
-    /// Move the preclassified internal CPC into its pre-reserved holder.
+    /// Move the preclassified internal task into its pre-reserved holder.
     #[doc(hidden)]
     pub fn commit_next_selected_internal_system_task(&mut self) -> bool {
-        let Some((kind, reply)) = self.inbox.take_next_selected_internal_system_task() else {
+        let Some(mut request) = self.inbox.take_next_selected_internal_system_task() else {
             return false;
         };
-        self.push_pending_internal_system_code_check(PendingInternalSystemCodeCheck {
-            kind,
-            reply,
-            public_predecessors: usize::MAX,
-        });
+        request.set_public_predecessors(
+            self.rare_opt()
+                .map_or(0, |rare| rare.pending_system_code_checks.len()),
+        );
+        self.rare_mut().pending_internal_system_tasks.push(request);
         true
     }
 
@@ -9577,7 +9676,7 @@ impl Process {
         self.rare_opt().is_some_and(|rare| {
             !rare.pending_system_gc.is_empty()
                 || !rare.pending_system_code_checks.is_empty()
-                || !rare.pending_internal_system_code_checks.is_empty()
+                || !rare.pending_internal_system_tasks.is_empty()
                 || !rare.pending_introspect.is_empty()
         })
     }
@@ -9702,13 +9801,30 @@ impl Process {
         self.rare_mut().pending_system_code_checks.push(request);
     }
 
-    /// Whether the process has code checks waiting for its interpreter slot.
-    pub fn has_pending_system_code_checks(&self) -> bool {
-        self.rare_opt().is_some_and(|r| {
-            let public = !r.pending_system_code_checks.is_empty();
-
-            public || !r.pending_internal_system_code_checks.is_empty()
+    /// Number of public code checks before the first accepted literal release.
+    fn selected_code_check_prefix_len(&self) -> usize {
+        self.rare_opt().map_or(0, |rare| {
+            rare.pending_internal_system_tasks
+                .iter()
+                .find_map(|request| match request {
+                    PendingInternalSystemTask::LiteralRelease(request) => {
+                        Some(request.public_predecessors)
+                    }
+                    PendingInternalSystemTask::CodeCheck(_) => None,
+                })
+                .unwrap_or(rare.pending_system_code_checks.len())
         })
+    }
+
+    /// Whether code checks precede the next accepted internal task boundary.
+    pub fn has_pending_system_code_checks(&self) -> bool {
+        self.selected_code_check_prefix_len() != 0
+            || self.rare_opt().is_some_and(|rare| {
+                matches!(
+                    rare.pending_internal_system_tasks.first(),
+                    Some(PendingInternalSystemTask::CodeCheck(_))
+                )
+            })
     }
 
     /// Drain code checks at the target-owned interpreter serve point.
@@ -9728,26 +9844,53 @@ impl Process {
             .rare_opt()
             .map_or(0, |rare| rare.pending_system_code_checks.len());
         self.rare_mut()
-            .pending_internal_system_code_checks
-            .push(request);
+            .pending_internal_system_tasks
+            .push(PendingInternalSystemTask::CodeCheck(request));
     }
 
     /// Whether the selected purge coordinator has one unfinished code check.
     #[must_use]
     #[doc(hidden)]
     pub fn has_pending_internal_system_code_checks(&self) -> bool {
-        self.rare_opt()
-            .is_some_and(|rare| !rare.pending_internal_system_code_checks.is_empty())
+        self.rare_opt().is_some_and(|rare| {
+            rare.pending_internal_system_tasks
+                .iter()
+                .any(|request| matches!(request, PendingInternalSystemTask::CodeCheck(_)))
+        })
     }
 
-    /// Drain rootless internal code checks at the exact target serve point.
+    /// Withdraw only the prepared internal code-check prefix without allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the original accepted prefix changed after its preparation.
     #[doc(hidden)]
     pub fn drain_pending_internal_system_code_checks(
         &mut self,
+        prepared: &mut PreparedInternalSystemCodeChecks,
     ) -> Vec<PendingInternalSystemCodeCheck> {
-        self.rare_opt_mut().map_or_else(Vec::new, |rare| {
-            std::mem::take(&mut rare.pending_internal_system_code_checks)
-        })
+        let count = prepared.modules.len();
+        let Some(rare) = self.rare_opt_mut() else {
+            assert_eq!(count, 0);
+            return std::mem::take(&mut prepared.requests);
+        };
+        assert!(prepared.requests.is_empty());
+        assert!(prepared.requests.capacity() >= count);
+        for (task, (module, predecessors)) in rare
+            .pending_internal_system_tasks
+            .drain(..count)
+            .zip(&prepared.modules)
+        {
+            let PendingInternalSystemTask::CodeCheck(request) = task else {
+                panic!("a prepared code-check prefix cannot cross literal release");
+            };
+            assert!(matches!(&request.kind,
+                SystemTaskKind::CheckProcessCode { module: actual }
+                    if actual == module));
+            assert_eq!(request.public_predecessors, *predecessors);
+            prepared.requests.push(request);
+        }
+        std::mem::take(&mut prepared.requests)
     }
 
     /// Probe the original internal CPC without withdrawing its reply source.
@@ -9758,14 +9901,13 @@ impl Process {
         coordinator: &Pid,
     ) -> bool {
         self.rare_opt().is_some_and(|rare| {
-            rare.pending_internal_system_code_checks
-                .iter()
-                .any(|request| {
-                    matches!(&request.kind,
-                    SystemTaskKind::CheckProcessCode { module: requested }
-                    if requested.atom() == module)
-                        && request.reply.destination_pid() == coordinator
-                })
+            rare.pending_internal_system_tasks.iter().any(|request| {
+                matches!(request, PendingInternalSystemTask::CodeCheck(request)
+                        if matches!(&request.kind,
+                            SystemTaskKind::CheckProcessCode { module: requested }
+                                if requested.atom() == module)
+                            && request.reply.destination_pid() == coordinator)
+            })
         }) || self.inbox.has_retained_load_code_check(module, coordinator)
     }
 
@@ -9781,39 +9923,54 @@ impl Process {
         coordinator: &Pid,
     ) -> Option<crate::PreparedResidentSignalDelivery> {
         if let Some(rare) = self.rare_opt_mut()
-            && let Some(index) =
-                rare.pending_internal_system_code_checks
-                    .iter()
-                    .position(|request| {
-                        matches!(&request.kind,
-                    SystemTaskKind::CheckProcessCode { module: requested }
-                    if requested.atom() == module)
-                            && request.reply.destination_pid() == coordinator
-                    })
+            && let Some(index) = rare
+                .pending_internal_system_tasks
+                .iter()
+                .position(|request| {
+                    matches!(request, PendingInternalSystemTask::CodeCheck(request)
+                            if matches!(&request.kind,
+                                SystemTaskKind::CheckProcessCode { module: requested }
+                                    if requested.atom() == module)
+                                && request.reply.destination_pid() == coordinator)
+                })
         {
-            return Some(rare.pending_internal_system_code_checks.remove(index).reply);
+            let PendingInternalSystemTask::CodeCheck(request) =
+                rare.pending_internal_system_tasks.remove(index)
+            else {
+                unreachable!("the retained-load probe selected a code check")
+            };
+            return Some(request.reply);
         }
         self.inbox
             .take_retained_load_code_check(module, coordinator)
     }
 
-    /// Snapshot canonical internal code-check modules before consuming replies.
+    /// Prepare the original internal code-check prefix and withdrawal storage.
     #[doc(hidden)]
     pub fn prepare_internal_system_code_check_modules(
         &self,
-    ) -> Result<Vec<(AtomIndex, usize)>, std::collections::TryReserveError> {
+    ) -> Result<PreparedInternalSystemCodeChecks, std::collections::TryReserveError> {
         let pending = self.rare_opt().map_or(&[][..], |rare| {
-            rare.pending_internal_system_code_checks.as_slice()
+            rare.pending_internal_system_tasks.as_slice()
         });
+        let count = pending
+            .iter()
+            .take_while(|request| matches!(request, PendingInternalSystemTask::CodeCheck(_)))
+            .count();
         let mut modules = Vec::new();
-        modules.try_reserve_exact(pending.len())?;
-        for request in pending {
+        modules.try_reserve_exact(count)?;
+        let mut requests = Vec::new();
+        requests.try_reserve_exact(count)?;
+        for task in &pending[..count] {
+            let PendingInternalSystemTask::CodeCheck(request) = task else {
+                unreachable!("the prefix contains code checks only")
+            };
             let SystemTaskKind::CheckProcessCode { module } = &request.kind else {
                 unreachable!("purge fanout admits only canonical code checks")
             };
             modules.push((module.clone(), request.public_predecessors));
         }
-        Ok(modules)
+        Ok(PreparedInternalSystemCodeChecks { modules, requests })
     }
 
     /// Snapshot accepted selected code-check replies without removing roots.
@@ -9825,15 +9982,90 @@ impl Process {
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
         let mut prepared = Vec::new();
-        prepared.try_reserve_exact(pending.len())?;
-        prepared.extend(pending.iter().map(|request| SelectedPendingSystemTask {
-            request_id: request.request_id.word(),
-            requester: request.requester.clone(),
-            kind: crate::SystemTaskKind::CheckProcessCode {
-                module: request.module.clone(),
-            },
-        }));
+        let count = self.selected_code_check_prefix_len();
+        prepared.try_reserve_exact(count)?;
+        prepared.extend(
+            pending[..count]
+                .iter()
+                .map(|request| SelectedPendingSystemTask {
+                    request_id: request.request_id.word(),
+                    requester: request.requester.clone(),
+                    kind: crate::SystemTaskKind::CheckProcessCode {
+                        module: request.module.clone(),
+                    },
+                }),
+        );
         Ok(prepared)
+    }
+
+    /// Capture or advance the finite dependency of the oldest literal release.
+    ///
+    /// A later request generation never replaces the captured original one.
+    /// Readiness therefore permits collection once that original holder ends,
+    /// even if another persistent-term call has since started.
+    #[doc(hidden)]
+    pub fn advance_persistent_literal_release_dependency(
+        &mut self,
+        current: Option<std::num::NonZeroU64>,
+    ) -> bool {
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+        else {
+            return false;
+        };
+        if request.public_predecessors != 0 {
+            return false;
+        }
+        request.dependency = match (request.dependency, current) {
+            (PersistentLiteralReleaseDependency::Uncaptured, Some(generation)) => {
+                PersistentLiteralReleaseDependency::PersistentTerm(generation)
+            }
+            (PersistentLiteralReleaseDependency::Uncaptured, None) => {
+                PersistentLiteralReleaseDependency::Ready
+            }
+            (PersistentLiteralReleaseDependency::PersistentTerm(original), current)
+                if current != Some(original) =>
+            {
+                PersistentLiteralReleaseDependency::Ready
+            }
+            (dependency, _) => dependency,
+        };
+        request.dependency == PersistentLiteralReleaseDependency::Ready
+    }
+
+    /// Whether the oldest release must let this exact original holder progress.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_waits_for(&self, generation: std::num::NonZeroU64) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            matches!(rare.pending_internal_system_tasks.first(),
+                Some(PendingInternalSystemTask::LiteralRelease(request))
+                    if request.public_predecessors == 0
+                        && request.dependency ==
+                            PersistentLiteralReleaseDependency::PersistentTerm(generation))
+        })
+    }
+
+    /// Move the ready original source into its scheduler-owned collection seat.
+    #[doc(hidden)]
+    pub fn take_ready_persistent_literal_release(
+        &mut self,
+    ) -> Option<PendingPersistentLiteralRelease> {
+        let rare = self.rare_opt_mut()?;
+        if !matches!(rare.pending_internal_system_tasks.first(),
+            Some(PendingInternalSystemTask::LiteralRelease(request))
+                if request.public_predecessors == 0
+                    && request.dependency == PersistentLiteralReleaseDependency::Ready)
+        {
+            return None;
+        }
+        let PendingInternalSystemTask::LiteralRelease(request) =
+            rare.pending_internal_system_tasks.remove(0)
+        else {
+            unreachable!("the ready probe selected the original literal release")
+        };
+        Some(request)
     }
 
     /// Refresh preadmitted code-check IDs after the same exclusive collection.
@@ -9851,7 +10083,7 @@ impl Process {
         let pending = self
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
-        assert_eq!(pending.len(), prepared.len());
+        assert_eq!(self.selected_code_check_prefix_len(), prepared.len());
         for (request, snapshot) in pending.iter().zip(prepared) {
             assert_eq!(request.requester, snapshot.requester);
             assert!(
@@ -9871,7 +10103,7 @@ impl Process {
         let pending = self
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
-        assert_eq!(pending.len(), prepared.len());
+        assert_eq!(self.selected_code_check_prefix_len(), prepared.len());
         assert!(pending.iter().zip(prepared).all(|(request, snapshot)| {
             request.request_id.word() == snapshot.request_id
                 && request.requester == snapshot.requester
@@ -9882,7 +10114,19 @@ impl Process {
                 )
         }));
         if let Some(rare) = self.rare_opt_mut() {
-            rare.pending_system_code_checks.clear();
+            rare.pending_system_code_checks.drain(..prepared.len());
+            let mut after_release = false;
+            for request in &mut rare.pending_internal_system_tasks {
+                after_release |= matches!(request, PendingInternalSystemTask::LiteralRelease(_));
+                if after_release {
+                    request.set_public_predecessors(
+                        request
+                            .public_predecessors()
+                            .checked_sub(prepared.len())
+                            .expect("completed public checks precede the retained suffix"),
+                    );
+                }
+            }
         }
     }
 
@@ -10789,7 +11033,7 @@ struct ProcessRareOwnerFlight {
     resident_introspect_source: Option<ExecutionWord>,
     pending_system_gc: Vec<PendingSystemGc>,
     pending_system_code_checks: Vec<PendingSystemCodeCheck>,
-    pending_internal_system_code_checks: Vec<PendingInternalSystemCodeCheck>,
+    pending_internal_system_tasks: Vec<PendingInternalSystemTask>,
     fiber_park: Option<FiberPark>,
     fiber_wake_timer: Option<DreamRef>,
 }
@@ -10920,7 +11164,7 @@ impl ProcessRareStateBox {
             resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
-            pending_internal_system_code_checks,
+            pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
         } = payload;
@@ -11001,7 +11245,7 @@ impl ProcessRareStateBox {
             resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
-            pending_internal_system_code_checks,
+            pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
         }
@@ -11111,7 +11355,7 @@ impl ProcessRareOwnerFlight {
             resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
-            pending_internal_system_code_checks,
+            pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
         } = self;
@@ -11191,7 +11435,7 @@ impl ProcessRareOwnerFlight {
             resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
-            pending_internal_system_code_checks,
+            pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
         });
@@ -12538,6 +12782,99 @@ mod migration_tests {
                 .get(ProcessExecutionRootKind::PendingOwnerExitReason),
             0
         );
+    }
+
+    #[test]
+    fn literal_release_captures_one_original_holder_and_retains_code_check_order() {
+        use dreamvm_gc::Rootset;
+        use dreamvm_term::{
+            PreparedTermBuildPlan, ResidentPersistentTermStoreVersion, TermBuildRootMap,
+        };
+
+        let mut fixture = process_admission();
+        let (admission, lease, _, _) = &mut fixture;
+        let mut resident_value = admission.heap.with_term_scope(|scope| scope.nil());
+        admission.heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let field = builder.small(7)?;
+                let value = builder.tuple(&[field])?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut resident_value);
+        });
+        let value = admission
+            .heap
+            .with_term_scope(|mut scope| scope.detach_owned_term(lease, resident_value).unwrap());
+        let key = || OwnedTerm::portable_small(1).unwrap();
+        let version =
+            ResidentPersistentTermStoreVersion::new(admission.process.identity_domain.clone())
+                .put(key(), value)
+                .unwrap()
+                .into_version()
+                .unwrap();
+        let old = version.lookup(key()).unwrap().unwrap();
+        let (_, source) = version.erase(key()).unwrap().into_parts();
+        let source = source.unwrap();
+        source.retire();
+
+        let process = &mut admission.process;
+        let requester = process.identity_domain.mint_pid(2, 0).unwrap();
+        let module = AtomIndex::pack(erly_symbols::Atom::known("fixture"), 0, 0);
+        let public_request = |id| PendingSystemCodeCheck {
+            requester: requester.clone(),
+            request_id: ResidentSignalRoot::unpublished(
+                dreamvm_term::execution_word_proof().small(id).unwrap(),
+            ),
+            module: module.clone(),
+        };
+        process.push_pending_system_code_check(public_request(41));
+        process.push_signal(Signal::PersistentTermRelease { source });
+        process.try_reserve_selected_internal_system_task().unwrap();
+        assert!(process.commit_next_selected_internal_system_task());
+        assert!(!process.has_pending_signals());
+        process.push_pending_system_code_check(public_request(42));
+
+        let before_release = process
+            .prepare_selected_pending_system_code_checks()
+            .unwrap();
+        assert_eq!(before_release.len(), 1);
+        assert!(!process.advance_persistent_literal_release_dependency(None));
+        process.commit_selected_pending_system_code_checks(&before_release);
+        assert!(!process.has_pending_system_code_checks());
+        let original = std::num::NonZeroU64::new(17).unwrap();
+        let later = std::num::NonZeroU64::new(18).unwrap();
+        assert!(!process.advance_persistent_literal_release_dependency(Some(original)));
+        assert!(process.persistent_literal_release_waits_for(original));
+        assert!(!process.advance_persistent_literal_release_dependency(Some(original)));
+        assert!(process.take_ready_persistent_literal_release().is_none());
+        assert!(process.advance_persistent_literal_release_dependency(Some(later)));
+        assert!(!process.persistent_literal_release_waits_for(later));
+        let release = process.take_ready_persistent_literal_release().unwrap();
+        assert!(old.has_same_retained_root(&release.source.original_roots().1));
+        let after_release = process
+            .prepare_selected_pending_system_code_checks()
+            .unwrap();
+        assert_eq!(after_release.len(), 1);
+        assert_eq!(
+            after_release[0].request_id,
+            dreamvm_term::execution_word_proof().small(42).unwrap()
+        );
+        process.commit_selected_pending_system_code_checks(&after_release);
+        assert!(!process.has_pending_selected_system_tasks());
     }
 
     #[test]

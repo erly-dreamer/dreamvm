@@ -3511,7 +3511,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .process()
             .prepare_selected_pending_system_code_checks()
             .map_err(|_| ())?;
-        let internal_modules = self
+        let mut internal_modules = self
             .process()
             .prepare_internal_system_code_check_modules()
             .map_err(|_| ())?;
@@ -3563,7 +3563,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )?;
         let internal = self
             .process_mut()
-            .drain_pending_internal_system_code_checks();
+            .drain_pending_internal_system_code_checks(&mut internal_modules);
         if internal.len() != internal_results.len() {
             return Err(());
         }

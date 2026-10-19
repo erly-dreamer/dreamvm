@@ -2054,28 +2054,30 @@ impl ProcessKernel {
                     }
                     break;
                 }
-                let (kind, reply) = self
+                let accepted = self
                     .with_resident_mut(pid, |process| {
-                        process.inbox.take_next_selected_internal_system_task()
+                        if process.try_reserve_selected_internal_system_task().is_err() {
+                            return false;
+                        }
+                        process.commit_next_selected_internal_system_task()
                     })
-                    .flatten()
-                    .expect("the internal system-task probe retains its boxed front");
-                let SystemTaskKind::CheckProcessCode { .. } = kind else {
-                    unreachable!("internal purge fanout carries only code checks")
-                };
-                progressed = true;
-                let publication = self.with_resident_owner(|owner| {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
-                });
-                if let Err(incident) = publication {
-                    self.exit_process_with_contained_incident(
-                        &resident_pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    );
+                    .unwrap_or(false);
+                if !accepted {
                     break;
                 }
-                continue;
+                progressed = true;
+                match self.complete_taskless_selected_system_tasks(pid) {
+                    SelectedSystemTaskService::Completed => continue,
+                    SelectedSystemTaskService::Retry => break,
+                    SelectedSystemTaskService::Contained(incident) => {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
             }
 
             if let Some(has_registered_name) = self
@@ -2724,9 +2726,11 @@ impl ProcessKernel {
                     };
                 }
                 #[cfg(feature = "beam")]
-                Signal::InternalSystemTask { .. } => unreachable!(
-                    "selected native drains preclassify internal tasks under Service authority"
-                ),
+                Signal::InternalSystemTask { .. } | Signal::PersistentTermRelease { .. } => {
+                    unreachable!(
+                        "selected native drains preclassify internal tasks under Service authority"
+                    )
+                }
 
                 Signal::ResetSeqTrace { mut reply } => {
                     self.with_resident_mut(pid, |process| process.retire_stale_seq_trace_state());

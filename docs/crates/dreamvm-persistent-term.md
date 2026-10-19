@@ -99,6 +99,13 @@ the table's source for retirement outside the lock, while accepted target
 requests retain their own original source custody. Target release execution and
 its late-admission fence remain unfinished.
 
+The target request enters the existing accepted internal system-task owner,
+alongside code checks. Before marking it may retain the exact original
+persistent-term call generation once, letting that call install its result
+roots and consume its terminal. Its dependency cannot silently switch to a
+later call. This rootless holder does not itself perform a collection or
+change process binary credit; the collection driver join remains unfinished.
+
 The target operations have distinct copy purposes. `handle_cla` in
 `erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
 and copies their retained literal objects into each message's own heap
