@@ -10034,6 +10034,18 @@ impl Process {
         request.dependency == PersistentLiteralReleaseDependency::Ready
     }
 
+    /// Whether the original internal-task front is a literal release.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending_persistent_literal_release(&self) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            matches!(
+                rare.pending_internal_system_tasks.first(),
+                Some(PendingInternalSystemTask::LiteralRelease(_))
+            )
+        })
+    }
+
     /// Whether the oldest release must let this exact original holder progress.
     #[must_use]
     #[doc(hidden)]

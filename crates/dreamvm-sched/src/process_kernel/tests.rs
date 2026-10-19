@@ -7359,6 +7359,98 @@ fn taskless_collection_refuses_native_owner_rust_host() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn native_literal_release_without_references_finishes_without_collection() {
+    struct Host;
+    impl dreamvm_rust_process::RustProcess for Host {
+        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
+            Vec::new()
+        }
+    }
+
+    let mut kernel = claimed_kernel();
+    let taskless = kernel.spawn_resident(SpawnOpts::default());
+    let host = kernel
+        .admit_root_rust_host(
+            Host,
+            RootRustHostConfig::new(SpawnOpts::default(), "literal-release"),
+        )
+        .unwrap();
+    // Prepare one real retained table value independently of either target.
+    let term_lease = kernel.state.term_domain_lease();
+    let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
+    let value = source_heap.with_term_scope(|mut scope| {
+        let graph = PreparedTermBuildPlan::build(0, |builder, _| {
+            let seven = builder.small(7)?;
+            let tuple = builder.tuple(&[seven])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        let mut root = scope.nil();
+        let (built, _, _, incident) = scope
+            .prepare_term_build(
+                term_lease,
+                graph,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts();
+        assert!(!incident);
+        built.publish_into(&mut root);
+        scope.detach_owned_term(term_lease, root).unwrap()
+    });
+    let key = || OwnedTerm::portable_small(1).unwrap();
+    let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
+        kernel.state.identity_domain().clone(),
+    )
+    .put(key(), value)
+    .unwrap()
+    .into_version()
+    .unwrap();
+    let (empty, source) = version.erase(key()).unwrap().into_parts();
+    let source = source.unwrap();
+    source.retire();
+    drop((version, empty, source_heap));
+    let before = kernel.gc_accounting.totals();
+
+    for target in [&taskless, &host] {
+        let route = kernel
+            .state
+            .prepare_resident_delivery_route(target)
+            .unwrap()
+            .unwrap();
+        let delivery = route
+            .prepare_persistent_term_release_request(source.clone())
+            .unwrap();
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(target, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        assert!(kernel.drain_native_process_signals(target));
+        assert_eq!(
+            kernel.with_resident(target, |process| process
+                .has_pending_selected_system_tasks()),
+            Some(false),
+            "the actual accepted source has no remaining native task"
+        );
+        assert_eq!(kernel.gc_accounting.totals(), before);
+    }
+    drop(source);
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn native_host_service_retains_accepted_cold_introspection() {
     struct Host;
     impl dreamvm_rust_process::RustProcess for Host {

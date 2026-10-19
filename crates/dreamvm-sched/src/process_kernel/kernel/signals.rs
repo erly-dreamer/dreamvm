@@ -10,6 +10,53 @@ enum LiteralReleaseTargetAttempt {
 }
 
 impl ProcessKernel {
+    /// Finish a native target that has no installed reference to this source.
+    ///
+    /// This borrows the actual resident heap, independently of its execution
+    /// home. No root inventory or collection is needed to prove absence.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_unreferenced_persistent_literal_release(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<bool, ()> {
+        debug_assert_ne!(
+            self.resident_execution_kind(pid),
+            Some(ResidentExecutionKind::Beam)
+        );
+        let Some(mut lease) = self.residents.lease_pid(pid).map_err(|_| ())? else {
+            return Ok(false);
+        };
+        let source = lease.with_exact_resident(|mut resident, heap| {
+            let process = resident.process_mut();
+            if !process.advance_persistent_literal_release_dependency(None) {
+                return Ok(None);
+            }
+            let source = process
+                .ready_persistent_literal_release()
+                .expect("the original dependency and predecessor prefix are ready");
+            if heap
+                .contains_retired_persistent_literals(self.state.term_domain_lease(), source)
+                .map_err(|_| ())?
+            {
+                return Err(());
+            }
+            Ok(Some(
+                process
+                    .take_ready_persistent_literal_release()
+                    .expect("the same original release remains ready")
+                    .source,
+            ))
+        });
+        lease
+            .restore_origin()
+            .expect("literal absence restores its exact resident");
+        let Some(source) = source? else {
+            return Ok(false);
+        };
+        retire_persistent_literal_release(source);
+        Ok(true)
+    }
+
     /// Attempt one original captured target in this scheduler service pass.
     pub(crate) fn drive_persistent_literal_releases(&mut self) -> bool {
         use dreamvm_persistent_term::PersistentTermReleaseFanout as Step;
@@ -1984,15 +2031,26 @@ impl ProcessKernel {
                     Some(ResidentExecutionKind::Taskless | ResidentExecutionKind::RustHost)
                 )
             {
-                let (system_task_pending, introspect_pending) = self
+                let (system_task_pending, introspect_pending, literal_pending) = self
                     .with_resident(pid, |process| {
                         (
                             process.has_pending_system_gc()
                                 || process.has_pending_system_code_checks(),
                             !process.pending_introspect_is_empty(),
+                            process.has_pending_persistent_literal_release(),
                         )
                     })
-                    .unwrap_or((false, false));
+                    .unwrap_or((false, false, false));
+                if literal_pending {
+                    match self.complete_unreferenced_persistent_literal_release(pid) {
+                        Ok(true) => {
+                            progressed = true;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(()) => break,
+                    }
+                }
                 if system_task_pending
                     && self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
                 {
@@ -2130,6 +2188,11 @@ impl ProcessKernel {
                     break;
                 }
                 progressed = true;
+                match self.complete_unreferenced_persistent_literal_release(pid) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(()) => break,
+                }
                 match self.complete_taskless_selected_system_tasks(pid) {
                     SelectedSystemTaskService::Completed => continue,
                     SelectedSystemTaskService::Retry => break,
