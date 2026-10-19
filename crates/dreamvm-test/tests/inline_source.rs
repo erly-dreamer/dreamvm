@@ -240,6 +240,37 @@ fn dream_evaluates_inline_erlang_expressions() {
     assert_small(&searched, 42);
 }
 
+#[test]
+fn keyfind_small_integer_lossy_float_matches_otp() {
+    let mut vm = vm_or_skip!();
+    // OTP's is_small(Key) fast path in keyfind/keysearch/keymember casts 60-bit
+    // small-integer keys to double, matching floats where `Key == Float` in Erlang is false.
+    let expr = "SmallKey = 9007199254740993, \
+                Float = 9007199254740992.0, \
+                false = (SmallKey == Float), \
+                {Float, a} = lists:keyfind(SmallKey, 1, [{Float, a}]), \
+                true = lists:keymember(SmallKey, 1, [{Float, a}]), \
+                {value, {Float, a}} = lists:keysearch(SmallKey, 1, [{Float, a}]), \
+                false = lists:keyfind(Float, 1, [{SmallKey, a}]), \
+                false = lists:keymember(Float, 1, [{SmallKey, a}]), \
+                false = lists:keysearch(Float, 1, [{SmallKey, a}]), \
+                false = lists:keyfind(SmallKey, 1, [{9007199254740992, a}]), \
+                NegSmallKey = -9007199254740993, \
+                NegFloat = -9007199254740992.0, \
+                false = (NegSmallKey == NegFloat), \
+                {NegFloat, a} = lists:keyfind(NegSmallKey, 1, [{NegFloat, a}]), \
+                true = lists:keymember(NegSmallKey, 1, [{NegFloat, a}]), \
+                {value, {NegFloat, a}} = lists:keysearch(NegSmallKey, 1, [{NegFloat, a}]), \
+                false = lists:keyfind(NegFloat, 1, [{NegSmallKey, a}]), \
+                BigKey = 1 bsl 59, \
+                BigFloat = (1 bsl 59) * 1.0, \
+                {BigFloat, b} = lists:keyfind(BigKey, 1, [{BigFloat, b}]), \
+                false = lists:keyfind(BigKey, 1, [{(1 bsl 59) + 1, b}]), \
+                42.";
+    let res = vm.eval_erl(expr).expect("eval");
+    assert_small(&res, 42);
+}
+
 /// A module compiled in-memory, then CALLED from an inline eval -- rungs 3 and 4
 /// composed, all inside one VM.
 #[test]

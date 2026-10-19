@@ -55,14 +55,18 @@ before the list group's contiguous heap check.
 ## Semantics
 
 Behavior follows the OTP version pinned in `mise.toml`.
-`member/2` and subtraction use exact `=:=` equality, while the
-key-search family uses numeric-equivalent `==`. A key-search match
-returns the original tuple or its OTP wrapper; a miss returns
-`false`. Key positions must be positive integers within pinned 64-bit
-OTP's canonical small-integer range, at most `2^59 - 1`. Larger integers, zero,
-and non-integers raise `badarg` before scanning the list. Admission uses
-the original qualified scalar projection and retains the existing seeded
-continuation and error mapping.
+`member/2` and subtraction use exact `=:=` equality. The key-search
+family follows `erl_bif_lists.c::keyfind`: when the search key is a
+canonical 60-bit signed small integer, OTP casts it to `double` and
+matches tuple elements using exact term equality first and lossy float
+equality against float elements; otherwise it uses numeric-equivalent
+`CMP_EQ` (`==`). A key-search match returns the original tuple or its
+OTP wrapper; a miss returns `false`. Key positions must be positive
+integers within pinned 64-bit OTP's canonical small-integer range, at
+most `2^59 - 1`. Larger integers, zero, and non-integers raise `badarg`
+before scanning the list. Admission uses the original qualified scalar
+projection and retains the existing seeded continuation and error
+mapping.
 
 `reverse/1` executes the real OTP BEAM wrapper, including its short-list
 clauses and nested call to `reverse/2`. Minimal runtimes using that wrapper
