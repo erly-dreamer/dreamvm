@@ -238,7 +238,10 @@ impl PersistentTermTable {
         self.snapshot_version().begin_info()
     }
 
-    /// Look up one independently owned key in the exact current version.
+    /// Look up one independently owned key in one coherent current version.
+    ///
+    /// Capturing the version under the read lock is the lookup's linearization
+    /// point. Key traversal and retirement occur after that lock is released.
     ///
     /// # Errors
     ///
@@ -634,7 +637,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicBool::new(true));
         let resource = |panic| {
-            let resource = ResourceRef::from_erased(
+            ResourceRef::from_erased(
                 Arc::new(ReentrantResource {
                     table: Arc::downgrade(&table),
                     drops: drops.clone(),
@@ -642,7 +645,9 @@ mod tests {
                     panic,
                 }),
                 "ReentrantResource",
-            );
+            )
+        };
+        let term = |resource| {
             let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
                 let resource = builder.resource(resource)?;
                 builder.select_result(resource)
@@ -675,25 +680,26 @@ mod tests {
             value
         };
         // A missing lookup releases its query only after the read snapshot.
-        assert!(table.lookup(resource(false)).unwrap().is_none());
+        assert!(table.lookup(term(resource(false))).unwrap().is_none());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         // Insert-if-absent consumes this different candidate without storing it.
         table.put(small(1), small(7)).unwrap();
         assert_eq!(
-            table.put_new(small(1), resource(false)).unwrap(),
+            table.put_new(small(1), term(resource(false))).unwrap(),
             ResidentPutNewOutcome::AlreadyPresentDifferent
         );
         assert_eq!(drops.load(Ordering::SeqCst), 2);
-        let key = resource(false);
-        let query = key.clone();
+        let shared = resource(false);
+        let key = term(shared.clone());
+        let query = term(shared);
         table.put(key, small(7)).unwrap();
         table.put(query.clone(), small(7)).unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(table.erase(query).unwrap());
         assert_eq!(drops.load(Ordering::SeqCst), 3);
         // The original Store terminal independently contains both hostile keys.
-        table.put(resource(true), small(7)).unwrap();
-        table.put(resource(true), small(9)).unwrap();
+        table.put(term(resource(true)), small(7)).unwrap();
+        table.put(term(resource(true)), small(9)).unwrap();
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table.erase_all())).is_ok()
         );
