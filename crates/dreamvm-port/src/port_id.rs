@@ -185,8 +185,8 @@ impl PortIdGenerator {
             .map(|row| row.home)
     }
 
-    /// Borrow only the original Home for an exact name transaction, including
-    /// the retained Closing row owned by its original cleanup token.
+    /// Borrow the original Home for an exact name transaction or Info query,
+    /// including the Closing row retained by its sole retirement token.
     pub(crate) fn selected_port_name_home(
         &self,
         port: &dreamvm_term::Port,
