@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl ProcessTermScope<'_> {
+    /// Skip a private birth's reachable-root detach when no persistent origin
+    /// has ever been installed. Metadata presence alone grants no eligibility.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_persistent_literal_origins(&self) -> bool {
+        self.heap.region_set.has_persistent_literal_origins()
+    }
+}
+
 /// A source-rooted build of OTP's normalized provided stacktrace prefix.
 ///
 /// Pins are transaction-local roles. The supplied trace remains in the

@@ -1911,6 +1911,10 @@ impl PreparedProcessPublication {
     }
 
     pub(crate) fn try_publish(&mut self) -> bool {
+        self.try_publish_if(&mut || true)
+    }
+
+    pub(crate) fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
         let guard = self.owner.shards[shard_of_key(self.key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1942,6 +1946,13 @@ impl PreparedProcessPublication {
             PublicationPhase::PendingSpawn => ArrivalPhase::PendingSpawn,
             PublicationPhase::Active => ArrivalPhase::Active,
         };
+
+        // The live snapshot takes this same shard. A predicate that observes
+        // an eligible literal source therefore publishes before its release
+        // snapshot, or declines without exposing the private process.
+        if !ready() {
+            return false;
+        }
 
         if let Some(home) = self.route.take() {
             state.install_route(home);

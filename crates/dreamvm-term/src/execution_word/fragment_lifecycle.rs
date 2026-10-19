@@ -3642,6 +3642,33 @@ impl fmt::Debug for OwnedTermCohort {
 }
 
 impl OwnedTermCohort {
+    /// Check only the persistent sources retained by this exact root cohort.
+    ///
+    /// A private process birth uses this allocation-free predicate inside its
+    /// directory publication loan. The cohort remains owned outside that loan
+    /// and supplies the original arguments if a retired source needs copying.
+    /// Module origins and copy-only table bindings do not impose a release
+    /// dependency. This check neither upgrades an owner nor drops a term.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn persistent_literals_are_published(&self) -> bool {
+        self.terms.iter().all(|term| match &term.storage {
+            OwnedTermStorage::Inline(_) => true,
+            OwnedTermStorage::PersistentTermValue(source) => {
+                source.publication.literal_area_words().is_none() || source.is_published()
+            }
+            OwnedTermStorage::FragmentRoot(root) => root
+                .fragment
+                .backing
+                .detached_module_literal_origins
+                .iter()
+                .filter_map(|entry| entry.origin.persistent_publication())
+                .all(|publication| {
+                    publication.literal_area_words().is_none() || publication.is_published()
+                }),
+        })
+    }
+
     /// Reserve one exact cohort backing before an owner transition begins.
     ///
     /// The returned vector is empty and has exactly `len` slots. Callers use

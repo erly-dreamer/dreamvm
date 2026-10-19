@@ -1928,6 +1928,18 @@ impl FreshPidReservation {
     }
 
     pub(crate) fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
+        self.try_publish_if_then(&mut || true, commit)
+    }
+
+    pub(crate) fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
+        self.try_publish_if_then(ready, &mut || {}).unwrap_or(false)
+    }
+
+    fn try_publish_if_then(
+        &mut self,
+        ready: &mut impl FnMut() -> bool,
+        commit: &mut impl FnMut(),
+    ) -> Option<bool> {
         let admission = &mut self.admission;
         let publication = &mut self.publication;
         let mut publish = || {
@@ -1937,7 +1949,7 @@ impl FreshPidReservation {
             let Some(publication) = publication.as_mut() else {
                 return false;
             };
-            if !publication.try_publish() {
+            if !publication.try_publish_if(ready) {
                 return false;
             }
             admission

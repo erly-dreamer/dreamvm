@@ -3298,6 +3298,34 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
 }
 
 impl CommittedResidentSeat<'_> {
+    /// Recheck the initial arguments while this exact seat is still private.
+    /// No process-owned word exists outside its fresh interpreter at this edge.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_private_beam_arguments<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            ProcessTermScope<'scope>,
+            &'scope mut Task<crate::LatencyPolicy>,
+        ) -> R,
+    ) -> R {
+        let body = self
+            .store
+            .as_deref_mut()
+            .expect("a private seat retains its store")
+            .resident_body_mut(self.address);
+        assert_eq!(body.process.execution_root_counts().total(), 0);
+        let ResidentBodyContents {
+            heap, execution, ..
+        } = body
+            .contents
+            .as_mut()
+            .expect("a private seat owns its body");
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = execution else {
+            panic!("private BEAM arguments require the original BEAM task")
+        };
+        heap.with_term_scope(|scope| run(scope, task))
+    }
+
     /// Bind the existing startup ticket before the private seat becomes public.
     #[cfg(feature = "beam")]
     fn bind_beam_birth_cleanup(&mut self, cleanup: crate::spawn_child::ExactChildCleanup) {

@@ -13622,6 +13622,17 @@ impl RuntimePidPublication {
         self.reservation.try_publish()
     }
 
+    /// Check source eligibility under the original live-directory shard loan.
+    ///
+    /// The predicate may inspect inert publication cells and commit already
+    /// reserved placement. It must not allocate, acquire another lock, retire
+    /// sources, or invoke user code. Declining preserves the private process,
+    /// directory generation and `+P` reservation for a source refresh.
+    #[doc(hidden)]
+    pub fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
+        self.reservation.try_publish_if(ready)
+    }
+
     /// Publish an allocation-complete resident and its prepared parent edges
     /// under the same original lifecycle publication loan. The borrowed commit
     /// runs only after exact PID publication succeeds, and may not allocate,

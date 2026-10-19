@@ -10355,6 +10355,20 @@ impl RegionSetOwner {
         self.compact_stopped_roots_with_excluded_range(lease, kind, roots, None)
     }
 
+    /// Whether installed metadata can contain a borrowed persistent value.
+    ///
+    /// This is only a fast rejection before an exact reachable-root detach.
+    /// Unreachable origin records never decide process publication eligibility.
+    #[doc(hidden)]
+    pub fn has_persistent_literal_origins(&self) -> bool {
+        self.live_header().is_ok_and(|header| {
+            header
+                .literal_origins
+                .iter()
+                .any(|entry| entry.origin.persistent_publication().is_some())
+        })
+    }
+
     /// Check the original installed origin records before selecting literal GC.
     ///
     /// This scans actual occupied storage, including objects not yet reclaimed

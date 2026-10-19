@@ -351,6 +351,7 @@ struct ReservedBeamProcess<'placement> {
     process: ReservedProcess,
     placement: Option<PreparedMigrationOverride<'placement>>,
     task: Task<LatencyPolicy>,
+    argument_count: usize,
 }
 
 /// Closed boot-only state captured immediately before direct admission.
@@ -422,10 +423,13 @@ impl ReservedBeamProcess<'_> {
     fn publish(self, kernel: &mut crate::ProcessKernel) -> Result<DreamPid, DirectSpawnError> {
         let Self {
             process,
-            placement,
+            mut placement,
             task,
+            argument_count,
         } = self;
         let pid = process.pid().clone();
+        let atom_table = kernel.state().arc_atom_table();
+        let lease = kernel.state.term_domain_lease();
         let (candidate, mut publication) = process
             .into_runtime_admission()
             .map_err(|_| DirectSpawnError::SystemLimit)?;
@@ -440,62 +444,103 @@ impl ReservedBeamProcess<'_> {
                 InitialMembership::Queued,
             )
             .map_err(|_| DirectSpawnError::SystemLimit)?;
-        let resident = seat.install();
-        if let Some(placement) = placement {
-            placement.publish();
-        }
-        assert!(
-            publication.try_publish(),
-            "a private BEAM PID publishes once"
-        );
-        let _ = resident.commit();
-        Ok(pid)
-    }
-
-    /// Publish after one caller-owned, allocation-complete previsibility join.
-    ///
-    /// Every fallible process and resident-seat preparation completes before
-    /// `join` receives the private PID. The join therefore forms part of the
-    /// no-error publication tail: it must consume only authority whose
-    /// capacity was reserved by the caller and cannot expose the process.
-    fn publish_after_join<P>(
-        self,
-        kernel: &mut crate::ProcessKernel,
-        payload: P,
-        join: impl FnOnce(&DreamPid, P),
-    ) -> Result<DreamPid, (DirectSpawnError, P)> {
-        let Self {
-            process,
-            placement,
-            task,
-        } = self;
-        let pid = process.pid().clone();
-        let (candidate, mut publication) = match process.into_runtime_admission() {
-            Ok(prepared) => prepared,
-            Err(_) => return Err((DirectSpawnError::SystemLimit, payload)),
+        let mut resident = seat.install();
+        let arguments = loop {
+            // Detach only reachable entry roots. Old unused origin records in
+            // the private heap must not keep a successfully refreshed birth
+            // waiting on an already retired binding.
+            let arguments = if argument_count == 0 {
+                None
+            } else {
+                resident.with_private_beam_arguments(|mut scope, task| {
+                    if !scope.has_persistent_literal_origins() {
+                        return Ok(None);
+                    }
+                    task.interp
+                        .with_selected_spawn_argument_slots(argument_count, |words| {
+                            scope
+                                .detach_owned_term_cohort(lease, words)
+                                .map(Some)
+                                .map_err(|_| DirectSpawnError::SystemLimit)
+                        })
+                        .expect("the original entry prefix remains reserved")
+                })?
+            };
+            let mut retired = false;
+            let published = publication.try_publish_if(&mut || {
+                if arguments
+                    .as_ref()
+                    .is_some_and(|cohort| !cohort.persistent_literals_are_published())
+                {
+                    retired = true;
+                    return false;
+                }
+                // The placement token already owns its write guard and exact
+                // capacity. Insertion acquires no lock and occurs only after
+                // this birth is ordered before the release's live snapshot.
+                if let Some(placement) = placement.take() {
+                    placement.publish();
+                }
+                true
+            });
+            if published {
+                break arguments;
+            }
+            assert!(retired, "a private BEAM PID publishes once");
+            let mut arguments = arguments;
+            resident.with_private_beam_arguments(|mut scope, task| {
+                task.interp
+                    .with_selected_spawn_argument_slots(argument_count, |words| {
+                        let mut outputs = Vec::new();
+                        outputs
+                            .try_reserve_exact(words.len())
+                            .map_err(|_| DirectSpawnError::SystemLimit)?;
+                        outputs.resize(words.len(), scope.nil());
+                        let mut slots = Vec::new();
+                        slots
+                            .try_reserve_exact(words.len())
+                            .map_err(|_| DirectSpawnError::SystemLimit)?;
+                        slots.extend(words.iter_mut().map(Some));
+                        let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
+                            .expect("every original entry argument is rooted");
+                        let installer = scope
+                            .prepare_guarded_owned_term_cohort_install(
+                                lease,
+                                &mut arguments,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                &mut outputs,
+                                |_| Ok::<_, core::convert::Infallible>(roots),
+                            )
+                            .map_err(|_| DirectSpawnError::SystemLimit)?;
+                        let commit = installer
+                            .install()
+                            .map_err(|_| DirectSpawnError::SystemLimit)?;
+                        if commit.retirement_incident {
+                            return Err(DirectSpawnError::SystemLimit);
+                        }
+                        words.copy_from_slice(&outputs);
+                        Ok(())
+                    })
+                    .expect("the original entry prefix remains reserved")
+            })?;
+            // The old guard contains retired cells by design. The next loop
+            // captures the newly installed X roots, never that old cohort.
+            if let Some(arguments) = arguments {
+                if let Some(incident) =
+                    crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
         };
-        let seat = match kernel.residents.prepare_runtime_seat(
-            candidate,
-            &publication,
-            ResidentExecution::Active(ActiveExecution::Beam(
-                crate::resident_store::BeamTaskOwner::new(task),
-            )),
-            InitialMembership::Queued,
-        ) {
-            Ok(seat) => seat,
-            Err(_) => return Err((DirectSpawnError::SystemLimit, payload)),
-        };
-
-        join(&pid, payload);
-        let resident = seat.install();
-        if let Some(placement) = placement {
-            placement.publish();
-        }
-        assert!(
-            publication.try_publish(),
-            "a private BEAM PID publishes once"
-        );
         let _ = resident.commit();
+        if let Some(arguments) = arguments {
+            if let Some(incident) =
+                crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
         Ok(pid)
     }
 }
@@ -877,7 +922,10 @@ enum PendingGcFlight {
 }
 impl PendingGcFlight {
     fn post_dispatch(&self) -> Option<&PendingPostDispatchGcFlight> {
-        match self { Self::PostDispatch(pending) => Some(pending), Self::SystemTask(_) => None }
+        match self {
+            Self::PostDispatch(pending) => Some(pending),
+            Self::SystemTask(_) => None,
+        }
     }
 }
 pub(crate) struct PendingPostDispatchGcFlight {
@@ -4842,6 +4890,7 @@ impl Scheduler {
         Ok(ReservedBeamProcess {
             process,
             placement,
+            argument_count: 1,
             task: dreamvm_alloc::with_current_category(
                 dreamvm_alloc::AllocationCategory::Processes,
                 || {
@@ -5011,6 +5060,7 @@ impl Scheduler {
             process,
             placement,
             task,
+            argument_count,
         })
     }
 
@@ -5032,18 +5082,13 @@ impl Scheduler {
         }
     }
 
-    /// Prepare one selected Fiber Eval child and join caller authority at the
-    /// allocation-complete edge immediately before process visibility.
+    /// Prepare one selected Fiber Eval child, then join its pre-reserved local
+    /// result route before the owning scheduler can dispatch it.
     fn spawn_selected_fiber_eval_runner_after_join<P>(
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
         payload: P,
-        join: impl FnOnce(
-            &mut crate::io::SchedulerIo,
-            &DreamPid,
-            &dreamvm_term::VmIdentityDomain,
-            P,
-        ),
+        join: impl FnOnce(&mut crate::io::SchedulerIo, &DreamPid, &dreamvm_term::VmIdentityDomain, P),
     ) -> SelectedFiberEvalJoinedAdmission<P> {
         use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
 
@@ -5246,6 +5291,7 @@ impl Scheduler {
         let reserved = ReservedBeamProcess {
             process,
             placement,
+            argument_count,
             task: dreamvm_alloc::with_current_category(
                 dreamvm_alloc::AllocationCategory::Processes,
                 || {
@@ -5262,12 +5308,15 @@ impl Scheduler {
                 },
             ),
         };
-        let io = &mut self.io;
-        match reserved.publish_after_join(&mut self.kernel, payload, |pid, payload| {
-            join(io, pid, &identity_domain, payload);
-        }) {
-            Ok(pid) => SelectedFiberEvalJoinedAdmission::Ready(pid),
-            Err((_error, payload)) => SelectedFiberEvalJoinedAdmission::Fatal(payload),
+        match reserved.publish(&mut self.kernel) {
+            Ok(pid) => {
+                // The child is queued on this same exclusively borrowed
+                // scheduler. Its pre-reserved result route is installed before
+                // this call returns or another local dispatch can run it.
+                join(&mut self.io, &pid, &identity_domain, payload);
+                SelectedFiberEvalJoinedAdmission::Ready(pid)
+            }
+            Err(_error) => SelectedFiberEvalJoinedAdmission::Fatal(payload),
         }
     }
 
@@ -6344,7 +6393,12 @@ impl Scheduler {
                         if let Some(seat) = gc_retry_seat.take() {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
-                        selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::has_trace));
+                        selected_gc_start_trace.set(
+                            task.pending_post_dispatch_gc
+                                .as_ref()
+                                .and_then(|seat| seat[0].as_ref())
+                                .is_some_and(PendingGc::has_trace),
+                        );
                         return (result, post_effect);
                     }};
                 }
@@ -6613,7 +6667,8 @@ impl Scheduler {
                     {
                         pending.cancel_source_for_terminal();
                     }
-                    running_slot.drain_high_priority_signals_before_dispatch = terminal_signal_pending;
+                    running_slot.drain_high_priority_signals_before_dispatch =
+                        terminal_signal_pending;
                     let gc_source_frozen = task
                         .pending_post_dispatch_gc
                         .as_ref()
@@ -7056,8 +7111,9 @@ impl Scheduler {
                     },
                 });
                 let resuming_gc = gc_retry_seat.as_ref().expect("an admitted GC seat")[0].is_some();
-                if let Some(pending) =
-                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(PendingGc::post_dispatch_mut)
+                if let Some(pending) = gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
+                    .as_mut()
+                    .and_then(PendingGc::post_dispatch_mut)
                 {
                     assert_eq!(
                         pending.generation,
@@ -7088,7 +7144,9 @@ impl Scheduler {
                 let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = if let Some(
                     pending,
                 ) =
-                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0].as_mut().and_then(PendingGc::post_dispatch_mut)
+                    gc_retry_seat.as_mut().expect("an admitted GC seat")[0]
+                        .as_mut()
+                        .and_then(PendingGc::post_dispatch_mut)
                 {
                     saved_gc_state = pending.state.take();
                     let result = pending
@@ -7656,7 +7714,8 @@ impl Scheduler {
                                             task.interp.charge_resident_yielding_reductions(1);
                                         }
                                     }
-                                    if task.interp.fcalls > 0 && !surrender_slot_per_yielded_slice() {
+                                    if task.interp.fcalls > 0 && !surrender_slot_per_yielded_slice()
+                                    {
                                         // One bounded slice is done, not the slot:
                                         // a yielding BIF traps only when it runs
                                         // out of reductions. Signals are serviced
@@ -10769,7 +10828,8 @@ impl Scheduler {
                                 gc_phase,
                             );
                             task.pending_post_dispatch_gc = gc_retry_seat.take();
-                            task.pending_schedule_in = Some(active_kernel.schedule_directory_generation());
+                            task.pending_schedule_in =
+                                Some(active_kernel.schedule_directory_generation());
                             schedule_trace_armed = false;
                             active_kernel.process_mut().status = ProcessStatus::Runnable;
                             post_effect = PostBeamSlotEffect::None;
@@ -10830,15 +10890,19 @@ impl Scheduler {
                                     task.interp
                                         .stack_words
                                         .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS),
-                                    heap_capacity_request.map_or(0, |request| request.reserved_words()),
-                                    heap_capacity_request.map_or(0, |request| request.additional_words()),
+                                    heap_capacity_request
+                                        .map_or(0, |request| request.reserved_words()),
+                                    heap_capacity_request
+                                        .map_or(0, |request| request.additional_words()),
                                 ),
                                 max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
                                     limit: gc_snapshot.max_heap_size,
                                     kill: gc_snapshot.max_heap_size_kill,
-                                    include_shared_binaries: gc_snapshot.max_heap_size_include_shared_binaries,
+                                    include_shared_binaries: gc_snapshot
+                                        .max_heap_size_include_shared_binaries,
                                     off_heap_mailbox: gc_snapshot.message_queue_data_off_heap,
-                                    check_minor_before_full: kind == dreamvm_term::RegionSetCollectionKind::Full
+                                    check_minor_before_full: kind
+                                        == dreamvm_term::RegionSetCollectionKind::Full
                                         && !explicit_major
                                         && selected_heap_observation.minor_gcs
                                             < selected_heap_observation.max_minor_gcs,
@@ -10884,7 +10948,9 @@ impl Scheduler {
                                         active_kernel.process_mut().take_gc_request();
                                         max_heap_killed = max_heap_size_do_kill(
                                             active_kernel.process_mut(),
-                                            gc_snapshot.max_heap_size.expect("an exceeded limit exists"),
+                                            gc_snapshot
+                                                .max_heap_size
+                                                .expect("an exceeded limit exists"),
                                             &slot.env.atom_table,
                                         );
                                         break;
@@ -10917,8 +10983,12 @@ impl Scheduler {
                                     unreachable!("a terminal collection cannot resume preparation")
                                 }
                             };
-                            let root_plan =
-                                plan_running_gc_roots(active_kernel.process(), task, x_root_extent, y_gc_extent);
+                            let root_plan = plan_running_gc_roots(
+                                active_kernel.process(),
+                                task,
+                                x_root_extent,
+                                y_gc_extent,
+                            );
                             let authority = task
                                 .interp
                                 .current_dispatch_literal_semantic_authority()
@@ -11776,7 +11846,12 @@ impl Scheduler {
                 {
                     on_load_terminal_effect.replace(Some(effect));
                 }
-                selected_gc_start_trace.set(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(PendingGc::has_trace));
+                selected_gc_start_trace.set(
+                    task.pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .is_some_and(PendingGc::has_trace),
+                );
                 (slot_result, post_effect)
             };
             let process_scope = process_accounting.enter();
@@ -13800,7 +13875,11 @@ mod suspended_signal_service_tests {
             assert!(
                 sched
                     .kernel
-                    .collect_parked_beam_process(&target, GcRequest::Major, &mut sched.io.port_table)
+                    .collect_parked_beam_process(
+                        &target,
+                        GcRequest::Major,
+                        &mut sched.io.port_table
+                    )
                     .expect("the parked owner remains available")
                     .is_none()
             );
@@ -14519,4 +14598,176 @@ fn surrender_slot_per_yielded_slice() -> bool {
 #[cfg(not(feature = "test-observability"))]
 const fn surrender_slot_per_yielded_slice() -> bool {
     false
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod persistent_literal_birth_tests {
+    use super::*;
+
+    #[test]
+    fn private_birth_orders_retained_arguments_with_literal_release_snapshot() {
+        std::thread::Builder::new()
+            .name("persistent-literal-birth".into())
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                for publish_before_retirement in [false, true] {
+                    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                    bifs.extend_process_bif_resolver();
+                    let mut scheduler =
+                        Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs).unwrap();
+                    let environment = scheduler.arc_environment();
+                    let beam =
+                        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("arith"))
+                            .unwrap();
+                    let module =
+                        dreamvm_ir::lower(&beam, environment.bifs.bif_table.as_ref()).unwrap();
+                    let module = scheduler
+                        .activate_portable_module(Arc::new(module))
+                        .unwrap();
+                    let function = scheduler.atom_table().intern("add").unwrap();
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let seven = builder.small(7)?;
+                        let child = builder.tuple(&[seven])?;
+                        let root = builder.tuple(&[child, child])?;
+                        builder.select_result(root)
+                    })
+                    .unwrap();
+                    let (value, incident) =
+                        dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                            scheduler.kernel.state().term_domain_lease(),
+                            Vec::new(),
+                            plan,
+                            |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
+                        )
+                        .unwrap();
+                    assert!(!incident);
+                    let table = Arc::clone(&environment.persistent_term_table);
+                    table
+                        .put(OwnedTerm::portable_small(1).unwrap(), value)
+                        .unwrap();
+                    let value = table
+                        .lookup(OwnedTerm::portable_small(1).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    let mut reserved = Scheduler::reserve_direct_beam_process(
+                        &mut scheduler.kernel,
+                        &environment.migration_override,
+                        1,
+                        module,
+                        EntryPoint {
+                            function,
+                            args: vec![value, OwnedTerm::portable_small(0).unwrap()],
+                        },
+                        SpawnOpts::default(),
+                    )
+                    .unwrap();
+                    let pid = reserved.process.pid().clone();
+                    let mut before = Some(reserved.process.with_initial_term_scope(|mut scope| {
+                        reserved
+                            .task
+                            .interp
+                            .with_selected_spawn_argument_slots(2, |words| {
+                                scope
+                                    .detach_owned_term_cohort(
+                                        scheduler.kernel.state().term_domain_lease(),
+                                        words,
+                                    )
+                                    .unwrap()
+                            })
+                            .unwrap()
+                    }));
+                    assert!(before.as_ref().unwrap().persistent_literals_are_published());
+                    let mut reserved = Some(reserved);
+                    if publish_before_retirement {
+                        assert_eq!(
+                            reserved
+                                .take()
+                                .unwrap()
+                                .publish(&mut scheduler.kernel)
+                                .unwrap(),
+                            pid
+                        );
+                    } else {
+                        assert!(
+                            !scheduler
+                                .kernel
+                                .state()
+                                .try_live_pids()
+                                .unwrap()
+                                .contains(&pid)
+                        );
+                    }
+                    assert!(table.erase(OwnedTerm::portable_small(1).unwrap()).unwrap());
+                    assert!(!before.as_ref().unwrap().persistent_literals_are_published());
+                    let mut snapshotted = false;
+                    let _ = table
+                        .with_next_retired_value_target(
+                            || {
+                                let pids = scheduler.kernel.state().try_live_pids()?;
+                                assert_eq!(pids.contains(&pid), publish_before_retirement);
+                                snapshotted = true;
+                                Ok(pids)
+                            },
+                            |_, _, _| (), // Refusal leaves the original cursor unchanged.
+                        )
+                        .unwrap();
+                    assert!(snapshotted);
+                    if !publish_before_retirement {
+                        assert_eq!(
+                            reserved
+                                .take()
+                                .unwrap()
+                                .publish(&mut scheduler.kernel)
+                                .unwrap(),
+                            pid
+                        );
+                        let mut lease =
+                            scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                        lease
+                            .with_active_beam(|scope| {
+                                let (task, mut heap, _, _) = scope.into_parts();
+                                task.interp
+                                    .with_selected_spawn_argument_slots(2, |words| {
+                                        let copied = heap
+                                            .detach_owned_term_cohort(
+                                                scheduler.kernel.state.term_domain_lease(),
+                                                words,
+                                            )
+                                            .unwrap();
+                                        assert!(copied.persistent_literals_are_published());
+                                        heap.with_term_ref(words[0], |root| {
+                                            assert_eq!(root.tuple_arity().unwrap(), Some(2));
+                                            for index in 0..2 {
+                                                root.with_tuple_element(index, |child| {
+                                                    assert_eq!(
+                                                        child.tuple_arity().unwrap(),
+                                                        Some(1)
+                                                    );
+                                                    assert_eq!(
+                                                        child
+                                                            .with_tuple_element(0, |n| n.as_small())
+                                                            .unwrap(),
+                                                        Some(Ok(Some(7)))
+                                                    );
+                                                })
+                                                .unwrap()
+                                                .unwrap();
+                                            }
+                                        })
+                                        .unwrap();
+                                    })
+                                    .unwrap();
+                            })
+                            .unwrap();
+                        lease.restore_origin().unwrap();
+                    }
+                    // The old pre-retirement carrier is deliberately retained
+                    // through publication. Its cell lifetime is not a fence.
+                    drop(before.take());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
