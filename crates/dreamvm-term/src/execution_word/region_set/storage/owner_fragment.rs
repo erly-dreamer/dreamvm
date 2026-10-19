@@ -1416,76 +1416,76 @@ impl RegionSetOwner {
         if cold_len > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
             return Err(FragmentHeapCopyRejection::Capacity);
         }
-        if incoming_message_allocation.is_none() {
-            if young_len <= source.descriptor.young_capacity
-                && cold_len == source.descriptor.cold_len
-                && Self::is_direct_fragment_graph(&plan)
-            {
-                let fragments = core::slice::from_ref(fragment);
-                let plans = core::slice::from_ref(&plan);
-                let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                    &source,
-                    fragments,
-                    plans,
-                    young_len,
-                    plan.exported().len(),
-                    copy_faults,
-                )?;
-                return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                    PreparedDirectFragmentAppend {
-                        imported_allocation_words: plan.imported_allocation_words,
-                        literal_origins: source
-                            .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
-                        tail,
-                        starts,
-                        exported_roots,
-                        binary_vheap_base,
-                    },
-                ));
-            }
-            if young_len <= source.descriptor.young_capacity
-                && cold_len <= source.descriptor.cold_capacity
-                && Self::is_identity_fragment_graph(&plan)
-                && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
-                    &source,
-                    core::slice::from_ref(&plan),
-                    plan.descriptor_inputs.len(),
-                )?
-            {
-                let fragments = core::slice::from_ref(fragment);
-                let literal_origins = source.prepare_nonmoving_literal_origins(
-                    lease,
-                    fragments,
-                    core::slice::from_ref(&plan),
-                )?;
-                let records = Self::prepare_fragment_tail_records(
-                    &source,
-                    fragments,
-                    core::slice::from_mut(&mut plan),
-                    &record_plans,
-                    copy_faults,
-                )?;
-                let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                    &source,
-                    fragments,
-                    core::slice::from_ref(&plan),
-                    young_len,
-                    plan.exported().len(),
-                    copy_faults,
-                )?;
-                tail.records = records;
-                tail.cold_end = cold_len;
-                return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                    PreparedDirectFragmentAppend {
-                        imported_allocation_words: plan.imported_allocation_words,
-                        literal_origins,
-                        tail,
-                        starts,
-                        exported_roots,
-                        binary_vheap_base,
-                    },
-                ));
-            }
+        if young_len <= source.descriptor.young_capacity
+            && cold_len == source.descriptor.cold_len
+            && Self::is_direct_fragment_graph(&plan)
+        {
+            let fragments = core::slice::from_ref(fragment);
+            let plans = core::slice::from_ref(&plan);
+            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                plans,
+                young_len,
+                plan.exported().len(),
+                copy_faults,
+            )?;
+            tail.placement = new_placement;
+            return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                PreparedDirectFragmentAppend {
+                    imported_allocation_words: plan.imported_allocation_words,
+                    literal_origins: source
+                        .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
+                    tail,
+                    starts,
+                    exported_roots,
+                    binary_vheap_base,
+                },
+            ));
+        }
+        if young_len <= source.descriptor.young_capacity
+            && cold_len <= source.descriptor.cold_capacity
+            && Self::is_identity_fragment_graph(&plan)
+            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+                &source,
+                core::slice::from_ref(&plan),
+                plan.descriptor_inputs.len(),
+            )?
+        {
+            let fragments = core::slice::from_ref(fragment);
+            let literal_origins = source.prepare_nonmoving_literal_origins(
+                lease,
+                fragments,
+                core::slice::from_ref(&plan),
+            )?;
+            let records = Self::prepare_fragment_tail_records(
+                &source,
+                fragments,
+                core::slice::from_mut(&mut plan),
+                &record_plans,
+                copy_faults,
+            )?;
+            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                core::slice::from_ref(&plan),
+                young_len,
+                plan.exported().len(),
+                copy_faults,
+            )?;
+            tail.records = records;
+            tail.placement = new_placement;
+            tail.cold_end = cold_len;
+            return Ok(PreparedFragmentCopy::DirectGraphAppend(
+                PreparedDirectFragmentAppend {
+                    imported_allocation_words: plan.imported_allocation_words,
+                    literal_origins,
+                    tail,
+                    starts,
+                    exported_roots,
+                    binary_vheap_base,
+                },
+            ));
         }
         drop(source);
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
