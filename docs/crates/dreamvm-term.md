@@ -773,16 +773,16 @@ This is a VM foundation crate, not the application authoring API. Rust
 applications use the owned-value surface from `dreamvm-native`; the process
 heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
 
-The selected stopped term builder precharges physical owner allocation, compact
-starts, descriptor records, root scratch, and deep retained payload work before
-root admission or candidate allocation. Flat maps reserve their child boxes and
+The selected stopped term builder bills the scheduler nothing for the physical
+build: owner allocation, compact starts, descriptor records, root scratch and
+deep retained payload are the cost of the BIF that returns the term, which
+bills its own work. Flat maps reserve their child boxes and
 record bytes in the same unpublished candidate as enclosing tuples and conses;
 no live owner grows before a later fallible map append.
 
 Ordinary bounded cons builds use the existing nonmoving writer and, on a
 capacity miss, its complete-root growth transaction. The same admitted root
 cohort is rewritten, and growth leaves capacity for subsequent cons builds.
-The precharge includes the enlarged destination before owner withdrawal.
 
 A sealed single-tuple result can append into vacant young storage under the
 same complete source cohort. Fields resolve before the audited B5 writer
@@ -817,11 +817,10 @@ misses reuse the same complete-root replacement transaction.
 An exhausted ordinary term-build descriptor directory selects checked power-of-two
 capacity on that replacement. The existing typed-record reserve backs the new
 vacant slots, so subsequent fitting fun builds append without moving retained
-roots. The scheduler precharge includes those new slots and record bytes.
-Resident stopped growth, minor collection and build replacement back their
+roots. Resident stopped growth, minor collection and build replacement back their
 existing vacant descriptor slots with a checked tail sized for the largest
 admitted record. This leaves the chosen word and slot capacities unchanged.
-Native allocation and scheduler precharge include those bytes; logical BEAM heap and
+Native allocation includes those bytes; logical BEAM heap and
 binary limits do not. Fresh and detached owners retain their exact layout,
 and hibernate keeps only its initialized records.
 The direct young region retains the original survivor-prefix word ordinal.
@@ -1331,25 +1330,16 @@ pins its current overlay value into the original GetMapElements selection.
 Flat maps and nested semantic ordering retain their existing paths.
 
 Bounded tuple/cons/FlatMap, immutable binary, and source-rooted view/context
-tail attempts precharge only their sealed local
-extents and transient pin scratch, including atom-name bytes before canonical
-resolution. Already ordered FlatMap children also charge typed record, slot
-and child scratch work. A single sealed FlatMap uses its actual immutable
-local-root, value and child extents rather than a fixed cohort cap. Mixed
-construction graphs retain their bounded eligibility limits. Exact pair/child
-and cold-record counts are checked. Contexts qualify their exact typed record
-extents and their source-rooted view edge; the ordinary writer still checks
-the retained immutable carrier, original window and cursor before publication.
-Fresh immutable binary tails charge their inline byte copies or exact lease
-record, slot and scratch extents. Retained binary words remain checked vheap
-accounting, not a backing-copy work estimate. Writable binaries retain complete
-precharge. Ordered cohort outputs charge their full index, scratch and
-publication work, including duplicates and immediate-only outputs, on both
-local and moving paths. No key comparison or Store walk is added.
-Resolved atoms retain the ordinary identity checks and inline publication.
-No existing owner payload moves on that path. A retained miss pays the ordinary
-physical source, destination and deep-payload charge
-before complete moving-root admission, using the same borrowed plan charger.
+tail attempts are checked against their sealed local extents and transient pin
+scratch. A single sealed FlatMap uses its actual immutable local-root, value
+and child extents rather than a fixed cohort cap. Mixed construction graphs
+retain their bounded eligibility limits. Exact pair/child and cold-record
+counts are checked. Contexts qualify their exact typed record extents and
+their source-rooted view edge; the ordinary writer still checks the retained
+immutable carrier, original window and cursor before publication. Retained
+binary words remain checked vheap accounting. Resolved atoms retain the
+ordinary identity checks and inline publication. No existing owner payload
+moves on that path. A retained miss takes the complete moving-root admission.
 
 Reachability bounds qualify HAMT descriptor ownership without traversing Store
 payloads, which add no B5 worklist entries. The reachable trace validates and

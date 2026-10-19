@@ -529,78 +529,6 @@ impl ProcessTermScope<'_> {
         })
     }
 
-    /// Charge the physical work of a stopped selected build before admission.
-    ///
-    /// # Errors
-    ///
-    /// Rejects an unavailable owner or malformed retained descriptor metadata.
-    #[doc(hidden)]
-    pub fn charge_term_build_attempt(
-        &self,
-        lease: &SchedulerTermLease,
-        complete_root_count: usize,
-        plan: &PreparedTermBuildPlan,
-        charge: impl FnMut(usize),
-    ) -> Result<(), RegionSetTermBuildRejection> {
-        self.heap
-            .region_set
-            .charge_term_build_attempt(lease, complete_root_count, plan, charge)
-    }
-
-    /// Charge a bounded local tuple/cons attempt before its nonmoving installer.
-    ///
-    /// Ineligible plans return `false` without charging and retain the ordinary
-    /// complete moving precharge requirement.
-    ///
-    /// # Errors
-    /// Returns an exact owner-lease or sealed-plan rejection before mutation.
-    #[doc(hidden)]
-    pub fn charge_bounded_term_tail_attempt(
-        &self,
-        lease: &SchedulerTermLease,
-        pin_count: usize,
-        plan: &PreparedTermBuildPlan,
-        charge: impl FnMut(usize),
-    ) -> Result<bool, RegionSetTermBuildRejection> {
-        self.heap
-            .region_set
-            .charge_bounded_term_tail_attempt(lease, pin_count, plan, charge)
-    }
-
-    /// Charge a retained tail miss before admitting its complete moving roots.
-    ///
-    /// The pending plan and local cohort remain borrowed and unchanged.
-    ///
-    /// # Errors
-    /// Rejects stale publication, root-count overflow or malformed source
-    /// payloads before inventory admission or owner withdrawal.
-    #[doc(hidden)]
-    pub fn charge_pending_term_tail_build_attempt(
-        &self,
-        lease: &SchedulerTermLease,
-        complete_root_count: usize,
-        pending: &PreparedProcessRegionTermTailBuild,
-        charge: impl FnMut(usize),
-    ) -> Result<(), RegionSetTermBuildRejection> {
-        let identity = self
-            .heap
-            .region_set
-            .root_scan_identity(lease)
-            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        if !identity.same_publication(&pending.identity) {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let root_count = complete_root_count
-            .checked_add(pending.local_roots.len())
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        self.heap.region_set.charge_prepared_term_build_attempt(
-            lease,
-            root_count,
-            &pending.plan,
-            charge,
-        )
-    }
-
     /// Try a rootless PID before enumerating complete moving roots.
     ///
     /// # Errors
@@ -879,47 +807,14 @@ impl ProcessTermScope<'_> {
         }
     }
 
-    /// Precharge the complete conservative moving-growth attempt.
-    ///
-    /// The receipt remains borrowed and the owner remains installed. Fixed
-    /// extents are charged before the cold metadata scan; deep payload extents
-    /// are charged before any copying, even when later admission refuses.
-    ///
-    /// # Errors
-    ///
-    /// Rejects stale receipts, unavailable sources, or impossible growth.
-    #[doc(hidden)]
-    pub fn charge_bounded_cons_growth_attempt(
-        &self,
-        lease: &SchedulerTermLease,
-        pending: &PreparedProcessRegionConsBuild,
-        complete_root_count: usize,
-        charge: impl FnMut(usize),
-    ) -> Result<(), RegionSetTermBuildRejection> {
-        let identity = self
-            .heap
-            .region_set
-            .root_scan_identity(lease)
-            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        if !identity.same_publication(&pending.identity) {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        self.heap.region_set.charge_prepared_cons_growth_attempt(
-            lease,
-            complete_root_count.saturating_add(pending.local_roots.len()),
-            &pending.plan,
-            charge,
-        )
-    }
-
     /// Consume a cons growth receipt under the complete selected root authority.
     ///
     /// The source stamp, all scratch, and ordinal arithmetic precede growth.
     /// Its single replacement rewrites complete roots and bounded transient
     /// inputs together. Only the complete prefix is published back to holders;
     /// postcollection semantic refresh finishes before the opaque result leaves.
-    /// The returned extent is diagnostic; scheduler work is precharged by
-    /// `charge_bounded_cons_growth_attempt` before admission or copying.
+    /// The returned extent is diagnostic; scheduler work is not billed
+    /// for the build.
     ///
     /// # Errors
     ///

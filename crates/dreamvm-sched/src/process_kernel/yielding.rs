@@ -479,9 +479,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 y_extent,
                 self.task.parked_apply_task(),
             );
-            self.heap_scope
-                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |_| {})
-                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
             let authority = self
                 .task
                 .interp
@@ -581,31 +578,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
         };
         let lease = self.resident.context.state.term_domain_lease();
-        let precharge = self
-            .heap_scope
-            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |_| {})
-            .and_then(|bounded| {
-                if bounded {
-                    Ok(true)
-                } else {
-                    self.heap_scope
-                        .charge_term_build_attempt(lease, pins.len(), &plan, |_| {})
-                        .map(|()| false)
-                }
-            });
-        let bounded_precharge = match precharge {
-            Ok(bounded) => bounded,
-            Err(_) => {
-                if let Some(incident) = retire_selected_send_values(plan) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    report_running_resident_stateless_build_retirement(
-                        true,
-                        "yielding tail precharge refusal",
-                    );
-                }
-                return Err(dreamvm_error::YieldingResumeFailure::Build);
-            }
-        };
         let atom_table = self.resident.context.state.atom_table();
         let pending = match self
             .heap_scope
@@ -627,14 +599,13 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
         };
-        self.build_pending_yielding_tail(pending, bounded_precharge)
+        self.build_pending_yielding_tail(pending)
             .map(|built| (built, true))
     }
 
     fn build_pending_yielding_tail(
         &mut self,
         pending: dreamvm_gc::PreparedProcessRegionTermTailBuild,
-        bounded_precharge: bool,
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
@@ -645,26 +616,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             y_extent,
             self.task.parked_apply_task(),
         );
-        if bounded_precharge
-            && self
-                .heap_scope
-                .charge_pending_term_tail_build_attempt(
-                    self.resident.context.state.term_domain_lease(),
-                    root_plan.capacity(),
-                    &pending,
-                    |_| {},
-                )
-                .is_err()
-        {
-            if let Some(incident) = retire_selected_send_values(pending) {
-                crate::host_attachment::retire_panic_contained(incident);
-                report_running_resident_stateless_build_retirement(
-                    true,
-                    "yielding tail moving precharge refusal",
-                );
-            }
-            return Err(dreamvm_error::YieldingResumeFailure::Build);
-        }
         match self.task.interp.resident_yielding_root_storage_extent() {
             Ok(_) => {}
             Err(failure) => {
@@ -768,27 +719,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             }
         };
         let lease = self.resident.context.state.term_domain_lease();
-        let precharge = self
-            .heap_scope
-            .charge_bounded_term_tail_attempt(lease, pins.len(), &plan, |_| {})
-            .and_then(|bounded| {
-                if bounded {
-                    Ok(true)
-                } else {
-                    self.heap_scope
-                        .charge_term_build_attempt(lease, pins.len(), &plan, |_| {})
-                        .map(|()| false)
-                }
-            });
-        let bounded_precharge = match precharge {
-            Ok(bounded) => bounded,
-            Err(_) => {
-                if let Some(incident) = retire_selected_send_values(plan) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return Err(dreamvm_error::YieldingResumeFailure::Build);
-            }
-        };
         let atom_table = self.resident.context.state.atom_table();
         let pending = match self
             .heap_scope
@@ -813,26 +743,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             y_extent,
             self.task.parked_apply_task(),
         );
-        if bounded_precharge
-            && self
-                .heap_scope
-                .charge_pending_term_tail_build_attempt(
-                    lease,
-                    root_plan.capacity(),
-                    pending.as_ref().expect("one tail miss retains its receipt"),
-                    |_| {},
-                )
-                .is_err()
-        {
-            if let Some(incident) = retire_selected_send_values(
-                pending
-                    .take()
-                    .expect("one refused tail charge retains its receipt"),
-            ) {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-            return Err(dreamvm_error::YieldingResumeFailure::Build);
-        }
         let outcome = lexical_authority
             .consume(|capability| {
                 self.resident.with_running_root_inventory(

@@ -2225,7 +2225,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Attempt::NeedsGrowth(pending) => pending,
             };
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let slab_extent = task.interp.optional_resident_yielding_root_storage_extent();
             let root_plan = RootCountPlan::running(
                 self.process(),
                 &task.interp,
@@ -2233,45 +2232,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 y_extent,
                 task.parked_apply_task(),
             );
-            // Some signal and deferred-build entries retain no roots. Their
-            // physical extents still participate in immutable and mutable walks.
-            let process = self.process();
-            let process_walk_extent = process
-                .inbox
-                .entry_count()
-                .saturating_add(process.inbox.pending_signal_len())
-                .saturating_add(
-                    process
-                        .rare_opt()
-                        .map_or(0, |rare| rare.deferred_message_builders.len()),
-                );
-            // Charge the entire completed count pass before growth preparation
-            // can refuse, including holders and physical holes outside X/Y.
-            let count_work = x_extent
-                .saturating_add(y_extent)
-                .saturating_add(root_plan.capacity())
-                .saturating_add(slab_extent)
-                .saturating_add(process_walk_extent.saturating_mul(2));
-            let count_reductions = u32::try_from(count_work.div_ceil(32)).unwrap_or(u32::MAX);
-            task.interp
-                .charge_resident_stateless_bif_cost(count_reductions);
-            heap_scope
-                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |work| {
-                    let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
-                    task.interp.charge_resident_stateless_bif_cost(reductions);
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            // Inventory refusal can follow a partial slot enumeration. Charge
-            // the entire exact traversal bound before lending mutable roots.
-            let inventory_work = root_plan
-                .capacity()
-                .saturating_mul(2)
-                .saturating_add(slab_extent)
-                .saturating_add(process_walk_extent.saturating_mul(2));
-            let inventory_reductions =
-                u32::try_from(inventory_work.div_ceil(32)).unwrap_or(u32::MAX);
-            task.interp
-                .charge_resident_stateless_bif_cost(inventory_reductions);
             let authority = task.interp.current_dispatch_literal_semantic_authority();
             let outcome = match authority {
                 Some(authority) => authority.consume(|capability| {

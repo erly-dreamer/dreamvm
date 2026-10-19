@@ -1027,7 +1027,6 @@ struct ResidentMapOriginDescriptor {
 }
 
 impl ResidentMapOriginDescriptor {
-    const CHILD_COUNT: usize = 2;
     const KEY_OFFSET: u64 = 1;
     const VALUE_OFFSET: u64 = 2;
 
@@ -3691,15 +3690,6 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<PreparedTermBuildPlanTransfer>();
 };
-
-// Borrow-only inputs shared by original and destination-resolved precharge.
-struct TermBuildChargeView<'plan> {
-    nodes: &'plan [TermBuildNode],
-    values_len: usize,
-    outputs_len: usize,
-    direct_words: usize,
-    cold_descriptors: usize,
-}
 
 /// Copy purpose of the same resolved recipe, separate from optional fit.
 #[derive(Clone, Copy)]
@@ -10157,21 +10147,6 @@ impl RegionSetOwner {
         } else {
             read_canonical_descriptor(base, allocation)
         }
-    }
-
-    /// Return physical storage retained for weak activated literal provenance.
-    /// This charge is separate from BEAM term and binary virtual-heap words.
-    ///
-    /// # Errors
-    ///
-    /// Returns a closed-owner or physical-capacity overflow rejection.
-    #[doc(hidden)]
-    fn literal_origin_metadata_bytes(&self) -> Result<usize, B5ProjectionRejection> {
-        self.live_header()?
-            .literal_origins
-            .capacity()
-            .checked_mul(size_of::<ResidentLiteralOrigin>())
-            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)
     }
 
     /// Return both occupied direct-word extents from one checked physical header.

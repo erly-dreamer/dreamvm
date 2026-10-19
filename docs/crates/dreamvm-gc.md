@@ -88,9 +88,8 @@ synchronous for one process; it does not stop sibling processes or scheduler
 threads. The crate performs no I/O and has no async runtime dependency.
 
 Selected yielding builders reuse the complete-root term-build transaction for
-bounded chunks containing tuples and flat maps. Its borrowed precharge covers
-physical source and destination extents before root admission, including a
-refused candidate. The existing cons-only append transaction remains the
+bounded chunks containing tuples and flat maps. Its physical build
+is not billed to the scheduler. The existing cons-only append transaction remains the
 nonmoving path for rooted list chunks.
 The fitting term-tail transaction borrows an exact pinned-root scratch with
 its original allocator. On a capacity miss or refusal, the pending build keeps
@@ -247,11 +246,8 @@ complete-inventory scan. Exhaustion returns an opaque stamped receipt, consumed
 in the same stopped turn under the complete root inventory for geometric
 growth. The transaction rewrites its complete prefix and transient pins once,
 refreshes semantic workspaces, and returns the retirement incident for scheduler
-reporting. Before moving admission, the scheduler precharges a conservative
-attempt bound from exact source and selected destination capacities, complete
-roots and transient pins, and deep cold payload extents. The fixed bound charges
-the descriptor metadata scan before traversal; payload lengths then charge
-copying before owner withdrawal. Vacant destination initialization and late
+reporting. The scheduler bills nothing for the move; the
+BIF that returns the term bills its own work. Vacant destination initialization and late
 allocation refusal remain covered even when the transaction never commits.
 Inventory construction has its separate existing charge. Every refusal before
 publication preserves the source slab and heap owner.
@@ -372,7 +368,7 @@ reserves root scratch before consuming a source or publishing a result. Typed
 preparation failures return the intact source. The move-only installer then
 performs the RegionSet transaction, settles binary virtual-heap accounting and
 prepared output slots, and has no fallible publication step after commit.
-Ordinary term-build precharge includes checked cold-directory growth and its
+Ordinary term-build growth includes checked cold-directory growth and its
 typed-record reserve before inventory admission. A later fitting fun result uses
 the existing nonmoving tail writer under the same complete-root contract.
 
@@ -801,9 +797,9 @@ needed because this projection neither allocates nor moves owner storage.
 Yielding tuple/cons, immutable binary and source-rooted view/context builds may
 charge their bounded local tail attempt before inspecting complete source
 payloads. Their ordered output scratch includes duplicate cohort results.
-Ineligible plans keep the ordinary
-full precharge. A retained miss rechecks its exact publication receipt and
-charges the original complete moving build before inventory admission; local
+Ineligible plans take the ordinary
+moving build. A retained miss rechecks its exact publication receipt before
+inventory admission; local
 roots and the prepared plan remain unchanged on refusal.
 
 Map point installation first lends its exact current-map, key and value roles

@@ -121,14 +121,7 @@ fn cons_inventory_refusal_retries_and_growth_preserves_unselected_roots() {
                     built
                 }
                 ProcessRegionConsBuildAttempt::NeedsGrowth(mut pending) => {
-                    let mut attempted_work = 0_usize;
                     if !refused {
-                        scope
-                            .charge_bounded_cons_growth_attempt(&lease, &pending, 2, |work| {
-                                attempted_work = attempted_work.saturating_add(work);
-                            })
-                            .unwrap();
-                        assert!(attempted_work >= 64 * 8);
                         let before = [accumulator, unrelated];
                         let failure = scope.grow_bounded_cons_build(&lease, pending, None, |_| {
                             Err::<(Rootset<'_>, ProcessRegionPostCollection<'_>), _>(
@@ -148,15 +141,7 @@ fn cons_inventory_refusal_retries_and_growth_preserves_unselected_roots() {
                             _ => panic!("refusal preserves the exhausted owner"),
                         };
                     }
-                    // A refused attempt is still charged. Retrying its
-                    // conserved owner receives a fresh prepublication charge.
-                    let before_retry = attempted_work;
-                    scope
-                        .charge_bounded_cons_growth_attempt(&lease, &pending, 2, |work| {
-                            attempted_work = attempted_work.saturating_add(work);
-                        })
-                        .unwrap();
-                    assert!(attempted_work > before_retry);
+                    // A refused attempt conserves its owner, so it grows on retry.
                     let (built, work, retirement_incident) = scope
                         .grow_bounded_cons_build(&lease, pending, None, |admission| {
                             admission.admit(accumulator).unwrap();

@@ -910,7 +910,7 @@ plan across destination retries, so a resource operation executes once.
 Ordinary stateless cons results first use the existing bounded nonmoving
 writer under exact source pins. That path preserves the declared BIF cost and
 does not enumerate unrelated execution roots. Capacity misses retain their
-prepared receipt, precharge the existing moving transaction, and admit the
+prepared receipt and admit the
 complete running inventory before growth and semantic refresh.
 
 Yielding non-cons results qualify their retained local roots before trying
@@ -5258,9 +5258,8 @@ root admission. A successful append preserves all existing coordinates and
 snapshot qualification. A miss retains the prepared receipt for the original
 complete inventory and lexical snapshot refresh after any owner movement.
 A bounded tuple-and-cons attempt charges its local preparation and append
-work before touching storage. Only a retained miss charges complete source
-payloads and movement before root inventory admission. Other plan shapes retain
-the original complete precharge. Publication uses the same atomic snapshot
+work before touching storage. Only a retained miss takes complete root
+inventory admission. Publication uses the same atomic snapshot
 result partition.
 
 GetMapElements descendant projection uses the existing qualified nonmoving
