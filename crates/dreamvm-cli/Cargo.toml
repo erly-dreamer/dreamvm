@@ -262,6 +262,9 @@ c-backends = ["c-openssl", "c-pcre2"]
 # The code server uses the same crate (and only its `deflate` feature) to read
 # the blob back.
 zip = { workspace = true }
+# The embedded archives' SHA-256 is computed here, once, so the runtime never
+# hashes an archive at boot.
+sha2 = { workspace = true }
 # The sibling BootImage is produced from the finalized ZIP with the same
 # loader, lowering, symbolic codec, envelope, virtual-root, and production BIF
 # composition used by the runtime. These are downward build-time edges from the

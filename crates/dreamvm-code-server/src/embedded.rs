@@ -242,6 +242,24 @@ impl EmbeddedArchive {
         }
     }
 
+    /// Build an archive handle whose SHA-256 was computed when the blob was built.
+    ///
+    /// `sha256` must be the digest of exactly `bytes`; the handle reports it
+    /// without hashing the blob. A build script that writes the archive writes
+    /// the digest beside it.
+    pub fn from_zip_bytes_with_sha256(
+        bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
+        root: impl Into<Arc<str>>,
+        sha256: [u8; 32],
+    ) -> Self {
+        let archive = Self::from_zip_bytes(bytes, root);
+        archive
+            .sha256
+            .set(sha256)
+            .expect("a fresh archive has no digest yet");
+        archive
+    }
+
     /// The virtual root this archive answers to.
     pub fn root(&self) -> &str {
         &self.root

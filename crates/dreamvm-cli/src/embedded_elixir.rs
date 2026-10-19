@@ -23,6 +23,11 @@ use dreamvm_code_server::{EMBEDDED_ELIXIR_ROOT, EmbeddedArchive};
 static EMBEDDED_ELIXIR_ZIP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_elixir.zip"));
 
+/// Its SHA-256, written by `build.rs` beside the archive.
+#[cfg(feature = "embedded-elixir")]
+static EMBEDDED_ELIXIR_SHA256: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_elixir.zip.sha256"));
+
 /// The exact Elixir archive carried by this executable.
 ///
 /// Assembly copies these bytes into generated crates so rebuilding an ejected
@@ -49,7 +54,14 @@ pub(crate) fn embedded_elixir() -> Option<EmbeddedArchive> {
     // unfindable with the feature on). Guard anyway so an empty embed degrades
     // to "no embedded Elixir" rather than a malformed-archive surprise.
     let bytes = embedded_elixir_zip()?;
-    Some(EmbeddedArchive::from_zip_bytes(bytes, EMBEDDED_ELIXIR_ROOT))
+    let digest: [u8; 32] = EMBEDDED_ELIXIR_SHA256
+        .try_into()
+        .expect("build.rs writes the digest of a non-empty archive");
+    Some(EmbeddedArchive::from_zip_bytes_with_sha256(
+        bytes,
+        EMBEDDED_ELIXIR_ROOT,
+        digest,
+    ))
 }
 
 /// No embedded Elixir: this build dropped the feature.

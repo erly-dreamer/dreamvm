@@ -19,6 +19,11 @@ use dreamvm_code_server::EmbeddedArchive;
 static EMBEDDED_OTP_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_otp.zip"));
 
 /// The pre-lowered sibling paired with [`EMBEDDED_OTP_ZIP`].
+/// Its SHA-256, written by `build.rs` beside the archive.
+#[cfg(feature = "embedded-otp")]
+static EMBEDDED_OTP_SHA256: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_otp.zip.sha256"));
+
 #[cfg(feature = "embedded-otp")]
 static EMBEDDED_OTP_BOOT_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_boot_image.bin"));
@@ -61,9 +66,13 @@ pub(crate) fn embedded_otp() -> Option<EmbeddedArchive> {
     // with the feature on). Guard anyway so an empty embed degrades to "no
     // embedded OTP" rather than a malformed-archive surprise at first lookup.
     let bytes = embedded_otp_zip()?;
-    Some(EmbeddedArchive::from_zip_bytes(
+    let digest: [u8; 32] = EMBEDDED_OTP_SHA256
+        .try_into()
+        .expect("build.rs writes the digest of a non-empty archive");
+    Some(EmbeddedArchive::from_zip_bytes_with_sha256(
         bytes,
         dreamvm_code_server::EMBEDDED_OTP_ROOT,
+        digest,
     ))
 }
 
@@ -71,4 +80,21 @@ pub(crate) fn embedded_otp() -> Option<EmbeddedArchive> {
 #[cfg(not(feature = "embedded-otp"))]
 pub(crate) fn embedded_otp() -> Option<dreamvm_code_server::EmbeddedArchive> {
     None
+}
+
+#[cfg(all(test, feature = "embedded-otp"))]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn the_build_time_digest_is_the_archive_digest() {
+        let archive = super::embedded_otp().expect("embedded OTP is on");
+        let bytes = super::embedded_otp_zip().expect("embedded OTP bytes");
+        let expected: [u8; 32] = Sha256::digest(bytes).into();
+        assert_eq!(archive.sha256(), hex_of(&expected));
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 }

@@ -94,6 +94,23 @@ fn main() {
     embed_otp();
     embed_elixir();
     embed_source();
+    write_archive_digest(&OTP);
+    write_archive_digest(&ELIXIR);
+}
+
+/// Write the SHA-256 of a finished embedded archive beside it, as 32 raw bytes
+/// (empty for a placeholder). The runtime reads it back instead of hashing the
+/// archive on every run.
+fn write_archive_digest(cfg: &EmbedConfig) {
+    use sha2::{Digest, Sha256};
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let zip = out_dir.join(cfg.zip_name);
+    let digest: Vec<u8> = match std::fs::read(&zip) {
+        Ok(bytes) if !bytes.is_empty() => Sha256::digest(&bytes).to_vec(),
+        _ => Vec::new(),
+    };
+    std::fs::write(out_dir.join(format!("{}.sha256", cfg.zip_name)), digest)
+        .unwrap_or_else(|error| panic!("write {} digest: {error}", cfg.kind));
 }
 
 /// Static description of one embedded archive (the bits that differ between the
