@@ -1562,6 +1562,69 @@ impl FragmentCopyPlan {
                 }
             }
         }
+        // A local Pid or Port never has a literal origin, so discovery plans it
+        // even when every parent that holds it is a reused resident object whose
+        // own field already names the resident identity. Planning it anyway
+        // allocates a descriptor nothing references. Drop such a child. Parents
+        // we cannot enumerate field by field keep every identity planned.
+        if !reused_by_locus.is_empty()
+            && discovered.iter().any(|root| {
+                matches!(
+                    root.shape(),
+                    FragmentObjectShape::Pid | FragmentObjectShape::Port
+                )
+            })
+        {
+            let mut held = plan_map(&allocator);
+            let mut opaque = false;
+            for root in roots.iter().copied() {
+                held.try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                held.insert(FragmentLocus::from(root), ());
+            }
+            for root in discovered.iter().copied() {
+                if reused_by_locus.contains_key(&FragmentLocus::from(root)) {
+                    continue;
+                }
+                match root.shape() {
+                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                        let fields = source
+                            .storage()
+                            .object_fields(root)
+                            .map_err(FragmentHeapCopyRejection::Projection)?;
+                        for field in fields.iter() {
+                            if let DecodedFragmentStorageWord::Local(reference) =
+                                field.decode().map_err(FragmentHeapCopyRejection::Word)?
+                            {
+                                let child = source
+                                    .storage()
+                                    .resolve_reference(reference)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                                held.try_reserve(1)
+                                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                                held.insert(FragmentLocus::from(child), ());
+                            }
+                        }
+                    }
+                    FragmentObjectShape::Pid
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Ref
+                    | FragmentObjectShape::BigInt
+                    | FragmentObjectShape::Float
+                    | FragmentObjectShape::Binary
+                    | FragmentObjectShape::BitBinary => {}
+                    _ => opaque = true,
+                }
+            }
+            if !opaque {
+                discovered.retain(|root| {
+                    !matches!(
+                        root.shape(),
+                        FragmentObjectShape::Pid | FragmentObjectShape::Port
+                    ) || held.contains_key(&FragmentLocus::from(*root))
+                });
+            }
+        }
         // Discovery above validates complete source ownership. Prepared owners
         // for reused objects are not transferred into a duplicate descriptor.
         if !reused_by_locus.is_empty() {
