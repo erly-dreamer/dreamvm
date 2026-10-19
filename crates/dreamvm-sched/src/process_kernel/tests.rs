@@ -7375,6 +7375,9 @@ fn native_literal_release_without_references_finishes_without_collection() {
             RootRustHostConfig::new(SpawnOpts::default(), "literal-release"),
         )
         .unwrap();
+    let initial = kernel.pending_resident_service_due(u64::MAX).unwrap();
+    assert_eq!(initial.pid(), &host);
+    assert!(kernel.complete_pending_resident_service(&initial).unwrap());
     // Prepare one real retained table value independently of either target.
     let term_lease = kernel.state.term_domain_lease();
     let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
@@ -7437,7 +7440,10 @@ fn native_literal_release_without_references_finishes_without_collection() {
             kernel.drain_selected_resident_staging(target, None),
             ResidentStagedDrainOutcome::SignalBoundary { .. }
         ));
-        assert!(kernel.drain_native_process_signals(target));
+        let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
+        assert_eq!(service.pid(), target);
+        assert!(kernel.drain_native_process_signals_with_service(target, true, None, None, None));
+        assert!(kernel.complete_pending_resident_service(&service).unwrap());
         assert_eq!(
             kernel.with_resident(target, |process| process
                 .has_pending_selected_system_tasks()),
