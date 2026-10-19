@@ -24,7 +24,7 @@
          float_message_edges/0, float_message_edges_raw/0,
          float_port_monitor_reason/0,
          identity_message_edges_raw/0, identity_immediate_roundtrips/0,
-         identity_roundtrip_target/2]).
+         identity_roundtrip_target/2, identity_independent_immediates/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -971,3 +971,26 @@ identity_immediate_roundtrip(Value) ->
 
 identity_roundtrip_target(Parent, Value) ->
     Parent ! {identity_roundtrip, self(), Value}.
+
+
+%% Obtain the same immediate identity through independently authored producers.
+identity_independent_immediates() ->
+    Port = open_port({spawn, "/bin/cat"}, [binary]),
+    Monitor = erlang:monitor(port, Port),
+    true = unlink(Port),
+    try
+        [ListedPort] = [P || P <- erlang:ports(), P =:= Port],
+        {Pid, ChildMonitor} = spawn_monitor(?MODULE, identity_roundtrip_target,
+                                           [self(), 7]),
+        PidSame = receive {identity_roundtrip, ReportedPid, 7} ->
+            Pid = ReportedPid,
+            erts_debug:same(Pid, ReportedPid)
+        after 5000 -> error(identity_independent_pid_timeout) end,
+        receive {'DOWN', ChildMonitor, process, Pid, normal} -> ok
+        after 5000 -> error(identity_independent_down_timeout) end,
+        {PidSame, erts_debug:same(Port, ListedPort)}
+    after
+        true = exit(Port, normal),
+        receive {'DOWN', Monitor, port, Port, normal} -> ok
+        after 5000 -> error(identity_independent_port_timeout) end
+    end.
