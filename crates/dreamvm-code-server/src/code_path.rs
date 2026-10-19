@@ -780,7 +780,7 @@ impl CodePath {
             crate::EMBEDDED_ELIXIR_ROOT => SourceRole::ElixirRuntime,
             _ => return None,
         };
-        let root = VirtualRoot::new(archive.root().to_owned()).ok()?;
+        let root = VirtualRoot::new(archive.root()).ok()?;
         let entry = EntryPath::new(archive.module_entry_name(dir, module)?).ok()?;
         let source = SourceIdentity::new(
             SourceLocator::new(role, root),

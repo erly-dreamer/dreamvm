@@ -4583,8 +4583,8 @@ fn erlang_system_info_step2_complex_introspection_keys_match_otp() {
                         "internal_cpu_topology entries must be 7-tuples"
                     );
                     assert_eq!(atom_str(&elems[0]), "cpu");
-                    for i in 1..7 {
-                        assert!(term_to_i64(&elems[i]).is_some());
+                    for elem in &elems[1..7] {
+                        assert!(term_to_i64(elem).is_some());
                     }
                 }
             }

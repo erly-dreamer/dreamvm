@@ -238,7 +238,7 @@ pub fn decode_dbgb_chunk(
             match entry_type {
                 1 => {
                     // Variable mappings: must be even count of arguments.
-                    if extra_args % 2 != 0 {
+                    if !extra_args.is_multiple_of(2) {
                         return Err(DebugInfoChunkError::Malformed(cursor.pos + 12));
                     }
                     let num_vars = extra_args / 2;
@@ -691,7 +691,7 @@ impl<'a> Cursor<'a> {
         let b = self.next_byte()?;
         let tag = b & 0b111;
         match tag {
-            0 | 1 | 2 | 3 | 4 | 5 | 6 => {
+            0..=6 => {
                 let _ = self.read_magnitude(b)?;
                 Ok(())
             }

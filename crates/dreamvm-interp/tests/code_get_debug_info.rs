@@ -88,6 +88,7 @@ impl PersistentRunner {
             .expect("activate fixture");
     }
 
+    #[allow(clippy::result_large_err)]
     fn call(
         &mut self,
         module: &str,
