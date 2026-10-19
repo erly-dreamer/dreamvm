@@ -401,6 +401,7 @@ pub(super) fn configure_init_args(
     effective_vm_args: Option<&Path>,
     native_dist_owns: bool,
     node_name_mode: Option<NodeNameMode>,
+    loaded_sys_config: Option<&[LoadedSysConfig]>,
 ) -> Result<(Option<DeferredRemoteShell>, bool), DaemonError> {
     let mut heart_seen = false;
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
@@ -670,10 +671,9 @@ pub(super) fn configure_init_args(
         }
     }
 
-    let config_descriptors = args
-        .loaded_sys_config
+    let config_descriptors = loaded_sys_config
+        .unwrap_or_default()
         .iter()
-        .flatten()
         .filter_map(|loaded| loaded.configfd_cache.clone());
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)
         .with_plain_arguments(plain_args)

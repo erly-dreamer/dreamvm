@@ -692,7 +692,7 @@ pub(super) fn discover_otp_root_auto() -> Option<PathBuf> {
 
 /// Minimal PATH lookup (std has no `which`): executable files named `name` in
 /// PATH order.
-pub(super) fn path_candidates(name: &str) -> Vec<PathBuf> {
+pub(crate) fn path_candidates(name: &str) -> Vec<PathBuf> {
     let Some(path_var) = std::env::var_os("PATH") else {
         return Vec::new();
     };

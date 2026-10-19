@@ -2,50 +2,6 @@
 
 use super::*;
 
-/// Execute the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were passed on
-/// the command line or in the `--vm-args` file. These are OTP's "start own
-/// processes" and "evaluate expression" boot instructions, analogous to the
-/// `{s, ...}` / `{run, ...}` / `{eval, ...}` instructions OTP's `init.erl`
-/// extracts from `parse_boot_args/1` and executes after the boot script.
-///
-/// ## Source order
-///
-/// OTP processes all three flag types in the order they appear on the command
-/// line (init.erl § "Processes specified with -s or -run are finally started").
-/// DREAM preserves that order: flags from `--vm-args` come first (the file
-/// rung), then the inline `erl_flags` tokens.
-///
-/// ## Flags handled
-///
-/// | Flag                   | Action                                            |
-/// |------------------------|---------------------------------------------------|
-/// | `-s M`                 | `Apply(M, start, [])`                             |
-/// | `-s M F`               | `Apply(M, F, [[]])`  (empty list, OTP convention) |
-/// | `-s M F A1 A2 ...`     | `Apply(M, F, [[A1, A2, ...]])` (args as atom-list)|
-/// | `-run M`               | `Apply(M, start, [])`                             |
-/// | `-run M F`             | `Apply(M, F, [])`    (no args, OTP convention)    |
-/// | `-run M F A1 A2 ...`   | `Apply(M, F, [A1, A2, ...])` (args as strings)    |
-/// | `-noshell`             | No-op here (already in InitArgs; daemon has no    |
-/// |                        | interactive shell to suppress).                    |
-/// | `-eval Expr`           | `Apply(dreamvm_boot_driver, eval, [ExprBinary])`  |
-///
-/// ## `-eval`
-///
-/// `-eval Expr` is dispatched as
-/// `Apply(dreamvm_boot_driver, eval, [ExprBinary])`. The helper runs the OTP
-/// scan+parse+eval pipeline and re-raises failures like `init:start_it/1`;
-/// `erl_eval:eval_str/1` cannot be used because it converts failures to an
-/// ordinary `{error, String}` return that boot-script apply semantics discard.
-/// `-eval` is also recorded in `init_args` so `init:get_argument(eval)`
-/// answers correctly. See `run_erl_shim_inner` for the dispatch.
-///
-/// ## Interpreter execution
-///
-/// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
-/// uses. `-s`, `-run`, and `-eval` always execute through the embedded BEAM
-/// interpreter; a boot-executor failure fails the launch rather than skipping
-/// a requested action.
-///
 /// Bound for dynamic-distribution worker activation and applied quiescence.
 ///
 /// The bridge applies the same bound independently to endpoint acknowledgements
@@ -568,11 +524,53 @@ pub(super) fn run_erl_shim_flags_scaled(
     Ok((scheduler, exit, shim_siblings))
 }
 
-/// Run the OTP erl-shim flags (`-s`, `-run`, `-S`, `-eval`) that were collected.
+/// Execute the OTP erl-shim flags (`-s`, `-run`, `-eval`) that were passed on
+/// the command line or in the `--vm-args` file. These are OTP's "start own
+/// processes" and "evaluate expression" boot instructions, analogous to the
+/// `{s, ...}` / `{run, ...}` / `{eval, ...}` instructions OTP's `init.erl`
+/// extracts from `parse_boot_args/1` and executes after the boot script.
 ///
 /// Returns `Ok(None)` on normal completion, `Ok(Some(exit_code))` when
 /// `erlang:halt/0,1,2` or `init:stop/0,1` was called during execution (the
 /// caller must exit with that OS code), or `Err(DaemonError)` on failure.
+///
+/// ## Source order
+///
+/// OTP processes all three flag types in the order they appear on the command
+/// line (init.erl § "Processes specified with -s or -run are finally started").
+/// DREAM preserves that order: flags from `--vm-args` come first (the file
+/// rung), then the inline `erl_flags` tokens.
+///
+/// ## Flags handled
+///
+/// | Flag                   | Action                                            |
+/// |------------------------|---------------------------------------------------|
+/// | `-s M`                 | `Apply(M, start, [])`                             |
+/// | `-s M F`               | `Apply(M, F, [[]])`  (empty list, OTP convention) |
+/// | `-s M F A1 A2 ...`     | `Apply(M, F, [[A1, A2, ...]])` (args as atom-list)|
+/// | `-run M`               | `Apply(M, start, [])`                             |
+/// | `-run M F`             | `Apply(M, F, [])`    (no args, OTP convention)    |
+/// | `-run M F A1 A2 ...`   | `Apply(M, F, [A1, A2, ...])` (args as strings)    |
+/// | `-noshell`             | No-op here (already in InitArgs; daemon has no    |
+/// |                        | interactive shell to suppress).                    |
+/// | `-eval Expr`           | `Apply(dreamvm_boot_driver, eval, [ExprBinary])`  |
+///
+/// ## `-eval`
+///
+/// `-eval Expr` is dispatched as
+/// `Apply(dreamvm_boot_driver, eval, [ExprBinary])`. The helper runs the OTP
+/// scan+parse+eval pipeline and re-raises failures like `init:start_it/1`;
+/// `erl_eval:eval_str/1` cannot be used because it converts failures to an
+/// ordinary `{error, String}` return that boot-script apply semantics discard.
+/// `-eval` is also recorded in `init_args` so `init:get_argument(eval)`
+/// answers correctly. See `run_erl_shim_inner` for the dispatch.
+///
+/// ## Interpreter execution
+///
+/// The dispatch mechanism is the same `BootExecutor::run` that `run_start_apps`
+/// uses. `-s`, `-run`, and `-eval` always execute through the embedded BEAM
+/// interpreter; a boot-executor failure fails the launch rather than skipping
+/// a requested action.
 pub(super) fn run_erl_shim_flags(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,

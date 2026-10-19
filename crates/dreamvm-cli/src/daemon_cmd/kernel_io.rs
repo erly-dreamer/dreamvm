@@ -236,20 +236,7 @@ pub(super) fn spawn_remote_shell_concurrent(
     let atom = |name: &'static [u8]| Atom::from_utf8(name).expect("static atom");
     let (target, module, function, arguments) = match shell {
         DeferredRemoteShell::Erlang(target) => {
-            let target_charlist = erly_etf::Term::List {
-                elements: target
-                    .chars()
-                    .map(|codepoint| {
-                        let codepoint = codepoint as u32;
-                        if codepoint <= u8::MAX as u32 {
-                            erly_etf::Term::SmallInteger(codepoint as u8)
-                        } else {
-                            erly_etf::Term::Integer(codepoint as i32)
-                        }
-                    })
-                    .collect(),
-                tail: Box::new(erly_etf::Term::Nil),
-            };
+            let target_charlist = etf_charlist(target);
             let args = erly_etf::Term::Map(vec![(
                 erly_etf::Term::Atom(atom(b"initial_shell")),
                 erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(atom(b"remote")), target_charlist]),

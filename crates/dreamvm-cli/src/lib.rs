@@ -981,7 +981,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
     // `<root>`. If a DREAM compatibility entry is first on PATH, keep scanning
     // so a drop-in PATH layout can still discover the backing Elixir install.
     for name in ["elixir", "iex", "mix"] {
-        for bin in path_candidates(name) {
+        for bin in daemon_cmd::path_candidates(name) {
             let Ok(real) = bin.canonicalize() else {
                 continue;
             };
@@ -994,18 +994,6 @@ fn discover_elixir_root() -> Option<PathBuf> {
     }
 
     None
-}
-
-/// Minimal PATH lookup (std has no `which`): executable files named `name` in
-/// PATH order. Mirrors `daemon_cmd::path_candidates`.
-fn path_candidates(name: &str) -> Vec<PathBuf> {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .filter(|candidate| candidate.is_file())
-        .collect()
 }
 
 /// Assemble the `erl_flags` vector for a `ct_run` invocation, consuming OTP's
@@ -1626,6 +1614,80 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
     dispatch_compat_tool_with_bundle_and_native_text_plan(bundle, None)
 }
 
+fn dispatch_named_erl_tool(
+    tool: &str,
+    user_args: Vec<String>,
+    bundle: &RuntimeBundle,
+    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
+) -> ExitCode {
+    match tool {
+        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "erlc",
+            erlc_erl_flags(user_args),
+            bundle.clone(),
+            native_text_plan_input,
+        ),
+        "escript" => {
+            run_as_escript_with_native_text_plan(user_args, bundle.clone(), native_text_plan_input)
+        }
+        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "ct_run",
+            ct_run_erl_flags(user_args),
+            bundle.clone(),
+            native_text_plan_input,
+        ),
+        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "dialyzer",
+            dialyzer_erl_flags(user_args),
+            bundle.clone(),
+            native_text_plan_input,
+        ),
+        "typer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+            "typer",
+            typer_erl_flags(user_args),
+            bundle.clone(),
+            native_text_plan_input,
+        ),
+        "elixir" => {
+            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "elixir",
+                flags,
+                bundle.clone(),
+                native_text_plan_input,
+            )
+        }
+        "elixirc" => {
+            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "elixirc",
+                flags,
+                bundle.clone(),
+                native_text_plan_input,
+            )
+        }
+        "iex" => {
+            let flags = iex_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "iex",
+                flags,
+                bundle.clone(),
+                native_text_plan_input,
+            )
+        }
+        "mix" => {
+            let flags = mix_erl_flags_for_bundle(user_args, bundle);
+            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
+                "mix",
+                flags,
+                bundle.clone(),
+                native_text_plan_input,
+            )
+        }
+        _ => unreachable!("unsupported named erl tool: {tool}"),
+    }
+}
+
 fn dispatch_compat_tool_with_bundle_and_native_text_plan(
     bundle: &RuntimeBundle,
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
@@ -1673,35 +1735,8 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
                 )
             }
         }
-        "erlc" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "erlc",
-            erlc_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        "escript" => run_as_escript_with_native_text_plan(
-            user_args,
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        "ct_run" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "ct_run",
-            ct_run_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "dialyzer",
-            dialyzer_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        "typer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "typer",
-            typer_erl_flags(user_args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
+        "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
+        | "mix" => dispatch_named_erl_tool(tool, user_args, bundle, native_text_plan_input.clone()),
         #[cfg(unix)]
         "run_erl" => pipe_to::run_run_erl(&user_args),
         #[cfg(unix)]
@@ -1715,42 +1750,6 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
         // `erl_call` interpolates argv[0] into every usage line, so the entry
         // needs the name it was invoked by, not just its arguments.
         "erl_call" => erl_call_cmd::run(&argv0, &user_args),
-        "elixir" => {
-            let flags = elixir_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixir",
-                flags,
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
-        }
-        "elixirc" => {
-            let flags = elixirc_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixirc",
-                flags,
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
-        }
-        "iex" => {
-            let flags = iex_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "iex",
-                flags,
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
-        }
-        "mix" => {
-            let flags = mix_erl_flags_for_bundle(user_args, bundle);
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "mix",
-                flags,
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
-        }
         _ => unreachable!("compatibility command set and dispatcher must agree"),
     };
     Some(exit)
@@ -1937,153 +1936,54 @@ fn run_with_bundle_inner(
         ),
         Command::Cluster(args) => cluster_cmd::run(args),
         Command::Doctor(args) => doctor_cmd::run(args, &bundle),
-        Command::Erl(mut args) => {
-            args.erl_flags = match daemon_cmd::prepare_erlexec_args("erl", args.erl_flags) {
-                Ok(prepared) => prepared,
-                Err(exit) => return exit,
+        Command::Erl(args) => {
+            let (args, launch_state) = match daemon_cmd::prepare_erl_tool_daemon_args("erl", args) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
-            args.erlexec_prepared = true;
-            // Apply erlexec modes before deriving shell and boot behavior. The
-            // basename launcher performs the same normalization in
-            // `run_as_erl_tool_with_bundle`; the namespaced command reaches the
-            // daemon composition directly.
-            // `dreamvm erl` is a discoverable alias for `dreamvm daemon --shell`,
-            // but the shell decision must respect OTP's shell-suppressor flags.
-            // Bare `dreamvm erl` opens the REPL (`erl_shim_wants_shell([]) == true`);
-            // `-noshell`/`-noinput`/`-nouser`/`-user` defer to the flag-derived
-            // decision so the no-TTY `dreamvm_user_io` server (latin1 std_io)
-            // is installed instead of the interactive UTF-8 `user_drv`. Without
-            // this, `-noshell` printed UTF-8 where C BEAM down-codes to latin1.
-            // See `docs/design/observability/interactive-erl-shell.md`.
-            args.shell = args.shell || daemon_cmd::erl_shim_wants_shell(&args.erl_flags);
-            // KA-5: a scripted `dreamvm erl -noshell -eval Expr` (or `-run`/`-s`)
-            // must boot the real `application_controller`, exactly as OTP's
-            // `erl` does via its default `.boot` script. The basename-`erl`
-            // bundle-aware OTP-tool launcher already injects
-            // `-boot no_dot_erlang`
-            // for these; the `dreamvm erl` subcommand bypassed that path and ran
-            // with no boot, so the AC never started and the script wedged on
-            // `gen_server:call(application_controller, ...)` -> `{noproc, ...}`.
-            // Mirror the launcher here. The injection is suppressed when a boot
-            // is already in play via `--boot FILE` (clap) or a `-boot` token in
-            // the trailing flags. After injecting, surface the boot value into
-            // `args.boot` so `run_boot_script` drives it (clap `--boot` wins).
-            //
-            // .erlang: OTP's default `erl` boots `start.boot`, which runs
-            // `c:erlangrc/0` (`$HOME/.erlang`). The auto-injected `no_dot_erlang`
-            // omits that apply, so when we inject it (i.e. the user gave no
-            // explicit boot) `dreamvm erl` stands in for `start.boot` and must
-            // evaluate `.erlang` itself. An explicit user `-boot`/`--boot` owns
-            // its own erlangrc decision, so leave the flag off there.
-            //
-            // Applies to BOTH the scripted (`-noshell`) and interactive REPL
-            // paths, matching OTP -- whose `start.boot` runs `{apply,{c,erlangrc,
-            // []}}` before the shell serves its first prompt, so an interactive
-            // `erl` sees `.erlang`'s effects on the very first evaluated line.
-            //
-            // `read_erlang_startup_file` (in `run_inner`) dispatches `c:erlangrc/0`
-            // synchronously via `BootExecutor::run` -- a `drive_until_exit`
-            // `run_one` loop that runs the erlangrc apply to completion but never
-            // polls the tokio reactor. The interactive `user_drv` reads stdin only
-            // through that reactor's stdin-select subscription, which is driven
-            // exclusively by the later `drive_scheduler_until_signal` serve loop.
-            // So across the whole erlangrc window `user_drv` is spawned-but-parked
-            // and cannot consume input: erlangrc's in-VM effects (code path,
-            // persistent_term) are in place before the first line is evaluated,
-            // exactly mirroring OTP's ordering. Pinned for both paths by
-            // `dream_dot_erlang_startup_diff`.
-            //
-            // An explicit user `-boot`/`--boot` owns its own erlangrc decision, so
-            // the flag stays off there (`user_supplied_boot`).
-            let user_supplied_boot =
-                args.boot.is_some() || daemon_cmd::extract_boot_flag(&args.erl_flags).is_some();
-            args.eval_erlangrc = !user_supplied_boot;
-            args.erl_flags = daemon_cmd::inject_scripted_boot(args.erl_flags, args.boot.is_some());
-            if args.boot.is_none() {
-                args.boot = daemon_cmd::extract_boot_flag(&args.erl_flags).map(PathBuf::from);
-            }
-            // `dreamvm erl` is a user-facing `erl`: stdout belongs to the program
-            // (the REPL, or an `-eval` result), never the `dreamvm daemon: ...`
-            // boot notes. Shell mode already demotes them via SHELL_MODE, but a
-            // `-noshell` run (shell=false) must too -- otherwise the banner +
-            // boot notes leak onto the `-eval` stdout contract. The OTP-tool
-            // launcher sets this for the other launchers; the `erl` arm
-            // bypasses it.
-            daemon_cmd::mark_quiet_launcher();
-            daemon_cmd::run_with_bundle_and_native_text_plan(
+            daemon_cmd::run_with_bundle_and_launch_state_and_native_text_plan(
                 args,
+                launch_state,
                 bundle,
                 native_text_plan_input.clone(),
             )
         }
-        Command::Erlc { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "erlc",
-            erlc_erl_flags(args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        Command::Escript { args } => run_as_escript_with_native_text_plan(
-            args,
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        Command::CtRun { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "ct_run",
-            ct_run_erl_flags(args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        Command::Dialyzer { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "dialyzer",
-            dialyzer_erl_flags(args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
-        Command::Typer { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "typer",
-            typer_erl_flags(args),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
+        Command::Erlc { args } => {
+            dispatch_named_erl_tool("erlc", args, &bundle, native_text_plan_input.clone())
+        }
+        Command::Escript { args } => {
+            dispatch_named_erl_tool("escript", args, &bundle, native_text_plan_input.clone())
+        }
+        Command::CtRun { args } => {
+            dispatch_named_erl_tool("ct_run", args, &bundle, native_text_plan_input.clone())
+        }
+        Command::Dialyzer { args } => {
+            dispatch_named_erl_tool("dialyzer", args, &bundle, native_text_plan_input.clone())
+        }
+        Command::Typer { args } => {
+            dispatch_named_erl_tool("typer", args, &bundle, native_text_plan_input.clone())
+        }
         Command::Elixir { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixir",
-                elixir_erl_flags_for_bundle(args, &bundle),
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
+            dispatch_named_erl_tool("elixir", args, &bundle, native_text_plan_input.clone())
         }
         Command::Elixirc { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "elixirc",
-                elixirc_erl_flags_for_bundle(args, &bundle),
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
+            dispatch_named_erl_tool("elixirc", args, &bundle, native_text_plan_input.clone())
         }
         Command::Iex { args } => {
             if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
                 return exit;
             }
-            daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-                "iex",
-                iex_erl_flags_for_bundle(args, &bundle),
-                bundle.clone(),
-                native_text_plan_input.clone(),
-            )
+            dispatch_named_erl_tool("iex", args, &bundle, native_text_plan_input.clone())
         }
-        Command::Mix { args } => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
-            "mix",
-            mix_erl_flags_for_bundle(args, &bundle),
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
+        Command::Mix { args } => {
+            dispatch_named_erl_tool("mix", args, &bundle, native_text_plan_input.clone())
+        }
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),
         Command::New(args) => new_cmd::run(args),

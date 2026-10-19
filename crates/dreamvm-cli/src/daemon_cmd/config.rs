@@ -356,6 +356,7 @@ pub(super) fn prepend_missing_beam_environment_defaults(
 pub(super) fn resolve_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    launch_state: Option<&DaemonLaunchState>,
 ) -> Result<VmConfig, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins (highest precedence); absent
     // -> release-discovered vm.args (when a layout was found). This is threaded
@@ -482,7 +483,12 @@ pub(super) fn resolve_config(
     // into the application environment later, so the BEAM logger and native
     // backend start from one value.
     if cli.log_level.is_none() && env.log_level.is_none() && file.logging.level.is_none() {
-        file.logging.level = effective_otp_logger_level(args, release_layout, effective_vm_args)?;
+        file.logging.level = effective_otp_logger_level(
+            args,
+            release_layout,
+            effective_vm_args,
+            launch_state.and_then(|s| s.loaded_sys_config.as_deref()),
+        )?;
     }
 
     let mut config = resolve(&cli, &env, &file, &vm_flags);
@@ -501,10 +507,14 @@ pub(super) fn resolve_config(
             .extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
     let fallback;
-    let env = if let Some(env) = args.prepared_env.as_deref() {
+    let env = if let Some(env) = launch_state.and_then(|s| s.prepared_env.as_deref()) {
         env
     } else {
-        fallback = collect_daemon_env_tuples(args, release_layout)?;
+        fallback = collect_daemon_env_tuples(
+            args,
+            release_layout,
+            launch_state.and_then(|s| s.loaded_sys_config.as_deref()),
+        )?;
         &fallback
     };
     let kernel_module = dreamvm_config::kernel_env_value(env, "epmd_module");
@@ -551,8 +561,9 @@ pub(super) fn effective_otp_logger_level(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     effective_vm_args: Option<&Path>,
+    loaded_sys_config: Option<&[LoadedSysConfig]>,
 ) -> Result<Option<String>, DaemonError> {
-    let mut effective = effective_sys_config_logger_level(args, release_layout)?;
+    let mut effective = effective_sys_config_logger_level(args, release_layout, loaded_sys_config)?;
 
     if let Some(path) = effective_vm_args {
         effective = command_logger_level(&read_vm_args(path)?, "vm.args")?.or(effective);
@@ -625,12 +636,13 @@ pub(super) fn command_logger_level(
 pub(super) fn effective_sys_config_logger_level(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    loaded_sys_config: Option<&[LoadedSysConfig]>,
 ) -> Result<Option<String>, DaemonError> {
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
     let fallback;
-    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+    let configs = if let Some(configs) = loaded_sys_config {
         configs
     } else {
         fallback = load_unprepared_file_sys_configs(args, release_layout)?;

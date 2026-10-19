@@ -456,6 +456,7 @@ pub(super) fn load_unprepared_file_sys_configs(
 pub(super) fn collect_daemon_env_tuples(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    loaded_sys_config: Option<&[LoadedSysConfig]>,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
     let mut tuples: Vec<EnvTuple> = Vec::new();
 
@@ -469,7 +470,7 @@ pub(super) fn collect_daemon_env_tuples(
     }
 
     let fallback;
-    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+    let configs = if let Some(configs) = loaded_sys_config {
         configs
     } else {
         fallback = load_unprepared_file_sys_configs(args, release_layout)?;
