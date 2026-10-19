@@ -318,13 +318,12 @@ impl PgHostHandle {
     ///
     /// # Errors
     ///
-    /// Same identity and channel errors as [`Self::join_in`]. The host
-    /// subscribes the scope's own resident pid, not `subscriber`, as
-    /// `PgHost::monitor_scope`'s locality check target -- that pid is always
-    /// local to this node, so this cannot fail with
-    /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
-    /// remaining failure is the underlying substrate `monitor` call, which
-    /// surfaces as `Err(HostRuntimeError::Host { reason })`.
+    /// Same identity and channel errors as [`Self::join_in`]. The scope actor
+    /// monitors `subscriber` inside [`erly_pg_host_core::PgHost`]; if the
+    /// subscriber is not local to this node, this fails with
+    /// [`HostRuntimeError::PidNotLocal`]. The realistic remaining failure is
+    /// the underlying substrate `monitor` call, which surfaces as
+    /// `Err(HostRuntimeError::Host { reason })`.
     pub fn monitor_scope_in(
         &self,
         scope: Atom,
@@ -360,13 +359,12 @@ impl PgHostHandle {
     ///
     /// # Errors
     ///
-    /// Same identity and channel errors as [`Self::join_in`]. The host
-    /// subscribes the scope's own resident pid, not `subscriber`, as
-    /// `PgHost::monitor`'s locality check target -- that pid is always local
-    /// to this node, so this cannot fail with
-    /// [`HostRuntimeError::PidNotLocal`] in practice. The realistic
-    /// remaining failure is the underlying substrate `monitor` call, which
-    /// surfaces as `Err(HostRuntimeError::Host { reason })`.
+    /// Same identity and channel errors as [`Self::join_in`]. The scope actor
+    /// monitors `subscriber` inside [`erly_pg_host_core::PgHost`]; if the
+    /// subscriber is not local to this node, this fails with
+    /// [`HostRuntimeError::PidNotLocal`]. The realistic remaining failure is
+    /// the underlying substrate `monitor` call, which surfaces as
+    /// `Err(HostRuntimeError::Host { reason })`.
     pub fn monitor_in(
         &self,
         scope: Atom,

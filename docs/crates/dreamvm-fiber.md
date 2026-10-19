@@ -102,12 +102,12 @@ reply. Later membership deltas use the same bounded delivery decoder and select
 their group value as a same-backing child owner. No PG-specific mailbox or
 message authority exists beside the process mailbox.
 
-The managed PG host accepts this local `{group, Group}` subscription from a
-live resident caller and removes it when that caller exits. This is the group
-subscription used by `Fiber::pg_monitor`, not a general implementation of
-OTP's `data_publisher` scope, remote, or unsubscribe protocol. A foreign or
-already-retired caller cannot create a managed subscription; when a reply route
-is still available, the adapter returns its host error.
+The managed PG host accepts these local `'$gen_call'` subscription and
+unsubscription forms (`{subscribe, scope}`, `{subscribe, {group, Group}}`, and
+`{unsubscribe, Ref}`) from a live resident caller and removes the subscription
+automatically when that caller exits. A foreign or already-retired caller cannot
+create a managed subscription; when a reply route is still available, the
+adapter returns its host error.
 
 ## Process-owned application producer
 

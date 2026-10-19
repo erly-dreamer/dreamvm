@@ -11796,7 +11796,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::DebugLine { live, .. } => self.op_debug_line(module, *live),
 
             Instruction::NifStartBifIntercept { bif, arity } => {
-                self.op_nif_start_bif_intercept(*bif, *arity)
+                match self.op_nif_start_bif_intercept(*bif, *arity) {
+                    Err(InterpError::ProcessBifNotHandled) => {
+                        self.process.ip += 1;
+                        Ok(DispatchStep::Continue)
+                    }
+                    result => result,
+                }
             }
 
             Instruction::FuncInfo {
@@ -12294,7 +12300,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(ResidentStatelessBifFailure::StaleRequest.into());
             }
-            return self.op_nif_start_bif_intercept(bif, arity);
+            match self.op_nif_start_bif_intercept(bif, arity) {
+                Err(InterpError::ProcessBifNotHandled) => {
+                    self.process.ip += 1;
+                    return Ok(DispatchStep::Continue);
+                }
+                result => return result,
+            }
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -14764,9 +14776,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
         if let Some(bif) = self.local_public_bif(arity, label, target_ip) {
-            return self
-                .op_nif_start_bif_intercept(bif, arity)
-                .map(NativeTermCallOnlyStep::Dispatch);
+            match self.op_nif_start_bif_intercept(bif, arity) {
+                Err(InterpError::ProcessBifNotHandled) => {}
+                result => return result.map(NativeTermCallOnlyStep::Dispatch),
+            }
         }
         if kind == NativeLocalCallKind::Only {
             // Ordinary callee entry consumes only its argument prefix. Trace and
@@ -17929,6 +17942,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return step;
         }
         let Some(fallback) = fallback else {
+            if retained
+                .as_ref()
+                .is_some_and(|call| call.site == ResidentStatelessBifSite::NifStartBifIntercept)
+            {
+                let call = retained.expect("decline retains its original process call");
+                for slot in self.process.x_regs.iter_mut().skip(call.argument_count) {
+                    *slot = self.process.nil_word;
+                }
+                if matches!(
+                    self.cur_module.instructions.get(self.process.ip),
+                    Some(Instruction::NifStartBifIntercept { .. })
+                ) {
+                    self.process.ip += 1;
+                }
+                self.retire_paid_call_source_after_transition();
+                return Ok(DispatchStep::Continue);
+            }
             return step;
         };
         let call = retained.expect("decline retains its original process call");

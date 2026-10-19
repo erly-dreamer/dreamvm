@@ -145,9 +145,9 @@ Kernel event variants are only classified after the corresponding source has
 been enabled. Fibers can enable pg membership events with `Fiber::pg_monitor`,
 whose returned ref matches the `subscription` field on later `PgJoin` and
 `PgLeave` deliveries. It subscribes the fiber to one group in the local managed
-PG scope and removes that subscription when the fiber exits. The managed host
-does not implement the complete OTP `data_publisher` protocol; remote and
-scope-wide subscription forms are outside this API. Every process home can
+PG scope and removes that subscription when the fiber exits. The underlying
+managed host implements the local `data_publisher` scope, group, and unsubscribe
+gen-call forms. Every process home can
 subscribe to node topology with `monitor_nodes` and to selected host signals
 with `trap_signal`.
 

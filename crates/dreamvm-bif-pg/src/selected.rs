@@ -397,6 +397,9 @@ fn etf_atom(name: &'static str) -> EtfTerm {
 }
 
 fn etf_list(elements: Vec<EtfTerm>) -> EtfTerm {
+    if elements.is_empty() {
+        return EtfTerm::Nil;
+    }
     EtfTerm::List {
         elements,
         tail: Box::new(EtfTerm::Nil),

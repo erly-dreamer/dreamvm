@@ -183,14 +183,15 @@ shuts it down, and assembly creates a fresh host after the new incarnation is
 active. This explicit recreation rule prevents stale local identities from
 being accepted after a node restart.
 
-The managed scope also serves the local `'$gen_call'` group-subscription form
-used by `Fiber::pg_monitor`. It admits only a live resident caller in this VM,
-reuses the scope registry's monitor and snapshot, and removes the subscription
-when that caller exits. This is a local group adapter, not a complete OTP
-`data_publisher` protocol implementation. Foreign or retired callers are
-refused with the adapter's `{error, {pg_error, host}}` reply when the original
-gen-call route can still deliver it; this managed-host error is not OTP's
-lexical `pg:monitor/2` error.
+The managed scope also serves the local `'$gen_call'` subscription and
+unsubscription forms (`{subscribe, scope}`, `{subscribe, {group, Group}}`, and
+`{unsubscribe, Ref}`) used by `Fiber::pg_monitor` and OTP `pg`. It admits only a
+live resident subscriber in this VM, monitors the subscriber process directly in
+the scope registry, replies with the subscription `Ref` and membership snapshot,
+and removes the subscription automatically on subscriber DOWN. Foreign, dead, or
+malformed subscription requests are refused with `{error, {pg_error, host}}` when
+the original gen-call route can still deliver it; this managed-host error is not
+OTP's lexical `pg:monitor/2` error.
 
 ## Compile-time capabilities
 

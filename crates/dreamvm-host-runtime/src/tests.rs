@@ -235,6 +235,30 @@ impl PgTestVm {
             .recv()
             .expect("pg test scheduler owner answers alias installation")
     }
+
+    fn kill_pid(&self, pid: &DreamPid) {
+        self.wiring
+            .host_op_tx
+            .send_selected_native_exit_source(pid.clone(), SelectedNativeExitSource::normal())
+            .expect("live test process accepts normal retirement");
+        for _ in 0..200 {
+            if !self
+                .wiring
+                .host_op_tx
+                .has_live_pid_directory_entry(&pid.to_erly())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !self
+                .wiring
+                .host_op_tx
+                .has_live_pid_directory_entry(&pid.to_erly()),
+            "the killed process no longer has a live PID directory entry"
+        );
+    }
 }
 
 impl Drop for PgTestVm {
@@ -429,6 +453,64 @@ fn send_group_subscription_with_tag(
         EtfTerm::Atom(atom("subscribe")),
         EtfTerm::Tuple(vec![EtfTerm::Atom(atom("group")), group]),
     ]);
+    send_managed_gen_call_with_tag(vm, transport_from, subscriber, request, reply_tag);
+}
+
+fn send_scope_subscription(
+    vm: &PgTestVm,
+    transport_from: &DreamPid,
+    subscriber: &DreamPid,
+    reference_id: u32,
+) -> ErlRef {
+    let call_ref = vm
+        .identity_domain()
+        .mint_ref([reference_id, 0, 0])
+        .expect("test call reference belongs to the active identity")
+        .to_erly();
+    let request = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Atom(atom("scope")),
+    ]);
+    send_managed_gen_call_with_tag(
+        vm,
+        transport_from,
+        subscriber,
+        request,
+        EtfTerm::Reference(call_ref.clone()),
+    );
+    call_ref
+}
+
+fn send_unsubscribe(
+    vm: &PgTestVm,
+    transport_from: &DreamPid,
+    subscriber: &DreamPid,
+    subscription_ref: EtfTerm,
+    reference_id: u32,
+) -> ErlRef {
+    let call_ref = vm
+        .identity_domain()
+        .mint_ref([reference_id, 0, 0])
+        .expect("test call reference belongs to the active identity")
+        .to_erly();
+    let request = EtfTerm::Tuple(vec![EtfTerm::Atom(atom("unsubscribe")), subscription_ref]);
+    send_managed_gen_call_with_tag(
+        vm,
+        transport_from,
+        subscriber,
+        request,
+        EtfTerm::Reference(call_ref.clone()),
+    );
+    call_ref
+}
+
+fn send_managed_gen_call_with_tag(
+    vm: &PgTestVm,
+    transport_from: &DreamPid,
+    subscriber: &DreamPid,
+    request: EtfTerm,
+    reply_tag: EtfTerm,
+) {
     let envelope = EtfTerm::Tuple(vec![
         EtfTerm::Atom(atom("$gen_call")),
         EtfTerm::Tuple(vec![EtfTerm::Pid(subscriber.to_erly()), reply_tag]),
@@ -919,33 +1001,7 @@ fn raw_group_subscription_replies_routes_updates_and_rejects_retired_from() {
         EtfTerm::Tuple(parts) if parts.first() == Some(&EtfTerm::Reference(subscription_ref.clone()))
     ));
 
-    vm.wiring
-        .host_op_tx
-        .send_selected_native_exit_source(subscriber.clone(), SelectedNativeExitSource::normal())
-        .expect("live test subscriber accepts normal retirement");
-    for _ in 0..200 {
-        if !vm
-            .wiring
-            .host_op_tx
-            .has_live_pid_directory_entry(&subscriber.to_erly())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        !vm.wiring
-            .host_op_tx
-            .has_live_pid_directory_entry(&subscriber.to_erly()),
-        "the test caller no longer has a live PID directory entry before the stale request"
-    );
-
-    // PgTestVm does not install SelectedPgService, so explicitly drive the
-    // host's existing owner-exit cleanup and wait for a later command on the
-    // same host lane before exercising the stale caller.
-    handle
-        .subscriber_down(subscriber.clone())
-        .expect("host accepts owner-exit subscription cleanup");
+    vm.kill_pid(&subscriber);
     rt.block_on(handle.get_members(group("raw_group")))
         .expect("get_members acknowledges the earlier owner-exit cleanup");
 
@@ -1047,6 +1103,332 @@ fn raw_group_subscription_replies_routes_updates_and_rejects_retired_from() {
     assert_eq!(notified_group, group("marker_group"));
     assert_eq!(pids, vec![marker_member.to_erly()]);
     assert_eq!(after_refusal[0].subscriber, marker_subscriber.to_erly());
+
+    handle.shutdown();
+}
+
+#[test]
+fn managed_scope_gen_call_subscribe_scope_and_unsubscribe() {
+    let vm = PgTestVm::start();
+    let rt = runtime();
+    let (handle, events) = spawn_host(&vm, &rt);
+
+    let existing = member_pid(&vm);
+    rt.block_on(handle.join(group("scope_grp"), vec![existing.clone()]))
+        .expect("seed scope snapshot");
+
+    let subscriber = member_pid(&vm);
+    let call_ref = send_scope_subscription(&vm, &subscriber, &subscriber, 210);
+    let reply = await_mailbox_message(&vm, &subscriber);
+    let EtfTerm::Tuple(reply) = &reply else {
+        panic!("gen-call reply is a tuple: {reply:?}");
+    };
+    assert_eq!(reply.len(), 2);
+    assert_eq!(reply[0], EtfTerm::Reference(call_ref));
+
+    let EtfTerm::Tuple(sub_result) = &reply[1] else {
+        panic!("subscription result is a tuple: {:?}", reply[1]);
+    };
+    assert_eq!(sub_result.len(), 2);
+    let EtfTerm::Reference(subscription_ref) = &sub_result[0] else {
+        panic!(
+            "subscription result starts with its ref: {:?}",
+            sub_result[0]
+        );
+    };
+    let EtfTerm::Map(map_entries) = &sub_result[1] else {
+        panic!("scope snapshot is a map: {:?}", sub_result[1]);
+    };
+    assert_eq!(map_entries.len(), 1);
+    assert_eq!(map_entries[0].0, group("scope_grp"));
+    assert_eq!(
+        map_entries[0].1,
+        EtfTerm::List {
+            elements: vec![EtfTerm::Pid(existing.to_erly())],
+            tail: Box::new(EtfTerm::Nil),
+        }
+    );
+
+    let new_member = member_pid(&vm);
+    rt.block_on(handle.join(group("scope_grp"), vec![new_member.clone()]))
+        .expect("join after scope subscription");
+    let notifications = await_events(&events, 50);
+    assert_eq!(notifications.len(), 1);
+    let (action, joined_group, pids) = decode(&notifications[0].notification);
+    assert_eq!(action, "join");
+    assert_eq!(joined_group, group("scope_grp"));
+    assert_eq!(pids, vec![new_member.to_erly()]);
+    assert_eq!(notifications[0].subscriber, subscriber.to_erly());
+
+    // Unsubscribe with valid ref
+    let unsub_ref = send_unsubscribe(
+        &vm,
+        &subscriber,
+        &subscriber,
+        EtfTerm::Reference(subscription_ref.clone()),
+        211,
+    );
+    let unsub_reply = await_mailbox_message(&vm, &subscriber);
+    assert_eq!(
+        unsub_reply,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(unsub_ref),
+            EtfTerm::Atom(atom("ok")),
+        ])
+    );
+
+    // After unsubscribe, further joins generate no notifications
+    let another_member = member_pid(&vm);
+    rt.block_on(handle.join(group("scope_grp"), vec![another_member.clone()]))
+        .expect("join after unsubscribe");
+    assert!(
+        await_events(&events, 5).is_empty(),
+        "no events after unsubscribe"
+    );
+
+    // Unsubscribe with an unknown ref still replies ok (OTP 29 idempotent behavior)
+    let unknown_sub_ref = vm
+        .identity_domain()
+        .mint_ref([299, 0, 0])
+        .expect("mint unknown ref")
+        .to_erly();
+    let unsub_unknown_ref = send_unsubscribe(
+        &vm,
+        &subscriber,
+        &subscriber,
+        EtfTerm::Reference(unknown_sub_ref),
+        212,
+    );
+    let unsub_unknown_reply = await_mailbox_message(&vm, &subscriber);
+    assert_eq!(
+        unsub_unknown_reply,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(unsub_unknown_ref),
+            EtfTerm::Atom(atom("ok")),
+        ])
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn managed_scope_gen_call_subscriber_down_removes_subscription() {
+    let vm = PgTestVm::start();
+    let rt = runtime();
+    let (handle, events) = spawn_host(&vm, &rt);
+    rt.block_on(handle.which_groups())
+        .expect("start default pg scope");
+
+    let subscriber = member_pid(&vm);
+    let call_ref = send_scope_subscription(&vm, &subscriber, &subscriber, 220);
+    let reply = await_mailbox_message(&vm, &subscriber);
+    let EtfTerm::Tuple(reply) = &reply else {
+        panic!("gen-call reply is a tuple: {reply:?}");
+    };
+    assert_eq!(reply[0], EtfTerm::Reference(call_ref));
+
+    // Kill the subscriber process; the scheduler delivers DOWN to the scope actor,
+    // which automatically removes the subscription from erly_pg_host_core::PgHost.
+    vm.kill_pid(&subscriber);
+
+    // A later join should not route any events to the dead subscriber
+    let member = member_pid(&vm);
+    rt.block_on(handle.join(group("scope_down_grp"), vec![member.clone()]))
+        .expect("join after subscriber killed");
+    assert!(
+        await_events(&events, 5).is_empty(),
+        "dead subscriber must not receive notifications"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn managed_scope_gen_call_rejects_foreign_or_dead_subscriber_and_invalid_forms() {
+    let vm = PgTestVm::start();
+    let rt = runtime();
+    let (handle, _events) = spawn_host(&vm, &rt);
+    rt.block_on(handle.which_groups())
+        .expect("start default pg scope");
+
+    // 1. Foreign subscriber receives managed refusal via alias
+    let transport = member_pid(&vm);
+    let alias1 = vm
+        .identity_domain()
+        .mint_ref([301, 0, 0])
+        .expect("mint ref");
+    let (reply_tx1, reply_rx1) = mpsc::sync_channel(1);
+    assert!(vm.install_channel_alias(
+        alias1.clone(),
+        dreamvm_process::CompletionSender::new_owned(move |term| {
+            let reply = dreamvm_etf::owned_to_etf(term).expect("owned to etf");
+            let _ = reply_tx1.send(reply);
+        }),
+    ));
+    let alias_tag1 = EtfTerm::List {
+        elements: vec![EtfTerm::Atom(atom("alias"))],
+        tail: Box::new(EtfTerm::Reference(alias1.to_erly())),
+    };
+    let foreign = DreamPid::external(ErlPid::new(atom("other@127.0.0.1"), 7, 0, 1));
+    let req1 = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Atom(atom("scope")),
+    ]);
+    send_managed_gen_call_with_tag(&vm, &transport, &foreign, req1, alias_tag1.clone());
+    let foreign_reply = reply_rx1
+        .recv_timeout(Duration::from_secs(1))
+        .expect("foreign subscriber refusal");
+    assert_eq!(
+        foreign_reply,
+        EtfTerm::Tuple(vec![
+            alias_tag1,
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
+
+    // 2. Dead subscriber receives managed refusal via alias
+    let dead_sub = member_pid(&vm);
+    vm.kill_pid(&dead_sub);
+    let alias2 = vm
+        .identity_domain()
+        .mint_ref([302, 0, 0])
+        .expect("mint ref");
+    let (reply_tx2, reply_rx2) = mpsc::sync_channel(1);
+    assert!(vm.install_channel_alias(
+        alias2.clone(),
+        dreamvm_process::CompletionSender::new_owned(move |term| {
+            let reply = dreamvm_etf::owned_to_etf(term).expect("owned to etf");
+            let _ = reply_tx2.send(reply);
+        }),
+    ));
+    let alias_tag2 = EtfTerm::List {
+        elements: vec![EtfTerm::Atom(atom("alias"))],
+        tail: Box::new(EtfTerm::Reference(alias2.to_erly())),
+    };
+    let req2 = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Atom(atom("scope")),
+    ]);
+    send_managed_gen_call_with_tag(&vm, &transport, &dead_sub, req2, alias_tag2.clone());
+    let dead_reply = reply_rx2
+        .recv_timeout(Duration::from_secs(1))
+        .expect("dead subscriber refusal");
+    assert_eq!(
+        dead_reply,
+        EtfTerm::Tuple(vec![
+            alias_tag2,
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
+
+    // 3. Invalid forms with live subscriber
+    let live_sub = member_pid(&vm);
+
+    // 1-tuple {subscribe}
+    let call_ref1 = vm
+        .identity_domain()
+        .mint_ref([303, 0, 0])
+        .expect("mint ref")
+        .to_erly();
+    let bad_req1 = EtfTerm::Tuple(vec![EtfTerm::Atom(atom("subscribe"))]);
+    send_managed_gen_call_with_tag(
+        &vm,
+        &live_sub,
+        &live_sub,
+        bad_req1,
+        EtfTerm::Reference(call_ref1.clone()),
+    );
+    let bad_reply1 = await_mailbox_message(&vm, &live_sub);
+    assert_eq!(
+        bad_reply1,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(call_ref1),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
+
+    // 2-tuple {subscribe, invalid_kind}
+    let call_ref2 = vm
+        .identity_domain()
+        .mint_ref([304, 0, 0])
+        .expect("mint ref")
+        .to_erly();
+    let bad_req2 = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Atom(atom("not_a_valid_subscription")),
+    ]);
+    send_managed_gen_call_with_tag(
+        &vm,
+        &live_sub,
+        &live_sub,
+        bad_req2,
+        EtfTerm::Reference(call_ref2.clone()),
+    );
+    let bad_reply2 = await_mailbox_message(&vm, &live_sub);
+    assert_eq!(
+        bad_reply2,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(call_ref2),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
+
+    // 3-tuple {subscribe, scope, extra}
+    let call_ref3 = vm
+        .identity_domain()
+        .mint_ref([305, 0, 0])
+        .expect("mint ref")
+        .to_erly();
+    let bad_req3 = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Atom(atom("scope")),
+        EtfTerm::Atom(atom("extra")),
+    ]);
+    send_managed_gen_call_with_tag(
+        &vm,
+        &live_sub,
+        &live_sub,
+        bad_req3,
+        EtfTerm::Reference(call_ref3.clone()),
+    );
+    let bad_reply3 = await_mailbox_message(&vm, &live_sub);
+    assert_eq!(
+        bad_reply3,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(call_ref3),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
 
     handle.shutdown();
 }

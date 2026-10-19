@@ -57,26 +57,21 @@
 //!
 //! # The notification sink
 //!
-//! `PgHost` delivers notifications to `SendTarget::LocalPid(subscriber)`. The
-//! task subscribes each scope's *own resident pid* as the `PgHost` subscriber
-//! and records `Ref -> (DREAM subscriber pid, scope)`, so a notification is
-//! delivered by the scheduler into the scope process's mailbox, arrives back
-//! here as ordinary inbound mail, and is routed to its DREAM subscriber as a
-//! [`HostEvent`]. Erly refs are globally unique, so one map serves every scope.
-//!
-//! Routing notifications through the scope process rather than sending them
-//! directly to the DREAM subscriber is deliberate for now: it keeps the
-//! [`crate::PgHostEvents`] read-out bridge -- and the scheduler-side delivery
-//! that consumes it -- unchanged across the substrate move. Sending straight to
-//! the subscriber (and retiring the map) is a later step.
+//! `PgHost` delivers notifications to `SendTarget::LocalPid(subscriber)`.
+//! The scope actor monitors the actual subscriber PID inside
+//! `erly_pg_host_core::PgHost` so subscriber exits automatically remove
+//! subscriptions on DOWN, while `PgScopeSubstrate` routes standard OTP
+//! `{Ref, join|leave, Group, Pids}` local subscriber sends directly onto the
+//! outward [`HostEvent`] stream. Erly refs are globally unique, so one map
+//! serves every scope.
 //!
 //! # Loop shape
 //!
 //! ```text
 //!   select! {
-//!     cmd = command_rx.recv()   => service the command (route to scope)
-//!     msg = inbound_rx.recv()   => a scope process's mail: notification,
-//!                                  member DOWN, or peer protocol term
+//!     biased;
+//!     inbound = inbound_rx.recv() => service the scope process's mail
+//!     cmd = command_rx.recv()     => service the command (route to scope)
 //!   }
 //! ```
 //!
@@ -104,12 +99,183 @@ use erly_pg_host_core::{PgHost, PgHostError};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::command::{HostCommand, HostEvent};
+use crate::command::{HostCommand, HostEvent, ScopeSnapshot};
 use crate::error::HostRuntimeError;
 use crate::handle::PgSchedulerWiring;
 
 /// The erly host error the pg registries return once bound to DREAM's substrate.
 type PgError = PgHostError<dreamvm_node_substrate::SubstrateError>;
+
+/// A recorded subscription on the host task.
+///
+/// Tracks the subscriber's actual PID and the scope registry it belongs to.
+#[derive(Clone, Debug)]
+struct SubscriberRecord {
+    subscriber: ErlPid,
+    scope: Atom,
+}
+
+/// A substrate adapter for a pg scope process.
+///
+/// Delegates node operations to [`DreamSubstrateTx`] while routing local
+/// subscriber sends (from `PgHost::notify`) directly and synchronously to the
+/// outward [`HostEvent`] channel rather than sending them into the scope
+/// process's own scheduler mailbox.
+struct PgScopeSubstrate {
+    tx: DreamSubstrateTx,
+    event_tx: StdSender<HostEvent>,
+}
+
+impl NodeSubstrate for PgScopeSubstrate {
+    type Mailbox = HostMailbox;
+    type Error = dreamvm_node_substrate::SubstrateError;
+
+    fn local_pid(&mut self) -> ErlPid {
+        self.tx.local_pid()
+    }
+
+    fn local_ref(&mut self) -> ErlRef {
+        self.tx.local_ref()
+    }
+
+    fn spawn_local(
+        &mut self,
+        options: erly_node_substrate::SpawnOptions,
+    ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+        self.tx.spawn_local(options)
+    }
+
+    fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: erly_node_substrate::SpawnOptions,
+    ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+        self.tx.spawn_local_named(name, options)
+    }
+
+    fn terminate_local(&mut self, pid: &ErlPid) {
+        self.tx.terminate_local(pid)
+    }
+
+    fn send(
+        &mut self,
+        target: erly_node_substrate::SendTarget,
+        message: EtfTerm,
+    ) -> Result<(), Self::Error> {
+        match target {
+            erly_node_substrate::SendTarget::LocalPid(subscriber)
+                if self.tx.is_local_pid(&subscriber) =>
+            {
+                let _ = self.event_tx.send(HostEvent {
+                    subscriber,
+                    notification: message,
+                });
+                Ok(())
+            }
+            other => self.tx.send(other, message),
+        }
+    }
+
+    fn monitor(
+        &mut self,
+        from: ErlPid,
+        target: erly_node_substrate::MonitorTarget,
+    ) -> Result<ErlRef, Self::Error> {
+        self.tx.monitor(from, target)
+    }
+
+    fn demonitor(&mut self, from: ErlPid, ref_: ErlRef) -> Result<(), Self::Error> {
+        self.tx.demonitor(from, ref_)
+    }
+
+    fn link(
+        &mut self,
+        from: ErlPid,
+        to: erly_node_substrate::LinkTarget,
+    ) -> Result<(), Self::Error> {
+        self.tx.link(from, to)
+    }
+
+    fn unlink(
+        &mut self,
+        from: ErlPid,
+        to: erly_node_substrate::LinkTarget,
+    ) -> Result<(), Self::Error> {
+        self.tx.unlink(from, to)
+    }
+
+    fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
+        self.tx.exit(to, reason)
+    }
+
+    fn register(&mut self, name: Atom, pid: ErlPid) -> Result<(), Self::Error> {
+        self.tx.register(name, pid)
+    }
+
+    fn unregister(&mut self, name: Atom) -> Result<(), Self::Error> {
+        self.tx.unregister(name)
+    }
+
+    fn whereis(&self, name: &Atom) -> Option<ErlPid> {
+        self.tx.whereis(name)
+    }
+
+    fn is_process_alive(&self, pid: &ErlPid) -> bool {
+        self.tx.is_process_alive(pid)
+    }
+
+    fn is_local_pid(&self, pid: &ErlPid) -> bool {
+        self.tx.is_local_pid(pid)
+    }
+
+    fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: EtfTerm,
+    ) -> Result<(), Self::Error> {
+        self.tx.reply_gen_call(envelope, reply)
+    }
+
+    fn reply_spawn_request(
+        &mut self,
+        request_ref: &ErlRef,
+        requester: &ErlPid,
+        response: erly_node_substrate::SpawnResponse,
+    ) -> Result<(), Self::Error> {
+        self.tx
+            .reply_spawn_request(request_ref, requester, response)
+    }
+
+    fn request_apply(
+        &mut self,
+        device: ErlPid,
+        token: u64,
+        module: Atom,
+        function: Atom,
+        args: Vec<EtfTerm>,
+    ) -> Result<(), Self::Error> {
+        self.tx.request_apply(device, token, module, function, args)
+    }
+
+    fn start_timer(
+        &mut self,
+        owner: ErlPid,
+        dest: ErlPid,
+        after_ms: u64,
+        msg: EtfTerm,
+        wrapped: bool,
+    ) -> Result<ErlRef, erly_node_substrate::TimerError<Self::Error>> {
+        self.tx.start_timer(owner, dest, after_ms, msg, wrapped)
+    }
+
+    fn cancel_timer(
+        &mut self,
+        owner: ErlPid,
+        r: &ErlRef,
+    ) -> Result<Option<u64>, erly_node_substrate::TimerError<Self::Error>> {
+        self.tx.cancel_timer(owner, r)
+    }
+}
 
 /// One scope: its erly registry, the substrate that carries the registry's
 /// effects, and the resident DREAM process both are bound to.
@@ -117,7 +283,7 @@ struct ScopeState {
     /// The erly registry for this scope.
     pg: PgHost<HostMailbox>,
     /// This scope's own substrate, bound to `pid` as its send/reply origin.
-    tx: DreamSubstrateTx,
+    tx: PgScopeSubstrate,
     /// The scope's resident process, retired when the host task ends.
     pid: DreamPid,
 }
@@ -247,26 +413,16 @@ pub(crate) async fn run(
     // A failure here means the scheduler is already gone. The loop below still
     // runs so admitted commands resolve (each answers HostGone) instead of
     // hanging on a reply that will never come.
-    let _ = scope_mut(&mut scopes, &default_scope, &wiring, &inbound_tx).await;
+    let _ = scope_mut(&mut scopes, &default_scope, &wiring, &inbound_tx, &event_tx).await;
 
-    // Ref -> (DREAM subscriber pid, scope). Populated on MonitorScope /
-    // Monitor, pruned on Demonitor or SubscriberDown, and consulted when
-    // routing a notification back out. The scope lets owner-exit cleanup cancel
-    // the reference in the registry that created it.
-    let mut subscribers: HashMap<ErlRef, (ErlPid, Atom)> = HashMap::new();
+    // Ref -> SubscriberRecord(DREAM subscriber pid, scope). Populated on
+    // MonitorScope / Monitor / GenCall subscribe, pruned on Demonitor,
+    // SubscriberDown, or MonitorDown.
+    let mut subscribers: HashMap<ErlRef, SubscriberRecord> = HashMap::new();
 
     loop {
         tokio::select! {
-            cmd = command_rx.recv() => {
-                match cmd {
-                    Some(HostCommand::Shutdown) | None => break,
-                    Some(cmd) => {
-                        service_command(
-                            &mut scopes, &wiring, &inbound_tx, &mut subscribers, cmd,
-                        ).await;
-                    }
-                }
-            }
+            biased;
             msg = inbound_rx.recv() => {
                 // This task holds a sender clone, so `None` is unreachable; treat
                 // it as an end-of-life signal rather than spinning on a closed
@@ -276,9 +432,26 @@ pub(crate) async fn run(
                     &mut scopes,
                     &mut subscribers,
                     &wiring.host_op_tx,
-                    &event_tx,
                     msg,
                 );
+                while let Ok(msg) = inbound_rx.try_recv() {
+                    service_inbound(
+                        &mut scopes,
+                        &mut subscribers,
+                        &wiring.host_op_tx,
+                        msg,
+                    );
+                }
+            }
+            cmd = command_rx.recv() => {
+                match cmd {
+                    Some(HostCommand::Shutdown) | None => break,
+                    Some(cmd) => {
+                        service_command(
+                            &mut scopes, &wiring, &inbound_tx, &event_tx, &mut subscribers, cmd,
+                        ).await;
+                    }
+                }
             }
         }
     }
@@ -292,22 +465,19 @@ pub(crate) async fn run(
 ///    monitor firing. [`PgHost::handle_event`] removes the dead pid from every
 ///    group it was in and notifies subscribers, which is OTP `pg`'s
 ///    `handle_info({'DOWN', ...})`.
-/// 2. `{Ref, join|leave, Group, Pids}` whose `Ref` is a known subscription --
-///    one of this host's own notifications, addressed to the scope process and
-///    routed on to its DREAM subscriber.
-/// 3. a local `'$gen_call'` for `{subscribe, {group, Group}}` -- the subset
-///    used by `Fiber::pg_monitor`; its reply keeps the original gen-call tag.
-/// 4. anything else -- an inbound peer protocol term
+/// 2. a local `'$gen_call'` for `{subscribe, ...}` or `{unsubscribe, ...}` --
+///    the managed scope calls used by `Fiber::pg_monitor` and OTP `pg`; replies
+///    keep the caller's original Mref/alias tag.
+/// 3. anything else -- an inbound peer protocol term
 ///    (`discover` / `local_data` / `update`). A non-protocol term is dropped
 ///    inside the registry, as OTP's `data_publisher` drops unrecognised info.
 ///
 /// A term that does not convert to ETF is dropped: it cannot be any of these
-/// four shapes.
+/// shapes.
 fn service_inbound(
     scopes: &mut HashMap<Atom, ScopeState>,
-    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
+    subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
     host_op_tx: &HostOpSender,
-    event_tx: &StdSender<HostEvent>,
     inbound: ScopeInbound,
 ) {
     let ScopeInbound { scope, message } = inbound;
@@ -321,38 +491,48 @@ fn service_inbound(
     };
 
     if let Some(event) = decode_monitor_down(&etf) {
+        if let SubstrateEvent::MonitorDown { ref ref_, .. } = event {
+            subscribers.remove(ref_);
+        }
         let _ = state.pg.handle_event(&mut state.tx, event);
-        return;
-    }
-    if let Some(ref_) = notification_ref(&etf)
-        && let Some((subscriber, _scope)) = subscribers.get(ref_)
-    {
-        // The receiver is dropped only if the scheduler tore the bridge down;
-        // a send failure then means the host is shutting down anyway.
-        let _ = event_tx.send(HostEvent {
-            subscriber: subscriber.clone(),
-            notification: etf,
-        });
         return;
     }
 
     if let Some(envelope) = GenCallEnvelope::try_from_term(&etf)
-        && is_subscribe_request(&envelope.request)
+        && let Some(managed_call) = decode_managed_gen_call(&envelope.request)
     {
-        let group = subscription_group(&envelope.request);
         let subscriber_is_live = host_op_tx.has_live_pid_directory_entry(&envelope.from_pid);
         let scope_is_live = host_op_tx.has_live_pid_directory_entry(&state.pid.to_erly());
 
-        let reply = match (group, subscriber_is_live, scope_is_live) {
-            (Some(group), true, true) => {
+        let reply = match managed_call {
+            ManagedGenCall::Unsubscribe(ref_term) => {
+                if scope_is_live {
+                    if let EtfTerm::Reference(ref r) = ref_term {
+                        demonitor_subscription(state, subscribers, r);
+                    }
+                    EtfTerm::Atom(Atom::known("ok"))
+                } else {
+                    managed_subscription_error()
+                }
+            }
+            ManagedGenCall::SubscribeScope if subscriber_is_live && scope_is_live => {
+                match monitor_scope(state, subscribers, envelope.from_pid.clone(), scope) {
+                    Ok((ref_, snapshot)) => {
+                        let map_entries = snapshot
+                            .into_iter()
+                            .filter(|(_, members)| !members.is_empty())
+                            .map(|(group, members)| (group, encode_pid_list(members)))
+                            .collect();
+                        EtfTerm::Tuple(vec![EtfTerm::Reference(ref_), EtfTerm::Map(map_entries)])
+                    }
+                    Err(_) => managed_subscription_error(),
+                }
+            }
+            ManagedGenCall::SubscribeGroup(group) if subscriber_is_live && scope_is_live => {
                 match monitor_group(state, subscribers, envelope.from_pid.clone(), scope, group) {
-                    Ok((ref_, members)) => EtfTerm::Tuple(vec![
-                        EtfTerm::Reference(ref_),
-                        EtfTerm::List {
-                            elements: members.into_iter().map(EtfTerm::Pid).collect(),
-                            tail: Box::new(EtfTerm::Nil),
-                        },
-                    ]),
+                    Ok((ref_, members)) => {
+                        EtfTerm::Tuple(vec![EtfTerm::Reference(ref_), encode_pid_list(members)])
+                    }
                     Err(_) => managed_subscription_error(),
                 }
             }
@@ -367,28 +547,59 @@ fn service_inbound(
     let _ = state.pg.handle_peer_message(&mut state.tx, &etf);
 }
 
-fn is_subscribe_request(request: &EtfTerm) -> bool {
-    matches!(request, EtfTerm::Tuple(parts) if parts.len() == 2
-        && matches!(&parts[0], EtfTerm::Atom(name) if name.as_str() == "subscribe"))
+enum ManagedGenCall {
+    SubscribeScope,
+    SubscribeGroup(EtfTerm),
+    InvalidSubscribe,
+    Unsubscribe(EtfTerm),
 }
 
-fn subscription_group(request: &EtfTerm) -> Option<EtfTerm> {
+fn decode_managed_gen_call(request: &EtfTerm) -> Option<ManagedGenCall> {
     let EtfTerm::Tuple(parts) = request else {
         return None;
     };
-    if parts.len() != 2 || !matches!(&parts[0], EtfTerm::Atom(name) if name.as_str() == "subscribe")
-    {
-        return None;
-    }
-    let EtfTerm::Tuple(subscription) = &parts[1] else {
+    let EtfTerm::Atom(tag) = parts.first()? else {
         return None;
     };
-    if subscription.len() != 2
-        || !matches!(&subscription[0], EtfTerm::Atom(kind) if kind.as_str() == "group")
-    {
-        return None;
+    match tag.as_str() {
+        "subscribe" => {
+            if parts.len() != 2 {
+                return Some(ManagedGenCall::InvalidSubscribe);
+            }
+            match &parts[1] {
+                EtfTerm::Atom(kind) if kind.as_str() == "scope" => {
+                    Some(ManagedGenCall::SubscribeScope)
+                }
+                EtfTerm::Tuple(sub)
+                    if sub.len() == 2
+                        && matches!(&sub[0], EtfTerm::Atom(kind) if kind.as_str() == "group") =>
+                {
+                    Some(ManagedGenCall::SubscribeGroup(sub[1].clone()))
+                }
+                _ => Some(ManagedGenCall::InvalidSubscribe),
+            }
+        }
+        "unsubscribe" => {
+            if parts.len() == 2 {
+                Some(ManagedGenCall::Unsubscribe(parts[1].clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    Some(subscription[1].clone())
+}
+
+fn encode_pid_list(pids: impl IntoIterator<Item = ErlPid>) -> EtfTerm {
+    let elements: Vec<EtfTerm> = pids.into_iter().map(EtfTerm::Pid).collect();
+    if elements.is_empty() {
+        EtfTerm::Nil
+    } else {
+        EtfTerm::List {
+            elements,
+            tail: Box::new(EtfTerm::Nil),
+        }
+    }
 }
 
 fn managed_subscription_error() -> EtfTerm {
@@ -401,21 +612,52 @@ fn managed_subscription_error() -> EtfTerm {
     ])
 }
 
+fn monitor_scope(
+    state: &mut ScopeState,
+    subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
+    subscriber: ErlPid,
+    scope: Atom,
+) -> Result<(ErlRef, ScopeSnapshot), HostRuntimeError> {
+    match state.pg.monitor_scope(&mut state.tx, subscriber.clone()) {
+        Ok((ref_, snapshot)) => {
+            subscribers.insert(ref_.clone(), SubscriberRecord { subscriber, scope });
+            Ok((ref_, snapshot))
+        }
+        Err(error) => Err(map_host_error(
+            error,
+            &state.tx,
+            std::slice::from_ref(&subscriber),
+        )),
+    }
+}
+
 fn monitor_group(
     state: &mut ScopeState,
-    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
+    subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
     subscriber: ErlPid,
     scope: Atom,
     group: EtfTerm,
 ) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
-    let sink = state.pg.self_pid().clone();
-    match state.pg.monitor(&mut state.tx, group, sink) {
+    match state.pg.monitor(&mut state.tx, group, subscriber.clone()) {
         Ok((ref_, members)) => {
-            subscribers.insert(ref_.clone(), (subscriber, scope));
+            subscribers.insert(ref_.clone(), SubscriberRecord { subscriber, scope });
             Ok((ref_, members))
         }
-        Err(error) => Err(map_host_error(error, &state.tx, &[])),
+        Err(error) => Err(map_host_error(
+            error,
+            &state.tx,
+            std::slice::from_ref(&subscriber),
+        )),
     }
+}
+
+fn demonitor_subscription(
+    state: &mut ScopeState,
+    subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
+    reference: &ErlRef,
+) -> bool {
+    subscribers.remove(reference);
+    state.pg.demonitor(&mut state.tx, reference.clone())
 }
 
 /// Service one inbound command against the host, routing it to the scope it
@@ -424,7 +666,8 @@ async fn service_command(
     scopes: &mut HashMap<Atom, ScopeState>,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
-    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
+    event_tx: &StdSender<HostEvent>,
+    subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
     cmd: HostCommand,
 ) {
     match cmd {
@@ -438,7 +681,7 @@ async fn service_command(
             // data_publisher:update over the whole add set after validating
             // locality for every pid (`pg.erl::join/3` lines 236-241,
             // `ensure_local/1` lines 657-668); join_many mirrors that.
-            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await else {
                 let _ = reply.send(Err(HostRuntimeError::HostGone));
                 return;
             };
@@ -459,7 +702,7 @@ async fn service_command(
             // list-path `not_joined` semantics (`pg.erl::leave/3` lines
             // 259-268). Map NotJoined to Ok(false) (the BIF emits the
             // `not_joined` atom); a non-local pid stays a typed error.
-            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await else {
                 let _ = reply.send(Err(HostRuntimeError::HostGone));
                 return;
             };
@@ -475,21 +718,11 @@ async fn service_command(
             subscriber,
             reply,
         } => {
-            // Subscribe the scope's own resident pid, not the DREAM pid:
-            // notifications land in the scope process's mailbox and the Ref
-            // maps them back to `subscriber` (see the module doc).
-            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await else {
                 let _ = reply.send(Err(HostRuntimeError::HostGone));
                 return;
             };
-            let sink = state.pg.self_pid().clone();
-            let result = match state.pg.monitor_scope(&mut state.tx, sink) {
-                Ok((ref_, snapshot)) => {
-                    subscribers.insert(ref_.clone(), (subscriber, scope));
-                    Ok((ref_, snapshot))
-                }
-                Err(e) => Err(map_host_error(e, &state.tx, &[])),
-            };
+            let result = monitor_scope(state, subscribers, subscriber, scope);
             let _ = reply.send(result);
         }
         HostCommand::Monitor {
@@ -498,7 +731,7 @@ async fn service_command(
             subscriber,
             reply,
         } => {
-            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await else {
                 let _ = reply.send(Err(HostRuntimeError::HostGone));
                 return;
             };
@@ -506,18 +739,17 @@ async fn service_command(
             let _ = reply.send(result);
         }
         HostCommand::Demonitor { scope, ref_, reply } => {
-            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await else {
+            let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await else {
                 let _ = reply.send(false);
                 return;
             };
-            let removed = state.pg.demonitor(&mut state.tx, ref_.clone());
-            subscribers.remove(&ref_);
+            let removed = demonitor_subscription(state, subscribers, &ref_);
             let _ = reply.send(removed);
         }
         HostCommand::SubscriberDown { pid } => {
-            subscribers.retain(|ref_, (owner, scope)| {
-                if owner == &pid {
-                    if let Some(state) = scopes.get_mut(scope) {
+            subscribers.retain(|ref_, record| {
+                if record.subscriber == pid {
+                    if let Some(state) = scopes.get_mut(&record.scope) {
                         let _ = state.pg.demonitor(&mut state.tx, ref_.clone());
                     }
                     false
@@ -535,7 +767,7 @@ async fn service_command(
             // `ets:lookup_element(Scope, Group, 2, [])` returns `[]` for an
             // absent group (`pg.erl:371`). Create-on-read keeps the scope set
             // monotonic without diverging.
-            let members = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+            let members = match scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await {
                 Some(state) => state.pg.get_members(&group),
                 None => Vec::new(),
             };
@@ -546,14 +778,14 @@ async fn service_command(
             group,
             reply,
         } => {
-            let members = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+            let members = match scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await {
                 Some(state) => state.pg.get_local_members(&group),
                 None => Vec::new(),
             };
             let _ = reply.send(members);
         }
         HostCommand::WhichGroups { scope, reply } => {
-            let groups = match scope_mut(scopes, &scope, wiring, inbound_tx).await {
+            let groups = match scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await {
                 Some(state) => state.pg.which_groups(),
                 None => Vec::new(),
             };
@@ -571,7 +803,7 @@ async fn service_command(
             // coordinator drives from its pool, including for peers already
             // connected at attach time). A register failure leaves the host
             // local-only, the safe degraded mode.
-            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
+            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await {
                 let _ = state.pg.enable_peer_broadcast(&mut state.tx, &[]);
             }
         }
@@ -582,7 +814,7 @@ async fn service_command(
             // delivery would. A non-protocol term returns Ok(false); a decode
             // failure on one message is dropped (OTP's data_publisher drops
             // unrecognised info), keeping the host alive.
-            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx).await {
+            if let Some(state) = scope_mut(scopes, &scope, wiring, inbound_tx, event_tx).await {
                 let _ = state.pg.handle_peer_message(&mut state.tx, &term);
             }
         }
@@ -657,9 +889,10 @@ async fn scope_mut<'a>(
     scope: &Atom,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
+    event_tx: &StdSender<HostEvent>,
 ) -> Option<&'a mut ScopeState> {
     if !scopes.contains_key(scope) {
-        let state = create_scope(scope, wiring, inbound_tx).await?;
+        let state = create_scope(scope, wiring, inbound_tx, event_tx).await?;
         scopes.insert(scope.clone(), state);
     }
     scopes.get_mut(scope)
@@ -676,17 +909,21 @@ async fn create_scope(
     scope: &Atom,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
+    event_tx: &StdSender<HostEvent>,
 ) -> Option<ScopeState> {
     let pid = spawn_scope_process(scope.clone(), wiring, inbound_tx.clone()).await?;
 
     // This scope's own substrate. Per-scope, never shared: `send_from` stamps
     // this pid on every outbound protocol send, and that pid is the identity a
     // peer records for this scope (see the module doc).
-    let mut tx = DreamSubstrateTx::with_self_pid(
-        wiring.host_op_tx.clone(),
-        wiring.pid_gen.clone(),
-        pid.clone(),
-    );
+    let mut tx = PgScopeSubstrate {
+        tx: DreamSubstrateTx::with_self_pid(
+            wiring.host_op_tx.clone(),
+            wiring.pid_gen.clone(),
+            pid.clone(),
+        ),
+        event_tx: event_tx.clone(),
+    };
     // `HostMailbox` is the substrate's placeholder mailbox token: DREAM's real
     // mailbox is in the scheduler-owned resident Store, drained through the
     // scope process rather than through `PgHost::mailbox`.
@@ -776,7 +1013,7 @@ fn decode_monitor_down(etf: &EtfTerm) -> Option<SubstrateEvent> {
 /// `lists:foreach` reports as `Bad` in `error:{nolocal, Bad}`. That typed pid
 /// lets the BIF build the `{nolocal, Pid}` reason without string-matching a
 /// flattened message.
-fn map_host_error(err: PgError, tx: &DreamSubstrateTx, pids: &[ErlPid]) -> HostRuntimeError {
+fn map_host_error(err: PgError, tx: &PgScopeSubstrate, pids: &[ErlPid]) -> HostRuntimeError {
     match err {
         PgHostError::PidNotLocal => {
             // Identify the first non-local pid so the BIF can build the typed
@@ -797,21 +1034,5 @@ fn map_host_error(err: PgError, tx: &DreamSubstrateTx, pids: &[ErlPid]) -> HostR
         other => HostRuntimeError::Host {
             reason: other.to_string(),
         },
-    }
-}
-
-/// Extract the leading `Ref` of a `{Ref, join|leave, Group, Pids}`
-/// notification tuple, or `None` if `term` is not that shape.
-///
-/// OTP `pg:notify/5` always builds the notification as a 4-tuple whose
-/// first element is the subscription reference; matching on that shape lets the
-/// task route by `Ref` without re-decoding the whole tuple.
-fn notification_ref(term: &EtfTerm) -> Option<&ErlRef> {
-    match term {
-        EtfTerm::Tuple(elems) if elems.len() == 4 => match &elems[0] {
-            EtfTerm::Reference(r) => Some(r),
-            _ => None,
-        },
-        _ => None,
     }
 }
