@@ -7347,6 +7347,9 @@ proof. Any parked parent prevents migration before extraction. Cancellation
 and fatal selection find the original Rust home through the same ancestry,
 retire callback transforms outside the lease, and retain the original terminal
 notification and acknowledgement ordering.
+Callback startup classification walks the same chain once, retaining
+`BeamIntent` as its fallback and `BeamFiber` after crossing a Fiber while
+continuing to preserve a Rust home found beyond that Fiber.
 
 Normal return restores the original caller before transforming the caught
 owned result. The resulting recipe enters the original direct native trap.

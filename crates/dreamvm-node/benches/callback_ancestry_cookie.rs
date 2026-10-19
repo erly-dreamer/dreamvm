@@ -1,13 +1,10 @@
 //! Real named-VM Fiber calls through the OTP `auth:get_cookie/0` callback.
 //!
 //! Run one fixed row per process with `auth_cookie` or `same_fiber_node`.
-//! Keep `callback-ancestry-consumer` enabled for both arms. The OFF arm uses
-//! only that feature; the ON arm additionally enables the owning scheduler's
-//! candidate directly, for example:
+//! Keep `callback-ancestry-consumer` enabled for this fixed-work consumer:
 //!
 //! ```text
 //! cargo bench -p dreamvm-node --bench callback_ancestry_cookie --features callback-ancestry-consumer -- auth_cookie
-//! cargo bench -p dreamvm-node --bench callback_ancestry_cookie --features callback-ancestry-consumer,dreamvm-sched/callback-ancestry-walk -- auth_cookie
 //! ```
 //!
 //! Both rows boot the same pinned-OTP named node and assert that its actual

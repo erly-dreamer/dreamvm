@@ -810,69 +810,28 @@ impl ResidentExecution {
                         Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
                     }
                     crate::task::ProcessApplyHome::Callback { caller, .. } => {
-                        #[cfg(feature = "callback-ancestry-walk")]
-                        {
-                            let mut current = &**caller;
-                            let mut kind = crate::spawn_child::ChildExecutionKind::BeamIntent;
-                            loop {
-                                match current
-                                    .process_apply_parent
-                                    .as_ref()
-                                    .map(|parent| &parent[0].home)
-                                {
-                                    Some(crate::task::ProcessApplyHome::Rust { home, .. }) => {
-                                        break Some(
-                                            crate::spawn_child::ChildExecutionKind::RustHost(
-                                                home.key(),
-                                            ),
-                                        );
-                                    }
-                                    Some(crate::task::ProcessApplyHome::Fiber { boot, .. }) => {
-                                        // A Rust home beyond the fiber still takes precedence.
-                                        kind = crate::spawn_child::ChildExecutionKind::BeamFiber;
-                                        current = boot;
-                                    }
-                                    Some(crate::task::ProcessApplyHome::Callback {
-                                        caller,
-                                        ..
-                                    }) => current = caller,
-                                    None => break Some(kind),
+                        let mut current = &**caller;
+                        let mut kind = crate::spawn_child::ChildExecutionKind::BeamIntent;
+                        loop {
+                            match current
+                                .process_apply_parent
+                                .as_ref()
+                                .map(|parent| &parent[0].home)
+                            {
+                                Some(crate::task::ProcessApplyHome::Rust { home, .. }) => {
+                                    break Some(crate::spawn_child::ChildExecutionKind::RustHost(
+                                        home.key(),
+                                    ));
                                 }
-                            }
-                        }
-                        #[cfg(not(feature = "callback-ancestry-walk"))]
-                        {
-                            if let Some(parent) = caller.original_rust_apply_parent() {
-                                Some(crate::spawn_child::ChildExecutionKind::RustHost(
-                                    parent.rust_home_key().expect("original Rust home"),
-                                ))
-                            } else {
-                                let mut current = &**caller;
-                                loop {
-                                    match current
-                                        .process_apply_parent
-                                        .as_ref()
-                                        .map(|parent| &parent[0].home)
-                                    {
-                                        Some(crate::task::ProcessApplyHome::Fiber { .. }) => {
-                                            break Some(
-                                                crate::spawn_child::ChildExecutionKind::BeamFiber,
-                                            );
-                                        }
-                                        Some(crate::task::ProcessApplyHome::Callback {
-                                            caller,
-                                            ..
-                                        }) => current = caller,
-                                        None => {
-                                            break Some(
-                                                crate::spawn_child::ChildExecutionKind::BeamIntent,
-                                            );
-                                        }
-                                        Some(crate::task::ProcessApplyHome::Rust { .. }) => {
-                                            unreachable!()
-                                        }
-                                    }
+                                Some(crate::task::ProcessApplyHome::Fiber { boot, .. }) => {
+                                    // A Rust home beyond the fiber still takes precedence.
+                                    kind = crate::spawn_child::ChildExecutionKind::BeamFiber;
+                                    current = boot;
                                 }
+                                Some(crate::task::ProcessApplyHome::Callback { caller, .. }) => {
+                                    current = caller;
+                                }
+                                None => break Some(kind),
                             }
                         }
                     }

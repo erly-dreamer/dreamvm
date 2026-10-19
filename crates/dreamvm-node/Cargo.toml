@@ -8,7 +8,7 @@ description = "Runtime coordination and process routing for Erlang distribution"
 
 [features]
 test-observability = ["dreamvm-process/test-observability"]
-# Private real-Fiber consumer for the scheduler callback-ancestry comparison.
+# Private real-Fiber consumer for scheduler callback-ancestry classification.
 callback-ancestry-consumer = []
 
 [dependencies]

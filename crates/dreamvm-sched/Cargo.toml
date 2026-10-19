@@ -71,7 +71,6 @@ socket-exit-consumer-bench = ["beam", "dreamvm-bif-inet/socket-exit-bench"]
 # Private real scheduler consumer; decision stays direct in dreamvm-port.
 classic-accept-poll-bench = ["beam"]
 callback-ancestry-bench = ["beam"]
-callback-ancestry-walk = ["beam"]
 # Private real-BEAM Jiffy [return_maps] consumer for canonical map sorting.
 canonical-map-sort-consumer = ["beam", "dreamvm-test-harness/runtime"]
 # Private real-BEAM GetMapElements wide-HAMT consumer; no facade forwarding.
