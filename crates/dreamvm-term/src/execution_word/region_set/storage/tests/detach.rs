@@ -166,6 +166,97 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
 }
 
 #[test]
+fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
+    let domain = Domain::new();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(7)?;
+        let mut value = builder.tuple(&[small])?;
+        for _ in 0..64 {
+            value = builder.tuple(&[value, value])?;
+        }
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = seed
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let value = seed
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    drop(seed);
+    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![
+            version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap(),
+        ],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let before = owner_projection_state(&owner);
+    let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let mut traversal = trace_region_set_detach_cohort(
+        &source,
+        &[root],
+        RegionSetFragmentDetachFaultSelector::default(),
+    )
+    .unwrap();
+    assert_eq!(traversal.nodes.len(), 65);
+    traversal.copy_literals = true;
+    drop(source);
+    assert!(matches!(
+        seal_region_set_detach_traversal(
+            &owner,
+            &domain.lease,
+            &[root],
+            traversal,
+            RegionSetFragmentDetachFaultSelector::default()
+        ),
+        Err(RegionSetFragmentDetachRejection::Capacity)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    let ordinary = owner
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap();
+    assert_eq!(ordinary.report.copied_objects, 65);
+    assert_eq!(owner_projection_state(&owner), before);
+}
+
+#[test]
 fn production_b5_root_batch_detaches_without_source_authority() {
     let domain = Domain::new();
     let fixture_fragments = HamtFragmentDomain::new(&domain.vm);

@@ -328,6 +328,8 @@ pub(super) fn prepare(
         }
     }
     let mut original_roots = BuildVec::new_in(allocator.clone());
+    // The lower writer accepts compound roots. The GC cohort owner keeps
+    // inline key/value roles separately and restores their original positions.
     reserve_detach_vec(
         &mut original_roots,
         roots.len(),

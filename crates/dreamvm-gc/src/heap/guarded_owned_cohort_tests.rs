@@ -19,6 +19,104 @@ fn portable_batch() -> Option<Vec<OwnedTerm>> {
 }
 
 #[test]
+fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
+    use core::num::NonZeroU64;
+    use dreamvm_term::{
+        ActivatedModuleLiteralSelection, ModuleLiteralActivationIdentity, ModuleLiteralInput,
+    };
+    use erly_etf::Term as EtfTerm;
+
+    let vm = VmIdentityDomain::new();
+    let runtime = VmIdentityRuntimeOwner::new(vm);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(31)]);
+    let literals = lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let prepared =
+        ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![
+                literals
+                    .select_role(literals.roles().first().unwrap())
+                    .unwrap(),
+            ],
+            &lease,
+        )
+        .unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let compound = heap
+        .region_set
+        .install_prepared_same_vm_module_literal_batch(
+            &lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let inline = heap.with_term_scope(|scope| scope.small(17).unwrap());
+    for compound_first in [false, true] {
+        let roots = if compound_first {
+            [compound, inline]
+        } else {
+            [inline, compound]
+        };
+        let detached = heap.with_term_scope(|mut scope| {
+            let mut session = scope
+                .start_persistent_term_write_cohort_detach(&lease, &roots)
+                .unwrap();
+            assert!(matches!(
+                scope
+                    .advance_owned_term_cohort_detach(&lease, &mut session)
+                    .unwrap(),
+                ProcessOwnedTermCohortDetachProgress::Ready { .. }
+            ));
+            scope
+                .finish_owned_term_cohort_detach(&lease, session)
+                .unwrap()
+        });
+        let mut target = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut outputs = target.with_term_scope(|scope| [scope.nil(), scope.nil()]);
+        target.with_term_scope(|mut scope| {
+            scope
+                .prepare_same_vm_owned_term_cohort_install(
+                    &lease,
+                    detached,
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    &mut outputs,
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .install()
+                .unwrap();
+        });
+        target.with_term_scope(|mut scope| {
+            assert_eq!(
+                scope
+                    .with_term_ref(outputs[usize::from(compound_first)], |term| term.as_small())
+                    .unwrap(),
+                Some(17)
+            );
+            assert_eq!(
+                scope
+                    .with_term_ref(outputs[usize::from(!compound_first)], |term| term
+                        .with_tuple_element(0, |field| field.as_small())
+                        .unwrap())
+                    .unwrap(),
+                Some(Some(31))
+            );
+        });
+    }
+}
+
+#[test]
 fn guarded_source_survives_admission_and_scratch_rejection_then_moves_once() {
     let vm = VmIdentityDomain::new();
     let runtime = VmIdentityRuntimeOwner::new(vm);
