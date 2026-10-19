@@ -426,3 +426,62 @@ fn persistent_release_preserves_each_unread_message_copy_purpose() {
         ),
     );
 }
+
+#[test]
+#[ignore = "known persistent literal-release gap: unread message copying and observations"]
+fn persistent_release_copies_bare_unread_roots_without_major() {
+    compare_entry(
+        "persistent_unread_bare_release",
+        concat!(
+            "[{on_heap,176,[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size,0},{recent_size,0",
+            "},{stack_size,6},{old_heap_size,0},{heap_size,3},{bin_vheap_size,0},{bin_vheap_block_size,4",
+            "6422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}],[{old_heap_block_size,0},{he",
+            "ap_block_size,10958},{mbuf_size,22},{recent_size,0},{stack_size,6},{old_heap_size,0},{heap_",
+            "size,3},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vhe",
+            "ap_block_size,46422}],[],{false,false}},{off_heap,176,[{old_heap_block_size,0},{heap_block_",
+            "size,10958},{mbuf_size,0},{recent_size,0},{stack_size,6},{old_heap_size,0},{heap_size,3},{b",
+            "in_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_s",
+            "ize,46422}],[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size,0},{recent_size,0},",
+            "{stack_size,6},{old_heap_size,0},{heap_size,3},{bin_vheap_size,0},{bin_vheap_block_size,464",
+            "22},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}],[],{false,false}}]",
+        ),
+    );
+}
+
+#[test]
+#[ignore = "known persistent literal-release gap: unread message copying and observations"]
+fn persistent_release_copies_nested_unread_binary_occurrences() {
+    compare_entry(
+        "persistent_unread_nested_release",
+        concat!(
+            "[{on_heap,22,304,[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size,0},{recent_siz",
+            "e,0},{stack_size,11},{old_heap_size,0},{heap_size,21},{bin_vheap_size,0},{bin_vheap_block_s",
+            "ize,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}],[{old_heap_block_size,3",
+            "8},{heap_block_size,10958},{mbuf_size,0},{recent_size,18},{stack_size,11},{old_heap_size,14",
+            "},{heap_size,18},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bi",
+            "n_old_vheap_block_size,46422}],[gc_major_start,gc_major_end],true,{true,true,true,true,true",
+            ",true,true,true},[{old_heap_block_size,38},{heap_block_size,10958},{mbuf_size,0},{recent_si",
+            "ze,18},{stack_size,11},{old_heap_size,14},{heap_size,33},{bin_vheap_size,0},{bin_vheap_bloc",
+            "k_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}],[{old_heap_block_siz",
+            "e,38},{heap_block_size,10958},{mbuf_size,0},{recent_size,0},{stack_size,11},{old_heap_size,",
+            "32},{heap_size,3},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{b",
+            "in_old_vheap_block_size,46422}],[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size",
+            ",0},{recent_size,32},{stack_size,11},{old_heap_size,0},{heap_size,35},{bin_vheap_size,128},",
+            "{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}]},{off",
+            "_heap,22,704,[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size,0},{recent_size,0}",
+            ",{stack_size,11},{old_heap_size,0},{heap_size,3},{bin_vheap_size,0},{bin_vheap_block_size,4",
+            "6422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}],[{old_heap_block_size,0},{he",
+            "ap_block_size,10958},{mbuf_size,0},{recent_size,0},{stack_size,11},{old_heap_size,0},{heap_",
+            "size,3},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vhe",
+            "ap_block_size,46422}],[],true,{false,false,false,false,true,true,true,true},[{old_heap_bloc",
+            "k_size,0},{heap_block_size,10958},{mbuf_size,106},{recent_size,0},{stack_size,11},{old_heap",
+            "_size,0},{heap_size,18},{bin_vheap_size,1024},{bin_vheap_block_size,46422},{bin_old_vheap_s",
+            "ize,0},{bin_old_vheap_block_size,46422}],[{old_heap_block_size,0},{heap_block_size,10958},{",
+            "mbuf_size,0},{recent_size,106},{stack_size,11},{old_heap_size,0},{heap_size,109},{bin_vheap",
+            "_size,1024},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,4",
+            "6422}],[{old_heap_block_size,0},{heap_block_size,10958},{mbuf_size,0},{recent_size,106},{st",
+            "ack_size,11},{old_heap_size,0},{heap_size,109},{bin_vheap_size,1024},{bin_vheap_block_size,",
+            "46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}]}]",
+        ),
+    );
+}

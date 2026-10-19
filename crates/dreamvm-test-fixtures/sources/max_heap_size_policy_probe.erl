@@ -26,7 +26,9 @@
          identity_message_edges_raw/0, identity_immediate_roundtrips/0,
          identity_roundtrip_target/2, identity_independent_immediates/0, persistent_literal_release/0,
          persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0,
-         persistent_unread_release/0, persistent_unread_target/2]).
+         persistent_unread_release/0, persistent_unread_target/2,
+         persistent_unread_bare_release/0, persistent_unread_bare_target/1,
+         persistent_unread_nested_release/0, persistent_unread_nested_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1281,6 +1283,125 @@ persistent_unread_events(Pid, Ref, Acc, Deadline) ->
         {trace_delivered,Pid,Ref} -> lists:reverse(Acc)
     after persistent_unread_remaining(Deadline) -> error(trace_timeout) end.
 persistent_unread_remaining(Deadline) ->
+    case Deadline-erlang:monotonic_time(millisecond) of
+        N when N>0 -> N;
+        _ -> error(unread_release_timeout)
+    end.
+
+%% Bare literal roots copy in both modes without a resident Major.
+persistent_unread_bare_release() -> [persistent_unread_bare_probe(M) || M <- [on_heap,off_heap]].
+persistent_unread_bare_probe(Mode) ->
+ K={?MODULE,Mode},ok=persistent_term:put(K,{retired,binary:copy(<<7>>,1024)}),
+ V=persistent_term:get(K),P=self(),
+ {T,R}=spawn_opt(?MODULE,persistent_unread_bare_target,[P],[monitor,{min_heap_size,10000},{message_queue_data,Mode}]),
+ receive {ready,T}->ok after 5000->error(ready) end,
+ D=erlang:monotonic_time(millisecond)+5000,
+ 1=erlang:trace(T,true,[garbage_collection]),T!V,T!V,
+ Before=persistent_unread_bare_info(T),{memory,MB}=process_info(T,memory),
+ true=persistent_term:erase(K),
+ After=persistent_unread_bare_wait(T,MB+2*erts_debug:flat_size(V)*erlang:system_info(wordsize),D),
+ {memory,MA}=process_info(T,memory),TR=erlang:trace_delivered(T),E=persistent_unread_bare_events(T,TR,[],D),
+ T!inspect,Report=receive {report,T,A,B,Same}->V=A,V=B,Same after 5000->error(report) end,
+ T!stop,receive {'DOWN',R,process,T,normal}->ok after 5000->error(down) end,
+ {Mode,MA-MB,Before,After,E,Report}.
+persistent_unread_bare_target(P) -> true=garbage_collect(),P!{ready,self()},
+ receive inspect->ok after 5000->error(inspect) end,
+ A=receive {retired,_}=X->X after 5000->error(a) end,
+ B=receive {retired,_}=Y->Y after 5000->error(b) end,
+ P!{report,self(),A,B,{erts_debug:same(A,B),erts_debug:same(element(2,A),element(2,B))}},
+ receive stop->{A,B} after 5000->error(stop) end.
+persistent_unread_bare_info(T)->{garbage_collection_info,I}=process_info(T,garbage_collection_info),I.
+persistent_unread_bare_wait(T,M,D)->I=persistent_unread_bare_info(T),{memory,N}=process_info(T,memory),case N>=M of true->I;false->true=erlang:monotonic_time(millisecond)<D,erlang:yield(),persistent_unread_bare_wait(T,M,D)end.
+persistent_unread_bare_events(T,R,A,D)->receive {trace,T,X,_}->persistent_unread_bare_events(T,R,[X|A],D);{trace_delivered,T,R}->lists:reverse(A) after 5000->error(trace)end.
+
+%% Nested BinRef occurrences retain payload bytes but get distinct carriers.
+persistent_unread_nested_literal() -> {module_literal, kept}.
+persistent_unread_nested_release() ->
+    [persistent_unread_nested_probe(Mode) || Mode <- [on_heap, off_heap]].
+persistent_unread_nested_probe(Mode) ->
+    Key = {?MODULE, Mode}, OtherKey = {?MODULE, published},
+    ok = persistent_term:put(Key, {retired, (fun() -> B = binary:copy(<<7>>, 1024), {B,B} end)()}),
+    ok = persistent_term:put(OtherKey, {published, erlang:unique_integer([positive])}),
+    Old = persistent_term:get(Key), Other = persistent_term:get(OtherKey),
+    Literal = persistent_unread_nested_literal(), Parent = self(),
+    {Pid, Monitor} = spawn_opt(?MODULE, persistent_unread_nested_target, [Parent, Mode],
+        [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
+    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    1 = erlang:trace(Pid, true, [garbage_collection]),
+    Pid ! {payload, 1, Old, Old, Other, Other, Literal, Literal},
+    Pid ! {payload, 2, Old, Old, Other, Other, Literal, Literal},
+    Before = persistent_unread_nested_info(Pid), {memory,MemoryBefore}=process_info(Pid,memory),
+    Flat = erts_debug:flat_size(Old),
+    true = persistent_term:erase(Key),
+    After = persistent_unread_nested_wait(Pid, Mode, Before, MemoryBefore, 4*Flat*erlang:system_info(wordsize), Deadline),
+    {memory,MemoryAfter}=process_info(Pid,memory),
+    Ref = erlang:trace_delivered(Pid),
+    Events = persistent_unread_nested_events(Pid, Ref, [], Deadline),
+    1 = erlang:trace(Pid, false, [garbage_collection]),
+    Pid ! inspect,
+    Result = receive {report, Pid, Value1, Value2, Flags} ->
+        {payload,1,Old,Old,Other,Other,Literal,Literal} = Value1,
+        {payload,2,Old,Old,Other,Other,Literal,Literal} = Value2,
+        Received = persistent_unread_nested_info(Pid),
+        Pid ! minor,
+        receive {minor_done,Pid} -> ok after persistent_unread_nested_remaining(Deadline) -> error(minor_timeout) end,
+        Minor = persistent_unread_nested_info(Pid),
+        Pid ! full,
+        receive {full_done,Pid} -> ok after persistent_unread_nested_remaining(Deadline) -> error(full_timeout) end,
+        Full = persistent_unread_nested_info(Pid),
+        {Mode, Flat, MemoryAfter-MemoryBefore, Before, After, Events,
+         true, Flags, Received, Minor, Full}
+    after persistent_unread_nested_remaining(Deadline) -> error(report_timeout) end,
+    Pid ! stop,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after persistent_unread_nested_remaining(Deadline) -> error(down_timeout) end,
+    true = persistent_term:erase(OtherKey),
+    Result.
+
+persistent_unread_nested_target(Parent, _Mode) ->
+    true = erlang:garbage_collect(),
+    Parent ! {ready, self()},
+    receive inspect -> ok after 5000 -> error(inspect_timeout) end,
+    M1 = receive {payload,1,_,_,_,_,_,_}=A -> A after 5000 -> error(first_timeout) end,
+    M2 = receive {payload,2,_,_,_,_,_,_}=B -> B after 5000 -> error(second_timeout) end,
+    V1 = element(3,M1), V2 = element(4,M1), V3 = element(3,M2),
+    Flags = {erts_debug:same(element(1,element(2,V1)),element(2,element(2,V1))),
+        erts_debug:same(V1,V2),erts_debug:same(V1,V3),
+        erts_debug:same(element(2,V1),element(2,V2)),
+        erts_debug:same(element(5,M1),element(6,M1)),
+        erts_debug:same(element(5,M1),element(5,M2)),
+        erts_debug:same(element(7,M1),element(8,M1)),
+        erts_debug:same(element(7,M1),element(7,M2))},
+    Parent ! {report,self(),M1,M2,Flags},
+    receive minor -> true = erlang:garbage_collect(self(), [{type,minor}])
+    after 5000 -> error(minor_timeout) end,
+    Parent ! {minor_done,self()},
+    receive full -> true = erlang:garbage_collect()
+    after 5000 -> error(full_timeout) end,
+    Parent ! {full_done,self()},
+    receive stop -> {M1,M2} after 5000 -> error(stop_timeout) end.
+
+persistent_unread_nested_info(Pid) ->
+    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
+    Info.
+persistent_unread_nested_wait(Pid, Mode, Before, MemoryBefore, CopiedBytes, Deadline) ->
+    Info=persistent_unread_nested_info(Pid), {memory,Memory}=process_info(Pid,memory),
+    Ready=case Mode of
+        on_heap -> proplists:get_value(old_heap_size,Info)>proplists:get_value(old_heap_size,Before);
+        off_heap -> Memory>=MemoryBefore+CopiedBytes
+    end,
+    case Ready of
+        true -> Info;
+        false -> _=persistent_unread_nested_remaining(Deadline), erlang:yield(), persistent_unread_nested_wait(Pid,Mode,Before,MemoryBefore,CopiedBytes,Deadline)
+    end.
+
+persistent_unread_nested_events(Pid, Ref, Acc, Deadline) ->
+    receive
+        {trace,Pid,Tag,_Info} -> persistent_unread_nested_events(Pid,Ref,[Tag|Acc],Deadline);
+        {trace_delivered,Pid,Ref} -> lists:reverse(Acc)
+    after persistent_unread_nested_remaining(Deadline) -> error(trace_timeout) end.
+persistent_unread_nested_remaining(Deadline) ->
     case Deadline-erlang:monotonic_time(millisecond) of
         N when N>0 -> N;
         _ -> error(unread_release_timeout)
