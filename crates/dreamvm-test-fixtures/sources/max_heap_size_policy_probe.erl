@@ -22,7 +22,9 @@
          cold_message_edges/0, cold_message_edges_raw/0, cold_message_target/2,
          cold_port_monitor_reason/0,
          float_message_edges/0, float_message_edges_raw/0,
-         float_port_monitor_reason/0]).
+         float_port_monitor_reason/0,
+         identity_message_edges_raw/0, identity_immediate_roundtrips/0,
+         identity_roundtrip_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -897,3 +899,75 @@ float_port_monitor_reason() ->
         {true, erts_debug:same(element(1, Received), element(2, Received)),
          erts_debug:flat_size(Received)}
     after 5000 -> error(float_port_down_timeout) end.
+
+
+%% Internal PID/Port values are BEAM immediates, while references and external
+%% identities have allocated shells. Counts retain the original receiver and
+%% bracket each copied tuple's flat size using free = 226 - 2*Count.
+identity_message_edges_raw() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Ref = make_ref(),
+    Float = float(erlang:unique_integer([positive])) / 8,
+    Node = atom_to_binary('message_identity@fixture', utf8),
+    Id = erlang:unique_integer([positive]) band 16#3ffff,
+    ExternalPid = binary_to_term(<<131,88,119,(byte_size(Node)),Node/binary,
+                                   Id:32,3:32,1:32>>),
+    ExternalPort = binary_to_term(<<131,120,119,(byte_size(Node)),Node/binary,
+                                    Id:64,1:32>>),
+    ExternalRef = binary_to_term(<<131,90,3:16,119,(byte_size(Node)),Node/binary,
+                                   1:32,Id:32,7:32,9:32>>),
+    Port = open_port({spawn, "/bin/cat"}, [binary]),
+    Monitor = erlang:monitor(port, Port),
+    true = unlink(Port),
+    try
+        [identity_message_case(local_pid, self(), 0, [110,111,112]),
+         identity_message_case(local_port, Port, 0, [110,111,112]),
+         identity_message_case(reference, Ref, 3, [108,109,110]),
+         identity_message_case(external_pid, ExternalPid, 4, [107,108,109]),
+         identity_message_case(external_port, ExternalPort, 4, [107,108,109]),
+         identity_message_case(external_reference, ExternalRef, 5, [106,107,108]),
+         identity_message_case(mixed_reference_float, {Ref,Float}, 8, [103,104,105])]
+    after
+        true = exit(Port, normal),
+        receive {'DOWN', Monitor, port, Port, normal} -> ok
+        after 5000 -> error(identity_port_cleanup_timeout) end
+    end.
+
+identity_message_case(Kind, Value, LeafWords, Counts) ->
+    LeafWords = erts_debug:flat_size(Value),
+    Payload = {Value,Value},
+    true = erts_debug:same(element(1, Payload), element(2, Payload)),
+    CopiedWords = 3 + 2*LeafWords,
+    CopiedWords = erts_debug:flat_size(Payload),
+    {Kind, [cold_message_boundary(Count, Payload) || Count <- Counts]}.
+
+%% A roundtrip does not allocate a BEAM shell for an internal PID or Port.
+%% Compare against the original value, separately from boxed-edge alias tests.
+identity_immediate_roundtrips() ->
+    Port = open_port({spawn, "/bin/cat"}, [binary]),
+    Monitor = erlang:monitor(port, Port),
+    true = unlink(Port),
+    try
+        [{pid, identity_immediate_roundtrip(self())},
+         {port, identity_immediate_roundtrip(Port)}]
+    after
+        true = exit(Port, normal),
+        receive {'DOWN', Monitor, port, Port, normal} -> ok
+        after 5000 -> error(identity_roundtrip_port_cleanup_timeout) end
+    end.
+
+identity_immediate_roundtrip(Value) ->
+    0 = erts_debug:flat_size(Value),
+    {Pid, Monitor} = spawn_opt(?MODULE, identity_roundtrip_target, [self(), Value],
+                               [monitor, {min_heap_size, 233}]),
+    Same = receive {identity_roundtrip, Pid, Received} ->
+        Value = Received,
+        erts_debug:same(Value, Received)
+    after 5000 -> error(identity_roundtrip_reply_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(identity_roundtrip_down_timeout) end,
+    {true, Same, 0}.
+
+identity_roundtrip_target(Parent, Value) ->
+    Parent ! {identity_roundtrip, self(), Value}.
