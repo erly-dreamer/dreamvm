@@ -572,7 +572,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
                               after 100 -> false end, \
                  ok=net_kernel:stop(), \
                  io:format(\"RESTART=~w~n\", \
-                           [{P1=/=P2,C1=/=C2,OldControl,StaleControl,Stopped,Running, \
+                           [{P1=/=P2,C1=/=C2,StaleControl,Stopped,Running, \
                              node(),is_alive(),whereis(net_kernel)}]), \
                  halt(0).";
     let otp_output = Command::new(otp_root.join("bin/erl"))
@@ -602,17 +602,18 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
         .unwrap_or_else(|| panic!("OTP produced no RESTART= line; got {otp_out:?}"));
     let dream = tagged_line(&dream_out, "RESTART=")
         .unwrap_or_else(|| panic!("DREAM produced no RESTART= line; got {dream_out:?}"));
-    // net_kernel:terminate/2 does not answer a connect request still in
-    // flight, so OTP's caller sees no reply by the time stop/0 returns
-    // (`late`); the assertion pins that DREAM agrees rather than asserting a
-    // reply OTP never sends.
+    // net_kernel:terminate/2 never answers a connect request still in flight,
+    // but whether the connect settles before stop/0 returns is a race against
+    // the epmd round trip: OTP's stop takes about a millisecond, a debug DREAM
+    // build ten or more. The script consumes that reply without reporting it, so
+    // it can neither decide the comparison nor leak into the stale-control check.
     assert_eq!(
         dream, otp,
         "stop must reset every visible identity surface and permit a fresh \
          multi-scheduler activation exactly as OTP does"
     );
     assert!(
-        dream.starts_with("{true,true,late,false,{nonode@nohost,false,[],0,undefined},")
+        dream.starts_with("{true,true,false,{nonode@nohost,false,[],0,undefined},")
             && dream.ends_with(",true,[],true},nonode@nohost,false,undefined}"),
         "restart shape lost; got {dream:?}"
     );
