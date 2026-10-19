@@ -315,6 +315,147 @@ impl ProcessTermScope<'_> {
         Ok(commit)
     }
 
+    /// Copy retired literal edges in unread messages under complete roots.
+    ///
+    /// Each successful message edge publishes before the next edge is tried.
+    /// Consequently a later allocation refusal can retain a safe copied
+    /// prefix. This wrapper always refreshes the complete root inventory and
+    /// postcollection holders after the copy attempt, including on refusal.
+    /// No ordinary collection or binary policy accounting occurs here.
+    ///
+    /// # Errors
+    /// Returns admission refusal before copying, or the exact copy/residual
+    /// rejection after publishing any completed prefix. The caller retains
+    /// the original accepted release request and retries before Major.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing root inventory also supplies exact unread message ordinals"
+    )]
+    pub fn copy_retired_persistent_message_literals_lexical<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<(usize, Option<usize>)>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        self.copy_retired_persistent_message_literals_inner(lease, Some(capability), source, build)
+    }
+
+    /// Copy unread retired literals under the original native root owner.
+    ///
+    /// This shares lexical message copying and complete-root refresh. A
+    /// successful result reports whether resident references still require
+    /// the original Major. An error can retain a safely published prefix.
+    ///
+    /// # Errors
+    /// Returns the exact admission, copy or residual-reference rejection.
+    /// Complete roots and postcollection holders are refreshed after every
+    /// copy attempt, even when a later edge allocation refuses.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing root inventory also supplies exact unread message ordinals"
+    )]
+    pub fn copy_retired_persistent_message_literals<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<(usize, Option<usize>)>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        self.copy_retired_persistent_message_literals_inner(lease, None, source, build)
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "one implementation couples both existing capability modes to the same complete inventory"
+    )]
+    fn copy_retired_persistent_message_literals_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<(usize, Option<usize>)>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+        let (mut roots, post, messages) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        let mut words = Vec::new();
+        words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::AllocationFailure,
+            )
+        })?;
+        words.extend(roots.iter().copied());
+        let copied = self
+            .heap
+            .region_set
+            .copy_retired_message_literals(lease, &mut words, &messages, source);
+        let result = match copied {
+            Ok(commit) => match self
+                .heap
+                .region_set
+                .contains_retired_persistent_literal_references(lease, &words, source)
+            {
+                Ok(resident) => Ok((commit, resident)),
+                Err(rejection) => Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
+                    rejection,
+                    retirement_incident: commit.retirement_incident,
+                }),
+            },
+            Err(failure) => Err(ProcessRegionCollectionFailure::LiteralMessageCopy(failure)),
+        };
+        // The term owner may have committed earlier message edges before
+        // refusing a later one. Publish its exact complete words on BOTH
+        // terminals before returning the same accepted request for retry.
+        roots.publish_rewritten(&self.heap.region_set, lease, &words);
+        post.run(&self.heap.region_set, lease, capability, &words);
+        result
+    }
+
     /// Prepare or resume the original max-heap-admitted collection.
     ///
     /// # Errors
@@ -1105,6 +1246,15 @@ pub enum ProcessRegionCollectionFailure<InventoryError> {
     Inventory(InventoryError),
     /// The RegionSet collector rejected before publication.
     Collection(RegionSetCollectionRejection),
+    /// An unread message copy refused after publishing its safe prefix.
+    LiteralMessageCopy(dreamvm_term::RegionSetFragmentInstallFailure),
+    /// Message copying committed, but the remaining-reference query refused.
+    LiteralMessageReferences {
+        /// Exact source/root query rejection.
+        rejection: RegionSetCollectionRejection,
+        /// Contained retirement incident from the completed copy prefix.
+        retirement_incident: bool,
+    },
 }
 
 impl HeapParts<'_> {
