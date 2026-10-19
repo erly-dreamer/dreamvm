@@ -1,4 +1,12 @@
-use crate::account::Account;
+//! The slim address index: exact origin attribution for any backend.
+//!
+//! A backend with no placement to read (`System`, mimalloc, an embedder's own
+//! allocator) cannot say which origin a block belongs to, so the provider
+//! records each tracked block's address and origin slot here and consults it
+//! on every free. One address hash picks the shard and the table slot; the
+//! shard lock is the only shared state. The jemalloc provider does not use
+//! this: it reads the origin from where the block lives.
+
 use allocator_api2::alloc::System;
 use hashbrown::{HashTable, hash_table};
 use std::sync::{Mutex, MutexGuard};
@@ -22,14 +30,11 @@ fn shard_of(hash: u64) -> usize {
     ((hash >> 32) as usize) % SHARDS
 }
 
+type Entry = (usize, u16);
+
 // The table allocates from `System` directly. Allocating through the global
 // allocator would re-enter `Allocator` while it holds a shard lock.
-type Entries = HashTable<(usize, Entry), System>;
-
-pub(crate) struct Entry {
-    pub(crate) account: Account,
-    pub(crate) bytes: usize,
-}
+type Entries = HashTable<Entry, System>;
 
 // Each shard gets its own cache lines, so threads locking neighbouring shards
 // do not contend on the same line. 128 bytes covers CPUs that fetch adjacent
@@ -37,12 +42,12 @@ pub(crate) struct Entry {
 #[repr(align(128))]
 struct Shard(Mutex<Entries>);
 
-/// Which account each tracked block is charged to, keyed by block address.
-pub(crate) struct Index {
+/// The origin slot of each tracked block, keyed by block address.
+pub(crate) struct SlimIndex {
     shards: [Shard; SHARDS],
 }
 
-impl Index {
+impl SlimIndex {
     pub(crate) const fn new() -> Self {
         Self {
             shards: [const { Shard(Mutex::new(HashTable::new_in(System))) }; SHARDS],
@@ -50,29 +55,16 @@ impl Index {
     }
 
     fn shard(&self, hash: u64) -> MutexGuard<'_, Entries> {
-        let index = shard_of(hash);
         // A panic while holding a shard lock would mean unwinding out of the
         // allocator, so a poisoned lock cannot happen in a working process.
-        match self.shards[index].0.lock() {
+        match self.shards[shard_of(hash)].0.lock() {
             Ok(guard) => guard,
             Err(_) => std::process::abort(),
         }
     }
 
-    /// Charges `bytes` to `account` and records the block. Fails only if the
-    /// shard cannot grow, and then hands the account back uncharged. The
-    /// caller drops it outside the lock, because dropping the last handle
-    /// frees memory.
-    pub(crate) fn admit(
-        &self,
-        address: usize,
-        account: Account,
-        bytes: usize,
-    ) -> Result<(), Account> {
-        // Charging first keeps the atomic update out of the lock. The block
-        // is not yet visible to any other thread, so nothing can free it in
-        // between.
-        account.charge(bytes);
+    /// Records the block. Fails only if the shard cannot grow.
+    pub(crate) fn admit(&self, address: usize, slot: u16) -> bool {
         let hash = hash_address(address);
         let mut entries = self.shard(hash);
         #[cfg(test)]
@@ -80,19 +72,16 @@ impl Index {
         #[cfg(not(test))]
         let refused = false;
         if refused || entries.try_reserve(1, entry_hash).is_err() {
-            drop(entries);
-            account.release(bytes);
-            return Err(account);
+            return false;
         }
-        // An address can only be live once. A duplicate means a block was
-        // freed without its entry being removed.
-        insert_unique(&mut entries, hash, address, Entry { account, bytes });
-        Ok(())
+        insert_unique(&mut entries, hash, address, slot);
+        true
     }
 
     /// Resizes a tracked block through `resize` while its shard is locked,
-    /// and moves its entry and charge to the result. Returns `None`, without
-    /// calling `resize`, for an untracked block.
+    /// and moves its entry to the result. Returns `None`, without calling
+    /// `resize`, for an untracked block; otherwise the tracked slot and the
+    /// result.
     ///
     /// The lock stays held across the backend call so that, if the block
     /// moves, its old address cannot be handed out and admitted by another
@@ -100,79 +89,65 @@ impl Index {
     pub(crate) fn resize(
         &self,
         address: usize,
-        new_bytes: usize,
         resize: impl FnOnce() -> *mut u8,
-    ) -> Option<*mut u8> {
+    ) -> Option<(u16, *mut u8)> {
         let hash = hash_address(address);
         let mut entries = self.shard(hash);
-        let (_, entry) = entries.find_mut(hash, |(key, _)| *key == address)?;
+        let (_, slot) = *entries.find(hash, |(key, _)| *key == address)?;
         let resized = resize();
-        if resized.is_null() {
-            return Some(resized);
+        if resized.is_null() || resized.addr() == address {
+            return Some((slot, resized));
         }
-        if new_bytes > entry.bytes {
-            entry.account.charge(new_bytes - entry.bytes);
-        } else {
-            entry.account.release(entry.bytes - new_bytes);
-        }
-        entry.bytes = new_bytes;
-        if resized.addr() != address {
-            let Ok(occupied) = entries.find_entry(hash, |(key, _)| *key == address) else {
-                std::process::abort();
-            };
-            let ((_, entry), _) = occupied.remove();
-            drop(entries);
-            self.record_moved(resized.addr(), entry);
-        }
-        Some(resized)
-    }
-
-    // The block has already moved, so it can be neither refused nor left
-    // uncounted. If the shard cannot grow, the allocator is out of memory for
-    // its own metadata: abort, as an out-of-memory allocation would.
-    fn record_moved(&self, address: usize, entry: Entry) {
-        let hash = hash_address(address);
-        let mut entries = self.shard(hash);
+        let Ok(occupied) = entries.find_entry(hash, |(key, _)| *key == address) else {
+            std::process::abort();
+        };
+        occupied.remove();
+        drop(entries);
+        // The block has already moved, so it can be neither refused nor left
+        // uncounted. If the shard cannot grow, the allocator is out of memory
+        // for its own metadata: abort, as an out-of-memory allocation would.
+        let new_hash = hash_address(resized.addr());
+        let mut entries = self.shard(new_hash);
         if entries.try_reserve(1, entry_hash).is_err() {
             std::process::abort();
         }
-        insert_unique(&mut entries, hash, address, entry);
+        insert_unique(&mut entries, new_hash, resized.addr(), slot);
+        Some((slot, resized))
     }
 
     #[cfg(test)]
     pub(crate) fn tracks(&self, address: usize) -> bool {
+        self.slot_of(address).is_some()
+    }
+
+    pub(crate) fn slot_of(&self, address: usize) -> Option<u16> {
         let hash = hash_address(address);
         self.shard(hash)
             .find(hash, |(key, _)| *key == address)
-            .is_some()
+            .map(|(_, slot)| *slot)
     }
 
-    pub(crate) fn observes(&self, address: usize, account: &Account, bytes: usize) -> bool {
-        let hash = hash_address(address);
-        self.shard(hash)
-            .find(hash, |(key, _)| *key == address)
-            .is_some_and(|(_, entry)| entry.bytes == bytes && entry.account.is(account))
-    }
-
-    pub(crate) fn remove(&self, address: usize) -> Option<Entry> {
+    pub(crate) fn remove(&self, address: usize) -> Option<u16> {
         let hash = hash_address(address);
         let mut entries = self.shard(hash);
         let occupied = entries.find_entry(hash, |(key, _)| *key == address).ok()?;
-        let ((_, entry), _) = occupied.remove();
-        Some(entry)
+        let ((_, slot), _) = occupied.remove();
+        Some(slot)
     }
 }
 
-fn entry_hash((address, _): &(usize, Entry)) -> u64 {
+fn entry_hash((address, _): &Entry) -> u64 {
     hash_address(*address)
 }
 
 // The caller has reserved room, so this cannot allocate.
-fn insert_unique(entries: &mut Entries, hash: u64, address: usize, entry: Entry) {
+fn insert_unique(entries: &mut Entries, hash: u64, address: usize, slot: u16) {
     match entries.entry(hash, |(key, _)| *key == address, entry_hash) {
         hash_table::Entry::Vacant(vacant) => {
-            vacant.insert((address, entry));
+            vacant.insert((address, slot));
         }
+        // An address can only be live once. A duplicate means a block was
+        // freed without its entry being removed.
         hash_table::Entry::Occupied(_) => std::process::abort(),
     }
 }

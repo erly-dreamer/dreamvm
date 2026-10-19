@@ -7,10 +7,13 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
+# Runs the observing allocator tests against the jemalloc origin-arena provider.
+jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 # Root-free checkpoints for isolated collection allocation evidence.
 test-observability = []
 
 [dependencies]
+tikv-jemallocator = { version = "0.6.1", optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 allocator-api2 = "0.2.21"
 hashbrown = { workspace = true, features = ["allocator-api2"] }

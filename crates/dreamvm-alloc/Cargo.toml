@@ -16,10 +16,21 @@ missing_panics_doc = "warn"
 
 [features]
 default = []
+# Placement-derived origin for `Allocator<tikv_jemallocator::Jemalloc>`: one
+# explicit jemalloc arena per VM origin (ADR 0052 as amended by ADR 0061).
+# Without it every backend keeps exact accounting through the slim index.
+jemalloc = ["dep:tikv-jemalloc-sys", "dep:tikv-jemallocator", "dep:libc"]
+
+# Counts the allocations each thread makes through `Allocator`, for tests that
+# bound allocations per operation. Adds a thread-local increment per allocation.
+count-allocations = []
 
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }
 allocator-api2 = { version = "0.2.21" }
+tikv-jemalloc-sys = { version = "0.6.1", optional = true }
+tikv-jemallocator = { version = "0.6.1", optional = true }
+libc = { version = "0.2", optional = true }
 
 [[bench]]
 name = "allocation"

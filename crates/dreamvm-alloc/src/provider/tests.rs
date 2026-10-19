@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    account::Account,
     scope::{host_scope, with_account},
     test_global::GLOBAL,
 };
@@ -193,7 +194,7 @@ fn index_refusal_frees_the_new_block() {
     let account = Account::new();
     let layout = Layout::from_size_align(37, 64).unwrap();
 
-    crate::index::refuse_next_reservation();
+    slim::refuse_next_reservation();
     assert!(with_account(&account, || unsafe { allocator.alloc(layout) }).is_null());
     assert_eq!(account.live_bytes(), 0);
     assert!(allocator.inner.balanced(), "the refused block was freed");
@@ -209,7 +210,7 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
     allocator.inner.refuse.store(true, Ordering::Relaxed);
     // Before resizes ran under the shard lock, a refused resize had to put
     // its entry back, which could fail and drop the charge.
-    crate::index::refuse_next_reservation();
+    slim::refuse_next_reservation();
     assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
     allocator.inner.refuse.store(false, Ordering::Relaxed);
     assert_eq!(
@@ -226,7 +227,7 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
 #[test]
 fn shared_value_stays_charged_to_its_creator_across_threads_and_owner_drop() {
     let account = Account::new();
-    let weak = account.downgrade();
+    let slot = account.slot();
     let backing = with_account(&account, || Arc::new([7_u8; 37]));
     let charged = account.live_bytes();
     assert!(charged > 37);
@@ -237,13 +238,13 @@ fn shared_value_stays_charged_to_its_creator_across_threads_and_owner_drop() {
     assert_eq!(other.live_bytes(), 0);
 
     drop(backing);
-    drop(account);
-    assert!(
-        weak.upgrade().is_some(),
-        "the index entry keeps the account"
+    assert_eq!(
+        account::live_bytes(slot),
+        charged,
+        "the importer's reference keeps it alive and charged"
     );
     std::thread::spawn(move || drop(imported)).join().unwrap();
-    assert!(weak.upgrade().is_none());
+    assert_eq!(account::live_bytes(slot), 0, "freed on another thread");
 }
 
 #[test]
@@ -332,7 +333,7 @@ fn confirmed_handle_charges_directly_through_resizes_and_conversion() {
     values.extend(0_u64..17);
     assert_eq!(account.live_bytes(), 32 * size_of::<u64>());
     assert!(
-        !GLOBAL.index.tracks(values.as_ptr().addr()),
+        !GLOBAL.slim.tracks(values.as_ptr().addr()),
         "direct blocks have no index entry"
     );
     let boxed = values.into_boxed_slice();
@@ -449,16 +450,17 @@ fn handle_resizes_in_place_keep_bytes_zero_the_tail_and_charge_the_difference() 
 }
 
 #[test]
-fn handle_keeps_its_account_alive_until_its_last_block_is_freed() {
+fn handle_blocks_are_released_to_the_origin_on_another_thread() {
     GLOBAL.observe_global().unwrap();
     let account = Account::new();
-    let weak = account.downgrade();
+    let slot = account.slot();
     let allocator = with_account(&account, capture_allocator);
     let value = AllocBox::new_in([3_u8; 29], allocator);
-    drop(account);
-    assert!(weak.upgrade().is_some());
+    assert_eq!(account::live_bytes(slot), 29);
+    // The account stays leased here: a retired slot may be handed to another
+    // test the moment its last block is freed.
     std::thread::spawn(move || drop(value)).join().unwrap();
-    assert!(weak.upgrade().is_none());
+    assert_eq!(account.live_bytes(), 0);
 }
 
 #[test]

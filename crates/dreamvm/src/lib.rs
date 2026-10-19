@@ -1137,6 +1137,7 @@ impl Vm {
                 .name("dreamvm-entry".to_owned())
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn_scoped(scope, move || {
+                    dreamvm_alloc::use_thread_caches();
                     let _scope = self
                         .seed
                         .accounting

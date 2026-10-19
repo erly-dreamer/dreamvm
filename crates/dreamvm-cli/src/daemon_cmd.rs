@@ -1021,10 +1021,12 @@ fn run_inner(
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let memory_limit = dreamvm_config::read_memory_limit();
-    let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    // Observed first, so a jemalloc provider has set up its arenas before the
+    // VM leases its origins.
     let observation = crate::GLOBAL
         .observe_global()
         .map_err(|_| DaemonError::exception("cannot observe the installed allocation provider"))?;
+    let memory_accounting = dreamvm_alloc::VmAccounting::new();
     memory_accounting.certify_complete_contexts(observation);
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)
@@ -1301,6 +1303,9 @@ fn run_node_on_scheduler_thread(
         .name("dreamvm-scheduler".into())
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
+            // The primary scheduler keeps explicit thread caches for the
+            // origins it allocates in.
+            dreamvm_alloc::use_thread_caches();
             let accounting = resources
                 .memory_accounting
                 .context(dreamvm_alloc::AllocationCategory::Other);

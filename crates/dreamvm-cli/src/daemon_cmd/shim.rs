@@ -343,6 +343,9 @@ pub(super) fn spawn_sibling_scheduler(
         .name(format!("dreamvm-scheduler-{scheduler_number}"))
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
+            // Scheduler threads keep explicit thread caches for the origins
+            // they allocate in; other threads use the cacheless path.
+            dreamvm_alloc::use_thread_caches();
             accounting.with_scope(move || {
                 let _guard = handle.enter();
                 // #158: pin this scheduler thread to its assigned logical CPU

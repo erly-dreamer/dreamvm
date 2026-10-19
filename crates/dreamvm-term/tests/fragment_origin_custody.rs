@@ -1,5 +1,6 @@
 //! Installed-provider law for imported and newly allocated Fragment backing.
 
+#[cfg(not(feature = "jemalloc-provider"))]
 use std::alloc::System;
 
 use dreamvm_alloc::{AllocationCategory, VmAccounting};
@@ -11,8 +12,16 @@ use dreamvm_term::{
     WordOffset, execution_word_proof,
 };
 
+// Run against both providers: the system backend (slim index) by default, the
+// jemalloc origin arenas with `--features jemalloc-provider`.
+#[cfg(not(feature = "jemalloc-provider"))]
 #[global_allocator]
 static ALLOCATOR: dreamvm_alloc::Allocator<System> = dreamvm_alloc::Allocator::system();
+
+#[cfg(feature = "jemalloc-provider")]
+#[global_allocator]
+static ALLOCATOR: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
+    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
 fn one_root(shared: SharedImmutableFragment) -> SharedFragmentRoot {
     let mut roots = shared

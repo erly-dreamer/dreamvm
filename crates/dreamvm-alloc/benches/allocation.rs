@@ -12,6 +12,8 @@
 //!
 //! - `tracked`: small allocate/free pairs inside a scope (index admit and
 //!   remove on every pair).
+//! - `tracked_nocache`: `tracked` on a thread that did not opt in to explicit
+//!   thread caches.
 //! - `host`: the same pairs with no scope (the free path for untracked
 //!   blocks), with nothing tracked.
 //! - `host_busy`: `host` while thousands of tracked blocks stay live, as in a
@@ -24,6 +26,9 @@
 //!   (contention on shard locks and the category counter).
 //! - `threads_host`: the same threads with no scope (the backend allocator
 //!   and the untracked free path, without the category counter).
+//! - `threads_nocache`: `threads` with threads that did not opt in to explicit
+//!   thread caches (admitted Thread homes, Tokio workers): the exact,
+//!   cacheless path of the jemalloc provider.
 //! - `threads_growth`: eight threads splitting `tracked_growth` in one
 //!   category (tracked resizes from several threads at once).
 
@@ -34,8 +39,24 @@ use std::hint::black_box;
 use allocator_api2::vec::Vec as HandleVec;
 use dreamvm_alloc::{AllocationCategory, Allocator, VmAccounting, capture_allocator};
 
+// `--features jemalloc` benches the CLI's configuration: jemalloc behind the
+// origin-arena provider. Without it the backend is the system allocator behind
+// the slim index.
+#[cfg(not(feature = "jemalloc"))]
 #[global_allocator]
 static GLOBAL: Allocator<std::alloc::System> = Allocator::system();
+
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: Allocator<tikv_jemallocator::Jemalloc> =
+    Allocator::from_allocator(tikv_jemallocator::Jemalloc);
+
+/// What a scheduler thread does at start: keep explicit thread caches for the
+/// origins it allocates in. A no-op for every other backend.
+fn scheduler_thread() {
+    #[cfg(feature = "jemalloc")]
+    dreamvm_alloc::use_thread_caches();
+}
 
 const PAIRS: usize = 2_000_000;
 const GROWTH_LEN: usize = 65_536;
@@ -78,6 +99,9 @@ fn main() {
     let accounting = VmAccounting::new();
     accounting.certify_complete_contexts(observation);
     let processes = accounting.context(AllocationCategory::Processes);
+    if workload != "tracked_nocache" {
+        scheduler_thread();
+    }
     match workload.as_str() {
         "tracked" => processes.with_scope(|| pairs(PAIRS)),
         "host" => pairs(PAIRS),
@@ -89,7 +113,17 @@ fn main() {
         }
         "tracked_growth" => processes.with_scope(growth),
         "handle_growth" => processes.with_scope(handle_growth),
+        "tracked_nocache" => processes.with_scope(|| pairs(PAIRS)),
         "threads" => std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let context = processes.clone();
+                scope.spawn(move || {
+                    scheduler_thread();
+                    context.with_scope(|| pairs(PAIRS / THREADS));
+                });
+            }
+        }),
+        "threads_nocache" => std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 let context = processes.clone();
                 scope.spawn(move || context.with_scope(|| pairs(PAIRS / THREADS)));
@@ -99,6 +133,7 @@ fn main() {
             for _ in 0..THREADS {
                 let context = processes.clone();
                 scope.spawn(move || {
+                    scheduler_thread();
                     context.with_scope(|| {
                         for _ in 0..GROWTH_ROUNDS / THREADS {
                             let mut values = Vec::new();

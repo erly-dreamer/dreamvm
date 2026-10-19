@@ -2550,7 +2550,8 @@ fn cmd_run(
     };
 
     // 5. Load and run.
-    let memory_accounting = dreamvm_alloc::VmAccounting::new();
+    // Observed first, so a jemalloc provider has set up its arenas before the
+    // VM leases its origins.
     let observation = match GLOBAL.observe_global() {
         Ok(observation) => observation,
         Err(_) => {
@@ -2558,6 +2559,7 @@ fn cmd_run(
             return ExitCode::FAILURE;
         }
     };
+    let memory_accounting = dreamvm_alloc::VmAccounting::new();
     memory_accounting.certify_complete_contexts(observation);
     let _run_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)

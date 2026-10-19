@@ -26,6 +26,8 @@ pub enum AllocationCategory {
 struct Owner {
     accounts: [Account; 6],
     complete: AtomicBool,
+    /// No origin slots were left, so this VM charges nothing and cannot answer.
+    exhausted: bool,
 }
 
 /// One VM's accounts, one per [`AllocationCategory`].
@@ -69,6 +71,9 @@ pub enum AccountingError {
     /// [`VmAccounting::certify_complete_contexts`] has not been called, so the
     /// counts may be missing allocations made outside any scope.
     IncompleteContexts,
+    /// The process has no free allocation origin left for this VM, so it
+    /// cannot count its memory. See [`VmAccounting::try_new`].
+    OriginsExhausted,
 }
 
 impl std::fmt::Display for AccountingError {
@@ -76,6 +81,7 @@ impl std::fmt::Display for AccountingError {
         f.write_str(match self {
             Self::GlobalObservationUnavailable => "global allocation observation unavailable",
             Self::IncompleteContexts => "runtime allocation contexts incomplete",
+            Self::OriginsExhausted => "allocation origins exhausted",
         })
     }
 }
@@ -101,12 +107,47 @@ impl VmAccounting {
     /// Creates empty accounts for every category. Snapshots are refused until
     /// [`certify_complete_contexts`](Self::certify_complete_contexts) is
     /// called.
+    ///
+    /// If the process has run out of allocation origins the VM still works,
+    /// but charges nothing and [`snapshot`](Self::snapshot) answers
+    /// [`AccountingError::OriginsExhausted`]. Use [`try_new`](Self::try_new)
+    /// to learn that at creation.
     #[must_use]
     pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|_| Self::exhausted())
+    }
+
+    /// Creates empty accounts for every category, each with its own
+    /// allocation origin.
+    ///
+    /// # Errors
+    ///
+    /// [`AccountingError::OriginsExhausted`] when the process has too many
+    /// live VMs, or retired VMs that still hold live blocks, for the origin
+    /// table (and, with the jemalloc provider, jemalloc's arena limit).
+    pub fn try_new() -> Result<Self, AccountingError> {
+        scope::host_scope(|| {
+            let mut accounts = Vec::with_capacity(6);
+            for _ in 0..6 {
+                accounts.push(Account::try_new().map_err(|_| AccountingError::OriginsExhausted)?);
+            }
+            let Ok(accounts) = <[Account; 6]>::try_from(accounts) else {
+                unreachable!("six accounts were leased");
+            };
+            Ok(Self(Arc::new(Owner {
+                accounts,
+                complete: AtomicBool::new(false),
+                exhausted: false,
+            })))
+        })
+    }
+
+    fn exhausted() -> Self {
         scope::host_scope(|| {
             Self(Arc::new(Owner {
-                accounts: std::array::from_fn(|_| Account::new()),
+                accounts: std::array::from_fn(|_| Account::none()),
                 complete: AtomicBool::new(false),
+                exhausted: true,
             }))
         })
     }
@@ -138,8 +179,12 @@ impl VmAccounting {
     ///
     /// [`AccountingError::IncompleteContexts`] until
     /// [`certify_complete_contexts`](Self::certify_complete_contexts) has been
-    /// called.
+    /// called, and [`AccountingError::OriginsExhausted`] for a VM that could
+    /// not lease origins.
     pub fn snapshot(&self) -> Result<AllocationSnapshot, AccountingError> {
+        if self.0.exhausted {
+            return Err(AccountingError::OriginsExhausted);
+        }
         if !self.0.complete.load(Ordering::Acquire) {
             return Err(AccountingError::IncompleteContexts);
         }

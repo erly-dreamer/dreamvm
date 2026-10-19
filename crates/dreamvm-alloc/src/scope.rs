@@ -1,4 +1,8 @@
-use std::{cell::RefCell, marker::PhantomData, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    marker::PhantomData,
+    rc::Rc,
+};
 
 use crate::{AccountingContext, account::Account};
 
@@ -7,6 +11,10 @@ thread_local! {
     // never allocates while the allocator is reading the scope. Freeing a
     // block never reads this cell, so frees still work during thread teardown.
     static CURRENT: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    // The slot of the current scope, or `0` for none. The allocator reads
+    // only this: a plain `Cell` with no destructor, so it needs no borrow and
+    // no `Arc` operation and stays readable during thread teardown.
+    static ORIGIN: Cell<u16> = const { Cell::new(0) };
 }
 
 /// What new allocations on this thread are charged to.
@@ -30,6 +38,13 @@ impl Scope {
         match self {
             Self::Account(account) => account.id(),
             Self::Context(context) => context.account().id(),
+        }
+    }
+
+    fn slot(&self) -> u16 {
+        match self {
+            Self::Account(account) => account.slot(),
+            Self::Context(context) => context.account().slot(),
         }
     }
 }
@@ -74,7 +89,10 @@ impl Drop for AccountingScopeGuard {
         // The displaced scope is dropped after the cell is released. If the
         // thread-local is already gone, the closure is dropped uncalled, and
         // `previous` with it.
+        let slot = previous.as_ref().map_or(0, Scope::slot);
         let displaced = CURRENT.try_with(|current| current.replace(previous));
+        // Once the scope cell is gone the thread has no scope.
+        ORIGIN.with(|origin| origin.set(if displaced.is_ok() { slot } else { 0 }));
         if let Ok(displaced) = displaced {
             debug_assert!(
                 std::thread::panicking() || displaced.as_ref().map(Scope::id) == installed,
@@ -88,12 +106,19 @@ fn enter(scope: Option<Scope>) -> AccountingScopeGuard {
     let installed = scope.as_ref().map(Scope::id);
     // During thread teardown the cell may already be destroyed. Treat that as
     // "no scope" rather than panicking inside a destructor.
+    let slot = scope.as_ref().map_or(0, Scope::slot);
     let restore = match CURRENT.try_with(|current| current.replace(scope)) {
-        Ok(previous) => Restore::To {
-            previous,
-            installed,
-        },
-        Err(_) => Restore::Nothing,
+        Ok(previous) => {
+            ORIGIN.with(|origin| origin.set(slot));
+            Restore::To {
+                previous,
+                installed,
+            }
+        }
+        Err(_) => {
+            ORIGIN.with(|origin| origin.set(0));
+            Restore::Nothing
+        }
     };
     AccountingScopeGuard {
         restore,
@@ -117,10 +142,16 @@ pub(crate) fn with_account<R>(account: &Account, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-// Inlined into `Allocator`, which is compiled in the executable crate. The
-// cell is only mutably borrowed for a swap that cannot allocate, so a failed
-// borrow is a broken invariant; abort rather than unwind out of the allocator.
+/// The slot of the scope new allocations on this thread are charged to, or
+/// `0` for a host allocation. Inlined into `Allocator`, which is compiled in
+/// the executable crate.
 #[inline]
+pub(crate) fn current_origin() -> u16 {
+    ORIGIN.with(Cell::get)
+}
+
+/// The owner handle of the current scope, for a handle that must keep the
+/// origin alive. Cold: it clones an `Arc`.
 pub(crate) fn current_account() -> Option<Account> {
     CURRENT
         .try_with(|current| {

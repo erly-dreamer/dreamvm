@@ -1,34 +1,99 @@
+//! Origins: the accounts that allocations are charged to.
+//!
+//! An origin is one slot of a static table. Its counter is a set of
+//! cache-padded stripes, and its slot number is what the allocator records
+//! for every block charged to it (an arena chunk or an index entry), so a free
+//! reaches the counter by indexing the table, not by holding a reference.
+//!
+//! [`Account`] is the owner's handle. While any clone lives the slot is
+//! leased. When the last clone drops the slot is retired, and a retired slot
+//! returns to the pool once its live bytes reach zero (blocks charged to it
+//! may still be freed after the VM is gone). A recycled slot keeps whatever
+//! placement state the provider attached to it.
+
 use std::{
     cell::Cell,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
 };
 
+/// Most origins alive or retired at once. Slot `0` means "no origin".
+pub(crate) const MAX_ORIGINS: usize = 4094;
+#[cfg(feature = "jemalloc")]
+pub(crate) const MAX_ORIGINS_PLUS_ONE: usize = MAX_ORIGINS + 1;
+
 // Threads are assigned stripes round-robin as they first charge, so up to
-// sixteen threads allocating in one category each update their own cache
-// line; beyond that, threads whose assignments differ by sixteen share one.
-// A read sums the stripes.
+// sixteen threads allocating in one origin each update their own cache line;
+// beyond that, threads whose assignments differ by sixteen share one. A read
+// sums the stripes.
 const STRIPES: usize = 16;
 
 // 128 bytes covers CPUs that fetch adjacent cache-line pairs.
 #[repr(align(128))]
-pub(crate) struct Stripe(AtomicUsize);
+struct Stripe(AtomicUsize);
 
-/// A shared counter of live requested bytes.
-///
-/// Clones refer to the same counter. Index entries and allocator handles hold
-/// a clone, so the counter outlives its `VmAccounting` until every block
-/// charged to it has been freed.
-#[derive(Clone)]
-pub(crate) struct Account(Arc<[Stripe; STRIPES]>);
+struct Slot {
+    stripes: [Stripe; STRIPES],
+    /// The provider's placement for this slot (for jemalloc, the arena flag);
+    /// `0` until the provider attaches one.
+    #[cfg_attr(not(feature = "jemalloc"), allow(dead_code))]
+    placement: AtomicU32,
+}
 
-impl std::fmt::Debug for Account {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Account").field(&self.live_bytes()).finish()
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_SLOT: Slot = Slot {
+    stripes: [const { Stripe(AtomicUsize::new(0)) }; STRIPES],
+    placement: AtomicU32::new(0),
+};
+
+static SLOTS: [Slot; MAX_ORIGINS + 1] = [EMPTY_SLOT; MAX_ORIGINS + 1];
+
+struct Table {
+    /// The next never-used slot.
+    next: usize,
+    /// The last slot this table may hand out.
+    last: usize,
+    /// Slots that can be leased again.
+    free: Vec<u16>,
+    /// Slots whose owners are gone but whose blocks may not all be freed.
+    retired: Vec<u16>,
+}
+
+impl Table {
+    const fn new(first: usize, last: usize) -> Self {
+        Self {
+            next: first,
+            last,
+            free: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    /// A slot no live block is charged to, or `None` if there is none.
+    fn lease(&mut self) -> Option<u16> {
+        let mut index = 0;
+        while index < self.retired.len() {
+            if live_bytes(self.retired[index]) == 0 {
+                self.free.push(self.retired.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next > self.last {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        Some(u16::try_from(slot).expect("the origin table fits u16"))
     }
 }
+
+static TABLE: Mutex<Table> = Mutex::new(Table::new(1, MAX_ORIGINS));
 
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -49,27 +114,127 @@ fn stripe() -> usize {
     })
 }
 
+#[inline]
+pub(crate) fn charge(slot: u16, bytes: usize) {
+    SLOTS[usize::from(slot)].stripes[stripe()]
+        .0
+        .fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn release(slot: u16, bytes: usize) {
+    SLOTS[usize::from(slot)].stripes[stripe()]
+        .0
+        .fetch_sub(bytes, Ordering::Relaxed);
+}
+
+/// The live bytes of `slot`, exact when no thread is charging or releasing.
+///
+/// A block charged on one thread's stripe may be released on another's, so
+/// single stripes wrap below zero and only the sum is meaningful. The sum
+/// cannot overflow: it adds up the sizes of live allocations, which are
+/// disjoint regions of the address space.
+pub(crate) fn live_bytes(slot: u16) -> usize {
+    SLOTS[usize::from(slot)]
+        .stripes
+        .iter()
+        .fold(0_usize, |sum, stripe| {
+            sum.wrapping_add(stripe.0.load(Ordering::Relaxed))
+        })
+}
+
+/// The provider's placement word for `slot` (see [`Slot::placement`]).
+#[cfg(feature = "jemalloc")]
+#[inline]
+pub(crate) fn placement(slot: u16) -> u32 {
+    SLOTS[usize::from(slot)].placement.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "jemalloc")]
+pub(crate) fn set_placement(slot: u16, word: u32) {
+    SLOTS[usize::from(slot)]
+        .placement
+        .store(word, Ordering::Relaxed);
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Table> {
+    TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The slot table has no free slot left.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Exhausted;
+
+struct Lease {
+    slot: u16,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let slot = self.slot;
+        if slot != 0 {
+            crate::scope::host_scope(|| lock().retired.push(slot));
+        }
+    }
+}
+
+/// An origin's owner handle. Clones share the slot.
+#[derive(Clone)]
+pub(crate) struct Account(Arc<Lease>);
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Account")
+            .field(&self.slot())
+            .field(&self.live_bytes())
+            .finish()
+    }
+}
+
 impl Account {
-    /// The counter's own storage is a host allocation, so creating an account
-    /// inside a scope charges nothing to that scope.
-    pub(crate) fn new() -> Self {
+    /// Leases a slot and lets the provider attach its placement.
+    ///
+    /// The bookkeeping is host memory, so creating an account inside a scope
+    /// charges nothing to that scope.
+    pub(crate) fn try_new() -> Result<Self, Exhausted> {
         crate::scope::host_scope(|| {
-            Self(Arc::new(std::array::from_fn(|_| {
-                Stripe(AtomicUsize::new(0))
-            })))
+            let Some(slot) = lock().lease() else {
+                return Err(Exhausted);
+            };
+            let lease = Lease { slot };
+            if !crate::provider::prepare_origin(slot) {
+                // The lease retires the slot as it drops.
+                return Err(Exhausted);
+            }
+            Ok(Self(Arc::new(lease)))
         })
     }
 
-    /// The live bytes, exact when no thread is charging or releasing.
+    /// The account of an origin that could not be leased: slot `0`, which
+    /// charges nothing, so its allocations are host allocations.
+    pub(crate) fn none() -> Self {
+        crate::scope::host_scope(|| Self(Arc::new(Lease { slot: 0 })))
+    }
+
+    /// Like [`try_new`](Self::try_new), for callers that cannot run out.
     ///
-    /// A block charged on one thread's stripe may be released on another's,
-    /// so single stripes wrap below zero and only the sum is meaningful. The
-    /// counter cannot overflow: it sums the sizes of live allocations, which
-    /// are disjoint regions of the address space.
+    /// # Panics
+    ///
+    /// Panics if the origin table is exhausted.
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::try_new().expect("the origin table has a free slot")
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self) -> u16 {
+        self.0.slot
+    }
+
     pub(crate) fn live_bytes(&self) -> usize {
-        self.0.iter().fold(0_usize, |sum, stripe| {
-            sum.wrapping_add(stripe.0.load(Ordering::Relaxed))
-        })
+        live_bytes(self.slot())
     }
 
     /// Like [`live_bytes`](Self::live_bytes), but a read that races charges
@@ -84,27 +249,46 @@ impl Account {
         }
     }
 
-    #[inline]
-    pub(crate) fn charge(&self, bytes: usize) {
-        self.0[stripe()].0.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn release(&self, bytes: usize) {
-        self.0[stripe()].0.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
+    #[cfg(test)]
     pub(crate) fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.slot() == other.slot()
     }
 
     /// Identity for comparing scopes without cloning the handle.
     pub(crate) fn id(&self) -> usize {
-        Arc::as_ptr(&self.0).addr()
+        usize::from(self.slot())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Slots near the top of the table that no other test leases.
+    const FIRST: usize = MAX_ORIGINS - 40;
+
+    #[test]
+    fn a_retired_slot_is_reused_only_once_its_blocks_are_freed() {
+        let mut table = Table::new(FIRST, FIRST + 3);
+        let slot = table.lease().unwrap();
+        charge(slot, 10);
+        table.retired.push(slot);
+        let other = table.lease().unwrap();
+        assert_ne!(other, slot, "a slot with live bytes stays retired");
+        release(slot, 10);
+        let again = table.lease().unwrap();
+        assert_eq!(again, slot, "freed bytes return the slot to the pool");
     }
 
-    #[cfg(test)]
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<[Stripe; STRIPES]> {
-        Arc::downgrade(&self.0)
+    #[test]
+    fn a_full_table_refuses_a_lease() {
+        let mut table = Table::new(FIRST + 10, FIRST + 11);
+        let slots = [table.lease().unwrap(), table.lease().unwrap()];
+        charge(slots[0], 1);
+        table.retired.extend(slots);
+        assert_eq!(table.lease(), Some(slots[1]), "the empty one comes back");
+        assert_eq!(table.lease(), None, "the one with live bytes does not");
+        release(slots[0], 1);
+        assert_eq!(table.lease(), Some(slots[0]));
     }
 }

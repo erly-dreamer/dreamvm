@@ -4,7 +4,9 @@
 //! only its own scheduler's accounting context. Production VM construction
 //! continues to report `notsup` until its context integration is certified.
 
-use std::{alloc::System, path::Path, process::Command, sync::Arc};
+#[cfg(not(feature = "jemalloc-provider"))]
+use std::alloc::System;
+use std::{path::Path, process::Command, sync::Arc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_sched::{EntryPoint, Scheduler, SpawnOpts};
@@ -14,8 +16,16 @@ use erly_etf::Term;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
+// Run against both providers: the system backend (slim index) by default, the
+// jemalloc origin arenas with `--features jemalloc-provider`.
+#[cfg(not(feature = "jemalloc-provider"))]
 #[global_allocator]
 static ALLOCATOR: dreamvm_alloc::Allocator<System> = dreamvm_alloc::Allocator::system();
+
+#[cfg(feature = "jemalloc-provider")]
+#[global_allocator]
+static ALLOCATOR: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
+    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2), "ETF hex must have even length");

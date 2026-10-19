@@ -17,12 +17,14 @@
 //!   and are not counted.
 //! - [`Allocator`] wraps the process's real allocator and is installed as the
 //!   global allocator (the `dreamvm` CLI does this). When it allocates inside a
-//!   scope, it charges that scope's account and records the block's address
-//!   in an index, so the charge is released when the block is freed, on any
-//!   thread, whatever scope is active then.
+//!   scope, it charges that scope's account and finds the block's origin again
+//!   when the block is freed, on any thread, whatever scope is active then. A
+//!   jemalloc backend (feature `jemalloc`) places each origin's blocks in its
+//!   own arena and reads the origin from where the block lives; any other
+//!   backend keeps a slim address index.
 //! - [`OriginAllocator`] is an allocator handle for allocator-aware
 //!   containers. It captures the current scope's account when created and
-//!   charges that account directly, without an index entry. It does this only
+//!   charges that account directly, without an index entry or a lookup. It does this only
 //!   after [`Allocator::observe_global`] has confirmed that the installed
 //!   global allocator is this crate's `Allocator`; before that, a handle
 //!   behaves like the ordinary global allocator.
@@ -37,7 +39,6 @@
 
 mod account;
 mod accounting;
-mod index;
 #[allow(unsafe_code)]
 mod provider;
 mod scope;
@@ -46,13 +47,25 @@ pub use accounting::{
     AccountingContext, AccountingError, AllocationCategory, AllocationSnapshot, GlobalObservation,
     VmAccounting, with_current_category,
 };
-pub use provider::{Allocator, OriginAllocator, capture_allocator};
+#[cfg(feature = "count-allocations")]
+pub use provider::thread_allocations;
+pub use provider::{
+    Allocator, OriginAllocator, capture_allocator, flush_thread_caches, use_thread_caches,
+};
 pub use scope::{AccountingScopeGuard, capture_context};
 
 /// The crate's own tests run with the observing allocator installed, as the
 /// CLI does.
 #[cfg(test)]
 pub(crate) mod test_global {
+    #[cfg(not(feature = "jemalloc"))]
     #[global_allocator]
     pub(crate) static GLOBAL: crate::Allocator<std::alloc::System> = crate::Allocator::system();
+
+    // With the `jemalloc` feature the whole suite runs against the arena
+    // provider, as the CLI does.
+    #[cfg(feature = "jemalloc")]
+    #[global_allocator]
+    pub(crate) static GLOBAL: crate::Allocator<tikv_jemallocator::Jemalloc> =
+        crate::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 }
