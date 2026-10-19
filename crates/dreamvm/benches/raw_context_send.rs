@@ -2,9 +2,11 @@
 //
 // Run one row per process with DREAM_RAW_CONTEXT_SEND_ROW. A raw service sends
 // sequence-numbered messages to its own mailbox using a pid, registered name,
-// or {Name, Node}; malformed-tuple rows check typed rejection. Each command
-// waits for the in-order completion marker, stops the service normally, and
-// requires a drained scheduler shutdown.
+// or {Name, Node}; malformed-tuple rows check typed rejection. Threaded rows
+// start two services on distinct Tokio workers behind a bounded rendezvous.
+// Every service gets one cast, one bounded completion call, and one normal
+// finish call; completion uses a deferred reply instead of snapshot polling.
+// Commands then require drained scheduler shutdown.
 //
 // A valid remote tuple is covered by raw_gen_server's focused destination
 // classification test. This local benchmark does not boot a distribution peer
@@ -13,11 +15,13 @@
 #![allow(missing_docs)]
 
 use std::convert::Infallible;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use dreamvm::Vm as BeamVm;
 use dreamvm_host_runtime::raw_gen_server::{
-    Action, Call, CallReply, Context, EffectError, GenServer,
+    Action, Call, CallReply, Context, EffectError, GenServer, ReplyTo,
 };
 use dreamvm_host_runtime::{
     SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome, spawn_gen_server,
@@ -29,8 +33,80 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const SERVICE_NAME: &str = "raw_context_send_probe";
+const SERIAL_SERVICE_NAMES: [&str; 1] = [SERVICE_NAME];
+const THREADED_SERVICE_NAMES: [&str; 2] = [
+    "raw_context_send_probe_thread_a",
+    "raw_context_send_probe_thread_b",
+];
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
+const THREAD_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+static THREAD_START_FENCE: OnceLock<Arc<ThreadStartFence>> = OnceLock::new();
+
+struct ThreadStartFence {
+    state: Mutex<ThreadStartState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ThreadStartState {
+    threads: Vec<ThreadId>,
+    released: bool,
+}
+
+impl ThreadStartFence {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ThreadStartState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait_for_pair(&self) {
+        let deadline = Instant::now() + THREAD_START_TIMEOUT;
+        let current = std::thread::current().id();
+        let mut state = self
+            .state
+            .lock()
+            .expect("thread start fence is not poisoned");
+        assert!(
+            state.threads.len() < 2,
+            "only two callbacks enter the start fence"
+        );
+        state.threads.push(current);
+        if state.threads.len() == 2 {
+            assert_ne!(state.threads[0], state.threads[1]);
+            state.released = true;
+            self.changed.notify_all();
+            return;
+        }
+
+        loop {
+            assert!(
+                !state.released || state.threads.len() == 2,
+                "the start fence releases only after both callbacks arrive"
+            );
+            if state.released {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "both callbacks reach the bounded start fence"
+            );
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .expect("thread start fence wait succeeds");
+            state = next;
+            assert!(
+                !timeout.timed_out() || state.released,
+                "both callbacks reach the bounded start fence"
+            );
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DestinationKind {
@@ -70,6 +146,7 @@ struct Row {
     name: &'static str,
     count: u32,
     destination: DestinationKind,
+    threaded: bool,
 }
 
 impl Row {
@@ -79,41 +156,61 @@ impl Row {
                 name: "pid-1",
                 count: 1,
                 destination: DestinationKind::Pid,
+                threaded: false,
             },
             "pid-4096" => Self {
                 name: "pid-4096",
                 count: 4096,
                 destination: DestinationKind::Pid,
+                threaded: false,
             },
             "atom-1" => Self {
                 name: "atom-1",
                 count: 1,
                 destination: DestinationKind::Name,
+                threaded: false,
             },
             "atom-4096" => Self {
                 name: "atom-4096",
                 count: 4096,
                 destination: DestinationKind::Name,
+                threaded: false,
             },
             "tuple-1" => Self {
                 name: "tuple-1",
                 count: 1,
                 destination: DestinationKind::LocalTuple,
+                threaded: false,
             },
             "tuple-4096" => Self {
                 name: "tuple-4096",
                 count: 4096,
                 destination: DestinationKind::LocalTuple,
+                threaded: false,
             },
             "invalid-tuple-1" => Self {
                 name: "invalid-tuple-1",
                 count: 1,
                 destination: DestinationKind::InvalidTuple,
+                threaded: false,
             },
             "invalid-tuple-4096" => Self {
                 name: "invalid-tuple-4096",
                 count: 4096,
                 destination: DestinationKind::InvalidTuple,
+                threaded: false,
+            },
+            "pid-threaded-4096" => Self {
+                name: "pid-threaded-4096",
+                count: 4096,
+                destination: DestinationKind::Pid,
+                threaded: true,
+            },
+            "tuple-threaded-4096" => Self {
+                name: "tuple-threaded-4096",
+                count: 4096,
+                destination: DestinationKind::LocalTuple,
+                threaded: true,
             },
             _ => panic!("unknown DREAM_RAW_CONTEXT_SEND_ROW: {name}"),
         }
@@ -133,6 +230,26 @@ impl Row {
         } else {
             u64::from(self.count)
         }
+    }
+
+    fn service_names(self) -> &'static [&'static str] {
+        if self.threaded {
+            &THREADED_SERVICE_NAMES
+        } else {
+            &SERIAL_SERVICE_NAMES
+        }
+    }
+
+    fn service_count(self) -> u64 {
+        if self.threaded {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn total_attempts(self) -> u64 {
+        u64::from(self.count) * self.service_count()
     }
 }
 
@@ -165,6 +282,9 @@ struct ProbeCommand {
 struct ProbeState {
     destination: DestinationKind,
     local_node: Atom,
+    service_name: Atom,
+    start_fence: Option<Arc<ThreadStartFence>>,
+    pending_completion: Option<ReplyTo>,
     accepted: u64,
     rejected: u64,
     received: u64,
@@ -183,13 +303,18 @@ impl GenServer for RawProbe {
         let EtfTerm::Tuple(fields) = &args else {
             return Err(EtfTerm::Atom(atom("badarg")));
         };
-        let [EtfTerm::Atom(destination), EtfTerm::Atom(local_node)] = fields.as_slice() else {
+        let [EtfTerm::Atom(destination), EtfTerm::Atom(local_node), EtfTerm::Atom(service_name)] =
+            fields.as_slice()
+        else {
             return Err(EtfTerm::Atom(atom("badarg")));
         };
         let destination = DestinationKind::parse(destination.as_str());
         Ok(ProbeState {
             destination,
             local_node: local_node.clone(),
+            service_name: service_name.clone(),
+            start_fence: THREAD_START_FENCE.get().cloned(),
+            pending_completion: None,
             accepted: 0,
             rejected: 0,
             received: 0,
@@ -205,10 +330,17 @@ impl GenServer for RawProbe {
         call: Call,
         _context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
-        let report = report_term(&state);
         match request_command(&call.request) {
-            Some("snapshot") => call.reply(report, state),
-            Some("finish") => call.stop(report, EtfTerm::Atom(atom("normal")), state),
+            Some("wait_complete") if state.is_complete() => {
+                call.reply(report_term(&state), state)
+            }
+            Some("wait_complete") if state.pending_completion.is_none() => {
+                state.pending_completion = Some(call.reply_to);
+                CallReply::Defer { state }
+            }
+            Some("finish") => {
+                call.stop(report_term(&state), EtfTerm::Atom(atom("normal")), state)
+            }
             _ => call.reply(EtfTerm::Atom(atom("bad_request")), state),
         }
     }
@@ -224,15 +356,18 @@ impl GenServer for RawProbe {
                 state,
             };
         };
+        if let Some(start_fence) = &state.start_fence {
+            start_fence.wait_for_pair();
+        }
         let destination = match state.destination {
             DestinationKind::Pid => EtfTerm::Pid(context.self_pid()),
-            DestinationKind::Name => EtfTerm::Atom(atom(SERVICE_NAME)),
+            DestinationKind::Name => EtfTerm::Atom(atom(state.service_name.as_str())),
             DestinationKind::LocalTuple => EtfTerm::Tuple(vec![
-                EtfTerm::Atom(atom(SERVICE_NAME)),
+                EtfTerm::Atom(atom(state.service_name.as_str())),
                 EtfTerm::Atom(state.local_node.clone()),
             ]),
             DestinationKind::InvalidTuple => EtfTerm::Tuple(vec![
-                EtfTerm::Atom(atom(SERVICE_NAME)),
+                EtfTerm::Atom(atom(state.service_name.as_str())),
                 EtfTerm::SmallInteger(1),
             ]),
         };
@@ -281,7 +416,18 @@ impl GenServer for RawProbe {
             }
             _ => state.unexpected += 1,
         }
+        if state.is_complete() && let Some(reply_to) = state.pending_completion.take() {
+            reply_to
+                .reply(report_term(&state))
+                .expect("deferred completion reply queues");
+        }
         Action::Continue { state }
+    }
+}
+
+impl ProbeState {
+    fn is_complete(&self) -> bool {
+        self.barriers == 1 && self.received == self.accepted
     }
 }
 
@@ -308,6 +454,14 @@ struct BenchRuntime {
 
 impl BenchRuntime {
     fn start(row: Row) -> Self {
+        if row.threaded {
+            assert!(
+                THREAD_START_FENCE
+                    .set(Arc::new(ThreadStartFence::new()))
+                    .is_ok(),
+                "one threaded row runs per benchmark process"
+            );
+        }
         let seed = BeamVm::new();
         let scheduler = seed
             .build_persistent_scheduler()
@@ -319,12 +473,15 @@ impl BenchRuntime {
                 .node()
                 .as_atom()
                 .clone();
-            let init_args = EtfTerm::Tuple(vec![
-                EtfTerm::Atom(atom(row.destination.name())),
-                EtfTerm::Atom(local_node),
-            ]);
-            spawn_gen_server::<RawProbe>(scheduler, atom(SERVICE_NAME), init_args, handle)
-                .expect("raw Context::send probe starts");
+            for service_name in row.service_names() {
+                let init_args = EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom(row.destination.name())),
+                    EtfTerm::Atom(local_node.clone()),
+                    EtfTerm::Atom(atom(service_name)),
+                ]);
+                spawn_gen_server::<RawProbe>(scheduler, atom(service_name), init_args, handle)
+                    .expect("raw Context::send probe starts");
+            }
             Ok::<_, Infallible>(IdleRuntimeService)
         })
         .expect("scheduler runtime starts");
@@ -351,60 +508,71 @@ impl BenchRuntime {
 
 fn run_fixed_row(row: Row) {
     let runtime = BenchRuntime::start(row);
-    runtime
-        .node
-        .cast_blocking(atom(SERVICE_NAME), SendBatch { count: row.count })
-        .expect("the raw service accepts one fixed-work batch");
+    let service_names = row.service_names();
+    for service_name in service_names {
+        runtime
+            .node
+            .cast_blocking(atom(service_name), SendBatch { count: row.count })
+            .expect("the raw service accepts one fixed-work batch");
+    }
 
-    let expected_received = row.expected_accepted();
-    let deadline = Instant::now() + COMPLETION_TIMEOUT;
-    let report = loop {
-        let report = decode_run_report(
+    let mut report = RunReport::empty();
+    for service_name in service_names {
+        let service_report = decode_run_report(
             runtime
                 .node
                 .call_blocking(
-                    atom(SERVICE_NAME),
+                    atom(service_name),
                     ProbeCommand {
-                        command: atom("snapshot"),
+                        command: atom("wait_complete"),
+                    },
+                    COMPLETION_TIMEOUT,
+                )
+                .expect("probe completion call returns"),
+        );
+        assert_eq!(service_report.accepted, row.expected_accepted());
+        assert_eq!(service_report.rejected, row.expected_rejected());
+        assert_eq!(service_report.received, row.expected_accepted());
+        assert_eq!(service_report.next_sequence, row.expected_accepted());
+        assert_eq!(service_report.order_errors, 0);
+        assert_eq!(service_report.barriers, 1);
+        assert_eq!(service_report.unexpected, 0);
+        report.add(&service_report);
+    }
+
+    let mut final_report = RunReport::empty();
+    for service_name in service_names {
+        let service_report = decode_run_report(
+            runtime
+                .node
+                .call_blocking(
+                    atom(service_name),
+                    ProbeCommand {
+                        command: atom("finish"),
                     },
                     NATIVE_TIMEOUT,
                 )
-                .expect("probe snapshot returns"),
+                .expect("normal stop replies after terminate"),
         );
-        if report.barriers == 1 && report.received == expected_received {
-            break report;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "probe did not complete the ordered batch: {report:?}"
-        );
-        assert!(report.barriers <= 1, "one batch has one completion marker");
-        std::thread::sleep(Duration::from_millis(1));
-    };
-    assert_eq!(report.accepted, row.expected_accepted());
-    assert_eq!(report.rejected, row.expected_rejected());
-    assert_eq!(report.next_sequence, expected_received);
-    assert_eq!(report.order_errors, 0);
-    assert_eq!(report.unexpected, 0);
-
-    let final_report = decode_run_report(
-        runtime
-            .node
-            .call_blocking(
-                atom(SERVICE_NAME),
-                ProbeCommand {
-                    command: atom("finish"),
-                },
-                NATIVE_TIMEOUT,
-            )
-            .expect("normal stop replies after terminate"),
-    );
+        assert_eq!(service_report.accepted, row.expected_accepted());
+        assert_eq!(service_report.rejected, row.expected_rejected());
+        assert_eq!(service_report.received, row.expected_accepted());
+        assert_eq!(service_report.next_sequence, row.expected_accepted());
+        assert_eq!(service_report.order_errors, 0);
+        assert_eq!(service_report.barriers, 1);
+        assert_eq!(service_report.unexpected, 0);
+        final_report.add(&service_report);
+    }
     assert_eq!(final_report.accepted, report.accepted);
     assert_eq!(final_report.rejected, report.rejected);
-    assert_eq!(final_report.received, expected_received);
-    assert_eq!(final_report.next_sequence, expected_received);
+    assert_eq!(
+        final_report.received,
+        row.total_attempts(),
+        "all services receive their fixed batch"
+    );
+    assert_eq!(final_report.next_sequence, final_report.received);
     assert_eq!(final_report.order_errors, 0);
-    assert_eq!(final_report.barriers, 1);
+    assert_eq!(final_report.barriers, row.service_count());
     assert_eq!(final_report.unexpected, 0);
 
     assert_eq!(
@@ -414,18 +582,19 @@ fn run_fixed_row(row: Row) {
     );
 
     println!(
-        "schema=dreamvm-raw-context-send:v1 row={} attempts={} accepted={} rejected={} received={} order_errors={} barriers=1 stop=normal-reply shutdown=drained",
+        "schema=dreamvm-raw-context-send:v1 row={} attempts={} accepted={} rejected={} received={} order_errors={} barriers={} stop=normal-reply shutdown=drained",
         row.name,
-        row.count,
+        row.total_attempts(),
         final_report.accepted,
         final_report.rejected,
         final_report.received,
         final_report.order_errors,
+        final_report.barriers,
     );
     println!(
         "work_digest=dreamvm-raw-context-send:v1:{}:{}:{}:{}:{}:{}",
         row.name,
-        row.count,
+        row.total_attempts(),
         final_report.accepted,
         final_report.rejected,
         final_report.received,
@@ -500,6 +669,30 @@ fn decode_run_report(
         order_errors,
         barriers,
         unexpected,
+    }
+}
+
+impl RunReport {
+    fn empty() -> Self {
+        Self {
+            accepted: 0,
+            rejected: 0,
+            received: 0,
+            next_sequence: 0,
+            order_errors: 0,
+            barriers: 0,
+            unexpected: 0,
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.accepted += other.accepted;
+        self.rejected += other.rejected;
+        self.received += other.received;
+        self.next_sequence += other.next_sequence;
+        self.order_errors += other.order_errors;
+        self.barriers += other.barriers;
+        self.unexpected += other.unexpected;
     }
 }
 
