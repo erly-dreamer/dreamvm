@@ -359,7 +359,6 @@ fn persistent_writes_copy_global_inputs_and_preserve_equal_put_identity() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_binding_release_copies_retained_values_before_later_gc_charge() {
     compare_entry(
         "persistent_literal_release",
@@ -369,7 +368,6 @@ fn persistent_binding_release_copies_retained_values_before_later_gc_charge() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_write_copies_literal_edges_and_preserves_runtime_aliases() {
     compare_entry(
         "persistent_literal_copy_origins",
@@ -378,7 +376,6 @@ fn persistent_write_copies_literal_edges_and_preserves_runtime_aliases() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_qualified_lookup_and_snapshot_keep_value_identity() {
     compare_entry(
         "persistent_qualified_binary_origins",
@@ -387,7 +384,6 @@ fn persistent_qualified_lookup_and_snapshot_keep_value_identity() {
 }
 
 #[test]
-#[ignore = "known persistent literal-release gap: unread message copying and observations"]
 fn persistent_release_preserves_each_unread_message_copy_purpose() {
     compare_entry(
         "persistent_unread_release",
@@ -428,7 +424,6 @@ fn persistent_release_preserves_each_unread_message_copy_purpose() {
 }
 
 #[test]
-#[ignore = "known persistent literal-release gap: unread message copying and observations"]
 fn persistent_release_copies_bare_unread_roots_without_major() {
     compare_entry(
         "persistent_unread_bare_release",
@@ -449,7 +444,6 @@ fn persistent_release_copies_bare_unread_roots_without_major() {
 }
 
 #[test]
-#[ignore = "known persistent literal-release gap: unread message copying and observations"]
 fn persistent_release_copies_nested_unread_binary_occurrences() {
     compare_entry(
         "persistent_unread_nested_release",

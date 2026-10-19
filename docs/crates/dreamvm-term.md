@@ -933,10 +933,9 @@ ordinary charged role even when it shares backing with the borrowed value.
 Borrowed leases cannot admit active or pinned writer epochs. Their original
 binding source and publication cell identify target release. The selected
 stopped relocation consumes that retired binding's origins and creates owned
-OLD leases after
-the target's ordinary Major. Physical OLD custody does not immediately credit
-the process binary-vheap policy: Minor adds only actual young promotions, and
-Full recomputes usage. Bindings outside the complete supported graph
+OLD leases after the target's ordinary Major. Physical OLD custody does not
+immediately credit the process binary-vheap policy: Minor adds only actual
+young promotions, and Full recomputes usage. Bindings outside the complete supported graph
 capability retain owning-copy imports and do not create borrowed-release
 work. General map and native-containing release graphs remain unqualified.
 
@@ -1846,8 +1845,11 @@ publishes the actual copied objects with their birth placement. A failed or
 dropped preparation leaves both owners unchanged. Independently backed Message
 roles use the same retained-source nonmoving core before complete-root
 admission, with occurrence expansion independent of the optional fit. A miss
-retains the original source Vec for guarded installation. Literal, zero-word
-tuple and remaining unqualified cold graphs retain their original delivery
+retains the original source Vec for guarded installation. Qualified literal
+bindings share their original backing on arrival, while ordinary runtime
+edges keep per-occurrence copies. Retired-source release selects ordinary
+Message copies of the target edges, including nested binary headers. Empty
+tuples and remaining unqualified cold graphs retain their original delivery
 fallback; their complete message-purpose fit and copying remain unfinished.
 
 Within qualified cons/tuple graphs with immediate, boxed-integer, finite-float
@@ -1874,8 +1876,8 @@ identity. The independent spawn/self and Port-list controls distinguish these
 BEAM immediates from private descriptor coordinates. The complete raw identity
 rows qualify copied-word fit and placement, while the owning laws retain
 Ordinary aliases, Incoming(None), generated recipes and shared-root exclusions.
-Payload-bearing references, other cold families and literal copy geometry
-remain open.
+Payload-bearing references, other cold families and literal graphs outside
+the supported binding capability retain their existing copying gaps.
 
 Message copies of opaque Store maps select the original ordered key/value
 roots and cached routes, then append their compound fields to that same
@@ -1887,9 +1889,10 @@ HAMT and resident-origin overlay, preserving hashed lookup and subsequent
 point updates. Original generic imports keep their alias-preserving policy.
 The received-map binary control qualifies one admitted shell across repeated
 selection, immediate-key update, Full and Minor collection, with no duplicate
-binary-heap charge. Map/cold copied-word fit, nested immutable literal lineage
-and persistent global borrowing remain unqualified; temporary sealing of a
-nested Store is not evidence of literal origin.
+binary-heap charge. Map/cold copied-word fit and nested immutable literal
+lineage remain unqualified. Persistent bindings containing these unsupported
+graph families retain copied imports; temporary sealing of a nested Store
+is not evidence of literal origin.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery; the

@@ -335,13 +335,29 @@ messages also copy their qualified reason graphs independently. On-heap fit
 uses the complete copied quantity, and GC-info reports their allocated words
 in the contiguous heap or message buffer as appropriate. Internal PIDs and
 Ports remain zero-word immediate identities, including independently obtained
-values compared with `erts_debug:same/2`. Other cold leaves and literal graphs
+values compared with `erts_debug:same/2`. Other cold leaves and unqualified literal graphs
 retain their [parity gaps](otp-parity-gaps.md).
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary
-again when it survives collection. Compound `persistent_term` lookups retain
-separate [identity and accounting limitations](otp-parity-gaps.md).
+again when it survives collection.
+
+For complete `persistent_term` bindings built from supported nonempty tuples,
+lists, scalar identities and binaries, repeated point lookups retain the
+original value. `get/0` builds fresh list and pair containers and copies keys
+while retaining stored values. Replacing or erasing a retained value preserves
+existing BEAM and Rust-hosted readers. Unread messages keep their original
+copy purpose: retired off-heap occurrences get private copies, including
+nested binary headers, while unrelated published and module-literal values
+keep their aliases. Bare literal messages copy in either queue mode without a
+full (Major) garbage collection; resident message shells can require that
+collection.
+
+Borrowing is selected for the complete key and value graph. Map, native-record,
+empty-tuple, fun, resource and magic-reference bindings retain owning copies
+and their [global identity and accounting gaps](otp-parity-gaps.md). The
+[persistent-term scope](../crates/dreamvm-persistent-term.md) defines the
+supported graph boundary.
 
 Ordinary running-process and parked-process GCs check `max_heap_size` before
 copying. A limit kill emits collection start and `gc_max_heap_size`, without

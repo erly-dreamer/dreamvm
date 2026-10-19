@@ -498,11 +498,14 @@ that credit with the physical OLD lease census: literal relocation can create
 owned OLD leases without immediate policy credit. Full still recomputes usage
 from the complete reachable census. The retired tuple/binary owning control
 preserves zero credit after copy and Minor, then credits the retained payload
-after Full; the finite target release service remains unfinished.
-Opaque map Store payloads still use an enclosing descriptor census, which
-cannot represent the age or identity of nested binary shells shared by map
-versions. Their process-copy bindings remain unfinished in the
-[term scope](dreamvm-term.md).
+after Full. The existing rootless target service owns the ordinary Major and
+subsequent literal relocation under one accepted request.
+Map and native-containing persistent bindings keep ordinary copied imports.
+Their complete global identity and accounting remain unqualified in the
+[persistent-term scope](dreamvm-persistent-term.md); no partial area estimate
+admits their literal relocation. Ordinary opaque map Store payloads retain
+an enclosing descriptor census, which does not establish the age or identity
+of binary shells shared by different map versions.
 Minor collection retains old direct and cold objects through their original
 children until a full collection can reclaim them. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.
@@ -955,44 +958,27 @@ float and ordinary identity shell words once per descriptor while preserving
 ordinary shared roots and the
 independent binary-payload policy.
 
-Unread literal-copy wrappers publish complete roots and postcollection
-refreshes on both success and a later safe-prefix refusal. Each accepted
-Message append settles its existing binary import report against the original
-policy base. Literal OLD relocation retains its separate deferred credit.
-Readonly memory and GC-info views share one semantic allocated-object census
-and ordinary-root-first exclusion of the original off-heap Inbox range. The
-exclusion follows actual roots across all placements; it does not create a
-second occupancy or binary-credit counter. Ordinary off-heap arrival already
-settles import credit before Inbox publication. The low-minimum-binary-heap
-pressure transition through the stored policy is unqualified by these release
-and observation controls; no receive-time pressure policy is selected here.
+Unread literal-copy commits and demanded observation share the original
+complete-root owners described under [native literal release and unread
+observations](#native-literal-release-and-unread-observations).
 
 The original discarded small-list and boxed-boundary churn controls agree
 with pinned OTP after the Full allocation-cap transition. Deferred Full
-growth, compatibility with OTP's selected frame reserve, complete cold and
-literal occupancy, shared map/global binary shells, arithmetic heap-fragment
+growth, compatibility with OTP's selected frame reserve, cold and literal
+occupancy outside the qualified persistent and Message graphs, shared binary
+shells in unsupported map-containing bindings, arithmetic heap-fragment
 placement and ordinary-builder capacity freshness remain unfinished.
-Original receiver-authored message birth retains heap or fragment placement
-through physical relocation until the first actual collection consumes it.
-Qualified direct messages use their complete copied quantity for strict
-free-space admission independently of the physical B5 tail. The original
-unread-list mailbox control agrees with
+Original receiver-authored message birth retains Heap or Fragment placement
+until the first actual collection consumes it. Qualified direct messages use
+the complete copied quantity for strict free-space admission independently
+of the physical B5 tail. The original unread-list mailbox control agrees with
 pinned OTP without subtracting current mailbox membership from contiguous
-capacity. Direct nonliteral cons and nonempty-tuple messages publish repeated
-objects rather than merely charging a flattened quantity. Prepared Owned
-imports retain message purpose independently of an on-heap fit and bind each
-selected nonliteral cons or nonempty-tuple occurrence in the original Fragment
-plan. Both existing writers consume those bindings; a fitting physical tail
-publishes the original semantic placement with its initialized starts and
-extent. The normal Message entry tries that same checked tail before root
-inventory admission. A physical miss retains its original source roles for
-the guarded installer; off-heap messages retain their copy purpose on both
-paths while preserving their existing storage policy. The verified mailbox
-root subtraction still owns their max-heap exclusion; a missing fit receipt
-does not establish fragment lifetime across receive, collection or a queue-mode
-change. Generic imports preserve aliases. Complete remaining cold and literal Message copy and fit, trace-label literal
-copying, off-heap lifetime and the
-physical cold-pressure gate remain unfinished.
+capacity. Prepared imports retain Message purpose with or without an on-heap
+fit. An absent fit selects Fragment placement; it does not select Ordinary
+copying. Both the retained tail and guarded installer consume that same
+purpose. Generic Ordinary imports preserve aliases. Remaining cold families,
+trace-label literal copying outside the qualified graph, complete queue-mode
+transition behavior and physical cold-pressure admission remain unqualified.
 Running PostDispatch and parked BEAM system-task collection admit the original
 pre-copy max-heap
 quantity using the same mark state and before-exclusion attribution. A refused
@@ -1154,12 +1140,12 @@ and postcollection holders, and settle the accepted prefix before retry. This
 preserves the original arrival-time policy credit; it does not qualify binary
 pressure timing before message consumption.
 
-Readonly process-info observation admits the same complete root inventory and
-original off-heap mailbox range. It subtracts only exclusive binary words from
-existing policy credit and returns total semantic Fragment storage separately
-for memory. It neither rewrites roots nor runs a postcollection refresh. In
-particular, physical OLD BinRefs created by literal relocation do not acquire
-policy credit merely because an observer visits them.
+Read-only process-info observation admits the same complete root inventory,
+original Inbox range and queue mode. It subtracts only exclusive binary words
+from existing policy credit and returns total semantic Fragment storage
+separately for memory. It neither rewrites roots nor runs a postcollection
+refresh. In particular, physical OLD BinRefs created by literal relocation do
+not acquire policy credit merely because an observer visits them.
 
 Unread on-heap messages keep attached Fragment words visible in `mbuf_size`,
 while their Inbox-exclusive Fragment BinRefs do not contribute to the observed
@@ -1167,3 +1153,10 @@ process binary credit. The same complete Inbox range selects this attribution
 for both queue modes. Off-heap queues exclude their exclusive words and binary
 credit across placements; on-heap Heap carriers and resident-shared aliases
 stay visible. The query does not change the original import policy receipt.
+
+Ordinary off-heap arrival already settles import credit before Inbox
+publication. The generic run-loop pressure check reads that stored policy
+counter directly. Low-minimum-binary-heap pressure timing and queue-mode
+transitions remain unqualified by these release and observation controls;
+these controls do not establish a pressure bug or select receive-time
+activation.

@@ -117,12 +117,22 @@ Fixation does not freeze the table's contents.
 
 ## `persistent_term` for read-mostly data
 
-For configuration and lookup tables that are read constantly and written almost
-never, `persistent_term` is the right tool: reads are as cheap as a global
-constant, and writes are expensive because they can trigger a global GC pass.
+For configuration and lookup tables that are read constantly and written
+rarely, `persistent_term` keeps one immutable value source. Eligible point
+lookups retain that value, and `get/0` copies its list, pair and key containers
+while retaining the same stored values. Replacing or erasing a value can ask
+processes that still retain it to collect; reads keep their original values
+through that release.
 
-Same access route — a typed import — and the same rule as on the BEAM: if you
-are writing to it during normal operation, it is the wrong store.
+DREAM borrows a binding only when its complete key and value graph consists
+of nonempty tuples, lists, numbers, ordinary references, PIDs, Ports, binaries
+and immediates. A map, native record, empty tuple, fun, resource or magic
+reference anywhere in the binding selects owning copies for the whole graph.
+Those accepted values retain the [identity and accounting limitations](../reference/otp-parity-gaps.md).
+
+Use the same typed-import route as the BEAM operations above. This store fits
+configuration installed at startup; frequent writes usually belong in ETS or
+an owner process.
 
 ## Sharing Rust memory directly
 

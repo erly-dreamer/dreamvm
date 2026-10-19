@@ -1941,24 +1941,28 @@ public predecessor positions and every later accepted task. The release's
 unmarked dependency captures one original persistent-term holder generation;
 the same generation may finish, but later calls cannot replace that dependency
 and prolong the wait. Target exit retires each removed entry's original key
-and value independently outside the owner loan. For RustHost execution, the
-same accepted front records whether its original Major has completed. Later
-literal-copy refusal keeps that progress and the same source, without another
-collection debit. The ready request blocks new host callbacks while original
-receive and send settlements retain their service route. Post-Major copy also
-blocks ordinary mutable heap scopes; terminal withdrawal keeps its original
-owner. The native owner publishes any safe unread-message copy prefix before
-retrying that same front, and does not start Major until unread copying ends.
-Map and native-record-containing bindings retain copied imports and do not
-enter this borrowed-release service. Low-minimum binary-pressure transitions
-remain unqualified by these release and observation controls.
+and value independently outside the owner loan. For RustHost execution and
+lasting Taskless mailboxes, the same accepted front records whether its
+original Major has completed. Later literal-copy allocation refusal keeps
+that progress and the same source, without another collection debit.
+For RustHost targets, preexisting selected receive, send and exit settlements
+finish before Major. Post-Major copy blocks ordinary mutable heap scopes;
+the release service and terminal withdrawal keep their original access. Each
+owner publishes any safe unread-message copy prefix before retrying that
+same front, and does not start Major until unread copying ends.
+Bindings outside the supported complete graph capability retain copied
+imports and do not enter this borrowed-release service. Binary-pressure
+qualification stays with the [GC scope](dreamvm-gc.md#native-literal-release-and-unread-observations).
 
 The Inbox supplies each original payload and live trace-label ordinal as one
 message cohort. The complete root inventory qualifies those ordinals before
 unread literal copying; neither the visitor nor the qualifier retains another
-message or queue. Off-heap observations use that same verified Inbox range.
-Shared ordinary roots remain visible, while exclusively unread words stay
-excluded even after collection incorporates their storage into the heap.
+message or queue. Demanded observations use that same verified Inbox range
+and original queue mode. Off-heap observations exclude exclusively unread
+words across placements, including after collection incorporates their
+storage into the heap. On-heap observations keep words visible but exclude
+Inbox-exclusive Fragment BinRef credit. Shared resident aliases and on-heap
+Heap carriers stay visible.
 Memory retains the original block capacities and adds only actual Fragment
 extent, so incorporation does not count the same storage twice.
 

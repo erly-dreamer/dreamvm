@@ -4,200 +4,153 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
 
-One `PersistentTermTable` belongs to one DREAM VM. Its seven BEAM operations
-match the pinned OTP `persistent_term` module: `get/0,1,2`, `put/2`,
+One `PersistentTermTable` belongs to one DREAM VM. It exposes the pinned OTP
+`persistent_term` operations: `get/0,1,2`, `put/2`,
 `put_new/2`, `erase/1`, and `info/0`. There is no BEAM `erase/0`.
 
 ## Ownership and publication
 
-The table retains one immutable `ResidentPersistentTermStoreVersion` behind an
-`RwLock`. A point operation holds the exclusive lock while it hashes and
-compares the candidate, prepares the replacement version, and publishes it.
-Publication is an infallible final assignment. `put_new/2` therefore makes its
-exact-equality and insertion decision in one transaction. A failed
-preparation returns the original owned key and value without changing the
-current version. Ordinary puts preserve the original immutable entry when the
-candidate value is exactly equal, matching OTP's persistent-term EQ check.
-Rust bootstrap `put_if_changed` uses the same transaction and also reports
-whether it published a replacement.
+One immutable `ResidentPersistentTermStoreVersion` sits behind the table's
+`RwLock`. Mutations validate and compare the original candidate under the
+exclusive lock, prepare a replacement, then publish through one infallible
+assignment. Equal puts preserve the existing entry and its value identity;
+`put_new/2` makes its equality and insertion decision in that transaction.
+Failure returns the original key/value roles without changing publication.
+Rust `put_if_changed` shares that operation and reports whether it changed.
 
-Standalone Rust tables have no dispatcher or process-release queue. Successful
-mutations still retire the old binding's borrowing eligibility, then retire
-their removed source outside the table lock. Existing snapshots and lookup
-results retain physical ownership. The scheduler environment explicitly owns
-the runtime table instead. Its final scheduler owner drains the remaining
-release queue only after every resident graph and ingress has closed, with
-Environment drop providing the same fail-safe. A separately retained table
-then continues as standalone storage; Arc counts never select this boundary.
+Readers capture a coherent immutable version under the read lock, then
+traverse it and retire their query inputs after unlocking. That capture is the
+linearization point for point lookup, snapshot and `info/0` cursors. Mutation
+inputs that are not consumed, removed query keys and the previous version
+also retire outside the table guard. The Store's consuming visitor contains
+each key/value destructor independently, including during hostile cleanup.
 
-Each compound table value retains one binding owner around its actual Fragment.
-Immutable versions share that binding without treating a shared Fragment or
-Store allocation as the semantic value identity. Independent map admission
-rejects an aliased binding as well as an aliased physical Fragment; key roots
-retain their ordinary copy purpose. The binding payload contributes to the
-table's known retained byte estimate independently of Fragment deduplication.
+Writes use one ordered key/value cohort, allowing sharing within the actual
+stored pair. The BEAM write owner selects OTP's `copy_literals=1` before
+bounded detachment. For the supported complete graphs below, the same
+traversal preserves runtime aliases but copies each module or global literal
+occurrence flat, including its binary headers.
+New binding provenance supersedes inherited origins. Equal puts retain the
+original binding and source. Rust mutation entry points retain their
+independent-input contract; a borrowed read capability is not a new key or
+value owner merely because other snapshots have dropped.
 
-`put/2` and `put_new/2` receive one ordered two-role cohort, key then value.
-The roles may share one Fragment backing because they enter and retire as a
-single persistent-term lifetime unit. Other mutations use independently
-replaceable owners. Readers clone a current version under the lock, then
-project an independently owned `OwnedTerm` after releasing it. Snapshot and
-`info/0` cursors likewise retain one coherent version for bounded work.
-Separate VM identity domains cannot share table publication.
+Each compound table value retains its actual Fragment in one binding owner.
+Versions share this owner, rather than infer semantic identity from a shared
+Store, Fragment or binary payload. Point results and snapshot values retain
+that source through the original `OwnedTerm` batch. Snapshot keys retain
+ordinary copy purpose even when they share physical backing with the value.
+The existing batch installer consumes both roles without a second writer.
 
-Point results and snapshot values retain the original table-value source
-through `OwnedTerm` and the existing import batch. Snapshot keys retain ordinary
-copy purpose. Source grouping therefore uses both exact backing and value
-qualification; physical key/value sharing cannot make a key globally borrowed.
-The same batch transaction installs prepared cohorts, preserving original
-single-backing validation and source retirement. Resident immutable-origin
-metadata distinguishes module qualification from the table binding's shared
-publication cell. The source and its origins use that same cell for identity
-and its one-way Published-to-Retired transition. A cell retains no term or user
-destructor, so checking eligibility under a heap or directory loan needs no
-upgrade of a whole-value owner. This costs one additional allocation per
-compound binding and leaves the original value and Fragment custody unchanged.
-Cell lifetime does not change resident attribution or object age.
+A binding and its installed origins share one publication cell. It contains
+one immutable complete-area selection and a one-way Published-to-Retired
+state, with no term or user destructor. Reading eligibility under a heap or
+directory loan therefore cannot last-drop a value. The additional allocation
+per compound binding contributes to the table's retained-byte estimate. Physical
+Fragment counts remain truthful, while independent admission also checks
+logical aliases of the binding owner. Weak and Arc lifetime never select
+eligibility, collection age or binary credit.
 
-Mutation input roles remain separate from read capabilities. Equal puts may
-compare a retained lookup and preserve the existing value. A real mutation
-requires the original independently detached key/value cohort; borrowed lookup
-inputs are refused unchanged even after their last old table version retires.
-The BEAM write path already supplies that detached cohort. OTP's new literal
-area forces copying of the entire key/value pair with `copy_literals=1`, so a
-new binding must supersede inherited origin evidence and snapshot keys must
-retain their ordinary copied role. Those original BEAM combinations remain
-part of the result/release qualification.
-
-The compound global-map identity and accounting controls remain unqualified.
-Opaque Store children, forced key copying with inherited literal metadata,
-late admissions and the actual retired-value release consumer still need their
-original joins. The fresh list and pair containers of `get/0` remain distinct
-from table-owned values. See the [parity register](../reference/otp-parity-gaps.md).
+Standalone Rust tables have no process-release queue. Successful mutations
+still retire eligibility and return removed owners for off-lock cleanup.
+The scheduler Environment explicitly owns runtime dispatch. Its final owner
+closes resident graphs and ingress before disabling and draining the table's
+queue; Environment drop repeats that idempotent cleanup. Retained snapshots
+and table handles preserve physical storage without prolonging runtime work.
 
 ## Global value lifetime
 
-OTP's `erl_bif_persistent.c` returns the original value for point lookup.
-`get/0` copies each key and allocates fresh pair and list containers, while
-retaining the original value. Its trap holds update permission until result
-construction finishes. A snapshot that selects the same stored entry must
-retain that entry's value identity, including aliases already held by its
-caller. Retirement must not split those aliases. DREAM captures one coherent
-immutable version under the table lock; that capture is its snapshot
-linearization point, even if a later mutation finishes before snapshot
-construction. The release operation still needs a cutoff at the original
-result's rooted publication, not merely continued physical Fragment ownership.
+Borrowing is selected once from the complete sealed key/value graph before a
+new binding publishes. Supported graphs contain only nonempty tuples, cons
+cells, numeric values, ordinary references, PIDs, Ports, binary windows and
+immediates. Internal PID and Port records retain their zero-word immediate
+semantics and acquire no literal origin. The cached area includes the actual
+pair and source-qualified objects; shared binary windows count each original
+BinRef carrier once, independently of shared payload bytes.
 
-An equal put or unrelated table mutation retains the original value source.
-Replacement or erase ends that binding's publication, but does not make its
-physical backing immediately disposable. In OTP, `delete_tuple` queues a
-compound value's literal area for release. A release continuation must retain
-that source until its actual target operations finish. Queue ownership cannot
-also serve as evidence that the binding remains published, and weak-owner
-expiry cannot silently change resident heap charges or object age.
+A map, native record, empty tuple, fun, resource or magic reference anywhere
+in either key or value selects ordinary owning copies for the whole binding.
+These values remain accepted with the existing global identity/accounting
+gap. They emit no borrow origins or literal-release task, and no partial or
+zero area authorizes OLD reservation. Direct table-value qualification masks
+older inherited origins even when the binding is copied-only or retired.
+The original map regressions remain in the [parity register](../reference/otp-parity-gaps.md).
 
-The current publication transaction reserves retirement storage before changing
-the table. A successful replacement retains the original removed key and value
-source, marks that binding retired, and queues it under the same table lock.
-Equal puts and rejected mutations leave the binding and queue unchanged. Old
-snapshots and lookup results keep their exact physical source even after that
-one-way eligibility change. The finite per-target release consumer and late
-admission cutoff are still unfinished; queue custody alone does not migrate
-resident objects or change their charges.
+For eligible bindings, repeated point lookups retain the original value.
+`get/0` allocates fresh list/pair containers and copies keys while retaining
+those same values. A snapshot selects one coherent COW version; it need not
+hold OTP's internal update lock through construction. If it selects the same
+stored entry as an earlier lookup, release preserves their aliases together.
 
-The retired queue captures one live-address cohort after that eligibility
-change. Its target cursor stays with the original source under the same table
-lock. Carrier refusal leaves the current target selected; actual ingress
-publication advances it before wake handling can fail. Completed fanout returns
-the table's source for retirement outside the lock, while accepted target
-requests retain their own original source custody. Target release execution and
-its late-admission fence remain unfinished.
+Replacement and erase prepare queue storage before publication, mark the
+removed binding retired, then capture one live-address cohort. EQ and refused
+mutations leave eligibility and the queue unchanged. One original cursor
+attempts a captured target per dispatcher pass and advances only with actual
+ingress acceptance or proven absence, before wake handling. The table source
+retires off-lock after fanout; each accepted target retains its own source.
 
-Taskless and Rust-host targets with no installed reference complete the same
-accepted release under their exclusive resident owner, then retire the original
-key and value after restoring membership. Their original Service observation
-owns progress; no collection or completed-GC debit is invented for this case.
-Native targets with references retain their request for the actual copy owner.
+Target release uses the existing rootless internal system-task owner. Before
+marking, it may wait once for the exact original persistent-term request
+generation to publish or terminate. Later calls cannot renew that dependency.
+The original continuation and capacity collection remain runnable while that
+wait is unmarked. A retained marked GC freezes its original source, so release
+defers without changing attribution underneath those marks.
 
-The target request enters the existing accepted internal system-task owner,
-alongside code checks. Before marking it may retain the exact original
-persistent-term call generation once, letting that call install its result
-roots and consume its terminal. Its dependency cannot silently switch to a
-later call. The private dispatcher now advances that original cursor through
-the selected rootless signal publication. Acceptance ends the table loan
-before reconciliation or wakes. Actual installed origin records select whether
-a Major is needed; processes without references do not receive an invented
-collection. The original parked GC seat retains the source through Major and
-complete-root selective OLD relocation without another completed-GC debit or
-immediate binary credit. Its retained allocation receipt sizes OLD from the
-complete original key/value area, including the enclosing pair and objects the
-target no longer reaches. Original Fragment identity and object coordinates
-preserve sharing before scalar projection. Capacity publishes only after the
-physical copy commits; an exceeded limit retains the original post-Major max
-edge before refusal or a non-killing copy.
+Unread messages keep their own copy purpose. Direct literal roots copy in both
+queue-data modes. Fragment-placed shells graft private copies of the selected
+retired edges, including nested binary headers, while preserving unrelated
+published and module origins. Resident shells remain for ordinary Major.
+A refused later edge can retain a safe prefix; complete roots and post holders
+refresh on that terminal before retry. This copy incurs no collection debit;
+each accepted Message append settles its original binary import receipt.
+Demanded observations use actual Inbox-exclusive root marks; physical Fragment
+storage contributes to memory without a separate counter.
 
-Each real new binding selects its borrowing capability from both the complete
-sealed key/value area and the graph families supported by literal copying.
-This decision precedes publication. The same publication cell retains
-that immutable area alongside its one-way retirement state. Equality reuses
-the original selection; lookup and release do not recompute it. Final import
-captures borrowing once per original binding for that destination attempt,
-including detached descendants. Failure retires those invocation-local copy
-sources, so the next attempt observes current eligibility again.
+After unread copying, complete roots and every allocated ordinary object's
+fields select whether resident references need Major. This includes garbage
+heap fields but excludes immutable backing bodies; hidden origin metadata
+alone never selects collection. Processes with no remaining references finish
+without an invented collection. Referenced BEAM, Rust-host and lasting
+Taskless mailbox targets complete one ordinary Major, then copy matching
+resident objects into OLD through the same complete-root relocation owner.
+Other origins and runtime aliases remain intact. OLD reservation uses the
+cached complete original area, including objects no longer reachable from
+that target, and publishes only after the physical copy commits. Allocation
+refusal retains the original post-Major edge; the existing maximum-heap policy
+separately reports or terminates.
 
-Borrowing supports nonempty tuples, cons cells, ordinary numeric and identity
-scalars, and binary windows. Shared source windows count five SubBits words
-per window and three BinRef words once per original carrier, independently of
-payload ownership. A binding containing an empty tuple, map, native record,
-fun, resource or magic reference anywhere in its key or value keeps ordinary
-owning-copy imports for the whole binding and never queues literal collection.
-These families lack complete source-area or literal-copy qualification.
-The table-value role still masks inherited module or global origins, so this
-fallback cannot restore an older borrow through its backing. These values
-remain accepted, with their existing global identity/accounting gap. No partial
-or zero area authorizes a reservation. Unread-message purpose and the late
-private-birth cutoff also remain unfinished; the partial runtime join does not
-qualify borrowing for publication.
+Rust-host and Taskless Major/Copy progress stays in the same accepted front.
+For Rust-host targets, preexisting selected receive, send and exit settlements
+finish before Major. After Major, ordinary heap and root mutation is refused;
+the same release service and terminal retirement retain their original access.
+Allocation retry does not collect again.
+Startup activation and gate release progress independently of the callback
+veto. VM-global native release is a BEAM-composition path: native-only kernels
+have no installed persistent-term table or release producer.
 
-Each dispatcher pass attempts one captured target or retires one completed
-table source. The same cursor remains retry authority. Normal and fatal target
-retirement withdraw each literal source's key and value at the original
-post-loan resident-body boundary. Abandoned task and owner-transfer metadata
-retain independent contained retirement for those roles as well.
+Physical OLD BinRef placement does not immediately credit binary vheap. The
+retained tuple/binary control keeps zero credit through release and Minor;
+Full then reports the retained payload in young usage. Unreachable borrowed
+custody still retires in ordinary collection. Source-cell expiry never changes
+that policy. General off-heap automatic-pressure timing remains unqualified
+at the existing arrival/admission boundary recorded in the parity register.
 
-The target operations have distinct copy purposes. `handle_cla` in
-`erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
-and copies their retained literal objects into each message's own heap
-fragment. `erts_garbage_collect_literals` in `erl_gc.c` first performs an
-ordinary major collection, then copies retained resident literal objects into
-the old heap. An ordinary remote full collection is not this release operation.
-The same complete roots, source identity and binary leases must survive the
-transition, including refusal and process termination.
+Final import captures each source cell's eligibility once per destination
+attempt. Refusal discards those invocation-local carriers; retry reconstructs
+them from the original owned roles and observes current eligibility. Target
+heap publication is serialized by the original resident loan, so release
+cannot pass a prepared copy before its Inbox roots publish. Routed arrivals
+retain owned input until that target import. A retired source imports as a
+copy rather than resurrect borrowing after the target's release.
 
-Physical OLD placement does not immediately credit OTP's binary-vheap counters.
-The retained tuple/binary release control observes OLD occupancy while both
-counters remain zero; an explicit Minor preserves those counters, then Full
-reports the retained payload in young usage. The release owner must preserve
-that policy timing separately from the actual local BinRef custody.
-
-Publication ordering must prevent a borrowed reference from arriving after its
-target has completed release. The selected message commit already lends its
-predicate under the exact ingress mutex or owner-local resident loan. Checking
-retirement there can order publication with the release request; checking
-before acquiring that loan cannot. A retired source needs actual copied
-message storage before a later publication. Target heap installation is
-serialized by its exclusive owner, including any retained marked collection.
-Release must defer behind that collection rather than changing its attribution.
-
-Selected BEAM spawn publishes its pending intent before importing arguments,
-so the release pass can encounter that live pending owner. Direct entry instead
-imports into a private heap before PID publication. That finite birth needs a
-publication recheck or permit joined to the actual directory commit, rather
-than a lifetime guard attached to an arbitrary detached result. A target-side
-result dependency must name the original request generation once and allow it
-to publish or terminate before collection marking. Rechecking whichever later
-request is active could starve release. The release consumer and these result
-and late-admission joins remain unfinished.
+Private BEAM births check the actual reachable argument cohort under the same
+live-directory shard lock used by the release snapshot. A birth that wins is
+captured; one that loses refreshes the original private heap from that cohort
+and retries with newly detached roots. Selected pending spawns publish their
+finite intent before imports and use the same final import rule. No arbitrary
+Rust result lifetime or source strong count blocks release. Normal, fatal and
+abandoned task/transfer retirement independently contains key/value cleanup
+at the original post-loan owner boundary.
 
 ## Runtime integration
 
@@ -235,6 +188,15 @@ point operations have no additional observed work beyond normal BIF dispatch.
 
 ## Evidence
 
+Retained-value differentials cover replacement and erase, complete values,
+preserved aliases and the original binary-accounting transitions. The unread
+tuple/binary controls cover both queue modes, direct literal roots, nested
+binary occurrences, unrelated literal aliases and complete GC-info streams.
+They keep the pinned OTP expectations and original engine bounds. The native
+and lasting Taskless runtime-mailbox owning laws cover the same accepted
+front, one completed Major, copy-admission refusal and retry, complete retained
+values and fatal cleanup.
+
 The Store unit tests cover per-VM isolation and concurrent `put_new` and
 `put_if_changed` publication. The real-BEAM
 `selected_persistent_term_hybrid_detach` fixture covers shared Hybrid
@@ -242,9 +204,7 @@ key-value detachment, collection before publication, point operations,
 snapshots, measurement, and exact results. The pinned OTP oracle data remains
 under `tests/oracles/` for provenance. The `resource_table_diagnostics` real
 BEAM fixture compares raw-file table diagnostics with pinned OTP and checks
-that the descriptor remains usable before and after table removal. The retired owning-term allocation
-benchmarks and direct-dispatch tests have been removed with their runtime
-path.
+that the descriptor remains usable before and after table removal.
 
 ## Dependencies
 
