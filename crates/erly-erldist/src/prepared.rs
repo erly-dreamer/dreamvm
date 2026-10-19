@@ -364,14 +364,13 @@ pub enum PreparedDistSendTarget {
 }
 
 /// Compute the exact combined ETF token-plus-payload budget for one prepared
-/// send under a negotiated connection and adapter frame limit.
+/// send under a negotiated connection and the distribution protocol body limit.
 #[doc(hidden)]
 pub fn prepared_dist_send_term_budget(
     flags: DFlags,
     from: &Pid,
     target: &PreparedDistSendTarget,
     traced: bool,
-    max_frame_bytes: usize,
 ) -> Result<usize, PreparedDistSendFailureKind> {
     if matches!(target, PreparedDistSendTarget::Alias { .. })
         && !flags.contains(DFlag::AltactSig)
@@ -386,18 +385,10 @@ pub fn prepared_dist_send_term_budget(
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let payload_version_len = usize::from(!has_dist_header);
     let control_len = control_prefix_len_parts(flags, from, target, traced);
-    let fixed = 4usize
-        .checked_add(dist_prefix_len)
-        .and_then(|len| len.checked_add(control_len))
-        .and_then(|len| len.checked_add(payload_version_len))
-        .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
-    let adapter_budget = max_frame_bytes
-        .checked_sub(fixed)
-        .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
     let body_budget = (u32::MAX as usize)
         .checked_sub(dist_prefix_len + control_len + payload_version_len)
         .ok_or(PreparedDistSendFailureKind::FrameTooLarge)?;
-    Ok(adapter_budget.min(body_budget))
+    Ok(body_budget)
 }
 
 /// One source-conserving distribution send whose ETF terms are already encoded.
@@ -411,7 +402,7 @@ pub struct PreparedDistSend {
 }
 
 /// Compute the exact combined ETF options, token, and arguments budget for one
-/// prepared spawn request under a negotiated connection and adapter limit.
+/// prepared spawn request under a negotiated connection and the distribution protocol body limit.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
 pub fn prepared_dist_spawn_request_term_budget(
@@ -422,7 +413,6 @@ pub fn prepared_dist_spawn_request_term_budget(
     module: &Atom,
     function: &Atom,
     arity: u32,
-    max_frame_bytes: usize,
 ) -> Result<usize, PreparedDistSpawnRequestFailureKind> {
     if !flags.contains(DFlag::Spawn) {
         return Err(PreparedDistSpawnRequestFailureKind::FeatureNotNegotiated(
@@ -435,24 +425,15 @@ pub fn prepared_dist_spawn_request_term_budget(
     let payload_version_len = usize::from(!has_dist_header);
     let control_len =
         spawn_control_prefix_len_parts(request_id, from, group_leader, module, function, arity);
-    let fixed = 4usize
-        .checked_add(dist_prefix_len)
-        .and_then(|len| len.checked_add(control_len))
-        .and_then(|len| len.checked_add(payload_version_len))
-        .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
-    let adapter_budget = max_frame_bytes
-        .checked_sub(fixed)
-        .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
     let body_budget = (u32::MAX as usize)
         .checked_sub(dist_prefix_len + control_len + payload_version_len)
         .ok_or(PreparedDistSpawnRequestFailureKind::FrameTooLarge)?;
-    Ok(adapter_budget.min(body_budget))
+    Ok(body_budget)
 }
 
 pub(crate) fn prepared_dist_spawn_reply_term_budget(
     flags: DFlags,
     reply: &PreparedDistSpawnReply,
-    max_frame_bytes: usize,
 ) -> Result<usize, PreparedDistSpawnReplyFailureKind> {
     if !flags.contains(DFlag::Spawn) {
         return Err(PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(
@@ -463,17 +444,10 @@ pub(crate) fn prepared_dist_spawn_reply_term_budget(
         flags.contains(DFlag::DistHdrAtomCache) || flags.contains(DFlag::Fragments);
     let dist_prefix_len: usize = if has_dist_header { 3 } else { 2 };
     let control_len = spawn_reply_control_len(reply);
-    let fixed = 4usize
-        .checked_add(dist_prefix_len)
-        .and_then(|len| len.checked_add(control_len))
-        .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
-    let adapter_budget = max_frame_bytes
-        .checked_sub(fixed)
-        .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
     let body_budget = (u32::MAX as usize)
         .checked_sub(dist_prefix_len + control_len)
         .ok_or(PreparedDistSpawnReplyFailureKind::FrameTooLarge)?;
-    Ok(adapter_budget.min(body_budget))
+    Ok(body_budget)
 }
 
 /// One source-conserving spawn request whose variable ETF terms are encoded.
@@ -685,13 +659,6 @@ pub enum PreparedFrameAdmissionFailureKind {
     QueueBusy {
         /// Bytes already queued ahead of the frame.
         pending_bytes: usize,
-    },
-    /// The frame itself exceeds the adapter's configured output bound.
-    FrameExceedsLimit {
-        /// Complete length-prefixed frame size.
-        frame_bytes: usize,
-        /// Configured output-buffer limit.
-        limit: usize,
     },
 }
 

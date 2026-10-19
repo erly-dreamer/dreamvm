@@ -305,13 +305,6 @@ impl AsyncDistState {
         if pending_bytes != 0 {
             return Err(PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes });
         }
-        let frame_bytes = frame.remaining_len();
-        if frame_bytes > self.max_pending_writes_bytes {
-            return Err(PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                frame_bytes,
-                limit: self.max_pending_writes_bytes,
-            });
-        }
         Ok(())
     }
 
@@ -325,7 +318,7 @@ impl AsyncDistState {
             .connection
             .as_ref()
             .ok_or(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed)?;
-        connection.prepared_send_term_budget(from, target, traced, self.max_pending_writes_bytes)
+        connection.prepared_send_term_budget(from, target, traced)
     }
 
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -349,7 +342,6 @@ impl AsyncDistState {
             module,
             function,
             arity,
-            self.max_pending_writes_bytes,
         )
     }
 
@@ -361,7 +353,7 @@ impl AsyncDistState {
             .connection
             .as_ref()
             .ok_or(erly_erldist::PreparedDistSpawnReplyFailureKind::ConnectionClosed)?;
-        connection.prepared_spawn_reply_term_budget(reply, self.max_pending_writes_bytes)
+        connection.prepared_spawn_reply_term_budget(reply)
     }
 
     pub(crate) fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
@@ -1080,39 +1072,24 @@ mod tests {
                     SpawnReplyFlags::from_raw(0),
                     SpawnResult::Error(Atom::known("badopt")),
                 );
-                assert_eq!(state.prepared_spawn_reply_term_budget(&source), Ok(0));
-                state.max_pending_writes_bytes = traced.remaining_len();
-                assert_eq!(
-                    state.prepared_spawn_reply_term_budget(&source),
-                    Ok(traced.remaining_len() - untraced.remaining_len()),
-                );
-                state.max_pending_writes_bytes = untraced.remaining_len();
+                assert!(state.prepared_spawn_reply_term_budget(&source).is_ok());
             }
             assert!(traced.remaining_len() > state.max_pending_writes_bytes);
-            let (kind, returned) = state
+            state
                 .admit_prepared_frame(traced)
-                .expect_err("only the trace token exceeds the original cap")
+                .expect("over-watermark prepared frame admits on an empty queue");
+            assert_eq!(state.pending_write_bytes(), expected.len());
+            // Older queued output blocks subsequent prepared admission.
+            let (kind, _returned) = state
+                .admit_prepared_frame(untraced)
+                .expect_err("busy queue rejects subsequent prepared frame")
                 .into_parts();
             assert_eq!(
                 kind,
-                PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                    frame_bytes: returned.remaining_len(),
-                    limit: state.max_pending_writes_bytes,
+                PreparedFrameAdmissionFailureKind::QueueBusy {
+                    pending_bytes: expected.len(),
                 }
             );
-            assert_eq!(
-                returned
-                    .chunks()
-                    .flat_map(|chunk| chunk.iter().copied())
-                    .collect::<Vec<_>>(),
-                expected
-            );
-            assert!(state.prepared_write.is_none());
-            state.max_pending_writes_bytes = returned.remaining_len();
-            state
-                .admit_prepared_frame(returned)
-                .expect("exact returned frame admits at cap");
-            assert_eq!(state.pending_write_bytes(), expected.len());
         }
     }
 

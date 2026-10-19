@@ -405,10 +405,10 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
-        .prepared_send_term_budget(&from, &target, true, 4096)
+        .prepared_send_term_budget(&from, &target, true)
         .expect("negotiated traced send has a budget");
     let token_len = 17;
-    let message_len = budget - token_len;
+    let message_len = 50;
     let token = PreencodedEtfTerm::try_from_chunks(vec![vec![97; token_len].into_boxed_slice()])
         .expect("non-empty token body");
     let message =
@@ -417,7 +417,11 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
         .expect("exact-budget send frames");
-    assert_eq!(frame.remaining_len(), 4096);
+    let overhead = (u32::MAX as usize) - budget;
+    assert_eq!(
+        frame.remaining_len(),
+        4 + overhead + token_len + message_len
+    );
 }
 
 #[test]
@@ -430,18 +434,23 @@ fn prepared_registered_budget_is_exact_for_negotiated_frame_shape() {
     };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
-        .prepared_send_term_budget(&from, &target, true, 4096)
+        .prepared_send_term_budget(&from, &target, true)
         .expect("negotiated registered send has a budget");
     let token_len = 17;
+    let message_len = 50;
     let token = PreencodedEtfTerm::try_from_chunks(vec![vec![97; token_len].into_boxed_slice()])
         .expect("non-empty token body");
     let message =
-        PreencodedEtfTerm::try_from_chunks(vec![vec![97; budget - token_len].into_boxed_slice()])
+        PreencodedEtfTerm::try_from_chunks(vec![vec![97; message_len].into_boxed_slice()])
             .expect("non-empty message body");
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(from, target, Some(token), message))
         .expect("exact-budget registered send frames");
-    assert_eq!(frame.remaining_len(), 4096);
+    let overhead = (u32::MAX as usize) - budget;
+    assert_eq!(
+        frame.remaining_len(),
+        4 + overhead + token_len + message_len
+    );
 }
 
 #[test]
@@ -559,11 +568,10 @@ fn prepared_spawn_budget_is_exact_for_segmented_control_and_payload() {
             &Atom::known("worker"),
             &Atom::known("start"),
             u32::MAX,
-            4096,
         )
         .expect("negotiated spawn request has a budget");
     let options_len = 17;
-    let arguments_len = budget - options_len;
+    let arguments_len = 50;
     let options =
         PreencodedEtfTerm::try_from_chunks(vec![vec![97; options_len].into_boxed_slice()])
             .expect("non-empty options body");
@@ -582,7 +590,11 @@ fn prepared_spawn_budget_is_exact_for_segmented_control_and_payload() {
             arguments,
         ))
         .expect("exact-budget spawn request frames");
-    assert_eq!(frame.remaining_len(), 4096);
+    let overhead = (u32::MAX as usize) - budget;
+    assert_eq!(
+        frame.remaining_len(),
+        4 + overhead + options_len + arguments_len
+    );
 }
 
 #[test]
@@ -609,15 +621,17 @@ fn prepared_spawn_reply_budget_matches_its_exact_control_prefix() {
                 result,
             );
             let budget = sender
-                .prepared_spawn_reply_term_budget(&reply, 4096)
+                .prepared_spawn_reply_term_budget(&reply)
                 .expect("negotiated reply allowance");
+            let token_len = 17;
             let token =
-                PreencodedEtfTerm::try_from_chunks(vec![vec![97; budget].into_boxed_slice()])
+                PreencodedEtfTerm::try_from_chunks(vec![vec![97; token_len].into_boxed_slice()])
                     .expect("nonempty token segment");
             let frame = sender
                 .prepare_preencoded_spawn_reply(reply.with_trace_token(token))
                 .expect("exact allowance frames");
-            assert_eq!(frame.remaining_len(), 4096);
+            let overhead = (u32::MAX as usize) - budget;
+            assert_eq!(frame.remaining_len(), 4 + overhead + token_len);
         }
     }
     let disabled = Connection::establish(DFlags::default().clear(DFlag::Spawn), 1, 1);
@@ -628,15 +642,10 @@ fn prepared_spawn_reply_budget_matches_its_exact_control_prefix() {
         SpawnResult::Error(Atom::known("badopt")),
     );
     assert_eq!(
-        disabled.prepared_spawn_reply_term_budget(&reply, 4096),
+        disabled.prepared_spawn_reply_term_budget(&reply),
         Err(PreparedDistSpawnReplyFailureKind::FeatureNotNegotiated(
             DFlag::Spawn
         ))
-    );
-    let sender = Connection::establish(DFlags::default().set(DFlag::Spawn), 1, 1);
-    assert_eq!(
-        sender.prepared_spawn_reply_term_budget(&reply, 0),
-        Err(PreparedDistSpawnReplyFailureKind::FrameTooLarge)
     );
 }
 

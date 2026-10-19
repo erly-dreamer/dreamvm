@@ -294,13 +294,6 @@ impl TlsDistState {
         if pending_bytes != 0 {
             return Err(PreparedFrameAdmissionFailureKind::QueueBusy { pending_bytes });
         }
-        let frame_bytes = frame.remaining_len();
-        if frame_bytes > self.max_pending_writes_bytes {
-            return Err(PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                frame_bytes,
-                limit: self.max_pending_writes_bytes,
-            });
-        }
         Ok(())
     }
 
@@ -314,7 +307,7 @@ impl TlsDistState {
             .connection
             .as_ref()
             .ok_or(erly_erldist::PreparedDistSendFailureKind::ConnectionClosed)?;
-        connection.prepared_send_term_budget(from, target, traced, self.max_pending_writes_bytes)
+        connection.prepared_send_term_budget(from, target, traced)
     }
 
     #[allow(clippy::too_many_arguments)] // The fields are the op-29 wire tuple.
@@ -338,7 +331,6 @@ impl TlsDistState {
             module,
             function,
             arity,
-            self.max_pending_writes_bytes,
         )
     }
 
@@ -350,7 +342,7 @@ impl TlsDistState {
             .connection
             .as_ref()
             .ok_or(erly_erldist::PreparedDistSpawnReplyFailureKind::ConnectionClosed)?;
-        connection.prepared_spawn_reply_term_budget(reply, self.max_pending_writes_bytes)
+        connection.prepared_spawn_reply_term_budget(reply)
     }
 
     fn install_prepared_frame(&mut self, frame: PreparedDistFrame) {
@@ -1740,22 +1732,21 @@ mod tests {
         );
         state.write_buf.clear();
         state.max_pending_writes_bytes = frame.remaining_len() - 1;
-        let failure = state
-            .admit_prepared_frame(frame)
-            .expect_err("exact frame limit is enforced before TLS buffering");
-        let (kind, frame) = failure.into_parts();
-        assert_eq!(
-            kind,
-            PreparedFrameAdmissionFailureKind::FrameExceedsLimit {
-                frame_bytes: frame.remaining_len(),
-                limit: state.max_pending_writes_bytes,
-            }
-        );
-        state.max_pending_writes_bytes = frame.remaining_len();
         state
             .admit_prepared_frame(frame)
-            .expect("returned frame admits at the exact limit");
+            .expect("over-watermark prepared frame admits when queue is empty");
         assert!(state.prepared_write.is_some());
+        let another = prepared_frame(&state);
+        let failure = state
+            .admit_prepared_frame(another)
+            .expect_err("older prepared write blocks admission");
+        let (kind, _returned) = failure.into_parts();
+        assert_eq!(
+            kind,
+            PreparedFrameAdmissionFailureKind::QueueBusy {
+                pending_bytes: state.pending_write_bytes(),
+            }
+        );
     }
 
     #[test]

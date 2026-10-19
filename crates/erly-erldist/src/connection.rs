@@ -440,15 +440,8 @@ impl Connection {
         from: &crate::Pid,
         target: &crate::PreparedDistSendTarget,
         traced: bool,
-        max_frame_bytes: usize,
     ) -> Result<usize, crate::PreparedDistSendFailureKind> {
-        crate::prepared::prepared_dist_send_term_budget(
-            self.negotiated_flags,
-            from,
-            target,
-            traced,
-            max_frame_bytes,
-        )
+        crate::prepared::prepared_dist_send_term_budget(self.negotiated_flags, from, target, traced)
     }
 
     /// Compute the exact combined ETF options, token, and arguments allowance for one
@@ -463,7 +456,6 @@ impl Connection {
         module: &crate::Atom,
         function: &crate::Atom,
         arity: u32,
-        max_frame_bytes: usize,
     ) -> Result<usize, crate::PreparedDistSpawnRequestFailureKind> {
         crate::prepared::prepared_dist_spawn_request_term_budget(
             self.negotiated_flags,
@@ -473,7 +465,6 @@ impl Connection {
             module,
             function,
             arity,
-            max_frame_bytes,
         )
     }
 
@@ -482,13 +473,8 @@ impl Connection {
     pub fn prepared_spawn_reply_term_budget(
         &self,
         reply: &crate::PreparedDistSpawnReply,
-        max_frame_bytes: usize,
     ) -> Result<usize, crate::PreparedDistSpawnReplyFailureKind> {
-        crate::prepared::prepared_dist_spawn_reply_term_budget(
-            self.negotiated_flags,
-            reply,
-            max_frame_bytes,
-        )
+        crate::prepared::prepared_dist_spawn_reply_term_budget(self.negotiated_flags, reply)
     }
 
     /// Whether `frame` was prepared by this exact negotiated connection.
