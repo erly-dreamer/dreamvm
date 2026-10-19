@@ -701,6 +701,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Messages holding pids and references arrive at OTP's flat size and heap
     // placement in both queue modes. Source: sources/send_identity_message_sizes.erl.
     "send_identity_message_sizes",
+    // Refc-binary messages charge the receiver's binary virtual heap as OTP does.
+    // Source: sources/send_binary_vheap.erl.
+    "send_binary_vheap",
     // Process-owned live data and discarded lists:seq/2 allocation cadence.
     "max_heap_size_policy_probe",
     // Parked-receive suspension differential: nested holds cover a process
