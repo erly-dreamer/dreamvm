@@ -644,6 +644,31 @@ impl PreparedFragmentDescriptor {
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
         }
     }
+
+    fn identity_copy_words(&self) -> Option<usize> {
+        let words = match self {
+            Self::Resident(ResidentDescriptorInput::Ref(value)) => value.identity.beam_heap_words(),
+            Self::Resident(ResidentDescriptorInput::Port(value)) => value.identity.beam_heap_words(),
+            Self::Resident(ResidentDescriptorInput::Pid(value)) => value.identity.beam_heap_words(),
+            _ => return None,
+        };
+        usize::try_from(words).ok()
+    }
+
+    fn duplicate_identity(&self) -> Option<Self> {
+        Some(Self::Resident(match self {
+            Self::Resident(ResidentDescriptorInput::Ref(value)) => {
+                ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity: value.identity.clone() })
+            }
+            Self::Resident(ResidentDescriptorInput::Port(value)) => {
+                ResidentDescriptorInput::Port(ResidentPortDescriptor { identity: value.identity.clone() })
+            }
+            Self::Resident(ResidentDescriptorInput::Pid(value)) => {
+                ResidentDescriptorInput::Pid(ResidentPidDescriptor { identity: value.identity.clone() })
+            }
+            _ => return None,
+        }))
+    }
 }
 
 fn prepare_fragment_numeric_descriptor(
@@ -2599,6 +2624,15 @@ impl FragmentCopyPlan {
                 .and_then(|index| self.descriptor_inputs.get(index))
                 .is_some_and(|input| matches!(input, Some(PreparedFragmentDescriptor::Hamt(_))))
         };
+        let identity_template = |object: &PlannedFragmentObject| {
+            let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
+                return None;
+            };
+            zero_based_slot.checked_sub(first_descriptor)
+                .and_then(|index| self.descriptor_inputs.get(index))
+                .and_then(Option::as_ref)
+                .filter(|input| input.identity_copy_words().is_some())
+        };
         for object in self.objects.iter().filter(|object| object.reused.is_none()) {
             if !matches!(
                 object.root.shape(),
@@ -2606,6 +2640,9 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Cons
                     | FragmentObjectShape::BigInt
                     | FragmentObjectShape::Float
+                    | FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid
             ) && !copied_map(object)
             {
                 return Ok(false);
@@ -2667,6 +2704,16 @@ impl FragmentCopyPlan {
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
                         descriptors: 1,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if let Some(identity) = identity_template(object) {
+                    extents[index] = Some(FragmentMessageExtent {
+                        objects: 1,
+                        descriptors: 1,
+                        copied_words: identity.identity_copy_words()
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
                         ..Default::default()
                     });
                     continue;
@@ -2844,6 +2891,15 @@ impl FragmentCopyPlan {
                     HamtDescriptor::fresh(Arc::clone(&descriptor.store))
                         .map_err(FragmentHeapCopyRejection::MapSemantics)?,
                 )));
+            } else if object.reused.is_none() && identity_template(&object).is_some() {
+                let descriptor = identity_template(&object)
+                    .and_then(PreparedFragmentDescriptor::duplicate_identity)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                object.placement = FragmentCopyPlacement::Cold {
+                    zero_based_slot: first_descriptor.checked_add(descriptors.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                };
+                descriptors.push(Some(descriptor));
             } else if object.reused.is_none()
                 && matches!(
                     object.root.shape(),
@@ -3102,6 +3158,9 @@ impl FragmentCopyPlan {
                             | FragmentObjectShape::Cons
                             | FragmentObjectShape::BigInt
                             | FragmentObjectShape::Float
+                    | FragmentObjectShape::Ref
+                    | FragmentObjectShape::Port
+                    | FragmentObjectShape::Pid
                     )
             })
             .then_some(self.imported_allocation_words)
