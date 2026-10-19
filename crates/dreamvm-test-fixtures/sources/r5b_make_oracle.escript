@@ -3,7 +3,7 @@
 %%
 %% R5b distributed-application placement oracle generator (committed +
 %% reproducible). ADR 0008 differential oracle for the 2-daemon placement
-%% end-to-end: it captures what C BEAM (the pinned OTP 29.0.1) does with the
+%% end-to-end: it captures what C BEAM does with the
 %% IDENTICAL `{distributed, App, [n1, n2]}` + `sync_nodes` configuration the
 %% DREAM 2-daemon acceptance probe boots, so DREAM's behaviour can be asserted
 %% byte/term-for-term against the reference.
@@ -35,7 +35,7 @@
 %% short-names (n1/n2) are normalised in the output so the host part (which
 %% varies per CI box) never enters the committed bytes.
 %%
-%% Run against the mise-pinned OTP 29.0.1:
+%% Run against the mise-pinned OTP:
 %%
 %%   cd crates/dreamvm-test-fixtures
 %%   mise exec -- escript sources/r5b_make_oracle.escript
@@ -94,7 +94,9 @@ main(_) ->
         S1 = app_status(Peer1),
         S2 = app_status(Peer2),
         Oracle = {placement_oracle, [{n1, S1}, {n2, S2}]},
-        Bytes = unicode:characters_to_binary(io_lib:format("~tp.~n", [Oracle])),
+        Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
+        Term = io_lib:format("~tp.~n", [Oracle]),
+        Bytes = unicode:characters_to_binary([Header, Term]),
         ok = file:write_file(filename:join(OutDir, "placement.oracle"), Bytes),
         io:format("R5b oracle written to ~s: ~p~n", [OutDir, Oracle])
     after
@@ -212,3 +214,13 @@ host() ->
     %% Short-name host: the part after @ in the controller node name.
     [_, H] = string:split(atom_to_list(node()), "@"),
     H.
+
+read_otp_version() ->
+    Release = erlang:system_info(otp_release),
+    Path = filename:join([code:root_dir(), "releases", Release, "OTP_VERSION"]),
+    case file:read_file(Path) of
+        {ok, Bytes} ->
+            string:trim(binary_to_list(Bytes));
+        {error, Reason} ->
+            erlang:error({read_otp_version_failed, Path, Reason})
+    end.

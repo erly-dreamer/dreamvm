@@ -21,12 +21,15 @@ pub fn check() -> Result<(), String> {
     let pinned = read_pinned_otp_version(&root)?;
     check_matrix_agreement(&root, &pinned)?;
     let mut mismatches: Vec<(std::path::PathBuf, String)> = Vec::new();
-    walk_test_tomls(&root.join("crates"), &mut |path| {
+    walk_stamped_test_files(&root.join("crates"), &mut |path| {
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
+        let is_oracle = path.extension().and_then(|e| e.to_str()) == Some("oracle");
+        let mut found_stamp = false;
         for (lineno, line) in text.lines().enumerate() {
             if let Some(value) = extract_otp_version(line) {
+                found_stamp = true;
                 // The stamp is usually the bare version ("29.0.5"), but some
                 // oracles record a descriptive provenance string that embeds
                 // it ("jiffy 2.0.1 (SHA ...), driven under OTP 29.0.5"). The
@@ -41,6 +44,13 @@ pub fn check() -> Result<(), String> {
                 // An oracle records exactly one otp_version stamp; stop after it.
                 break;
             }
+        }
+        if is_oracle && !found_stamp {
+            mismatches.push((
+                path.to_path_buf(),
+                "missing OTP version stamp (expected `%% OTP (mise-pinned canonical): ...`)"
+                    .to_string(),
+            ));
         }
     });
     if mismatches.is_empty() {
@@ -119,7 +129,8 @@ fn check_matrix_agreement(root: &Path, mise_pinned: &str) -> Result<(), String> 
 
 /// Extract the recorded OTP version from one line, whether it is the
 /// structured TOML field (`otp_version = "29.0.5"`, dreamvm's oracle
-/// convention) or the provenance comment (`# OTP ... 29.0.5`). Returns the
+/// convention), the TOML provenance comment (`# OTP ... 29.0.5`), or
+/// the Erlang oracle comment (`%% OTP ... 29.0.5`). Returns the
 /// version so it can be compared to the pin.
 fn extract_otp_version(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
@@ -133,28 +144,60 @@ fn extract_otp_version(line: &str) -> Option<String> {
     {
         return rest.split('"').next().map(str::to_string);
     }
-    // Comment form: `# OTP (mise-pinned canonical): 29.0.5` and close
-    // variants -- the trailing version token after the last colon.
-    let version = trimmed.strip_prefix("# OTP")?.rsplit(':').next()?.trim();
+    // Comment form: `# OTP (mise-pinned canonical): 29.0.5` or `%% OTP (mise-pinned canonical): 29.0.5`
+    // and close variants -- the trailing version token after the last colon.
+    let comment_rest = trimmed
+        .strip_prefix("# OTP")
+        .or_else(|| trimmed.strip_prefix("%% OTP"))?;
+    let version = comment_rest.rsplit(':').next()?.trim();
     (!version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'))
         .then(|| version.to_string())
 }
 
-fn walk_test_tomls(dir: &Path, cb: &mut dyn FnMut(&Path)) {
+fn walk_stamped_test_files(dir: &Path, cb: &mut dyn FnMut(&Path)) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_test_tomls(&path, cb);
+            walk_stamped_test_files(&path, cb);
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             let looks_like_test_data = path
                 .components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some("tests") | Some("fixtures")));
-            if looks_like_test_data && name.ends_with(".toml") {
+            if looks_like_test_data && (name.ends_with(".toml") || name.ends_with(".oracle")) {
                 cb(&path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_field_form() {
+        assert_eq!(
+            extract_otp_version("otp_version = \"29.0.5\""),
+            Some("29.0.5".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_hash_comment_form() {
+        assert_eq!(
+            extract_otp_version("# OTP (mise-pinned canonical): 29.0.5"),
+            Some("29.0.5".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_erlang_comment_form() {
+        assert_eq!(
+            extract_otp_version("%% OTP (mise-pinned canonical): 29.0.5"),
+            Some("29.0.5".to_string())
+        );
     }
 }

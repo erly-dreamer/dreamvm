@@ -99,13 +99,17 @@ pub const NODE_NAMES: [&str; 3] = ["n1@127.0.0.1", "n2@127.0.0.1", "n3@127.0.0.1
 /// strict acceptance recipe turns the same absence into a failure. Once an
 /// installation is selected, callers must treat missing contents as an error.
 pub fn require_otp(context: &str) -> Option<OtpInstallation> {
-    match OtpInstallation::discover() {
-        Ok(otp) => Some(otp),
-        Err(error) => {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) if error.is_absent() => {
             unavailable(format!("{context}: {error}"));
-            None
+            return None;
         }
-    }
+        Err(error) => panic!("{context}: OTP discovery failed: {error}"),
+    };
+    otp.require_canonical_beam()
+        .unwrap_or_else(|error| panic!("{context}: oracle must be canonical C BEAM: {error}"));
+    Some(otp)
 }
 
 /// Resolve a required executable from an already selected OTP installation.

@@ -18,9 +18,8 @@
 //! render the same on both sides because they are the same term.
 
 use std::path::Path;
-use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 const LOADER_ORACLE_REL: &str = "crates/dreamvm-loader/tests/oracles/loader_oracle.toml";
 const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
@@ -137,15 +136,15 @@ pub(crate) fn verify_loader_oracle() -> Result<(), String> {
 }
 
 fn build_loader_oracle_toml() -> Result<(String, String), String> {
-    if !mise_available() {
+    let root = workspace_root()?;
+    if !mise_available(&root) {
         return Err(
             "mise not found on PATH; install it and run `mise install` to activate pinned OTP"
                 .to_string(),
         );
     }
 
-    let root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&root)?;
+    let otp_version = verify_resolved_otp_version(&root)?;
     let fixtures_dir = root.join(FIXTURES_REL);
     let mut projections = Vec::with_capacity(FIXTURES.len());
 
@@ -157,13 +156,13 @@ fn build_loader_oracle_toml() -> Result<(String, String), String> {
                 path.display()
             ));
         }
-        projections.push((fixture, project_fixture(&path)?));
+        projections.push((fixture, project_fixture(&root, &path)?));
     }
 
     Ok((render_oracle(&otp_version, &projections), otp_version))
 }
 
-fn project_fixture(path: &Path) -> Result<Projection, String> {
+fn project_fixture(workspace_root: &Path, path: &Path) -> Result<Projection, String> {
     let path = path
         .to_str()
         .ok_or_else(|| format!("fixture path is not UTF-8: {}", path.display()))?;
@@ -241,7 +240,7 @@ lists:foreach(
 halt()."#
     );
 
-    let output = Command::new("mise")
+    let output = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", &eval])
         .output()
         .map_err(|error| format!("running beam_disasm:file/1 for {path}: {error}"))?;

@@ -47,11 +47,9 @@
 //!   `erts/emulator/beam/erl_gc.c:219-234` -- `gc_cost` static inline.
 //!   `erts/emulator/beam/erl_process.c:9559-9575` -- `scheduler_gc_proc`.
 
-use std::process::Command;
-
 use super::{
-    compile_term_formatter, mise_available, read_pinned_otp_version, render_expected_values,
-    workspace_root,
+    compile_term_formatter, mise_available, mise_in_workspace, render_expected_values,
+    verify_resolved_otp_version, workspace_root,
 };
 
 /// The committed gc_stress oracle path, relative to the workspace root.
@@ -120,14 +118,14 @@ fn parse_entries(committed: &str) -> Result<GcStressFile, String> {
 /// oracle is written; the gc_accounting oracle and formula checks are
 /// spot-checked only.
 pub fn gen_gc_oracle() -> Result<(), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // 1. Fully regenerate the gc_stress oracle.
     let (toml, _otp_version, n) = build_gc_stress_oracle_toml()?;
@@ -140,10 +138,10 @@ pub fn gen_gc_oracle() -> Result<(), String> {
     );
 
     // 2. Run the GC reduction-cost formula spot-check.
-    gc_reduction_count_check(&otp_version)?;
+    gc_reduction_count_check(&workspace_root, &otp_version)?;
 
     // 3. Run the gc_accounting invariant spot-check (the gc_stats_probe probe).
-    gc_accounting_oracle_check(&otp_version)?;
+    gc_accounting_oracle_check(&workspace_root, &otp_version)?;
 
     Ok(())
 }
@@ -182,14 +180,14 @@ pub fn verify_gc_oracle() -> Result<(), String> {
 /// oracle TOML in memory. Returns `(toml, otp_version, entry_count)`. Spawns
 /// `erl` once but writes nothing.
 fn build_gc_stress_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(GC_STRESS_ORACLE_REL);
 
     let committed = std::fs::read_to_string(&oracle_path)
@@ -197,9 +195,9 @@ fn build_gc_stress_oracle_toml() -> Result<(String, String, usize), String> {
     let parsed = parse_entries(&committed)?;
 
     // Compile the canonical numeric term formatter (see compile_term_formatter).
-    let fmt_dir = compile_term_formatter()?;
+    let fmt_dir = compile_term_formatter(&workspace_root)?;
 
-    let captured = drive_entries(fmt_dir.path(), &parsed)?;
+    let captured = drive_entries(&workspace_root, fmt_dir.path(), &parsed)?;
 
     let toml = render_expected_values(
         &committed,
@@ -214,6 +212,7 @@ fn build_gc_stress_oracle_toml() -> Result<(String, String, usize), String> {
 /// Drive every non-curated gc_stress entry's `otp_expr` through a single
 /// `erl -noshell` program and record OTP's output keyed by entry position.
 fn drive_entries(
+    workspace_root: &std::path::Path,
     fmt_dir: &std::path::Path,
     parsed: &GcStressFile,
 ) -> Result<std::collections::HashMap<usize, String>, String> {
@@ -237,7 +236,7 @@ fn drive_entries(
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",
@@ -293,7 +292,10 @@ fn drive_entries(
 ///   `erts/emulator/beam/erl_gc.c:219-234` -- `gc_cost` static inline.
 ///   `erts/emulator/beam/erl_process.c:9559-9575` -- `scheduler_gc_proc`
 ///     deducts the returned cost from the process's `fcalls` budget.
-fn gc_reduction_count_check(otp_version: &str) -> Result<(), String> {
+fn gc_reduction_count_check(
+    workspace_root: &std::path::Path,
+    otp_version: &str,
+) -> Result<(), String> {
     let formula_expr = "\
         GcCost = fun(L, R) -> \
             Reds = L div 10 + R div 100, \
@@ -307,7 +309,7 @@ fn gc_reduction_count_check(otp_version: &str) -> Result<(), String> {
         io:format(\"gc_cost_formula ok~n\"), \
         halt(0).";
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", formula_expr])
         .output()
         .map_err(|e| format!("spawning erl -noshell for gc-reduction-count check: {e}"))?;
@@ -367,7 +369,10 @@ fn gc_reduction_count_check(otp_version: &str) -> Result<(), String> {
 /// OTP citations:
 ///   `erts/emulator/beam/erl_bif_info.c` -- `process_info_2` `minor_gcs` key.
 ///   `erts/emulator/beam/erl_process.c:9559-9575` -- reduction accounting.
-fn gc_accounting_oracle_check(otp_version: &str) -> Result<(), String> {
+fn gc_accounting_oracle_check(
+    workspace_root: &std::path::Path,
+    otp_version: &str,
+) -> Result<(), String> {
     // Use proplists:get_value/2 instead of a local helper function:
     // erl -eval does not support defining module-level functions, so the
     // old get_minor_gcs/1 pattern is replaced with the standard OTP call.
@@ -394,7 +399,7 @@ fn gc_accounting_oracle_check(otp_version: &str) -> Result<(), String> {
                       [R, MinA - MinB, RedA - RedB]) \
         end, halt(0).";
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", probe_expr])
         .output()
         .map_err(|e| format!("spawning erl -noshell for gc-accounting-oracle check: {e}"))?;

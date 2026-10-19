@@ -37,9 +37,7 @@
 //! The DREAM-side oracle test (`tests/oracle.rs`) replays every entry against
 //! DREAM's crypto BIFs and asserts the output bytes (or exception) match.
 
-use std::process::Command;
-
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// The committed crypto oracle path, relative to the workspace root.
 const CRYPTO_ORACLE_REL: &str = "crates/dreamvm-bif-crypto/tests/oracles/crypto_oracle.toml";
@@ -554,14 +552,14 @@ pub fn verify_crypto_oracle() -> Result<(), String> {
 /// memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` but writes
 /// nothing -- both the write and verify paths build on this.
 fn build_crypto_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(CRYPTO_ORACLE_REL);
 
     // Preserve the committed `generated_at` so a no-op regeneration is
@@ -591,7 +589,7 @@ fn build_crypto_oracle_toml() -> Result<(String, String, usize), String> {
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(&workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
         .output()
         .map_err(|e| format!("spawning erl -noshell for crypto oracle generation: {e}"))?;

@@ -32,9 +32,8 @@
 //! missing toolchain rather than rewriting the committed file from nothing.
 
 use std::collections::HashMap;
-use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// The committed zstd oracle path, relative to the workspace root.
 const ZSTD_ORACLE_REL: &str = "crates/dreamvm-bif-zstd/tests/oracles/zstd_oracle.toml";
@@ -174,20 +173,20 @@ pub(crate) fn verify_zstd_oracle() -> Result<(), String> {
 /// in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` once and
 /// writes nothing; both the write and verify paths build on this.
 fn build_zstd_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(ZSTD_ORACLE_REL);
 
     let committed = std::fs::read_to_string(&oracle_path)
         .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
     let entries = parse_entries(&committed)?;
-    let captured = drive_entries(&entries)?;
+    let captured = drive_entries(&workspace_root, &entries)?;
     let toml = render_toml(&committed, &entries, &captured)?;
     Ok((toml, otp_version, entries.len()))
 }
@@ -259,7 +258,10 @@ fn dict_program(idx: usize, e: &ZstdEntry) -> String {
 
 /// Run every entry through a single `erl -noshell` program and collect the
 /// authored values, keyed by entry index and then by field name.
-fn drive_entries(entries: &[ZstdEntry]) -> Result<Captured, String> {
+fn drive_entries(
+    workspace_root: &std::path::Path,
+    entries: &[ZstdEntry],
+) -> Result<Captured, String> {
     let mut prog = String::from(PRELUDE);
     for (idx, e) in entries.iter().enumerate() {
         match e.kind.as_str() {
@@ -273,7 +275,7 @@ fn drive_entries(entries: &[ZstdEntry]) -> Result<Captured, String> {
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
         .output()
         .map_err(|e| format!("spawning erl -noshell for zstd oracle generation: {e}"))?;

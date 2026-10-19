@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use digest::Digest;
 use sha2::Sha256;
 
-use crate::oracle::{mise_available, read_pinned_otp_version};
+use crate::oracle::{mise_available, mise_in_workspace, verify_resolved_otp_version};
 use crate::workspace::workspace_root;
 
 /// A pair of (sources, outputs) directories the `gen-fixtures` and
@@ -104,14 +104,14 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
 pub fn cmd_gen_fixtures(force: bool) -> Result<(), String> {
     let start = Instant::now();
 
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // Every location is attempted even if an earlier one reports a compile
     // failure: one flaky fixture must not stop the rest of the sweep from
@@ -489,7 +489,8 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
 /// but writes into temporary directories. An empty `filters` slice checks the
 /// whole corpus. Otherwise, each entry selects one fixture stem.
 pub fn cmd_verify_fixtures_deep(filters: &[String]) -> Result<(), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err(
             "mise not found on PATH; verify-fixtures-deep needs the pinned OTP toolchain. \
              Install it with `mise install`, then retry."
@@ -497,8 +498,7 @@ pub fn cmd_verify_fixtures_deep(filters: &[String]) -> Result<(), String> {
         );
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let requested: HashSet<&str> = filters.iter().map(String::as_str).collect();
     let mut found: HashSet<String> = HashSet::new();
     let mut mismatches = Vec::new();
@@ -632,7 +632,8 @@ fn fixture_byte_mismatch(committed: &[u8], generated: &[u8]) -> Option<(String, 
 /// Requires the pinned OTP toolchain (mise); errors with a clear message if
 /// mise is unavailable.
 pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err(
             "mise not found on PATH; verify-otp-fixtures needs the pinned \
              OTP toolchain to locate the reference .beam files. Install via \
@@ -641,8 +642,7 @@ pub fn cmd_verify_otp_fixtures() -> Result<(), String> {
         );
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let otp_dir = workspace_root
         .join("crates")
         .join("dreamvm-test-fixtures")
@@ -756,7 +756,7 @@ fn resolve_otp_module_locations(
     workspace_root: &Path,
     modules: &[String],
 ) -> Result<Vec<OtpModuleLocation>, String> {
-    let mut command = Command::new("mise");
+    let mut command = mise_in_workspace(workspace_root);
     command
         .args([
             "exec",
@@ -767,8 +767,7 @@ fn resolve_otp_module_locations(
             OTP_MODULE_LOCATIONS_EVAL,
             "-extra",
         ])
-        .args(modules)
-        .current_dir(workspace_root);
+        .args(modules);
 
     let out = command
         .output()
@@ -2828,7 +2827,7 @@ arith     = \"cafebabe\"\n\
             fixtures_dir: fixtures_dir.clone(),
         };
         let workspace_root = workspace_root().expect("workspace root");
-        let otp_version = read_pinned_otp_version(&workspace_root).expect("pinned OTP version");
+        let otp_version = verify_resolved_otp_version(&workspace_root).expect("pinned OTP version");
 
         let err = gen_one_location(&loc, &workspace_root, &otp_version, true)
             .expect_err("a broken source must be reported, not silently swallowed");

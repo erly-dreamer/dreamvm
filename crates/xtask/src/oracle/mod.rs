@@ -316,7 +316,45 @@ use crate::workspace::workspace_root;
 ///
 /// Shared by the interp and BIF oracle regenerators (both author term values
 /// from OTP output -- ADR 0008 amendment).
-pub(crate) fn compile_term_formatter() -> Result<tempfile::TempDir, String> {
+pub(crate) fn mise_in_workspace(workspace_root: &Path) -> Command {
+    let mut cmd = Command::new("mise");
+    cmd.current_dir(workspace_root);
+    cmd
+}
+
+pub(crate) fn verify_resolved_otp_version(workspace_root: &Path) -> Result<String, String> {
+    let pinned = read_pinned_otp_version(workspace_root)?;
+    let out = mise_in_workspace(workspace_root)
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            "{ok,B}=file:read_file(filename:join([code:root_dir(),\"releases\",erlang:system_info(otp_release),\"OTP_VERSION\"])),io:put_chars(string:trim(B)),halt().",
+        ])
+        .output()
+        .map_err(|e| format!("spawning erl to verify OTP_VERSION: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "erl failed querying live OTP_VERSION (exit {}):\n{}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if actual != pinned {
+        return Err(format!(
+            "resolved erl OTP_VERSION {actual:?} does not match mise.toml pin {pinned:?}"
+        ));
+    }
+
+    Ok(actual)
+}
+
+pub(crate) fn compile_term_formatter(workspace_root: &Path) -> Result<tempfile::TempDir, String> {
     const FORMATTER_SRC: &str = r##"-module(dream_oracle_fmt).
 -export([fmt/1]).
 fmt(T) -> lists:flatten(f(T)).
@@ -350,7 +388,7 @@ fmt_list([H|T], Acc) ->
     std::fs::write(&src_path, FORMATTER_SRC)
         .map_err(|e| format!("writing the oracle formatter source: {e}"))?;
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",
@@ -372,13 +410,13 @@ fmt_list([H|T], Acc) ->
     Ok(dir)
 }
 
-/// True if `mise` is on PATH and functional.
+/// True if `mise` is on PATH and functional in the workspace.
 ///
 /// A plain `mise exec -- erlc` with no source args exits non-zero but the
 /// spawn itself succeeds if mise is installed. `is_ok()` on the status result
 /// checks only that the OS could launch the process, not the exit code.
-pub(crate) fn mise_available() -> bool {
-    Command::new("mise")
+pub(crate) fn mise_available(workspace_root: &Path) -> bool {
+    mise_in_workspace(workspace_root)
         .args(["exec", "--", "erlc"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -469,8 +507,9 @@ mod tests {
 
     #[test]
     fn canonical_formatter_recurses_through_maps() {
-        let formatter = compile_term_formatter().expect("compile canonical formatter");
-        let output = Command::new("mise")
+        let root = workspace_root().expect("workspace root");
+        let formatter = compile_term_formatter(&root).expect("compile canonical formatter");
+        let output = mise_in_workspace(&root)
             .args(["exec", "--", "erl", "-noshell", "-pa"])
             .arg(formatter.path())
             .args([
@@ -488,5 +527,14 @@ mod tests {
         assert_eq!(rendered, "#{outer=>[<<65>>,<<5:3>>]}");
         dreamvm_test_harness::parse_term_notation(&rendered)
             .expect("canonical nested map and partial-bit output must round-trip");
+    }
+
+    #[test]
+    fn verify_resolved_otp_version_matches_pin() {
+        let root = workspace_root().expect("workspace root");
+        if mise_available(&root) {
+            let version = verify_resolved_otp_version(&root).expect("verify resolved OTP version");
+            assert!(!version.is_empty());
+        }
     }
 }

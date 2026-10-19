@@ -51,11 +51,12 @@
 //! pins them against the pinned OTP per the design's section-7 strategy
 //! (`docs/design/observability/beam-observability-surface.md`).
 
+use super::{
+    mise_available, mise_in_workspace, read_pinned_otp_version, verify_resolved_otp_version,
+    workspace_root,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
-
-use super::{mise_available, read_pinned_otp_version, workspace_root};
 
 /// Path to the committed trace oracle, relative to the workspace root.
 const ORACLE_REL: &str = "crates/dreamvm-sched/tests/oracles/trace_oracle.toml";
@@ -72,14 +73,14 @@ const FIXTURES_REL: &str = "crates/dreamvm-test-fixtures/fixtures";
 pub fn gen_trace_oracle(args: &[String]) -> Result<(), String> {
     let write = args.iter().any(|a| a == "--write");
 
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let fixtures_dir = workspace_root.join(FIXTURES_REL);
     if !fixtures_dir.is_dir() {
         return Err(format!(
@@ -89,7 +90,7 @@ pub fn gen_trace_oracle(args: &[String]) -> Result<(), String> {
     }
 
     // Capture the live OTP sequences.
-    let captured = capture_from_otp(&fixtures_dir)?;
+    let captured = capture_from_otp(&workspace_root, &fixtures_dir)?;
     if captured.is_empty() {
         return Err("OTP capture produced no scenarios; check the escript".to_string());
     }
@@ -253,7 +254,10 @@ pub fn check_trace_oracle() -> Result<(), String> {
 
 /// Run the embedded capture escript under the pinned OTP and parse its output
 /// into a `scenario name -> ordered canonical event lines` map.
-fn capture_from_otp(fixtures_dir: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
+fn capture_from_otp(
+    workspace_root: &Path,
+    fixtures_dir: &Path,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
     // Write the escript to a temp file (escript needs a path; an `-eval`
     // one-liner cannot host the multi-clause workload set).
     let script = escript_source(fixtures_dir);
@@ -261,7 +265,7 @@ fn capture_from_otp(fixtures_dir: &Path) -> Result<BTreeMap<String, Vec<String>>
         std::env::temp_dir().join(format!("dream-trace-oracle-{}.escript", std::process::id()));
     std::fs::write(&tmp, script).map_err(|e| format!("writing capture escript: {e}"))?;
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "escript"])
         .arg(&tmp)
         .output()

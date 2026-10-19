@@ -60,10 +60,10 @@
 //! `parse_term_notation`), so OTP's exact `~p` spacing is irrelevant to it.
 
 use std::collections::HashMap;
-use std::process::Command;
 
 use super::{
-    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+    compile_term_formatter, mise_available, mise_in_workspace, toml_escape,
+    verify_resolved_otp_version, workspace_root,
 };
 
 /// The committed interp oracle path, relative to the workspace root.
@@ -198,14 +198,14 @@ pub fn verify_interp_oracle() -> Result<(), String> {
 /// memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` (once per
 /// fixture) but writes nothing -- both the write and verify paths build on this.
 fn build_interp_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(INTERP_ORACLE_REL);
     let fixtures_dir = workspace_root.join(FIXTURES_REL);
 
@@ -223,7 +223,7 @@ fn build_interp_oracle_toml() -> Result<(String, String, usize), String> {
     // Compile the canonical numeric term formatter into a temp dir, added to
     // every fixture's code path. See `compile_term_formatter` for why `~p` alone
     // is not enough.
-    let fmt_dir = compile_term_formatter()?;
+    let fmt_dir = compile_term_formatter(&workspace_root)?;
 
     // Drive OTP per fixture (one erl spawn per fixture, all that fixture's
     // entries evaluated in a single program). Curated entries are skipped.
@@ -244,6 +244,7 @@ fn build_interp_oracle_toml() -> Result<(String, String, usize), String> {
             .filter(|e| !e.curated && e.fixture == fixture)
             .collect();
         drive_fixture(
+            &workspace_root,
             &fixtures_dir,
             fmt_dir.path(),
             fixture,
@@ -259,6 +260,7 @@ fn build_interp_oracle_toml() -> Result<(String, String, usize), String> {
 /// Drive every (non-curated) entry of one fixture through `erl -noshell` and
 /// record OTP's output keyed by entry name.
 fn drive_fixture(
+    workspace_root: &std::path::Path,
     fixtures_dir: &std::path::Path,
     fmt_dir: &std::path::Path,
     fixture: &str,
@@ -311,7 +313,7 @@ fn drive_fixture(
     args.push("-eval".into());
     args.push(prog);
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(&args)
         .output()
         .map_err(|e| format!("spawning erl -noshell for fixture {fixture}: {e}"))?;

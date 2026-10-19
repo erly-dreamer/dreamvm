@@ -37,9 +37,9 @@
 //!     OTP 28 returned `false` on a second call for an unknown ref; OTP 29
 //!     delegates to `data_publisher:unsubscribe/2` + `flush/1` (always `ok`).
 
-use std::process::Command;
+use std::path::Path;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// Spot-check the committed pg oracle TOML against the pinned OTP.
 ///
@@ -47,14 +47,14 @@ use super::{mise_available, read_pinned_otp_version, workspace_root};
 /// enough because OTP's `pg` keeps scope state in node-local ETS. This command
 /// does not regenerate the file.
 pub fn gen_pg_oracle() -> Result<(), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // Spot-check 1: get_members/2 of a joined group has the joining pid.
     let spot1 = "{ok,_} = pg:start_link(s), \
@@ -62,7 +62,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   [P] = pg:get_members(s, g), \
                   true = (P =:= self()), \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(1, spot1, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 1, spot1, "ok", &otp_version)?;
 
     // Spot-check 2: get_local_members/2 of a joined group has the joining pid.
     let spot2 = "{ok,_} = pg:start_link(s), \
@@ -70,7 +70,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   [P] = pg:get_local_members(s, g), \
                   true = (P =:= self()), \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(2, spot2, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 2, spot2, "ok", &otp_version)?;
 
     // Spot-check 3: which_groups/1 lists joined groups (atom + binary names).
     // Both an atom and a binary are valid group() names (group() :: term()).
@@ -80,7 +80,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   Gs = lists:sort(pg:which_groups(s)), \
                   Gs = lists:sort([g_atom, <<\"g_bin\">>]), \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(3, spot3, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 3, spot3, "ok", &otp_version)?;
 
     // Spot-check 4: get_members/2 with a non-atom Scope returns [] (no guard;
     // ets:lookup_element badarg is caught -- pg.erl lines 369-375).
@@ -88,13 +88,13 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   [] = pg:get_members(42, g), \
                   [] = pg:get_local_members(<<\"x\">>, g), \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(4, spot4, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 4, spot4, "ok", &otp_version)?;
 
     // Spot-check 5: get_members/2 for an unknown group returns [].
     let spot5 = "{ok,_} = pg:start_link(s), \
                   [] = pg:get_members(s, no_such_group), \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(5, spot5, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 5, spot5, "ok", &otp_version)?;
 
     // Spot-check 6: which_groups/1 with a non-atom Scope raises
     // error:function_clause (the `when is_atom(Scope)` clause guard).
@@ -102,14 +102,14 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   {error, function_clause} = \
                     try pg:which_groups(42) catch C:E -> {C, E} end, \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(6, spot6, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 6, spot6, "ok", &otp_version)?;
 
     // Spot-check 7: which_groups/1 for a never-started scope raises
     // error:badarg (ets:match with no try/catch -- pg.erl lines 412-413).
     let spot7 = "{error, badarg} = \
                     try pg:which_groups(never_started) catch C:E -> {C, E} end, \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(7, spot7, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 7, spot7, "ok", &otp_version)?;
 
     // Spot-check 8 (Z3): join/3 with a NON-PID, NON-LIST arg misses the join/3
     // head guard (`when is_pid; is_list`) -> error:function_clause. This pins
@@ -119,7 +119,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   {error, function_clause} = \
                     try pg:join(s, g, notapid) catch C:E -> {C, E} end, \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(8, spot8, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 8, spot8, "ok", &otp_version)?;
 
     // Spot-check 9 (Z3): join/3 with a LIST containing a non-pid passes the
     // head guard, then ensure_local raises error:{nolocal, Bad}. (A non-local
@@ -129,7 +129,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                   {error, {nolocal, notapid}} = \
                     try pg:join(s, g, [notapid]) catch C:E -> {C, E} end, \
                   io:format(\"ok~n\"), halt(0).";
-    run_spot_check(9, spot9, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 9, spot9, "ok", &otp_version)?;
 
     // Spot-check 10 (Z3): demonitor/2 always returns ok in OTP 29.
     // OTP 28 returned `false` for a second call on the same ref; OTP 29
@@ -139,7 +139,7 @@ pub fn gen_pg_oracle() -> Result<(), String> {
                    ok = pg:demonitor(s, Ref), \
                    ok = pg:demonitor(s, Ref), \
                    io:format(\"ok~n\"), halt(0).";
-    run_spot_check(10, spot10, "ok", &otp_version)?;
+    run_spot_check(&workspace_root, 10, spot10, "ok", &otp_version)?;
 
     eprintln!(
         "gen-pg-oracle: all spot-checks passed against OTP {otp_version}:\n\
@@ -163,8 +163,14 @@ pub fn gen_pg_oracle() -> Result<(), String> {
     Ok(())
 }
 
-fn run_spot_check(n: u32, expr: &str, expected: &str, otp_version: &str) -> Result<(), String> {
-    let out = Command::new("mise")
+fn run_spot_check(
+    workspace_root: &Path,
+    n: u32,
+    expr: &str,
+    expected: &str,
+    otp_version: &str,
+) -> Result<(), String> {
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", expr])
         .output()
         .map_err(|e| format!("spawning erl -noshell for pg spot-check {n}: {e}"))?;

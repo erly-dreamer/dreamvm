@@ -15,9 +15,9 @@
 //! A single `erl` run asserts the comparison directions and the derived
 //! allow-set at the default (notice) and a raised (warning) primary threshold.
 
-use std::process::Command;
+use std::path::Path;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// Spot-check the committed logger oracle TOML against the pinned OTP.
 ///
@@ -25,14 +25,14 @@ use super::{mise_available, read_pinned_otp_version, workspace_root};
 /// committed comparison and allow-set entries still hold. This command does not
 /// regenerate the file.
 pub fn gen_logger_oracle() -> Result<(), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // Pin the comparison directions and the allow-sets in one `=` chain. `gt`
     // means the event level is MORE severe than the threshold (passes); allow
@@ -49,7 +49,7 @@ pub fn gen_logger_oracle() -> Result<(), String> {
                  [emergency,alert,critical,error,warning] = \
                    [L || L <- [emergency,alert,critical,error,warning,notice,info,debug], Allow(L, warning)], \
                  io:format(\"ok~n\"), halt(0).";
-    run_probe(probe, "ok", &otp_version)?;
+    run_probe(&workspace_root, probe, "ok", &otp_version)?;
 
     eprintln!(
         "gen-logger-oracle: spot-checks passed against OTP {otp_version}:\n\
@@ -66,8 +66,13 @@ pub fn gen_logger_oracle() -> Result<(), String> {
     Ok(())
 }
 
-fn run_probe(expr: &str, expected: &str, otp_version: &str) -> Result<(), String> {
-    let out = Command::new("mise")
+fn run_probe(
+    workspace_root: &Path,
+    expr: &str,
+    expected: &str,
+    otp_version: &str,
+) -> Result<(), String> {
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", expr])
         .output()
         .map_err(|e| format!("spawning erl -noshell for logger oracle probe: {e}"))?;

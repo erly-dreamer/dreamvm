@@ -38,9 +38,7 @@
 //! spurious timestamp churn) and the verify mode -- used by `gen-all-oracles`
 //! -- can compare byte-for-byte. Bump it deliberately when the OTP pin changes.
 
-use std::process::Command;
-
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// The committed zlib oracle path, relative to the workspace root.
 const ZLIB_ORACLE_REL: &str = "crates/dreamvm-bif-erlang/tests/oracles/zlib_oracle.toml";
@@ -159,21 +157,21 @@ pub fn verify_zlib_oracle() -> Result<(), String> {
 /// Spawns `erl` once but writes nothing -- both the write and verify paths
 /// build on this.
 fn build_zlib_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(ZLIB_ORACLE_REL);
 
     let committed = std::fs::read_to_string(&oracle_path)
         .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
     let parsed = parse_entries(&committed)?;
 
-    let captured = drive_entries(&parsed)?;
+    let captured = drive_entries(&workspace_root, &parsed)?;
 
     let toml = render_toml(&committed, &parsed, &captured)?;
     let n = captured.len();
@@ -187,7 +185,10 @@ fn build_zlib_oracle_toml() -> Result<(String, String, usize), String> {
 /// The program decodes each `input_hex` from a hex literal into a binary,
 /// calls the appropriate `zlib:Function/1`, and hex-encodes the result.
 /// Prints `"IDX|<hex>"` per compression entry.
-fn drive_entries(parsed: &ZlibFile) -> Result<std::collections::HashMap<usize, String>, String> {
+fn drive_entries(
+    workspace_root: &std::path::Path,
+    parsed: &ZlibFile,
+) -> Result<std::collections::HashMap<usize, String>, String> {
     // The hex decoder we embed in the OTP program. Decodes a hex string
     // (provided as a binary literal) into a binary.
     let hex_decode_fn = "HexDecode = fun(Hex) -> \
@@ -221,7 +222,7 @@ fn drive_entries(parsed: &ZlibFile) -> Result<std::collections::HashMap<usize, S
 
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
         .output()
         .map_err(|e| format!("spawning erl -noshell for zlib oracle generation: {e}"))?;

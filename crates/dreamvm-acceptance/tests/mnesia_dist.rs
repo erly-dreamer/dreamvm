@@ -6,9 +6,11 @@
 //! (`change_config(extra_db_nodes, [N2])`), replicate `ram_copies` and
 //! `disc_copies` tables both directions, run cross-node transactions /
 //! `sync_transaction` / dirty ops, and agree on `system_info(tables)` -- every
-//! step asserted against the values OTP produces for the identical sequence (the
-//! `mnesia_dist_driver.erl` fixture run on two `erl` peer nodes; the oracle is
-//! recorded inline next to each assertion).
+//! step asserted against the values OTP produces for the identical sequence,
+//! verified against the committed C BEAM oracle produced by
+//! `crates/dreamvm-test-fixtures/sources/mnesia_dist_make_oracle.escript`
+//! (`crates/dreamvm-test-fixtures/fixtures/mnesia_dist/mnesia_dist.oracle`),
+//! capturing what pinned OTP 29.0.5 produces for the identical sequence.
 //!
 //! # The blocker this test gates (now fixed)
 //!
@@ -47,7 +49,7 @@
 
 mod harness;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{self, ClusterLab, NodeSpec};
@@ -163,6 +165,30 @@ fn drive_until(
     }
 }
 
+/// Read `{mnesia_dist_oracle, [{scenario, [{step, Observable}, ...]}]}` and return the
+/// observable atom or term representation for a given step.
+fn oracle_step(scenario: &str, step: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-test-fixtures/fixtures/mnesia_dist/mnesia_dist.oracle");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read mnesia_dist oracle {}: {e}", path.display()));
+    let scen_needle = format!("{{{scenario},");
+    let scen_start = text
+        .find(&scen_needle)
+        .unwrap_or_else(|| panic!("oracle missing {scenario} scenario: {text:?}"));
+    let scen_rest = &text[scen_start + scen_needle.len()..];
+    let step_needle = format!("{{{step},");
+    let step_start = scen_rest
+        .find(&step_needle)
+        .unwrap_or_else(|| panic!("oracle {scenario} missing {step} step: {text:?}"));
+    let rest = &scen_rest[step_start + step_needle.len()..];
+    rest.trim_start()
+        .split(|c: char| c == '}' || c == ',' || c == ']' || c.is_whitespace())
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| panic!("oracle {scenario}.{step} observable unparsable: {text:?}"))
+        .to_owned()
+}
+
 #[test]
 #[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn two_node_mnesia_replicates_matching_otp() {
@@ -224,34 +250,38 @@ fn two_node_mnesia_replicates_matching_otp() {
 
     // OTP: sr_default -> {down, Pid, normal}. With {reply, error_only}, a
     // successful spawn sends NO spawn_reply; the result is the monitor DOWN.
+    let exp_sr_default = oracle_step("replicates", "sr_default");
     let sr_default = drive(&lab, N1, "sr_default", &[N2]);
     assert!(
-        sr_default.contains("down") && sr_default.contains("normal"),
+        sr_default.contains(&exp_sr_default) && sr_default.contains("normal"),
         "spawn_request {{reply, error_only}} must deliver the monitor DOWN (no \
-         success spawn_reply) -- OTP: {{down, Pid, normal}}. got {sr_default:?}"
+         success spawn_reply) -- OTP oracle: {exp_sr_default}. got {sr_default:?}"
     );
 
     // OTP: sr_customtag -> {custom_down, Pid, normal}. {reply_tag, T} +
     // {monitor, [{tag, T}]} rename the spawn_reply / DOWN tags. This is the exact
     // erpc:multicall shape.
+    let exp_sr_custom = oracle_step("replicates", "sr_customtag");
     let sr_custom = drive(&lab, N1, "sr_customtag", &[N2]);
     assert!(
-        sr_custom.contains("custom_down") && sr_custom.contains("normal"),
+        sr_custom.contains(&exp_sr_custom) && sr_custom.contains("normal"),
         "spawn_request {{reply_tag, T}}+{{monitor, [{{tag, T}}]}} must deliver the \
-         CUSTOM-tagged monitor DOWN -- OTP: {{custom_down, Pid, normal}}. got \
+         CUSTOM-tagged monitor DOWN -- OTP oracle: {exp_sr_custom}. got \
          {sr_custom:?} (a `wrong_default_*` value means the custom tag was ignored)"
     );
 
     // OTP: erpc_multicall -> [{ok, N2}]; rpc_multicall -> {[N2], []}.
+    let exp_erpc = oracle_step("replicates", "erpc_multicall");
     let erpc_mc = drive(&lab, N1, "erpc_multicall", &[N2]);
     assert!(
-        erpc_mc.contains("ok") && erpc_mc.contains(N2),
-        "erpc:multicall([N2], erlang, node, []) -- OTP: [{{ok, '{N2}'}}]. got {erpc_mc:?}"
+        erpc_mc.contains(&exp_erpc) && erpc_mc.contains(N2),
+        "erpc:multicall([N2], erlang, node, []) -- OTP oracle: {exp_erpc}. got {erpc_mc:?}"
     );
+    let exp_rpc = oracle_step("replicates", "rpc_multicall");
     let rpc_mc = drive(&lab, N1, "rpc_multicall", &[N2]);
     assert!(
         rpc_mc.contains(N2),
-        "rpc:multicall([N2], erlang, node, []) -- OTP: {{['{N2}'], []}}. got {rpc_mc:?}"
+        "rpc:multicall([N2], erlang, node, []) -- OTP oracle: {exp_rpc}. got {rpc_mc:?}"
     );
 
     // --- mnesia 2-node: cluster form ------------------------------------------
@@ -266,10 +296,11 @@ fn two_node_mnesia_replicates_matching_otp() {
     );
 
     // OTP: {ok, ['mddn2@127.0.0.1']}.
+    let exp_join = oracle_step("replicates", "join");
     let join = drive(&lab, N1, "join", &[N2]);
     assert!(
-        join.contains("ok") && join.contains(N2),
-        "mnesia:change_config(extra_db_nodes, [N2]) -- OTP: {{ok, ['{N2}']}}. got {join:?}"
+        join.contains(&exp_join) && join.contains(N2),
+        "mnesia:change_config(extra_db_nodes, [N2]) -- OTP oracle: {exp_join}. got {join:?}"
     );
 
     // OTP: both running -> ['mddn1@...','mddn2@...'] on each node.
@@ -293,32 +324,35 @@ fn two_node_mnesia_replicates_matching_otp() {
     );
 
     // write on n1 -> read on n2.
+    let exp_v1 = oracle_step("replicates", "twrite_n1_read_n2");
     assert!(
-        drive(&lab, N1, "twrite", &["t", "k1", "v_from_n1"]).contains("ok"),
+        drive(&lab, N1, "twrite", &["t", "k1", &exp_v1]).contains("ok"),
         "n1 twrite"
     );
     let r = drive(&lab, N2, "tread", &["t", "k1"]);
     assert!(
-        r.contains("ok") && r.contains("v_from_n1"),
-        "n1 write must replicate to n2 -- OTP: {{ok, v_from_n1}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_v1),
+        "n1 write must replicate to n2 -- OTP oracle: {exp_v1}. got {r:?}"
     );
     // write on n2 -> read on n1.
+    let exp_v2 = oracle_step("replicates", "twrite_n2_read_n1");
     assert!(
-        drive(&lab, N2, "twrite", &["t", "k2", "v_from_n2"]).contains("ok"),
+        drive(&lab, N2, "twrite", &["t", "k2", &exp_v2]).contains("ok"),
         "n2 twrite"
     );
     let r = drive(&lab, N1, "tread", &["t", "k2"]);
     assert!(
-        r.contains("ok") && r.contains("v_from_n2"),
-        "n2 write must replicate to n1 -- OTP: {{ok, v_from_n2}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_v2),
+        "n2 write must replicate to n1 -- OTP oracle: {exp_v2}. got {r:?}"
     );
 
     // dirty ops replicate. `dirty_write` is `async_dirty`: it returns once the
     // LOCAL apply is done and replicates to n2 asynchronously (OTP semantics --
     // C BEAM misses an immediate remote read under load too), so poll the remote
     // read for the async arrival rather than reading it once.
+    let exp_dirty = oracle_step("replicates", "dwrite");
     assert!(
-        drive(&lab, N1, "dwrite", &["t", "k3", "dirty_n1"]).contains("ok"),
+        drive(&lab, N1, "dwrite", &["t", "k3", &exp_dirty]).contains("ok"),
         "n1 dirty_write"
     );
     let r = drive_until(
@@ -326,24 +360,25 @@ fn two_node_mnesia_replicates_matching_otp() {
         N2,
         "dread",
         &["t", "k3"],
-        |s| s.contains("ok") && s.contains("dirty_n1"),
+        |s| s.contains("ok") && s.contains(&exp_dirty),
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains("dirty_n1"),
-        "dirty_write on n1 must replicate to n2 (async_dirty) -- OTP: {{ok, dirty_n1}}. \
+        r.contains("ok") && r.contains(&exp_dirty),
+        "dirty_write on n1 must replicate to n2 (async_dirty) -- OTP oracle: {exp_dirty}. \
          got {r:?}"
     );
 
     // sync_transaction.
+    let exp_sync = oracle_step("replicates", "sync_twrite");
     assert!(
-        drive(&lab, N1, "sync_twrite", &["t", "k4", "sync_n1"]).contains("ok"),
+        drive(&lab, N1, "sync_twrite", &["t", "k4", &exp_sync]).contains("ok"),
         "n1 sync_twrite"
     );
     let r = drive(&lab, N2, "tread", &["t", "k4"]);
     assert!(
-        r.contains("ok") && r.contains("sync_n1"),
-        "sync_transaction on n1 must replicate to n2 -- OTP: {{ok, sync_n1}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_sync),
+        "sync_transaction on n1 must replicate to n2 -- OTP oracle: {exp_sync}. got {r:?}"
     );
 
     // --- replicated disc_copies table -----------------------------------------
@@ -364,32 +399,35 @@ fn two_node_mnesia_replicates_matching_otp() {
         drive(&lab, N2, "wait_tables", &["disc"]).contains("ok"),
         "n2 wait_for_tables([d])"
     );
+    let exp_disc_v1 = oracle_step("replicates", "twrite_disc");
     assert!(
-        drive(&lab, N1, "twrite", &["d", "dk1", "disc_v1"]).contains("ok"),
+        drive(&lab, N1, "twrite", &["d", "dk1", &exp_disc_v1]).contains("ok"),
         "n1 disc twrite"
     );
     let r = drive(&lab, N2, "tread", &["d", "dk1"]);
     assert!(
-        r.contains("ok") && r.contains("disc_v1"),
-        "disc_copies write on n1 must replicate to n2 -- OTP: {{ok, disc_v1}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_disc_v1),
+        "disc_copies write on n1 must replicate to n2 -- OTP oracle: {exp_disc_v1}. got {r:?}"
     );
 
     // --- storage type + tables agree across nodes -----------------------------
 
+    let exp_storage_t = oracle_step("replicates", "storage_t");
     let s = drive(&lab, N1, "table_storage", &["t", N1]);
     assert!(
-        s.contains("ram_copies"),
-        "t storage on n1 -- OTP: ram_copies. got {s:?}"
+        s.contains(&exp_storage_t),
+        "t storage on n1 -- OTP oracle: {exp_storage_t}. got {s:?}"
     );
     let s = drive(&lab, N2, "table_storage", &["t", N2]);
     assert!(
-        s.contains("ram_copies"),
-        "t storage on n2 -- OTP: ram_copies. got {s:?}"
+        s.contains(&exp_storage_t),
+        "t storage on n2 -- OTP oracle: {exp_storage_t}. got {s:?}"
     );
+    let exp_storage_d = oracle_step("replicates", "storage_d");
     let s = drive(&lab, N1, "table_storage", &["d", N1]);
     assert!(
-        s.contains("disc_copies"),
-        "d storage on n1 -- OTP: disc_copies. got {s:?}"
+        s.contains(&exp_storage_d),
+        "d storage on n1 -- OTP oracle: {exp_storage_d}. got {s:?}"
     );
 
     // system_info(tables) agree: [d, schema, t] on both. The list renders the
@@ -418,8 +456,9 @@ const N4: &str = "mddn4@127.0.0.1";
 /// cover: the ONLINE replication op (`add_table_copy`), the conflict-resolution
 /// policy (`set_master_nodes`), and a net-partition + heal convergence shape --
 /// each driven on a live 2-node DREAM cluster and asserted against the values
-/// OTP 29.0.5 produces for the identical sequence (recorded inline next to each
-/// assertion from the `mnesia_dist_driver.erl` fixture run on two `erl` peers).
+/// OTP 29.0.5 produces for the identical sequence, verified against the committed
+/// C BEAM oracle in `crates/dreamvm-test-fixtures/fixtures/mnesia_dist/mnesia_dist.oracle`
+/// generated by `crates/dreamvm-test-fixtures/sources/mnesia_dist_make_oracle.escript`.
 ///
 /// # What this proves (when green)
 ///
@@ -513,8 +552,9 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     // --- add_table_copy: create on N3 alone, then replicate to N4 -------------
 
     // OTP: create_table(c, [{ram_copies, [N3]}, ..]) -> {atomic, ok} -> "ok".
+    let exp_make_local = oracle_step("add_table_copy_partition", "make_local");
     assert!(
-        drive(&lab, N3, "make_local", &[]).contains("ok"),
+        drive(&lab, N3, "make_local", &[]).contains(&exp_make_local),
         "create ram_copies c on n3 ALONE"
     );
     // Before the copy, c lives on N3 only. OTP: ['mddn3@...'].
@@ -532,10 +572,11 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
 
     // The online replication op. OTP: add_table_copy(c, N4, ram_copies) ->
     // {atomic, ok} -> "ok".
+    let exp_add_copy = oracle_step("add_table_copy_partition", "add_copy");
     let atc = drive(&lab, N3, "add_copy", &[N4, "ram_copies"]);
     assert!(
-        atc.contains("ok") && !atc.contains("aborted"),
-        "mnesia:add_table_copy(c, N4, ram_copies) -- OTP: {{atomic, ok}}. got {atc:?}"
+        atc.contains(&exp_add_copy) && !atc.contains("aborted"),
+        "mnesia:add_table_copy(c, N4, ram_copies) -- OTP oracle: {exp_add_copy}. got {atc:?}"
     );
     assert!(
         drive(&lab, N4, "wait_tables", &["c"]).contains("ok"),
@@ -548,39 +589,42 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         "c ram_copies after add_table_copy must list both -- OTP: ['{N3}','{N4}']. got {after:?}"
     );
     // The pre-existing row carried across to the new copy. OTP: {ok, before_copy}.
+    let exp_before_copy = oracle_step("add_table_copy_partition", "cread_pre");
     let pre = drive(&lab, N4, "cread", &["pre"]);
     assert!(
-        pre.contains("ok") && pre.contains("before_copy"),
-        "add_table_copy must carry pre-existing rows to N4 -- OTP: {{ok, before_copy}}. got {pre:?}"
+        pre.contains("ok") && pre.contains(&exp_before_copy),
+        "add_table_copy must carry pre-existing rows to N4 -- OTP oracle: {exp_before_copy}. got {pre:?}"
     );
 
     // Writes flow both directions through the freshly-added copy.
+    let exp_from_n3 = oracle_step("add_table_copy_partition", "cwrite_n3_read_n4");
     assert!(
-        drive(&lab, N3, "cwrite", &["k1", "from_n3"]).contains("ok"),
+        drive(&lab, N3, "cwrite", &["k1", &exp_from_n3]).contains("ok"),
         "n3 write through replicated c"
     );
     let r = drive(&lab, N4, "cread", &["k1"]);
     assert!(
-        r.contains("ok") && r.contains("from_n3"),
-        "n3 write must replicate to n4 -- OTP: {{ok, from_n3}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_from_n3),
+        "n3 write must replicate to n4 -- OTP oracle: {exp_from_n3}. got {r:?}"
     );
+    let exp_from_n4 = oracle_step("add_table_copy_partition", "cwrite_n4_read_n3");
     assert!(
-        drive(&lab, N4, "cwrite", &["k2", "from_n4"]).contains("ok"),
+        drive(&lab, N4, "cwrite", &["k2", &exp_from_n4]).contains("ok"),
         "n4 write through replicated c"
     );
     let r = drive(&lab, N3, "cread", &["k2"]);
     assert!(
-        r.contains("ok") && r.contains("from_n4"),
-        "n4 write must replicate to n3 -- OTP: {{ok, from_n4}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_from_n4),
+        "n4 write must replicate to n3 -- OTP oracle: {exp_from_n4}. got {r:?}"
     );
 
     // add_table_copy is idempotent-erroring: a copy that already exists aborts.
     // OTP: {aborted, {already_exists, c, N4}} -> "already_exists".
+    let exp_again = oracle_step("add_table_copy_partition", "add_copy_again");
     let again = drive(&lab, N3, "add_copy", &[N4, "ram_copies"]);
     assert!(
-        again.contains("already_exists"),
-        "a duplicate add_table_copy must abort already_exists -- OTP: \
-         {{aborted, {{already_exists, c, '{N4}'}}}}. got {again:?}"
+        again.contains(&exp_again),
+        "a duplicate add_table_copy must abort already_exists -- OTP oracle: {exp_again}. got {again:?}"
     );
 
     // --- set_master_nodes: every form returns the bare atom ok ----------------
@@ -638,10 +682,11 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     );
     // The survivor keeps serving its replica through the partition (its ram copy
     // is intact). OTP: {ok, from_n3}.
+    let exp_cread_part = oracle_step("add_table_copy_partition", "cread_partition");
     let surv = drive(&lab, N3, "cread", &["k1"]);
     assert!(
-        surv.contains("ok") && surv.contains("from_n3"),
-        "n3 must still read c through the partition -- OTP: {{ok, from_n3}}. got {surv:?}"
+        surv.contains("ok") && surv.contains(&exp_cread_part),
+        "n3 must still read c through the partition -- OTP oracle: {exp_cread_part}. got {surv:?}"
     );
 
     // Heal: bring N4 back (same name/dist port). The seed sweep reconnects the
@@ -693,21 +738,23 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         "N4 wait_for_tables([c]) after rejoin"
     );
     // The pre-partition row reappears on N4 (data re-replicated). OTP: {ok, from_n3}.
+    let exp_cread_healed = oracle_step("add_table_copy_partition", "cread_healed");
     let r = drive_until(
         &lab,
         N4,
         "cread",
         &["k1"],
-        |s| s.contains("ok") && s.contains("from_n3"),
+        |s| s.contains("ok") && s.contains(&exp_cread_healed),
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains("from_n3"),
-        "after heal N4 must re-replicate c -- OTP: {{ok, from_n3}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_cread_healed),
+        "after heal N4 must re-replicate c -- OTP oracle: {exp_cread_healed}. got {r:?}"
     );
     // And a fresh post-heal write flows to the re-merged N4. OTP: {ok, post_heal}.
+    let exp_post_heal = oracle_step("add_table_copy_partition", "cwrite_post_heal");
     assert!(
-        drive(&lab, N3, "cwrite", &["k3", "post_heal"]).contains("ok"),
+        drive(&lab, N3, "cwrite", &["k3", &exp_post_heal]).contains("ok"),
         "n3 write after heal"
     );
     let r = drive_until(
@@ -715,12 +762,12 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
         N4,
         "cread",
         &["k3"],
-        |s| s.contains("ok") && s.contains("post_heal"),
+        |s| s.contains("ok") && s.contains(&exp_post_heal),
         Duration::from_secs(30),
     );
     assert!(
-        r.contains("ok") && r.contains("post_heal"),
-        "post-heal write on n3 must replicate to the re-merged n4 -- OTP: {{ok, post_heal}}. got {r:?}"
+        r.contains("ok") && r.contains(&exp_post_heal),
+        "post-heal write on n3 must replicate to the re-merged n4 -- OTP oracle: {exp_post_heal}. got {r:?}"
     );
 
     println!(
@@ -765,13 +812,12 @@ const N6: &str = "mfdn2@127.0.0.1";
 ///
 /// # Oracle
 ///
-/// Recorded from the identical `mnesia_dist_driver` frag sequence run on two real
-/// OTP 29.0.5 `peer` nodes (`frag_node_count -> 2`, `frag_counts -> [2, 2]`,
-/// cross-node `frag_sum -> 2100`, `frag_placement -> {match, _}`, cross-node
-/// `frag_read_one(99) -> {ok, 990}`). The assertions are node-name-PORTABLE
-/// (counts + cross-node scalars, not embedded node atoms), so they encode the
-/// documented `node_pool` distribution semantics rather than an incidental
-/// name-to-fragment mapping.
+/// Recorded in `crates/dreamvm-test-fixtures/fixtures/mnesia_dist/mnesia_dist.oracle`
+/// under the `frag` scenario, generated by `mnesia_dist_make_oracle.escript`
+/// running on two real OTP 29.0.5 `peer` nodes (`frag_node_count -> 2`,
+/// `frag_counts -> [2, 2]`, cross-node `frag_sum -> 2100`, `frag_placement -> {match, _}`,
+/// cross-node `frag_read_one(99) -> {ok, 990}`). The assertions verify each step
+/// against the canonical oracle fixture.
 ///
 /// Self-skips green like the other two when the toolchain / binary is absent or
 /// the cluster never forms in a sandboxed-loopback environment.
@@ -843,75 +889,84 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
 
     // OTP: create_table with frag_properties {n_fragments,4},{node_pool,[N5,N6]},
     // {n_ram_copies,1} -> {atomic, ok} -> "ok".
+    let exp_make_frag = oracle_step("frag", "make_frag");
     let mk = drive(&lab, N5, "make_frag", &[N5, N6]);
     assert!(
-        mk.contains("ok") && !mk.contains("aborted"),
-        "make_frag(N5, N6) fragmented table over node_pool [N5, N6] -- OTP: ok. got {mk:?}"
+        mk.contains(&exp_make_frag) && !mk.contains("aborted"),
+        "make_frag(N5, N6) fragmented table over node_pool [N5, N6] -- OTP oracle: {exp_make_frag}. got {mk:?}"
     );
 
     // Distribution: BOTH nodes hold fragment copies, balanced 2-per-node. The
     // driver folds the `frag_dist` {Node, Count} list into a clean atom so the
     // harness matches an atom (not a Debug-rendered integer), same convention as
     // the `ok` / `ram_copies` matches above. OTP: balanced_across_2.
+    let exp_dist = oracle_step("frag", "frag_distribution");
     let dist = drive(&lab, N5, "frag_distribution", &[]);
     assert!(
-        dist.contains("balanced_across_2"),
+        dist.contains(&exp_dist),
         "the 4 fragments must spread evenly across BOTH nodes in the node_pool \
-         (frag_dist: 2 nodes, 2 fragments each) -- OTP: balanced_across_2. got {dist:?}"
+         (frag_dist: 2 nodes, 2 fragments each) -- OTP oracle: {exp_dist}. got {dist:?}"
     );
 
     // --- cross-node frag access -----------------------------------------------
 
     // Write 1..20 through the frag router on N5 (routes each key to its
     // fragment, wherever that fragment physically lives). OTP: ok.
+    let exp_frag_write = oracle_step("frag", "frag_write");
     assert!(
-        drive(&lab, N5, "frag_write", &[]).contains("ok"),
-        "frag_write 1..20 through the router on n5"
+        drive(&lab, N5, "frag_write", &[]).contains(&exp_frag_write),
+        "frag_write 1..20 through the router on n5 -- OTP oracle: {exp_frag_write}"
     );
 
     // A frag read FROM THE PEER reaches every fragment. The transactional frag
     // write above committed synchronously to each fragment's replica, so the
     // cross-node read is single-shot (no async_dirty race). OTP: frag_sum -> 2100.
+    let exp_frag_sum = oracle_step("frag", "frag_sum");
     let sum = drive(&lab, N6, "frag_sum", &[]);
     assert!(
-        sum.contains("2100"),
+        sum.contains(&exp_frag_sum),
         "a cross-node frag read from n6 must reach every fragment (sum of 20 \
-         values written on n5) -- OTP: 2100. got {sum:?}"
+         values written on n5) -- OTP oracle: {exp_frag_sum}. got {sum:?}"
     );
 
     // Hash placement holds from BOTH nodes: the key -> fragment hash is
     // node-independent bytecode, and the dirty_read reaches the remote fragment
     // copy. OTP: {match, _} from n5 AND n6.
+    let exp_p7 = oracle_step("frag", "frag_placement_7");
     let p_n5 = drive(&lab, N5, "frag_placement", &["7"]);
     assert!(
-        p_n5.contains("match") && !p_n5.contains("mismatch"),
+        p_n5.contains(&exp_p7) && !p_n5.contains("mismatch"),
         "key 7 must physically sit in its hash-predicted fragment, read from n5 -- \
-         OTP: {{match, 3}}. got {p_n5:?}"
+         OTP oracle: {exp_p7}. got {p_n5:?}"
     );
+    let exp_p7_peer = oracle_step("frag", "frag_placement_7_peer");
     let p_n6 = drive(&lab, N6, "frag_placement", &["7"]);
     assert!(
-        p_n6.contains("match") && !p_n6.contains("mismatch"),
+        p_n6.contains(&exp_p7_peer) && !p_n6.contains("mismatch"),
         "key 7 placement must hold from the PEER node too (dirty_read reaches the \
-         remote fragment copy) -- OTP: {{match, 3}}. got {p_n6:?}"
+         remote fragment copy) -- OTP oracle: {exp_p7_peer}. got {p_n6:?}"
     );
 
     // A frag WRITE from the peer routes cross-node into the correct fragment.
     // Write 99 on N6, read it back on N5. OTP: write -> ok, read -> {ok, 990}.
+    let exp_write_99 = oracle_step("frag", "frag_write_one_99");
     assert!(
-        drive(&lab, N6, "frag_write_one", &["99", "990"]).contains("ok"),
-        "frag_write_one(99, 990) through the router on n6"
+        drive(&lab, N6, "frag_write_one", &["99", "990"]).contains(&exp_write_99),
+        "frag_write_one(99, 990) through the router on n6 -- OTP oracle: {exp_write_99}"
     );
+    let exp_read_99 = oracle_step("frag", "frag_read_one_99");
     let r99 = drive(&lab, N5, "frag_read_one", &["99"]);
     assert!(
-        r99.contains("ok") && r99.contains("990"),
+        r99.contains("ok") && r99.contains(&exp_read_99),
         "a frag write on n6 must be readable through the router on n5 -- \
-         OTP: {{ok, 990}}. got {r99:?}"
+         OTP oracle: {exp_read_99}. got {r99:?}"
     );
+    let exp_p99 = oracle_step("frag", "frag_placement_99");
     let p99 = drive(&lab, N5, "frag_placement", &["99"]);
     assert!(
-        p99.contains("match") && !p99.contains("mismatch"),
+        p99.contains(&exp_p99) && !p99.contains("mismatch"),
         "the peer-written key 99 must land in its hash-predicted fragment -- \
-         OTP: {{match, 3}}. got {p99:?}"
+         OTP oracle: {exp_p99}. got {p99:?}"
     );
 
     println!(

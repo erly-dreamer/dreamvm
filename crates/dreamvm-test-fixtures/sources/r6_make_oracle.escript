@@ -3,7 +3,7 @@
 %%
 %% R6 distributed-application FAILOVER + TAKEOVER oracle generator (committed +
 %% reproducible). ADR 0008 differential oracle for the multi-daemon failover/
-%% takeover end-to-end: it captures what C BEAM (the pinned OTP 29.0.1) does
+%% takeover end-to-end: it captures what C BEAM does
 %% with the IDENTICAL `{distributed, App, [n1, n2]}` + `sync_nodes` config the
 %% DREAM acceptance probe boots, when the primary node is killed and then
 %% brought back -- so DREAM's behaviour can be asserted term-for-term against
@@ -49,7 +49,7 @@
 %% the takeover step (see the note printed at generation time if takeover does
 %% not settle deterministically -- the failover subset is always emitted).
 %%
-%% Run against the mise-pinned OTP 29.0.1:
+%% Run against the mise-pinned OTP:
 %%
 %%   cd crates/dreamvm-test-fixtures
 %%   mise exec -- escript sources/r6_make_oracle.escript
@@ -144,7 +144,9 @@ main(_) ->
                     Steps0
             end,
     Oracle = {failover_oracle, Steps},
-    Bytes = unicode:characters_to_binary(io_lib:format("~tp.~n", [Oracle])),
+    Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
+    Term = io_lib:format("~tp.~n", [Oracle]),
+    Bytes = unicode:characters_to_binary([Header, Term]),
     ok = file:write_file(filename:join(OutDir, "failover.oracle"), Bytes),
     io:format("R6 oracle written to ~s: ~p~n", [OutDir, Oracle]),
 
@@ -249,3 +251,13 @@ build_app_ebin(FixturesCrate) ->
 host() ->
     [_, H] = string:split(atom_to_list(node()), "@"),
     H.
+
+read_otp_version() ->
+    Release = erlang:system_info(otp_release),
+    Path = filename:join([code:root_dir(), "releases", Release, "OTP_VERSION"]),
+    case file:read_file(Path) of
+        {ok, Bytes} ->
+            string:trim(binary_to_list(Bytes));
+        {error, Reason} ->
+            erlang:error({read_otp_version_failed, Path, Reason})
+    end.

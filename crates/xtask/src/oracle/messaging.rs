@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 const FIXTURE_DIR: &str = "crates/dreamvm-messaging/tests/fixtures";
 const SOURCE: &str = "messaging_oracle.escript";
@@ -21,7 +21,7 @@ pub fn gen_messaging_oracle() -> Result<(), String> {
     let fixture_dir = root.join(FIXTURE_DIR);
     let source = fixture_dir.join(SOURCE);
     let output = fixture_dir.join(OUTPUT);
-    run_escript(&source, &[output.as_os_str()])?;
+    run_escript(&root, &source, &[output.as_os_str()])?;
     eprintln!(
         "gen-messaging-oracle: wrote {} from pinned OTP",
         output.display()
@@ -37,6 +37,7 @@ pub(crate) fn verify_messaging_oracle() -> Result<(), String> {
     let source = fixture_dir.join(SOURCE);
     let output = fixture_dir.join(OUTPUT);
     run_escript(
+        &root,
         &source,
         [std::ffi::OsStr::new("--verify"), output.as_os_str()].as_slice(),
     )?;
@@ -48,11 +49,11 @@ pub(crate) fn verify_messaging_oracle() -> Result<(), String> {
 }
 
 fn checked_root() -> Result<std::path::PathBuf, String> {
-    if !mise_available() {
+    let root = workspace_root()?;
+    if !mise_available(&root) {
         return Err("mise not found on PATH; install it and run `mise install`".to_string());
     }
-    let root = workspace_root()?;
-    let pinned = read_pinned_otp_version(&root)?;
+    let pinned = verify_resolved_otp_version(&root)?;
     let provenance_path = root.join(FIXTURE_DIR).join(PROVENANCE);
     let provenance = std::fs::read_to_string(&provenance_path)
         .map_err(|e| format!("reading {}: {e}", provenance_path.display()))?;
@@ -72,7 +73,11 @@ fn checked_root() -> Result<std::path::PathBuf, String> {
     Ok(root)
 }
 
-fn run_escript(source: &std::path::Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+fn run_escript(
+    workspace_root: &std::path::Path,
+    source: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+) -> Result<(), String> {
     // The transcript boots a real distributed node (`net_kernel:start/1`),
     // which needs epmd. Start it best-effort: `epmd -daemon` is a no-op when
     // epmd is already running, and if epmd is absent the escript's own
@@ -80,7 +85,7 @@ fn run_escript(source: &std::path::Path, args: &[&std::ffi::OsStr]) -> Result<()
     // (no epmd) fails the messaging transcript with a confusing inet_tcp
     // register/listen error.
     let _ = Command::new("epmd").arg("-daemon").output();
-    let mut command = Command::new("mise");
+    let mut command = mise_in_workspace(workspace_root);
     command
         .args(["exec", "--", "escript"])
         .arg(source)

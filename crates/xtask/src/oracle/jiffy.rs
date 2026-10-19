@@ -58,7 +58,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{compile_term_formatter, mise_available, render_expected_values, workspace_root};
+use super::{
+    compile_term_formatter, mise_available, mise_in_workspace, render_expected_values,
+    verify_resolved_otp_version, workspace_root,
+};
 
 // ---------------------------------------------------------------------------
 // Pinned jiffy version
@@ -170,8 +173,8 @@ fn git_available() -> bool {
 }
 
 /// True if the full NIF-build toolchain (git + cc + mise/erl) is available.
-fn toolchain_available() -> bool {
-    git_available() && cc_available() && mise_available()
+fn toolchain_available(workspace_root: &Path) -> bool {
+    git_available() && cc_available() && mise_available(workspace_root)
 }
 
 // ---------------------------------------------------------------------------
@@ -234,10 +237,14 @@ fn compile_jiffy_nif(jiffy_src: &Path, erl_include: &Path, priv_dir: &Path) -> R
 }
 
 /// Compile the jiffy Erlang modules into `ebin_dir`.
-fn compile_jiffy_erl(jiffy_src: &Path, ebin_dir: &Path) -> Result<(), String> {
+fn compile_jiffy_erl(
+    workspace_root: &Path,
+    jiffy_src: &Path,
+    ebin_dir: &Path,
+) -> Result<(), String> {
     for module in &["jiffy.erl", "jiffy_utf8.erl"] {
         let src = jiffy_src.join("src").join(module);
-        let status = Command::new("mise")
+        let status = mise_in_workspace(workspace_root)
             .args([
                 "exec",
                 "--",
@@ -259,8 +266,8 @@ fn compile_jiffy_erl(jiffy_src: &Path, ebin_dir: &Path) -> Result<(), String> {
 }
 
 /// Resolve `code:root_dir()` for the pinned OTP via `mise exec -- erl`.
-fn erlang_root_dir() -> Result<String, String> {
-    let out = Command::new("mise")
+fn erlang_root_dir(workspace_root: &Path) -> Result<String, String> {
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",
@@ -280,7 +287,7 @@ fn erlang_root_dir() -> Result<String, String> {
 /// Build the jiffy NIF + Erlang modules at the pinned tag into a cached temp
 /// tree and return the `ebin` dir to put on the code path. The NIF `.so` lands
 /// in the sibling `priv/` dir (where jiffy's `on_load` looks for it).
-fn build_jiffy(erl_include: &Path) -> Result<PathBuf, String> {
+fn build_jiffy(workspace_root: &Path, erl_include: &Path) -> Result<PathBuf, String> {
     let tmp = std::env::temp_dir().join(format!("dream-jiffy-oracle-build-{JIFFY_PINNED_TAG}"));
     let jiffy_src = tmp.join("jiffy-src");
     clone_jiffy(&jiffy_src)?;
@@ -293,7 +300,7 @@ fn build_jiffy(erl_include: &Path) -> Result<PathBuf, String> {
     let ebin_dir = tmp.join("jiffy").join("ebin");
     std::fs::create_dir_all(&ebin_dir)
         .map_err(|e| format!("creating {}: {e}", ebin_dir.display()))?;
-    compile_jiffy_erl(&jiffy_src, &ebin_dir)?;
+    compile_jiffy_erl(workspace_root, &jiffy_src, &ebin_dir)?;
 
     Ok(ebin_dir)
 }
@@ -308,6 +315,7 @@ fn build_jiffy(erl_include: &Path) -> Result<PathBuf, String> {
 /// Positional keying keeps the renderer in lock-step and is robust to duplicate
 /// `name` values.
 fn drive_entries(
+    workspace_root: &Path,
     jiffy_ebin: &Path,
     fmt_dir: &Path,
     parsed: &JiffyFile,
@@ -339,7 +347,7 @@ fn drive_entries(
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",
@@ -386,18 +394,19 @@ fn drive_entries(
 /// jiffy + spawns `erl` once but writes nothing -- both the write and verify
 /// paths build on this.
 fn build_jiffy_oracle_toml() -> Result<Option<(String, usize)>, String> {
-    if !toolchain_available() {
+    let workspace_root = workspace_root()?;
+    if !toolchain_available(&workspace_root) {
         return Ok(None);
     }
+    let _otp_version = verify_resolved_otp_version(&workspace_root)?;
 
-    let workspace_root = workspace_root()?;
     let oracle_path = workspace_root.join(JIFFY_ORACLE_REL);
     let committed = std::fs::read_to_string(&oracle_path)
         .map_err(|e| format!("reading committed {}: {e}", oracle_path.display()))?;
     let parsed = parse_entries(&committed)?;
 
     // Locate the Erlang NIF headers; some installs omit them.
-    let erl_root = erlang_root_dir()?;
+    let erl_root = erlang_root_dir(&workspace_root)?;
     let erl_include = PathBuf::from(&erl_root).join("usr").join("include");
     if !erl_include.join("erl_nif.h").exists() {
         eprintln!(
@@ -407,10 +416,10 @@ fn build_jiffy_oracle_toml() -> Result<Option<(String, usize)>, String> {
         return Ok(None);
     }
 
-    let jiffy_ebin = build_jiffy(&erl_include)?;
-    let fmt_dir = compile_term_formatter()?;
+    let jiffy_ebin = build_jiffy(&workspace_root, &erl_include)?;
+    let fmt_dir = compile_term_formatter(&workspace_root)?;
 
-    let captured = drive_entries(&jiffy_ebin, fmt_dir.path(), &parsed)?;
+    let captured = drive_entries(&workspace_root, &jiffy_ebin, fmt_dir.path(), &parsed)?;
     let toml = render_expected_values(
         &committed,
         &parsed.entries,

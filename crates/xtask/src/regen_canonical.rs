@@ -54,10 +54,10 @@ pub fn regen() -> Result<(), String> {
         run_preflight_stage(oracle, &["xtask", oracle], None)?;
     }
 
-    // 4. r4 RELEASES snapshots -- a direct escript against the pinned OTP
-    //    (not an xtask command). It writes into dreamvm-test-fixtures; the
-    //    crate's `include_bytes!` picks the new bytes up on the next build.
-    run_r4_releases_oracle(&root)?;
+    // 4. Test-fixture escript generators -- direct escripts against the pinned OTP
+    //    (not xtask subcommands). They generate .oracle files and release artifacts
+    //    in dreamvm-test-fixtures.
+    run_fixture_escripts(&root)?;
 
     // 5. Re-resolve the upstream conformance corpora. This is the only stage
     //    that needs the network: it re-derives each corpus tag from
@@ -129,17 +129,35 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-zstd-oracle",
 ];
 
-fn run_r4_releases_oracle(root: &Path) -> Result<(), String> {
-    let escript = root.join("crates/dreamvm-test-fixtures/sources/r4_make_oracle.escript");
-    run_external_preflight_stage(
-        "r4 RELEASES oracle",
-        "mise",
-        &["exec", "--", "escript", &escript.to_string_lossy()],
-    )
+/// Every test-fixture escript generator under `crates/dreamvm-test-fixtures/sources/`.
+/// Alphabetical for stable, reviewable diff.
+const FIXTURE_ESCRIPT_GENERATORS: &[&str] = &[
+    "dist_exit_link_make_oracle.escript",
+    "mnesia_dist_make_oracle.escript",
+    "r3_make_relup.escript",
+    "r4_make_oracle.escript",
+    "r5b_make_oracle.escript",
+    "r6_make_oracle.escript",
+    "r7_make_oracle.escript",
+];
+
+fn run_fixture_escripts(root: &Path) -> Result<(), String> {
+    for script_name in FIXTURE_ESCRIPT_GENERATORS {
+        let escript = root
+            .join("crates/dreamvm-test-fixtures/sources")
+            .join(script_name);
+        run_external_preflight_stage(
+            script_name,
+            "mise",
+            &["exec", "--", "escript", &escript.to_string_lossy()],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::FIXTURE_ESCRIPT_GENERATORS;
     use super::ORACLE_GENERATORS;
 
     /// A new `gen-*-oracle` subcommand must be added to `ORACLE_GENERATORS`, or
@@ -159,5 +177,31 @@ mod tests {
             .collect();
         dispatched.sort_unstable();
         assert_eq!(dispatched, ORACLE_GENERATORS);
+    }
+
+    /// Every `*_make_*.escript` generator under `crates/dreamvm-test-fixtures/sources/`
+    /// must be listed in `FIXTURE_ESCRIPT_GENERATORS` so `regen-canonical` runs it.
+    #[test]
+    fn every_fixture_make_escript_is_regenerated() {
+        let root = crate::workspace::workspace_root().unwrap();
+        let sources_dir = root.join("crates/dreamvm-test-fixtures/sources");
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(sources_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.contains("_make_")
+                    && name.ends_with(".escript")
+                {
+                    found.push(name.to_string());
+                }
+            }
+        }
+        found.sort_unstable();
+        let mut expected: Vec<String> = FIXTURE_ESCRIPT_GENERATORS
+            .iter()
+            .map(|&s| s.to_string())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
     }
 }

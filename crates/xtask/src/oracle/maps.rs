@@ -57,10 +57,9 @@
 //! this residual needs the interp-driven HO harness tracked in the backlog (the
 //! same residual the lists `ho_only` entries track).
 
-use std::process::Command;
-
 use super::{
-    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+    compile_term_formatter, mise_available, mise_in_workspace, toml_escape,
+    verify_resolved_otp_version, workspace_root,
 };
 
 /// The committed maps oracle path, relative to the workspace root.
@@ -180,14 +179,14 @@ pub fn verify_maps_oracle() -> Result<(), String> {
 /// in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` once but
 /// writes nothing -- both the write and verify paths build on this.
 fn build_maps_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(MAPS_ORACLE_REL);
 
     let committed = std::fs::read_to_string(&oracle_path)
@@ -195,9 +194,9 @@ fn build_maps_oracle_toml() -> Result<(String, String, usize), String> {
     let parsed = parse_entries(&committed)?;
 
     // Compile the canonical numeric term formatter (see compile_term_formatter).
-    let fmt_dir = compile_term_formatter()?;
+    let fmt_dir = compile_term_formatter(&workspace_root)?;
 
-    let captured = drive_entries(fmt_dir.path(), &parsed)?;
+    let captured = drive_entries(&workspace_root, fmt_dir.path(), &parsed)?;
 
     let toml = render_toml(&committed, &parsed, &captured)?;
     Ok((toml, otp_version, parsed.entries.len()))
@@ -211,6 +210,7 @@ fn build_maps_oracle_toml() -> Result<(String, String, usize), String> {
 /// to any future duplicate `name` value and keeps the renderer's walk in lock-
 /// step with the captured map.
 fn drive_entries(
+    workspace_root: &std::path::Path,
     fmt_dir: &std::path::Path,
     parsed: &MapsFile,
 ) -> Result<std::collections::HashMap<usize, Captured>, String> {
@@ -241,7 +241,7 @@ fn drive_entries(
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",

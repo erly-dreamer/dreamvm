@@ -116,7 +116,9 @@ main(_) ->
               [{placement, Placement},
                {failover, Failover},
                {contention, [{running_count, RunningCount}]}]},
-    Bytes = unicode:characters_to_binary(io_lib:format("~tp.~n", [Oracle])),
+    Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
+    Term = io_lib:format("~tp.~n", [Oracle]),
+    Bytes = unicode:characters_to_binary([Header, Term]),
     ok = file:write_file(filename:join(OutDir, "takeover_contention.oracle"), Bytes),
     io:format("R7 oracle written to ~s: ~p~n", [OutDir, Oracle]),
 
@@ -212,3 +214,13 @@ build_app_ebin(FixturesCrate) ->
 host() ->
     [_, H] = string:split(atom_to_list(node()), "@"),
     H.
+
+read_otp_version() ->
+    Release = erlang:system_info(otp_release),
+    Path = filename:join([code:root_dir(), "releases", Release, "OTP_VERSION"]),
+    case file:read_file(Path) of
+        {ok, Bytes} ->
+            string:trim(binary_to_list(Bytes));
+        {error, Reason} ->
+            erlang:error({read_otp_version_failed, Path, Reason})
+    end.

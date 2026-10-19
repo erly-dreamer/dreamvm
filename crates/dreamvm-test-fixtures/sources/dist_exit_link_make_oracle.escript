@@ -3,8 +3,8 @@
 %%
 %% Outbound cross-node exit/2 / link/1 / unlink/1 differential oracle generator
 %% (committed + reproducible). ADR 0008 differential reference for the live
-%% 2-daemon exit/link/unlink end-to-end: it captures what C BEAM (the pinned OTP
-%% 29.0.1) does for the IDENTICAL scenario the DREAM 2-daemon acceptance probe
+%% 2-daemon exit/link/unlink end-to-end: it captures what C BEAM (the pinned OTP)
+%% does for the IDENTICAL scenario the DREAM 2-daemon acceptance probe
 %% drives, so DREAM's observable at each step can be asserted term-for-term
 %% against the reference.
 %%
@@ -45,7 +45,7 @@
 %% Determinism: each observable is a fixed OTP semantic (not timing-dependent
 %% beyond the bounded waits), so re-running yields the identical term.
 %%
-%% Run against the mise-pinned OTP 29.0.1:
+%% Run against the mise-pinned OTP:
 %%
 %%   cd crates/dreamvm-test-fixtures
 %%   mise exec -- escript sources/dist_exit_link_make_oracle.escript
@@ -94,7 +94,9 @@ main(_) ->
         end,
 
     Oracle = {exit_link_oracle, Steps},
-    Bytes = unicode:characters_to_binary(io_lib:format("~tp.~n", [Oracle])),
+    Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
+    Term = io_lib:format("~tp.~n", [Oracle]),
+    Bytes = unicode:characters_to_binary([Header, Term]),
     ok = file:write_file(filename:join(OutDir, "exit_link.oracle"), Bytes),
     io:format("dist_exit_link oracle written to ~s: ~p~n", [OutDir, Oracle]),
     ok.
@@ -179,3 +181,13 @@ build_drv_ebin(FixturesCrate) ->
 host() ->
     [_, H] = string:split(atom_to_list(node()), "@"),
     H.
+
+read_otp_version() ->
+    Release = erlang:system_info(otp_release),
+    Path = filename:join([code:root_dir(), "releases", Release, "OTP_VERSION"]),
+    case file:read_file(Path) of
+        {ok, Bytes} ->
+            string:trim(binary_to_list(Bytes));
+        {error, Reason} ->
+            erlang:error({read_otp_version_failed, Path, Reason})
+    end.

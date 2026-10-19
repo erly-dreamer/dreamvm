@@ -4,12 +4,12 @@
 %% R4 RELEASES-lifecycle oracle generator (committed + reproducible).
 %%
 %% Runs the IDENTICAL RELEASES state machine the r4_releases_lifecycle_driver
-%% runs on DREAM, but on the pinned C BEAM (OTP 29.0.1), and captures the
+%% runs on DREAM, but on the pinned C BEAM, and captures the
 %% on-disk RELEASES bytes after each transition. These captured bytes are the
 %% differential oracle (ADR 0008): DREAM's release_handler:do_write_release/3
 %% output must equal these byte-for-byte at each step.
 %%
-%% Run against the mise-pinned OTP 29.0.1:
+%% Run against the mise-pinned OTP:
 %%
 %%   cd crates/dreamvm-test-fixtures
 %%   mise exec -- escript sources/r4_make_oracle.escript

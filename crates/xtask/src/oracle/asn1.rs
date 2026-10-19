@@ -28,9 +28,7 @@
 //! The DREAM-side oracle test (`tests/ber_oracle.rs`) replays every entry
 //! against DREAM's codec and asserts equality.
 
-use std::process::Command;
-
-use super::{mise_available, read_pinned_otp_version, workspace_root};
+use super::{mise_available, mise_in_workspace, verify_resolved_otp_version, workspace_root};
 
 /// A PER fixture: an instruction stream and a human-readable name.
 struct PerCase {
@@ -152,14 +150,14 @@ pub fn verify_asn1_oracle() -> Result<(), String> {
 /// filesystem: it spawns `erl` but writes nothing. Both `gen_asn1_oracle`
 /// (which writes) and `verify_asn1_oracle` (which compares) build on this.
 fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // PER instruction-stream fixtures. Each exercises a distinct opcode path.
     let per_cases: &[PerCase] = &[
@@ -583,7 +581,7 @@ fn build_asn1_oracle_toml() -> Result<Asn1OracleBuild, String> {
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(&workspace_root)
         .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
         .output()
         .map_err(|e| format!("spawning erl -noshell for asn1 oracle generation: {e}"))?;

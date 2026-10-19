@@ -45,10 +45,10 @@
 //! through verbatim. A non-tagged entry's value always comes from OTP.
 
 use std::collections::HashMap;
-use std::process::Command;
 
 use super::{
-    compile_term_formatter, mise_available, read_pinned_otp_version, toml_escape, workspace_root,
+    compile_term_formatter, mise_available, mise_in_workspace, toml_escape,
+    verify_resolved_otp_version, workspace_root,
 };
 
 /// The committed BIF oracle path, relative to the workspace root.
@@ -180,14 +180,14 @@ pub fn verify_bif_oracle() -> Result<(), String> {
 /// in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` once but
 /// writes nothing -- both the write and verify paths build on this.
 fn build_bif_oracle_toml() -> Result<(String, String, usize), String> {
-    if !mise_available() {
+    let workspace_root = workspace_root()?;
+    if !mise_available(&workspace_root) {
         return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
              then run `mise install` to activate the pinned OTP toolchain"
             .to_string());
     }
 
-    let workspace_root = workspace_root()?;
-    let otp_version = read_pinned_otp_version(&workspace_root)?;
+    let otp_version = verify_resolved_otp_version(&workspace_root)?;
     let oracle_path = workspace_root.join(BIF_ORACLE_REL);
 
     let committed = std::fs::read_to_string(&oracle_path)
@@ -195,9 +195,9 @@ fn build_bif_oracle_toml() -> Result<(String, String, usize), String> {
     let parsed = parse_entries(&committed)?;
 
     // Compile the canonical numeric term formatter (see compile_term_formatter).
-    let fmt_dir = compile_term_formatter()?;
+    let fmt_dir = compile_term_formatter(&workspace_root)?;
 
-    let captured = drive_entries(fmt_dir.path(), &parsed)?;
+    let captured = drive_entries(&workspace_root, fmt_dir.path(), &parsed)?;
 
     let toml = render_toml(&committed, &parsed, &captured)?;
     Ok((toml, otp_version, parsed.entries.len()))
@@ -206,6 +206,7 @@ fn build_bif_oracle_toml() -> Result<(String, String, usize), String> {
 /// Drive every non-curated entry through a single `erl -noshell` program and
 /// record OTP's output keyed by entry name.
 fn drive_entries(
+    workspace_root: &std::path::Path,
     fmt_dir: &std::path::Path,
     parsed: &BifFile,
 ) -> Result<HashMap<String, Captured>, String> {
@@ -239,7 +240,7 @@ fn drive_entries(
     }
     prog.push_str("halt(0).");
 
-    let out = Command::new("mise")
+    let out = mise_in_workspace(workspace_root)
         .args([
             "exec",
             "--",

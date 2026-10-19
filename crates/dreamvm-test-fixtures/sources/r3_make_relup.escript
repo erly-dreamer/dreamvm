@@ -9,7 +9,7 @@
 %% sources/r3_relup_*.erl; this escript only produces the non-.beam release
 %% artefacts.
 %%
-%% Run against the mise-pinned OTP 29.0.1:
+%% Run against the mise-pinned OTP:
 %%
 %%   cd crates/dreamvm-test-fixtures
 %%   mise exec -- escript sources/r3_make_relup.escript
