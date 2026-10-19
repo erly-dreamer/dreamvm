@@ -2684,6 +2684,7 @@ impl FragmentCopyPlan {
     ) -> Result<bool, FragmentHeapCopyRejection> {
         #[derive(Clone, Copy)]
         enum LiteralBinding {
+            Unvisited,
             Ordinary,
             Pending,
             Bound(usize),
@@ -2752,22 +2753,29 @@ impl FragmentCopyPlan {
             literal_bindings
                 .try_reserve_exact(self.objects.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            literal_bindings.resize(self.objects.len(), LiteralBinding::Ordinary);
+            literal_bindings.resize(self.objects.len(), LiteralBinding::Unvisited);
             literal_work
-                .try_reserve_exact(self.objects.len())
+                .try_reserve_exact(self.exported.len())
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            for (index, object) in self.objects.iter().enumerate() {
-                if LiveB5Source::literal_origin_for_fragment(source, object.root).is_some() {
-                    literal_bindings[index] = LiteralBinding::Pending;
-                    literal_work.push(index);
-                }
-            }
+            literal_work.extend(self.exported.iter().copied().map(|root| (root, false)));
         }
-        // A first arrival still needs private physical backing, but its
-        // literal graph is shared across payload edges. Include zero-word
-        // identity children even though they carry no origin themselves.
-        while let Some(index) = literal_work.pop() {
+        // Discovery can retain descendants of a subsequently reused literal.
+        // Only the original selected-root walk decides which bindings need
+        // physical backing. An already resident root prunes its entire body.
+        while let Some((index, inherited)) = literal_work.pop() {
+            if matches!(literal_bindings[index], LiteralBinding::Pending)
+                || (matches!(literal_bindings[index], LiteralBinding::Ordinary) && !inherited)
+            {
+                continue;
+            }
             let object = &self.objects[index];
+            let literal = inherited
+                || LiveB5Source::literal_origin_for_fragment(source, object.root).is_some();
+            literal_bindings[index] = if literal {
+                LiteralBinding::Pending
+            } else {
+                LiteralBinding::Ordinary
+            };
             if object.reused.is_some()
                 || !matches!(
                     object.root.shape(),
@@ -2776,24 +2784,22 @@ impl FragmentCopyPlan {
             {
                 continue;
             }
-            for field in source
+            let fields = source
                 .storage()
                 .object_fields(object.root)
-                .map_err(FragmentHeapCopyRejection::Projection)?
-                .iter()
-                .copied()
-            {
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+            literal_work
+                .try_reserve(fields.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for field in fields.iter().copied() {
                 if let Some(child) = self.source_child_index(source, field)? {
-                    if matches!(literal_bindings[child], LiteralBinding::Ordinary) {
-                        literal_bindings[child] = LiteralBinding::Pending;
-                        literal_work.push(child);
-                    }
+                    literal_work.push((child, literal));
                 }
             }
         }
         let has_literal_bindings = literal_bindings
             .iter()
-            .any(|binding| !matches!(binding, LiteralBinding::Ordinary));
+            .any(|binding| matches!(binding, LiteralBinding::Pending));
         // A trace label uses ordinary copy_struct rather than the payload's
         // literal-skipping purpose. A pruned literal plan cannot establish
         // that copy yet, so preserve the original source policy here.
@@ -2815,10 +2821,7 @@ impl FragmentCopyPlan {
         }
         let mut total = FragmentMessageExtent::default();
         for (index, object) in self.objects.iter().enumerate() {
-            if matches!(
-                literal_bindings.get(index),
-                None | Some(LiteralBinding::Ordinary)
-            ) {
+            if !matches!(literal_bindings.get(index), Some(LiteralBinding::Pending)) {
                 continue;
             }
             let mut extent = if object.reused.is_some() {
@@ -2893,10 +2896,7 @@ impl FragmentCopyPlan {
                     .objects
                     .get(index)
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                if !matches!(
-                    literal_bindings.get(index),
-                    None | Some(LiteralBinding::Ordinary)
-                ) {
+                if matches!(literal_bindings.get(index), Some(LiteralBinding::Pending)) {
                     // Its exact physical extent is included once above, and
                     // literal reuse contributes no semantic message fit words.
                     extents[index] = Some(FragmentMessageExtent::default());

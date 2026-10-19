@@ -4577,7 +4577,9 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
                     old_binary_words: 0,
                 },
             )
-            .unwrap();
+            .unwrap_or_else(|failure| {
+                panic!("actual Message arrival {arrival} refused: {failure:?}")
+            });
         assert_eq!(
             copied.report.imported_young_binary_words, 128,
             "only the ordinary sibling imports a process-owned BinRef at arrival {arrival}"
