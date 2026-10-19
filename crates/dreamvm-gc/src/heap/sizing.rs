@@ -510,6 +510,7 @@ pub(super) fn size_limits_after_minor(
     kept: usize,
     old_before: usize,
     old_after: usize,
+    mature_before: usize,
     min_heap_size: usize,
     capacity: ProcessRegionCollectionCapacity,
 ) {
@@ -519,7 +520,7 @@ pub(super) fn size_limits_after_minor(
         if kept >= *young_limit {
             *young_limit = grow_to_fit(*young_limit, kept);
         }
-        if old_before == 0 && old_after > 0 {
+        if old_before == 0 && mature_before != 0 {
             *old_limit = next_heap_size(size_before, 1);
         }
         return;
@@ -554,7 +555,7 @@ pub(super) fn size_limits_after_minor(
         heap = next_heap_size(need_after, 0);
     }
     *young_limit = heap;
-    if old_before == 0 && old_after > 0 {
+    if old_before == 0 && mature_before != 0 {
         *old_limit = next_heap_size(size_before, 1);
     }
 }
@@ -953,6 +954,7 @@ mod young_heap_growth_tests {
             kept,
             0,
             0,
+            0,
             INITIAL_HEAP_SIZE,
             ProcessRegionCollectionCapacity::new(crate::STACK_HEAP_RESERVED_WORDS + 20, 26, 2),
         );
@@ -965,6 +967,25 @@ mod young_heap_growth_tests {
         // so a full 233-word heap with 20 stack words becomes 376 though nothing survived.
         assert_eq!(minor(233, 0, 233), 376);
         assert_eq!(minor(376, 0, 376), 610);
+    }
+
+    #[test]
+    fn mature_data_allocates_the_old_heap_even_when_it_all_died() {
+        // erl_gc.c:1432: an old heap is created whenever mature_size != 0,
+        // sized next_heap_size(size_before, 1), before knowing what survives.
+        let (mut young, mut old) = (233, 0);
+        size_limits_after_minor(
+            233,
+            &mut young,
+            &mut old,
+            0,
+            0,
+            0,
+            40,
+            INITIAL_HEAP_SIZE,
+            ProcessRegionCollectionCapacity::new(crate::STACK_HEAP_RESERVED_WORDS + 20, 26, 2),
+        );
+        assert_eq!(old, 376);
     }
 
     #[test]
@@ -986,6 +1007,7 @@ mod live_heap_growth_tests {
             &mut young,
             &mut old,
             200,
+            0,
             0,
             0,
             INITIAL_HEAP_SIZE,

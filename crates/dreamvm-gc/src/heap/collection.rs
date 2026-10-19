@@ -1517,6 +1517,9 @@ impl HeapParts<'_> {
                     report.reachable_young_words,
                     old_before,
                     old_after,
+                    heap_before
+                        .young_survivor_words
+                        .saturating_sub(report.excluded.young_survivor_words_before),
                     min_heap_size,
                     capacity,
                 );
