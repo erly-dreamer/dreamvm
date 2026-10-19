@@ -23,10 +23,27 @@ DREAM measures memory this way.
   switches category within the current VM's scope.
 - **`Allocator`** wraps the real allocator and is installed as the process's
   global allocator. A block allocated inside a scope is charged to that
-  scope's account and recorded in an address index. Freeing the block removes
-  its entry and releases the charge, on whichever thread frees it and whatever
-  scope is active then. A tracked block keeps its account when resized; a host
+  scope's account, and its origin is found again when it is freed: by the
+  chunk it sits in (jemalloc backend, scheduler threads) or by an entry in a
+  slim address index (every other backend and thread). Freeing the block
+  releases the charge, on whichever thread frees it and whatever scope is
+  active then. A tracked block keeps its account when resized; a host
   block stays a host block even when resized inside a scope.
+- **Origin slots.** Each account leases one of 4094 slots from a static
+  table; slot 0 means no origin. A slot whose account dropped is retired and
+  recycled once its live bytes reach zero. The scope's slot is mirrored in a
+  destructor-free thread-local `Cell<u16>`, which is all the allocator reads
+  on the hot path. `VmAccounting::try_new` reports `OriginsExhausted`;
+  `new` falls back to an account that refuses snapshots.
+- **Placement (feature `jemalloc`).** With `Allocator<tikv_jemallocator::Jemalloc>`,
+  each slot owns an explicit jemalloc arena whose extent hooks round requests
+  to 2 MiB chunks, record the chunk's slot in a static chunk map, and retain
+  the chunk forever. `use_thread_caches` opts a scheduler thread in: it then
+  allocates in the slot's arena through an explicit per-slot tcache, destroyed
+  at thread exit. Other threads allocate from the automatic arena and are
+  tracked in the slim index; blocks of an arena freed on those threads go
+  through `MALLOCX_TCACHE_NONE`. `flush_thread_caches` returns a thread's
+  cached blocks to their arenas.
 - **`OriginAllocator`** handles serve allocator-aware containers. A handle
   captures the current scope's account when created and keeps it for the life
   of the buffer. Once `Allocator::observe_global` has confirmed the installed
@@ -51,6 +68,13 @@ shut down still release correctly.
   to and from the inner allocator unchanged; no header is added and caller
   blocks are not read except to copy them during a resize.
 - Addresses are index keys only. No pointer is rebuilt from a key.
+- The slim index keeps a counting filter in front of its shards, so the free
+  of a block that was never tracked takes no lock. A counter is nonzero while
+  a tracked block hashes to it, so a collision costs a lock, never a wrong
+  answer.
+- Extent hooks never allocate through the global allocator and never unwind,
+  refuse a non-null `new_addr`, and have no `dalloc`, so a chunk's origin never
+  changes while the process runs.
 - A block's index entry is removed before the block is freed, so another
   thread cannot be handed the same address while a stale entry exists. A
   duplicate key on insert aborts, because it means that rule was broken.
@@ -106,8 +130,18 @@ out-of-order guard drops. `tests/origin_allocator_uninstalled.rs` runs with
 an ordinary global allocator and checks that handles still work and nothing
 can be certified.
 
-CI runs the crate's tests and strict clippy, and runs them again under Miri
-with `-Zmiri-strict-provenance`. Any change to `provider.rs` must pass Miri.
+Run the crate's tests with and without `--features jemalloc`; the second set
+adds a placement oracle (every live block of a cached thread sits in the chunk
+of the origin it is charged to), recycling, tcache opt-in, destroyed-cache
+frees, handle growth, chunk alignment, and a re-exec with `tcache:false`.
+Run them again once with `tikv-jemalloc-sys/debug`.
+
+CI runs strict clippy and the tests under Miri with
+`-Zmiri-strict-provenance`. Miri cannot execute jemalloc or the extent-hook
+ABI, so it covers the Rust side (`placement.rs`, the slim index, the account
+table); the FFI boundary is covered by the oracle. Any change to `provider.rs`
+must pass Miri. Feature `count-allocations` adds a per-thread allocation
+counter (`thread_allocations`) for tests that bound allocations per operation.
 
 ## Performance
 
@@ -115,5 +149,8 @@ The observer adds work to every allocation and free in the CLI process, so
 changes to the allocation path need a matched A/B measurement against the
 current code (same source otherwise, same backend, pinned CPU, interleaved
 runs, `instructions:u` and user CPU), using the ring workload or another
-allocation-heavy one. Simple changes that cost no readability are worth
+allocation-heavy one. `benches/allocation.rs` holds fixed-work alloc/free
+workloads (scheduler thread, thread without caches, host, growth, eight
+threads); run them under `perf stat` against a base build, interleaved.
+Simple changes that cost no readability are worth
 taking even when the gain is small.

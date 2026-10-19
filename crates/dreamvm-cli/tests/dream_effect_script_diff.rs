@@ -11,6 +11,9 @@
 //! `info`, and `unalias`. Each script runs in a fresh process on OTP and on
 //! DREAM; the driver's received messages (references renamed by creation
 //! order), its monitors, and the survival of each alias must match exactly.
+//! Each step settles before the next one, so the comparison is of delivered
+//! effects, not of signals still in transit.
+//!
 //! A failing seed reproduces from the printed seed and script index.
 
 #![cfg(unix)]
@@ -42,10 +45,18 @@ run_one({Name, Script}) ->
 
 drive(Script, Live, Dead) ->
     St0 = #{refs => [], aliases => #{}, monitors => #{}, live => Live, dead => Dead},
-    St = lists:foldl(fun step/2, St0, Script),
+    St = lists:foldl(fun(Op, Acc) -> settle(step(Op, Acc)) end, St0, Script),
     Received = drain(St),
     Info = erlang:process_info(self(), [monitors, monitored_by]),
     {Received, norm_info(Info, St), alias_state(St)}.
+
+%% Lets every signal the step sent reach its target before the next step.
+%% Unsettled, OTP orders a self-sent alias message or a noproc DOWN behind
+%% later steps, and an unalias can overtake an alias send that is still in
+%% transit; this test compares settled effects.
+settle(St) ->
+    receive after 1 -> ok end,
+    St.
 
 step({self_send, T}, St) ->
     self() ! {t, T},
@@ -224,7 +235,7 @@ fn scripted_effects_match_otp() {
         text.push_str(&scripts(seed, 60));
     }
     let path = work.join("scripts.term");
-    std::fs::write(&path, text).expect("write the scripts");
+    std::fs::write(&path, &text).expect("write the scripts");
     let eval = format!("effect_script:run_file(\"{}\"), halt().", path.display());
     let otp = Command::new(otp_root.join("bin/erl"))
         .args(["-noshell", "-pa"])
@@ -259,7 +270,12 @@ fn scripted_effects_match_otp() {
         "every script ran"
     );
     for (line_otp, line_dream) in otp_out.lines().zip(dream_out.lines()) {
-        assert_eq!(line_dream, line_otp, "script diverges from OTP");
+        let name = line_otp.split(' ').next().unwrap_or_default();
+        let script = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{{\"{name}\"")))
+            .unwrap_or_default();
+        assert_eq!(line_dream, line_otp, "script diverges from OTP: {script}");
     }
     assert_eq!(otp_out.lines().count(), dream_out.lines().count());
 }

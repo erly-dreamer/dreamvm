@@ -1,6 +1,9 @@
 # 0061: Commit bounded effects in place and derive allocation origin from placement
 
-Status: Proposed
+Status: Accepted in part. The counters and laws (C1), the small stop type (C2,
+with the 576-byte ratchet below) and the allocation-origin decision (C4) are
+implemented. The inline commit, single-copy delivery and workspace decisions
+land with the rest of S3.
 Date: 2026-10-18
 
 Amends: ADR 0052 (the origin index and the "does not reopen ... allocator
@@ -96,7 +99,12 @@ after publication consumes the containment and ends the slot, as today.
 
 ### Hot-path stop and holder types are small
 
-`InterpError` is at most 64 bytes, fixed by a `const` assertion. A completion,
+`InterpError` is at most 64 bytes. The process-BIF completion now lives in the
+process and the stop carries a token, which took the type from 728 to 576
+bytes; a `const` assertion holds that figure and ratchets down as the other
+large variants (stateless BIF settlement, resident exception unwind and
+materialization, map-element settlement, lexical root admission, record
+puts) move their payloads into process-owned storage the same way. A completion,
 pending send or settlement holder lives in storage the boxed task already
 owns, and the stop carries a token. Settlement helpers take holders by
 reference. The task is boxed where it is built. Mutually exclusive settlement
@@ -126,14 +134,20 @@ address" with placement-derived origin:
   are retained and a chunk never leaves its arena; a non-null `new_addr` is
   refused.
 - Scheduler and dirty-scheduler threads pass the origin's arena and an
-  explicit per-thread tcache for that origin. Every other thread that
-  allocates under a VM scope (Thread homes, Tokio workers, embedder threads)
-  passes the arena with `MALLOCX_TCACHE_NONE`, which is exact and keeps the
-  explicit-tcache count bounded by the scheduler set. VM frees pass the
-  freeing thread's tcache for that origin, or `MALLOCX_TCACHE_NONE` when none
-  exists or after the thread's caches were destroyed. Host
-  allocations and frees use the automatic arena and tcache. A tcache therefore
-  holds only its own origin's blocks.
+  explicit per-thread tcache for that origin; they opt in with
+  `use_thread_caches`. Every other thread that allocates under a VM scope
+  (Thread homes, Tokio workers, embedder threads) takes its blocks from the
+  backend's automatic arena and records them in the slim index. Measurement
+  rejected passing the origin's arena with `MALLOCX_TCACHE_NONE` there: it is
+  exact but costs 5.4 times the instructions per pair of the previous index
+  and 9 times at eight threads, because every block goes through the arena
+  lock. A counting filter in front of the index shards makes the free of an
+  untracked block a single load, so the host path stays lock-free. A block in
+  an origin's arena freed on such a thread still resolves through the chunk
+  map and is freed with `MALLOCX_TCACHE_NONE`. VM frees on an opted-in thread
+  pass that thread's tcache for the origin, or `MALLOCX_TCACHE_NONE` after the
+  thread's caches were destroyed. Host allocations and frees use the automatic
+  arena and tcache. A tcache therefore holds only its own origin's blocks.
 - The origin of a freed pointer is one chunk-map load; the size is the
   `Layout` that `dealloc` receives. Charges use the existing striped account,
   reached through a static origin table without a reference-count operation.
@@ -160,10 +174,12 @@ New limits, stated rather than hidden:
   host). Exhaustion is a typed accounting error and that VM reports
   `erlang:memory` as `notsup`.
 - Explicit tcaches (limit 4093) take no part in jemalloc's tcache GC; they are
-  flushed when their scheduler parks and destroyed at thread exit. Exhaustion
+  destroyed at thread exit. `flush_thread_caches` returns a thread's cached
+  blocks to their arenas; the scheduler park hook that calls it is not wired. Exhaustion
   falls back to `MALLOCX_TCACHE_NONE`, which stays exact.
-- Non-jemalloc backends observe through the slim index: exact, with a shared
-  shard lock per allocation pair. An embedder that installs no `Allocator`
+- Non-jemalloc backends, and runtime threads that did not opt in to caches,
+  observe through the slim index: exact, with a shard lock per tracked
+  allocation pair and none for an untracked free. An embedder that installs no `Allocator`
   reports `erlang:memory` as `notsup`, as today.
 - Miri cannot execute jemalloc or the extent-hook ABI. Strict-provenance Miri
   covers the Rust side of the provider over a `cfg(miri)` chunk source; the
@@ -193,6 +209,22 @@ times. The arena cut is chosen for its cycles, its lack of shared state and
 its deletion of the index, not for an instruction win over a slimmer index.
 ADR 0052's matched comparison on committed source remains the acceptance
 measurement.
+
+## Measured (implementation)
+
+Release build, jemalloc backend, interleaved repeats on a loaded host,
+`instructions:u` and cycles, against the previous index:
+
+- Alloc/free pair, scheduler thread with caches: +9 percent instructions,
+  -58 percent cycles; eight threads: +5 percent, -88 percent.
+- Pair on a thread without caches (Tokio worker, thread home): +6.6 percent
+  instructions, -2 percent cycles; eight such threads: +2.7 percent, -73
+  percent.
+- Free of a block with no scope (host): -20 percent instructions, -51 percent
+  cycles.
+- Large-block growth through the global allocator on one origin from several
+  threads is slower in cycles (+100 percent over a 44 million cycle row)
+  because the threads of one origin share one arena.
 
 ## Consequences
 

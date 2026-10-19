@@ -50,15 +50,58 @@ const EMPTY_SLOT: Slot = Slot {
 
 static SLOTS: [Slot; MAX_ORIGINS + 1] = [EMPTY_SLOT; MAX_ORIGINS + 1];
 
+/// A fixed-capacity stack of slots. The table lives in a static, so it must not
+/// allocate: growth would be a stray block of the host process.
+struct SlotStack {
+    len: usize,
+    slots: [u16; MAX_ORIGINS],
+}
+
+impl SlotStack {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            slots: [0; MAX_ORIGINS],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize) -> u16 {
+        self.slots[index]
+    }
+
+    /// Never fails: a slot is in at most one stack, and there are
+    /// `MAX_ORIGINS` slots.
+    fn push(&mut self, slot: u16) {
+        self.slots[self.len] = slot;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<u16> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.slots[self.len])
+    }
+
+    fn swap_remove(&mut self, index: usize) -> u16 {
+        self.len -= 1;
+        let slot = self.slots[index];
+        self.slots[index] = self.slots[self.len];
+        slot
+    }
+}
+
 struct Table {
     /// The next never-used slot.
     next: usize,
     /// The last slot this table may hand out.
     last: usize,
     /// Slots that can be leased again.
-    free: Vec<u16>,
+    free: SlotStack,
     /// Slots whose owners are gone but whose blocks may not all be freed.
-    retired: Vec<u16>,
+    retired: SlotStack,
 }
 
 impl Table {
@@ -66,8 +109,8 @@ impl Table {
         Self {
             next: first,
             last,
-            free: Vec::new(),
-            retired: Vec::new(),
+            free: SlotStack::new(),
+            retired: SlotStack::new(),
         }
     }
 
@@ -75,7 +118,7 @@ impl Table {
     fn lease(&mut self) -> Option<u16> {
         let mut index = 0;
         while index < self.retired.len() {
-            if live_bytes(self.retired[index]) == 0 {
+            if live_bytes(self.retired.get(index)) == 0 {
                 self.free.push(self.retired.swap_remove(index));
             } else {
                 index += 1;
@@ -285,7 +328,9 @@ mod tests {
         let mut table = Table::new(FIRST + 10, FIRST + 11);
         let slots = [table.lease().unwrap(), table.lease().unwrap()];
         charge(slots[0], 1);
-        table.retired.extend(slots);
+        for slot in slots {
+            table.retired.push(slot);
+        }
         assert_eq!(table.lease(), Some(slots[1]), "the empty one comes back");
         assert_eq!(table.lease(), None, "the one with live bytes does not");
         release(slots[0], 1);

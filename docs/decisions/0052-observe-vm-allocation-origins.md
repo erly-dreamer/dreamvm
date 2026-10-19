@@ -201,7 +201,9 @@ identity and fallback checks, exact container layout conservation, refused
 growth, cross-thread and TLS final release, property and fault checks, and
 strict-provenance Miri on the same kernel. Delete a rejected extension; remove
 the qualification feature only after those safety requirements close. This
-does not reopen object headers, allocator arenas or a second backend.
+does not reopen object headers or a second backend. ADR 0061 selects allocator
+arenas as the origin structure of the jemalloc provider (see the amendment
+below).
 
 The bounded handle seam passes these isolated allocator laws and pinned
 strict-provenance Miri, including the actual unwrapped-global refusal case.
@@ -234,6 +236,23 @@ publication. Review every constructor and final-release path, replay the
 existing structural and manifest fault laws and affected strict-provenance
 Miri, and prove retained backing and imported-origin conservation. The
 complete runtime-context requirement still applies to global installation.
+
+## Amendment (ADR 0061): origin from placement
+
+The address index above is deleted as the general origin structure.
+`Allocator<Jemalloc>` gives each origin its own arena and reads a block's
+origin from the chunk it sits in; scheduler threads allocate in the arena
+through explicit per-origin tcaches. Any other backend, and runtime threads
+that did not opt in to caches, record tracked blocks in a slim sharded index:
+one address hash, one shard lock, a counting filter that lets the free of an
+untracked block skip the lock, and no reference-count operation. Accounting
+stays exact for every backend, and the public contract (`from_allocator`,
+`observe_global`, handles) is unchanged. VM creation can now fail with a typed
+`OriginsExhausted` when the process has no origin slot or arena left. The
+provider module is still the one audited forwarding module; its unsafe surface
+grows by the jemalloc calls and extent hooks. Miri covers the Rust side over a
+safe chunk-map model; the FFI boundary is covered by a placement oracle run
+against jemalloc's debug build. ADR 0061 carries the limits and measurements.
 
 ## Rejected header mechanism
 
