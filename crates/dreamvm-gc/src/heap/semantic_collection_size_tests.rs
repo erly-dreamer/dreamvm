@@ -159,6 +159,25 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     });
     assert!(heap.old_len() > 0);
     assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), (0, 0));
+    let before_observation = heap.observation();
+    let observed = heap
+        .with_term_scope(|mut scope| {
+            scope.observe_heap_with_root_inventory(&lease, |admission| {
+                let mut roots = Rootset::with_capacity(values.len());
+                for value in &mut values {
+                    admission.admit(*value).unwrap();
+                    roots.push(value);
+                }
+                Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none(), None))
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        (observed.bin_vheap, observed.bin_old_vheap),
+        (0, 0),
+        "a readonly physical census must preserve deferred literal-copy policy credit"
+    );
+    assert_eq!(heap.observation(), before_observation);
 
     // OTP's literal-copy pass links owned OLD BinRefs without adding virtual
     // heap credit. Minor retains that credit; only a later Full recomputes it.
