@@ -190,6 +190,12 @@ Not parity gaps, but durable ownership boundaries:
 - Hostile-tenant isolation: needs an OS/process boundary.
 - C-BEAM internal observability: `runnable_ports`, lock counting,
   DTrace/SystemTap (ADR 0016).
+- Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe
+  `garbage_collecting` concurrently while `ERTS_PSFLG_GC` is active. In DREAM,
+  garbage collection executes synchronously within a single scheduler turn
+  while holding exclusive resident slot access, so concurrent callers do not
+  observe a mid-collection `garbage_collecting` window unless GC yields across
+  turns.
 - Undefined map and ETS iteration order, including the exact sequence of a
   valid `digraph_utils:topsort/1` result. The `sofs:family_to_digraph/2`
   documentation example reaches that boundary; its original failed verdict

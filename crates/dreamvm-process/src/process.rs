@@ -5542,6 +5542,10 @@ impl Process {
     ) -> SelectedProcessInfoSnapshot {
         let rare = self.rare_opt();
         let status = self.selected_process_info_status(observed_status);
+        let mbuf_words = heap
+            .young_len
+            .saturating_sub(heap.young_contiguous_len)
+            .max(heap.fragment_words);
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
@@ -5589,12 +5593,19 @@ impl Process {
             status,
             message_queue_len: self.inbox.message_len(),
             heap_size: heap.young_limit,
-            total_heap_size: heap.young_limit.saturating_add(heap.old_limit),
+            total_heap_size: heap
+                .young_limit
+                .saturating_add(heap.old_limit)
+                .saturating_add(if self.flags.message_queue_data_off_heap {
+                    0
+                } else {
+                    mbuf_words
+                }),
             reductions: self.reductions,
             memory_bytes: heap
                 .young_limit
                 .saturating_add(heap.old_limit)
-                .saturating_add(heap.fragment_words)
+                .saturating_add(mbuf_words)
                 .saturating_mul(core::mem::size_of::<usize>())
                 .saturating_add(self.inbox.message_len().saturating_mul(8)),
             minor_gcs: heap.minor_gcs,
@@ -12171,6 +12182,73 @@ mod migration_tests {
         assert!(
             !process.has_pending_fatal_exit() && !process.has_pending_trap_interrupt_exit(),
             "an unlinking link no longer delivers its exit, so a parked trap must survive"
+        );
+    }
+
+    #[test]
+    fn direct_normal_exit_interrupts_trap_only_when_observable() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let other = process
+            .identity_domain
+            .mint_pid(99, 0)
+            .expect("other process pid");
+
+        // 1. Direct exit(Other, normal) when trap_exit == false is inert:
+        // does NOT interrupt a pending I/O trap and is not fatal.
+        process.push_signal(Signal::Exit {
+            from: other.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Normal,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        assert!(
+            !process.has_pending_trap_interrupt_exit(),
+            "inert exit(P, normal) with trap_exit=false must not interrupt pending trap"
+        );
+        assert!(
+            !process.has_pending_fatal_exit(),
+            "inert exit(P, normal) with trap_exit=false is not fatal"
+        );
+
+        // 2. Direct exit(self(), normal) where normal_kills == true:
+        // DOES interrupt pending trap.
+        let mut fixture2 = process_admission();
+        let process2 = fixture2.0.process_mut();
+        process2.push_signal(Signal::Exit {
+            from: process2.pid.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Normal,
+            link_exit: false,
+            normal_kills: true,
+            trace_token: None,
+            priority: false,
+        });
+        assert!(
+            process2.has_pending_trap_interrupt_exit(),
+            "direct exit(self, normal) with normal_kills=true must interrupt pending trap"
+        );
+
+        // 3. Direct exit(Other, normal) when trap_exit == true:
+        // DOES interrupt pending trap (delivered as message to mailbox).
+        let mut fixture3 = process_admission();
+        let process3 = fixture3.0.process_mut();
+        process3.flags.trap_exit = true;
+        process3.push_signal(Signal::Exit {
+            from: other,
+            origin: ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Normal,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        assert!(
+            process3.has_pending_trap_interrupt_exit(),
+            "exit(P, normal) with trap_exit=true delivers message and interrupts pending trap"
         );
     }
 

@@ -211,3 +211,48 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
         );
     }
 }
+
+#[test]
+fn snapshot_memory_and_total_heap_size_include_mbuf_fragment_words() {
+    let domain = VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let mut admission =
+        Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease).unwrap();
+    let mut heap = admission.heap.observation();
+    // Simulate installed message fragments outside the contiguous young heap:
+    // contiguous young = 100 words, total young = 160 words => mbuf_words = 60 words.
+    heap.young_limit = 300;
+    heap.old_limit = 200;
+    heap.young_contiguous_len = 100;
+    heap.young_len = 160;
+
+    let process = admission.process_mut();
+    assert!(!process.flags.message_queue_data_off_heap);
+
+    // On-heap mailbox:
+    // - total_heap_size includes mbuf_words: 300 + 200 + 60 = 560
+    // - memory_bytes includes mbuf_words: (300 + 200 + 60) * 8 = 4480
+    // - heap_size remains young_limit: 300
+    let on_heap_snap = process.selected_process_info_snapshot(heap);
+    assert_eq!(on_heap_snap.heap_size, 300);
+    assert_eq!(on_heap_snap.total_heap_size, 560);
+    assert_eq!(
+        on_heap_snap.memory_bytes,
+        560 * core::mem::size_of::<usize>()
+    );
+
+    // Off-heap mailbox:
+    // - total_heap_size excludes mbuf_words: 300 + 200 = 500
+    // - memory_bytes still includes mbuf_words: (300 + 200 + 60) * 8 = 4480
+    // - heap_size remains young_limit: 300
+    process.flags.message_queue_data_off_heap = true;
+    let off_heap_snap = process.selected_process_info_snapshot(heap);
+    assert_eq!(off_heap_snap.heap_size, 300);
+    assert_eq!(off_heap_snap.total_heap_size, 500);
+    assert_eq!(
+        off_heap_snap.memory_bytes,
+        560 * core::mem::size_of::<usize>()
+    );
+}

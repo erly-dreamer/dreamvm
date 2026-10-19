@@ -1216,7 +1216,10 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
         }
 
         if !link_exit {
-            return true;
+            if !matches!(reason, ExitReason::Normal) || *normal_kills || trap_exit {
+                return true;
+            }
+            continue;
         }
 
         if !trap_exit
