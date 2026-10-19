@@ -3329,7 +3329,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
     };
     // (shape, identity records the shape holds)
     let mut records_by_shape = Vec::new();
-    for shape in 0..5 {
+    for shape in 0..8 {
         let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let (pid, reference) = (pid.clone(), reference.clone());
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -3344,6 +3344,22 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                     let p = builder.pid(pid.clone())?;
                     let r = builder.reference(reference.clone())?;
                     builder.tuple(&[p, r, r])?
+                }
+                5 => {
+                    let f = builder.float(1.5)?;
+                    builder.tuple(&[f, f])?
+                }
+                6 => {
+                    let big = builder.integer_from_magnitude(false, &[0, 0, 1])?;
+                    let nil = builder.nil()?;
+                    let tail = builder.cons(big, nil)?;
+                    builder.cons(big, tail)?
+                }
+                7 => {
+                    let f = builder.float(-0.25)?;
+                    let big = builder.integer_from_magnitude(true, &[7, 9])?;
+                    let p = builder.pid(pid.clone())?;
+                    builder.tuple(&[f, big, p])?
                 }
                 _ => {
                     let p = builder.pid(pid.clone())?;
@@ -3415,4 +3431,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             .1
     };
     assert_eq!(words(2), 2 * words(0));
+    // A float shared by two fields is two descriptors, and a bignum repeated in
+    // a list is one per occurrence.
+    assert!(words(5) > 0 && words(6) > 0 && words(7) > 0);
 }

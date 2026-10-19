@@ -252,6 +252,11 @@ fn flatten_message_graph(
             TermBuildNode::Ref { identity } => TermBuildNode::Ref {
                 identity: identity.clone(),
             },
+            TermBuildNode::Float { bits } => TermBuildNode::Float { bits: *bits },
+            TermBuildNode::BigInt { sign, limbs } => TermBuildNode::BigInt {
+                sign: *sign,
+                limbs: limbs.clone(),
+            },
             _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
         };
         allocation_words = allocation_words
@@ -538,6 +543,7 @@ impl RegionSetOwner {
         // discovery and seal are synchronous; advance charges zero, and refresh
         // charges zero without a collection. Extending this set must preserve
         // that cost contract or carry the original charged work protocol.
+        let message = matches!(purpose, ResidentGraphCopyPurpose::Message(_));
         if traversal.nodes.iter().any(|node| {
             !matches!(
                 node.shape,
@@ -545,7 +551,11 @@ impl RegionSetOwner {
                     | FragmentObjectShape::Tuple
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::Ref
-            )
+            ) && !(message
+                && matches!(
+                    node.shape,
+                    FragmentObjectShape::Float | FragmentObjectShape::BigInt
+                ))
         }) {
             return Ok(callback(None));
         }
@@ -748,6 +758,28 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 },
+                FragmentObjectShape::Float => {
+                    let view = reader
+                        .with_term_ref(node.word, |term| match term.external_descriptor() {
+                            Ok(Some(ResidentDescriptorView::Float(value))) => Some(value.bits),
+                            _ => None,
+                        })
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    TermBuildNode::Float { bits: view }
+                }
+                FragmentObjectShape::BigInt => {
+                    let (sign, limbs) = reader
+                        .with_term_ref(node.word, |term| match term.external_descriptor() {
+                            Ok(Some(ResidentDescriptorView::BigInt(value))) => {
+                                Some((value.sign, Box::<[u64]>::from(&value.limbs[..])))
+                            }
+                            _ => None,
+                        })
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    TermBuildNode::BigInt { sign, limbs }
+                }
                 _ => unreachable!("unsupported families miss before staging"),
             };
             allocation_words = allocation_words

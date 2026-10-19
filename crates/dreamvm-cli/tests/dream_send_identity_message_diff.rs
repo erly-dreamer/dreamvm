@@ -3,7 +3,7 @@
 //! A local pid is an immediate in OTP and a reference is a boxed term, so the
 //! flat size a sender counts, the heap a receiver ends up with and the
 //! equality of two copies record how each identity occurrence was copied. The
-//! committed probe sends seven shapes to receivers in both queue modes and
+//! committed probe sends eleven shapes to receivers in both queue modes and
 //! reports `{Shape, Mode, FlatSize, HeapSize, TotalHeapSize, CopiesEqual}`.
 //!
 //! The flat size and the equality of copies are compared with C BEAM. DREAM's
@@ -106,7 +106,7 @@ fn dream_identity_messages_match_otp_size_and_placement() {
 }
 
 /// `(heap_size, total_heap_size)` per row, in probe order.
-const DREAM_PLACEMENT: [(&str, &str); 14] = [
+const DREAM_PLACEMENT: [(&str, &str); 22] = [
     ("233", "233"),
     ("233", "233"),
     ("233", "233"),
@@ -118,9 +118,17 @@ const DREAM_PLACEMENT: [(&str, &str); 14] = [
     ("233", "233"),
     ("233", "233"),
     ("233", "233"),
+    ("987", "987"),
+    ("233", "233"),
+    ("376", "376"),
     ("233", "233"),
     ("233", "233"),
     ("233", "233"),
+    ("233", "233"),
+    ("233", "233"),
+    ("233", "233"),
+    ("233", "233"),
+    ("610", "610"),
 ];
 
 fn rows(term: &str) -> Vec<Vec<String>> {
