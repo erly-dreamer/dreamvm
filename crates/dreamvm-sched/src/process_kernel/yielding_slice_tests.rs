@@ -94,7 +94,7 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
             let args: [Term; 0] = [];
             let entry = scheduler
                 .prepare_selected_direct_entry(
-                    scheduler.atom_table().intern("from_list_40").unwrap(),
+                    scheduler.atom_table().intern("from_list_400").unwrap(),
                     &args,
                 )
                 .unwrap();
@@ -121,7 +121,7 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
                 }
             };
             assert!(
-                matches!(&result, Term::Map(pairs) if pairs.len() == 40),
+                matches!(&result, Term::Map(pairs) if pairs.len() == 400),
                 "{result:?}"
             );
             let fcalls = PROBE.with(|probe| probe.borrow().fcalls_at_resume.clone());

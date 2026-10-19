@@ -17,6 +17,12 @@ use crate::regex_registry::{RegexRegistry, SelectedRegexHandle};
 
 const SLICE_WORK: u32 = 4096;
 
+/// Subject bytes the matcher scans per reduction, measured on the pinned OTP.
+const RE_SCAN_BYTES_PER_REDUCTION: usize = 128;
+
+/// Bytes of a binary subject copied to the matcher in one step.
+const BYTE_INPUT_WINDOW: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Compile,
@@ -295,17 +301,26 @@ impl ByteInput {
                         *work += 1;
                         continue;
                     }
-                    let width = (bit_len - frame.bit_offset).min(64) as u8;
-                    let n = usize::from(width / 8);
-                    self.bytes
-                        .try_reserve(n)
+                    // Copy a whole window of bytes at a time. The copy is the
+                    // engine's way of handing the subject to the matcher, not
+                    // work OTP bills, so one window costs one unit however
+                    // many bytes it carries.
+                    let remaining = usize::try_from((bit_len - frame.bit_offset) / 8)
                         .map_err(|_| YieldingResumeFailure::Allocation)?;
-                    let bits = context
-                        .etf_bitstring_chunk(frame.root, frame.bit_offset, width)?
+                    let count = remaining.min(BYTE_INPUT_WINDOW);
+                    let offset = usize::try_from(frame.bit_offset / 8)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.bytes
+                        .try_reserve(count)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let bytes = &mut self.bytes;
+                    context
+                        .with_binary_window(frame.root, offset, count, |window| {
+                            bytes.extend_from_slice(window);
+                        })?
                         .ok_or(YieldingResumeFailure::Projection)?;
-                    self.bytes.extend_from_slice(&bits.to_be_bytes()[8 - n..]);
-                    frame.bit_offset += u64::from(width);
-                    *work += n as u32;
+                    frame.bit_offset += 8 * count as u64;
+                    *work += 1;
                 }
                 LexicalTermClass::Integer if frame.integer => {
                     let Some(value) = context.small_integer(frame.root)? else {
@@ -1497,6 +1512,8 @@ struct ResultContinuation {
     capture_index: usize,
     match_started: bool,
     list_position: Option<usize>,
+    /// The matcher's scan has been billed.
+    scan_billed: bool,
 }
 
 impl ResultContinuation {
@@ -1519,6 +1536,7 @@ impl ResultContinuation {
             capture_index: 0,
             match_started: false,
             list_position: None,
+            scan_billed: false,
         }
     }
 
@@ -1532,6 +1550,32 @@ impl ResultContinuation {
             return Ok(YieldingBifStep::Complete { reductions: 1 });
         }
         let result = self.result.as_ref().expect("worker failure settled above");
+        if !self.scan_billed {
+            self.scan_billed = true;
+            if let WorkerResult::Run {
+                result: run,
+                subject,
+                ..
+            } = result
+            {
+                // OTP bills the matcher a reduction for each 128 bytes it
+                // scans: all of the subject on no match, up to the end of the
+                // last match otherwise.
+                let scanned = match run {
+                    RunResult::Nomatch => subject.len(),
+                    RunResult::Match => 0,
+                    RunResult::Captures { matches, .. } => matches
+                        .iter()
+                        .flat_map(|captures| captures.iter())
+                        .filter_map(|capture| capture.span.map(|(_, end)| end))
+                        .max()
+                        .unwrap_or(0),
+                };
+                let reductions =
+                    u32::try_from(scanned / RE_SCAN_BYTES_PER_REDUCTION).unwrap_or(u32::MAX);
+                *work = work.saturating_add(reductions.saturating_mul(8));
+            }
+        }
         match result {
             WorkerResult::Compiled {
                 program,

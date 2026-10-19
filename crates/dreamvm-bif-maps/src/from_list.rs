@@ -226,17 +226,35 @@ impl Construction {
         }
     }
 }
+/// Steps one slice may take. A slice that bills nothing still costs the
+/// scheduler a reduction, so a slice is long enough that those stay a small
+/// part of what OTP bills.
+const WORK_PER_SLICE: u32 = 1024;
+
+/// What OTP 29.0.5 bills `maps:from_list/1` and `maps:from_keys/2` for `pairs`
+/// associations: a flat two up to the flatmap limit of 32, then the yield
+/// points of its generated hash-array build, which measure at
+/// `pairs * (0.3 + 0.036 * log2(pairs))` from 33 to 80,000 associations.
+fn otp_build_reductions(pairs: usize) -> u32 {
+    const FLATMAP_LIMIT: usize = 32;
+    if pairs <= FLATMAP_LIMIT {
+        return 2;
+    }
+    let log2 = u64::from(pairs.ilog2());
+    let thousandths = 300 + 36 * log2;
+    u32::try_from(pairs as u64 * thousandths / 1000).unwrap_or(u32::MAX)
+}
+
 impl YieldingBifContinuation for Construction {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        // `work` bounds the slice; `billed` is what OTP charges the call, one
-        // reduction per association read. Sorting and merging are not billed
-        // again.
+        // `work` bounds the slice; `billed` is what OTP charges the call.
+        // Sorting and merging are not billed again.
         let mut work: u32 = 0;
         let mut billed: u32 = 0;
-        while work < 256 {
+        while work < WORK_PER_SLICE {
             work += 1;
             match self.phase {
                 Phase::ValidateMerge => {
@@ -298,6 +316,10 @@ impl YieldingBifContinuation for Construction {
                                 } else if self.maps.is_some() && self.next_map < 2 {
                                     Phase::OpenMerge
                                 } else {
+                                    if self.maps.is_none() {
+                                        billed = billed
+                                            .saturating_add(otp_build_reductions(self.rows.len()));
+                                    }
                                     Phase::Sort
                                 };
                                 continue;
@@ -340,7 +362,9 @@ impl YieldingBifContinuation for Construction {
                         value: self.value.take().unwrap(),
                         ordinal: self.rows.len(),
                     });
-                    billed = billed.saturating_add(1);
+                    if self.maps.is_some() {
+                        billed = billed.saturating_add(1);
+                    }
                 }
                 Phase::Sort => {
                     if self.width >= self.rows.len() {

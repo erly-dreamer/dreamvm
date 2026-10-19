@@ -1716,6 +1716,9 @@ const COPY_BYTES_PER_SLICE: usize = 40_000;
 
 const COPY_BYTES_PER_REDUCTION: usize = 64;
 
+/// The most one `binary:copy` call bills, one scheduler slot of reductions.
+const COPY_REDUCTIONS_PER_CALL: u32 = 4_000;
+
 struct CopySeed {
     source_len: usize,
     result_len: usize,
@@ -1746,6 +1749,7 @@ impl YieldingBifSeed for CopySeed {
             source_len: self.source_len,
             result_len: self.result_len,
             output: Vec::new(),
+            billed: 0,
         }))
     }
 }
@@ -1755,6 +1759,8 @@ struct CopyContinuation {
     source_len: usize,
     result_len: usize,
     output: Vec<u8>,
+    /// Reductions this call has billed so far.
+    billed: u32,
 }
 
 impl YieldingBifContinuation for CopyContinuation {
@@ -1805,8 +1811,13 @@ impl YieldingBifContinuation for CopyContinuation {
                 }
             }
         }
+        // OTP's trap copies everything left in one step and bumps the process
+        // by at most the reductions it has left, so a call bills one slice's
+        // worth and no more however large the result.
         let reductions = u32::try_from(copied.div_ceil(COPY_BYTES_PER_REDUCTION))
-            .expect("one selected copy slice has bounded work");
+            .expect("one selected copy slice has bounded work")
+            .min(COPY_REDUCTIONS_PER_CALL - self.billed);
+        self.billed += reductions;
         if self.output.len() < self.result_len {
             return Ok(YieldingBifStep::Yielded { reductions });
         }
@@ -3399,7 +3410,7 @@ struct EncodeUnsignedContinuation {
 }
 
 impl EncodeUnsignedContinuation {
-    const LIMBS_PER_SLICE: usize = 64;
+    const LIMBS_PER_SLICE: usize = 8192;
     const BYTES_PER_SLICE: usize = Self::LIMBS_PER_SLICE * 8;
 
     fn yielded() -> YieldingBifStep {
@@ -3681,7 +3692,7 @@ struct DecodeUnsignedContinuation {
 }
 
 impl DecodeUnsignedContinuation {
-    const BYTES_PER_SLICE: usize = 512;
+    const BYTES_PER_SLICE: usize = 64 * 1024;
 
     fn yielded() -> YieldingBifStep {
         YieldingBifStep::Yielded { reductions: 1 }
