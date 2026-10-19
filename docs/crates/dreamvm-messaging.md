@@ -71,26 +71,22 @@ that checks the final counters and normal service termination before drained
 scheduler shutdown. The measurement includes runtime and service setup and
 teardown rather than timing envelope parsing alone.
 
-The direct default-off `selected-metadata-list-tail-cursor` feature is a
-private implementation comparison for selected pg member-list decoding.
-NodeInfo proplist decoding keeps its existing role-path walk and is outside this
-comparison. Its maintained pg consumer is in `dreamvm-bif-pg`: real `PgHost`
-join/leave
-notifications pass through the installed `SelectedPgService`, scheduler
-mailbox delivery, and `Fiber::recv`, with fixed batches of 1, 64, 1,024, and
-4,096 members. The experiment does not alter message vocabulary, budgets,
-refusal, or source-retirement contracts. It adds no scheduler or host-runtime
-dependency to this data crate. The baseline extends separate head and tail
-paths from the original envelope for each PID; path extension copies prior
-steps and selection walks those steps again, so total path-step work grows
-with the sum of member positions. The cursor carries the current tail and
-selected head owners, then selects each cell's head and tail at constant path
-depth. Both paths still inspect every list cell and PID and retain the same
-growing PID result vector. The cursor keeps the original source plus its
-current same-backing child owners while suspended; this describes retained
-owners, not a total-memory or allocation-count result. The existing 64-member
-unit control resumes with a one-transition budget and checks that at most one
-PID is added per slice.
+PG membership-list decoding uses a same-backing tail cursor. NodeInfo proplist
+decoding keeps its existing role-path walk. The maintained consumer is in
+`dreamvm-bif-pg`: real `PgHost` join/leave notifications pass through the
+installed `SelectedPgService`, scheduler mailbox delivery, and `Fiber::recv`,
+with fixed batches of 1, 64, 1,024, and 4,096 members. The cursor does not alter
+message vocabulary, budgets, refusal, or source-retirement contracts, and it
+adds no scheduler or host-runtime dependency to this data crate. The former
+path-based traversal extended separate head and tail paths from the original
+envelope for each PID; path extension copied prior steps and selection walked
+those steps again, so total path-step work grew with the sum of member
+positions. The cursor carries the current tail and selected head owners, then
+selects each cell's head and tail at constant path depth. Every list cell and
+PID is still inspected, and the same growing PID result vector is retained.
+Across cooperative suspension, the cursor retains the original source plus its
+current same-backing child owners. The 64-member unit control resumes with a
+one-transition budget and checks that at most one PID is added per slice.
 
 ## OTP wire and reply routing
 

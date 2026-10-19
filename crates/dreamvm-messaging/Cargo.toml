@@ -6,11 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
-[features]
-# Private direct candidate for selected pg member-list tail traversal; its maintained
-# ordinary consumer is in dreamvm-bif-pg and is not forwarded by a facade.
-selected-metadata-list-tail-cursor = []
-
 [dependencies]
 # Terms, identity wrappers, and canonical mailbox ownership.
 dreamvm-term = { path = "../dreamvm-term" }

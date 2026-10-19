@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [PG member-list tail cursor, 2026-10-19](pg-member-list-tail-cursor-2026-10-19.md)
+
 - [Literal operand move without leaving the instruction, 2026-10-18](literal-operand-move-2026-10-18.md)
 
 - [Remote call cache and plain-site shortcuts, 2026-10-18](remote-call-cache-2026-10-18.md)
