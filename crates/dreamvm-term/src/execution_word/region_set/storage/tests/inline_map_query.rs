@@ -473,6 +473,41 @@ mod hamt {
     }
 
     #[test]
+    fn hash_array_map_words_compare_by_word_without_projecting_their_descriptor() {
+        use Shape::*;
+        let domain = Domain::new();
+        let base = vec![Small(1), Atom(1)];
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                base.iter()
+                    .enumerate()
+                    .map(|(index, key)| {
+                        (
+                            persistent_root(&domain, key),
+                            persistent_small(index as i64),
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let mut owner =
+            RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1 + 64)).unwrap();
+        let words = install(&domain, &mut owner, &probes(&base));
+        let map = external_word(1);
+        // `erts_debug:same/2` on a hash-array map and any other value: the
+        // words differ, and only a PID or Port descriptor is ever projected.
+        for other in &words {
+            let same = owner
+                .with_owner_term_ref_pair(map, *other, |left, right| left.same_tagged_word(&right))
+                .unwrap();
+            assert_eq!(same, Ok(false));
+        }
+        owner.close();
+    }
+
+    #[test]
     fn base_overlay_and_absent_keys_are_decided_exactly() {
         use Shape::*;
         check(

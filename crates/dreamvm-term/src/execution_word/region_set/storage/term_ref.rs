@@ -719,7 +719,10 @@ impl<'owner> RegionSetTermRef<'owner> {
             return Ok(true);
         }
         Ok(
-            match (self.external_descriptor()?, other.external_descriptor()?) {
+            match (
+                self.external_identity_descriptor()?,
+                other.external_identity_descriptor()?,
+            ) {
                 (
                     Some(ResidentDescriptorView::Pid(left)),
                     Some(ResidentDescriptorView::Pid(right)),
@@ -4280,6 +4283,49 @@ impl<'owner> RegionSetTermRef<'owner> {
             .owner
             .descriptor_reference_in_source(one_based_slot, Some(source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        self.owner
+            .project_descriptor_in_source(qualified, Some(source))
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// The descriptor of an external PID or Port word, or `None` for every
+    /// other value. Other descriptor kinds (hash-array maps, funs) have no
+    /// plain projection and take no part in local identity comparison.
+    fn external_identity_descriptor(
+        &self,
+    ) -> Result<Option<ResidentDescriptorView<'_>>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        source
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference_in_source(one_based_slot, Some(source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if !matches!(
+            qualified.kind,
+            DescriptorRecordKind::ResidentPid | DescriptorRecordKind::ResidentPort
+        ) {
+            return Ok(None);
+        }
         self.owner
             .project_descriptor_in_source(qualified, Some(source))
             .map(Some)
