@@ -202,8 +202,9 @@ pub(crate) fn current_home_for(domain: &dreamvm_term::VmIdentityDomain) -> Optio
 ///
 /// Every phase is published while disabled as well, so a sibling enable starts
 /// at the actual transition instead of losing the remainder of an open span.
+/// The thread's slot owns the home; the scope names it by scope identity.
 pub struct HomePhaseScope {
-    home: HomePhase,
+    scope_id: u64,
     previous: Option<HomePhase>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -231,16 +232,17 @@ impl HomePhaseScope {
             next.set(id);
             id
         });
-        let home = HomePhase {
-            vm,
-            id,
-            state,
-            scope_id,
-        };
-        transition_home_phase(&home.vm, home.id, Some(state));
-        CURRENT_HOME_PHASE.with(|slot| *slot.borrow_mut() = Some(home.clone()));
+        transition_home_phase(&vm, id, Some(state));
+        CURRENT_HOME_PHASE.with(|slot| {
+            *slot.borrow_mut() = Some(HomePhase {
+                vm,
+                id,
+                state,
+                scope_id,
+            });
+        });
         Self {
-            home,
+            scope_id,
             previous,
             _thread: std::marker::PhantomData,
         }
@@ -248,19 +250,24 @@ impl HomePhaseScope {
 
     /// Move this executing home to its next actual phase.
     ///
+    /// A move to the phase already held changes nothing, so it publishes
+    /// nothing.
+    ///
     /// # Panics
     ///
     /// Panics on a poisoned owner lock or a non-current scope.
+    #[inline]
     pub fn set_phase(&self, state: MsaccState) {
         CURRENT_HOME_PHASE.with(|slot| {
             let mut slot = slot.borrow_mut();
             let current = slot.as_mut().expect("an active home phase");
             assert!(
-                std::sync::Arc::ptr_eq(&current.vm, &self.home.vm)
-                    && current.id == self.home.id
-                    && current.scope_id == self.home.scope_id,
+                current.scope_id == self.scope_id,
                 "only the current normal home changes phase"
             );
+            if current.state == state {
+                return;
+            }
             transition_home_phase(&current.vm, current.id, Some(state));
             current.state = state;
         });
@@ -269,14 +276,13 @@ impl HomePhaseScope {
 
 impl Drop for HomePhaseScope {
     fn drop(&mut self) {
-        CURRENT_HOME_PHASE.with(|slot| {
-            assert_eq!(
-                slot.borrow().as_ref().map(|home| home.scope_id),
-                Some(self.home.scope_id),
-                "normal-home scopes retire in invocation order"
-            );
-        });
-        transition_home_phase(&self.home.vm, self.home.id, None);
+        let home = CURRENT_HOME_PHASE.with(|slot| slot.borrow_mut().take());
+        let home = home.expect("an active home phase");
+        assert_eq!(
+            home.scope_id, self.scope_id,
+            "normal-home scopes retire in invocation order"
+        );
+        transition_home_phase(&home.vm, home.id, None);
         if let Some(previous) = &self.previous {
             transition_home_phase(&previous.vm, previous.id, Some(previous.state));
         }
@@ -293,6 +299,7 @@ impl Drop for HomePhaseScope {
 /// # Panics
 ///
 /// Panics if the VM microstate counter lock is poisoned.
+#[inline]
 pub fn transition_home_phase(
     vm: &crate::vm_registries::VmRegistries,
     sched_id: u32,
@@ -303,13 +310,22 @@ pub fn transition_home_phase(
     // sequentially consistent). An enabler stores the flag and then reads the
     // cells under the counter lock, so either it sees this phase or this
     // transition sees the flag and takes the locked path below.
-    let cell = vm.msacc_phases.get(sched_id as usize);
-    if let Some(cell) = cell {
+    if let Some(cell) = vm.msacc_phases.get(sched_id as usize) {
         cell.store(encode_phase(state), Ordering::SeqCst);
         if !vm.msacc_active.load(Ordering::SeqCst) {
             return;
         }
     }
+    transition_home_phase_accounted(vm, sched_id, state);
+}
+
+#[inline(never)]
+fn transition_home_phase_accounted(
+    vm: &crate::vm_registries::VmRegistries,
+    sched_id: u32,
+    state: Option<MsaccState>,
+) {
+    use std::sync::atomic::Ordering;
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let enabled = vm.msacc_enabled.load(Ordering::Relaxed);
     let wall_enabled = vm.wall_time_enabled.load(Ordering::Relaxed);

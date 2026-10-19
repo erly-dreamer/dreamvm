@@ -122,7 +122,7 @@ impl DispatchGates {
         gates
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn bits(&self) -> u32 {
         self.bits
     }
@@ -166,7 +166,7 @@ impl DispatchGates {
 
     /// Clear the stopped debugger view. It is empty unless a stop published
     /// one, so the common case is one bit test.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn expire_debugger_x_context(&mut self) {
         if self.bits & DEBUGGER != 0 {
             self.debugger_x_context = None;

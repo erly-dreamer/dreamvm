@@ -1993,8 +1993,11 @@ impl Scheduler {
     /// service nominations. Observations remain indexed throughout service, so
     /// unwind or a retryable destination build cannot erase discoverability.
     pub(super) fn drain_pending_resident_services(&mut self) {
-        let now = dreamvm_timer::now_ms();
         let candidates = self.kernel.pending_resident_service_len();
+        if candidates == 0 {
+            return;
+        }
+        let now = dreamvm_timer::now_ms();
         for _ in 0..candidates {
             let Some(observed) = self.kernel.pending_resident_service_due(now) else {
                 break;

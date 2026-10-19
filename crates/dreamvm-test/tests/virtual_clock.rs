@@ -162,3 +162,88 @@ fn a_vm_without_the_capability_refuses_the_clock() {
         "unexpected error text: {err}"
     );
 }
+
+/// Advances virtual time and then arms a `start_timer` and a `receive ... after`.
+/// `in_one_slot/1` does all of it in one uninterrupted slot; `in_two_slots/1`
+/// parks between the advance and the arming, so the arming runs in a later slot.
+const SAME_SLOT_CLOCK: &str = "-module(same_slot_clock).\n\
+-export([in_one_slot/1, in_two_slots/1]).\n\
+in_one_slot(Sink) ->\n\
+    spawn(fun() ->\n\
+        ok = dreamvm_test:freeze(),\n\
+        ok = dreamvm_test:advance(10000),\n\
+        arm(Sink, one_slot)\n\
+    end).\n\
+in_two_slots(Sink) ->\n\
+    spawn(fun() ->\n\
+        register(same_slot_clock_second, self()),\n\
+        ok = dreamvm_test:freeze(),\n\
+        ok = dreamvm_test:advance(10000),\n\
+        Sink ! {advanced, two_slots},\n\
+        receive go -> ok end,\n\
+        arm(Sink, two_slots)\n\
+    end).\n\
+arm(Sink, Tag) ->\n\
+    erlang:start_timer(50, self(), x),\n\
+    Sink ! {armed, Tag},\n\
+    receive\n\
+        {timeout, _, x} -> Sink ! {timer_fired, Tag}\n\
+    after 70 -> Sink ! {after_fired, Tag}\n\
+    end.\n";
+
+/// A deadline is measured against the virtual time of the instant it is armed,
+/// so advancing time and then arming a timer in the same slot behaves exactly
+/// like advancing in one slot and arming in the next. A deadline taken from an
+/// observation made before the advance would already be past and fire at once.
+#[test]
+fn arming_a_timer_after_an_advance_in_the_same_slot_matches_arming_in_a_later_slot() {
+    let mut vm = match Vm::with_otp() {
+        Ok(vm) => vm,
+        Err(TestVmError::NoOtpRoot) => {
+            eprintln!("SKIP: no OTP root");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    vm.load_erl(SAME_SLOT_CLOCK)
+        .expect("compile the same-slot clock probe");
+    let vm = LiveVm::start_with_virtual_clock(vm).expect("virtual-clock live VM starts");
+    let clock = vm.clock().expect("VM started virtual-clock capable");
+    let sink = vm.sink();
+    let sink_binding = || [("Sink", OwnedTerm::portable_atom(sink.clone()))];
+
+    let sequence = |tag: &str, start: &str, go: Option<&str>| {
+        let _ = vm
+            .eval_erl_with(start, &sink_binding(), Duration::from_secs(5))
+            .expect("start the probe");
+        if go.is_some() {
+            let (tag, which): (erly_symbols::Atom, erly_symbols::Atom) =
+                vm.assert_received_within(Duration::from_secs(5));
+            assert_eq!((tag.as_str(), which.as_str()), ("advanced", "two_slots"));
+            let _ = vm
+                .eval_erl("same_slot_clock_second ! go.", Duration::from_secs(5))
+                .expect("release the second slot");
+        }
+        let (armed, which): (erly_symbols::Atom, erly_symbols::Atom) =
+            vm.assert_received_within(Duration::from_secs(5));
+        assert_eq!((armed.as_str(), which.as_str()), ("armed", tag));
+        // The clock is frozen at the advanced time: a deadline 50 ms past it
+        // has not arrived, however long the test waits.
+        vm.assert_no_message();
+        clock.advance(Duration::from_millis(49));
+        vm.assert_no_message();
+        clock.advance(Duration::from_millis(1));
+        let (fired, which): (erly_symbols::Atom, erly_symbols::Atom) =
+            vm.assert_received_within(Duration::from_secs(5));
+        (fired.as_str().to_owned(), which.as_str().to_owned())
+    };
+
+    let one = sequence("one_slot", "same_slot_clock:in_one_slot(Sink).", None);
+    let two = sequence(
+        "two_slots",
+        "same_slot_clock:in_two_slots(Sink).",
+        Some("go"),
+    );
+    assert_eq!(one, ("timer_fired".to_owned(), "one_slot".to_owned()));
+    assert_eq!(two, ("timer_fired".to_owned(), "two_slots".to_owned()));
+}
