@@ -257,6 +257,47 @@ cancelled-caller rollback order, at the cost of one extra ring-buffer head/tail
 coordinate per classic listener. Compare listener accept throughput and close
 instructions/moved bytes at 1, 64, and 4,096 queued accepts.
 
+## Native statepoint plan compilation and lookup tables
+
+Four `dreamvm-native-statepoint` leads trade small-plan setup or branch work
+against asymptotic improvements on larger plans:
+
+- **Integer recursion parent slot table (`integer_recursion_parents.rs`):**
+  scanning parent call edges per instruction offset can be replaced with a
+  pre-indexed slot lookup table once functions exceed a small block count.
+- **Prepared effect-loop block target resolution (`prepared_effect_loop.rs`):**
+  repeated linear instruction scans during effect-loop validation can use a
+  sorted offset-to-index lookup or direct dense table.
+- **Term-control read-span binary search (`term_control.rs`):**
+  `self.read_spans.iter().find(|span| span.start == start)` scans a strictly
+  sorted span slice linearly; compare `binary_search_by_key(&start, |span|
+  span.start)` across span counts $S \in \{0, 1, 2, 8, 32, 128\}$.
+- **Term-control target offset translation table (`term_control.rs`):**
+  translating each branch or fallthrough target offset into a reachable
+  instruction ordinal scans `execution.instructions()` from the beginning; compare
+  a transient `Vec<Option<u32>>` offset table against the linear scan across
+  short and long plans.
+
+## Interpreter loader path view, trace-literal unpacking, and term-control site search
+
+Three `dreamvm-interp` leads involve representation or branching trade-offs to
+measure on focused workloads:
+
+- **Loader admission frozen `CodePath` view (`crates/dreamvm-interp/src/lib.rs`):**
+  loader file admission clones `CodePath` and then clones its `dirs` slice into
+  an `Arc<[PathBuf]>`. Sharing the `Arc<CodePath>` via an `AsRef<[PathBuf]>`
+  view avoids the second vector allocation at the cost of one indirect slice
+  projection.
+- **Trace-literal binary chunk byte-aligned unpacking (`selected_call_trace_literal.rs`):**
+  unpacking complete bytes via `bits.to_be_bytes()[..width / 8]` when the
+  destination is byte-aligned avoids bit-by-bit loop work on 8–64 bit chunks;
+  measure against short and unaligned bitstring controls.
+- **Native term-control site directory binary search (`selected_native_term_control.rs`):**
+  site lookup (`source_ordinal`, `advance_original_direct_sources`, and
+  `selection_successors`) linearly scans sites that are already sorted by
+  strictly increasing source offset; compare `binary_search_by_key` against the
+  linear scan on short (1–4 site) and large plans.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
