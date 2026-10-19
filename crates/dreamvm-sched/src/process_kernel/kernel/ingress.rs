@@ -781,7 +781,11 @@ impl ProcessKernel {
                                         }
                                     }
                                 })
-                                .expect("the classified taskless resident keeps its execution");
+                                .unwrap_or_else(|block| match block {
+                                    crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease =>
+                                        ResidentRootedStagedDrainStep::Terminal(ResidentStagedDrainTransaction::Parked),
+                                    other => panic!("the classified taskless resident keeps its execution: {other:?}"),
+                                });
                             match step {
                                 ResidentRootedStagedDrainStep::Published {
                                     retirement_incident: step_incident,
