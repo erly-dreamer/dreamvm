@@ -27,21 +27,10 @@ fn container_words(
     object: SocketMessageObject<'_>,
     header: SemanticObjectHeader<'_>,
 ) -> Result<u64, PersistentMapRejection> {
-    let words = match header {
-        SemanticObjectHeader::Cons => Some(2),
-        SemanticObjectHeader::Tuple { arity: 0 } => Some(0),
-        SemanticObjectHeader::Tuple { arity } => (arity as u64).checked_add(1),
-        SemanticObjectHeader::FunExternal { .. } => Some(2),
-        SemanticObjectHeader::FunLocal { env_count, .. } => (env_count as u64).checked_add(2),
-        SemanticObjectHeader::NativeRecord { field_count, .. } => {
-            // erl_record.h: instance, definition tuple and field-order tuple.
-            (field_count as u64)
-                .checked_mul(3)
-                .and_then(|words| words.checked_add(if field_count == 0 { 8 } else { 9 }))
-        }
-        SemanticObjectHeader::Map { pair_count, .. } if pair_count <= 32 => (pair_count as u64)
-            .checked_mul(2)
-            .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 })),
+    if let Some(words) = semantic_container_copy_words(header)? {
+        return Ok(words);
+    }
+    match header {
         SemanticObjectHeader::Map { pair_count, .. } => {
             return match object {
                 SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
@@ -84,8 +73,8 @@ fn container_words(
                 }
             };
         }
-    };
-    words.ok_or(PersistentMapRejection::CounterOverflow)
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
 }
 
 // Persistent object keys compare only their borrowed owner address and sealed

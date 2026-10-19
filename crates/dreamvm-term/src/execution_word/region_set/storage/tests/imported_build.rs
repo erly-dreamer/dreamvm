@@ -4294,6 +4294,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         .unwrap()
         .into_parts();
     let release = release.unwrap();
+    assert_eq!(release.original_area_words(), Ok(Some(14)));
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
     assert!(matches!(
@@ -4636,6 +4637,15 @@ fn persistent_snapshot_binary_key_is_charged_separately_from_borrowed_value() {
         })
         .unwrap();
     receiver.close();
+    let key = version.snapshot().unwrap().pop().unwrap().0;
+    let (_replacement, release) = version.erase(key).unwrap().into_parts();
+    let release = release.unwrap();
+    assert_eq!(
+        release.original_area_words(),
+        Ok(Some(11)),
+        "one original boxed binary shared by both stored roles is copied once"
+    );
+    drop(release);
     drop(version);
     assert_eq!(Arc::strong_count(&bytes), 1);
 }

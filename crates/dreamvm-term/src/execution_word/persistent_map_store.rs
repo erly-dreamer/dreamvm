@@ -87,6 +87,8 @@ pub(in crate::execution_word) use semantic_kernel::{
 use super::BINARY_WINDOW_INLINE;
 
 mod lexical;
+mod shared_copy_size;
+pub(super) use shared_copy_size::persistent_literal_area_words;
 #[cfg(test)]
 mod test_support;
 pub use lexical::*;
@@ -1627,6 +1629,33 @@ pub(super) enum SemanticScalar<'source> {
     Resource(SemanticResourceIdentity<'source>),
     Binary(SemanticBinary<'source>),
     Nil,
+}
+
+/// Count a copied container shell without following its child edges.
+/// Large maps require their original canonical routes instead.
+pub(super) fn semantic_container_copy_words(
+    header: SemanticObjectHeader<'_>,
+) -> Result<Option<u64>, PersistentMapRejection> {
+    let words = match header {
+        SemanticObjectHeader::Cons => Some(2),
+        SemanticObjectHeader::Tuple { arity: 0 } => Some(0),
+        SemanticObjectHeader::Tuple { arity } => (arity as u64).checked_add(1),
+        SemanticObjectHeader::FunExternal { .. } => Some(2),
+        SemanticObjectHeader::FunLocal { env_count, .. } => (env_count as u64).checked_add(2),
+        SemanticObjectHeader::NativeRecord { field_count, .. } => {
+            // erl_record.h: instance, definition tuple and field-order tuple.
+            (field_count as u64)
+                .checked_mul(3)
+                .and_then(|words| words.checked_add(if field_count == 0 { 8 } else { 9 }))
+        }
+        SemanticObjectHeader::Map { pair_count, .. } if pair_count <= 32 => (pair_count as u64)
+            .checked_mul(2)
+            .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 })),
+        SemanticObjectHeader::Map { .. } => return Ok(None),
+    };
+    words
+        .map(Some)
+        .ok_or(PersistentMapRejection::CounterOverflow)
 }
 
 /// Count the copied BEAM shell of an already-qualified scalar.

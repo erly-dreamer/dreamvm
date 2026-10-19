@@ -227,6 +227,24 @@ impl ResidentPersistentTermRelease {
         self.source.retire();
     }
 
+    /// Count the original sharing-preserving key/value literal area.
+    ///
+    /// The quantity includes the enclosing pair and all original literal
+    /// objects, including those no target process still reaches. `None` means
+    /// that an internal container has no qualified unique size yet.
+    ///
+    /// # Errors
+    /// Returns storage refusal, arithmetic overflow or invalid source custody
+    /// before any process heap or release state changes.
+    pub fn original_area_words(&self) -> Result<Option<usize>, ResidentPersistentTermRejection> {
+        let value = PersistentRoot::from_persistent_term_source(Arc::clone(&self.source));
+        super::persistent_map_store::persistent_literal_area_words(&self.key, &value)?
+            .map(|words| {
+                usize::try_from(words).map_err(|_| ResidentPersistentTermRejection::SystemLimit)
+            })
+            .transpose()
+    }
+
     /// Retain the original key and value roots for release-size preparation.
     pub fn original_roots(&self) -> (OwnedTerm, OwnedTerm) {
         (
@@ -1420,6 +1438,39 @@ mod tests {
         ));
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn literal_area_preserves_original_key_value_sharing() {
+        for shared in [true, false] {
+            let vm = VmIdentityDomain::new();
+            let key = tuple_fixture(vm.clone(), 17);
+            let value = tuple_fixture(vm.clone(), 17);
+            let value_owner = if shared {
+                key.owned.clone()
+            } else {
+                value.owned
+            };
+            let cohort = OwnedTermCohort::new(vec![key.owned, value_owner]).unwrap();
+            let version = ResidentPersistentTermStoreVersion::new(vm)
+                .put_cohort(cohort)
+                .unwrap_or_else(|_| panic!("the original pair retains its complete cohort"))
+                .into_version()
+                .unwrap();
+            let lookup_key = version.snapshot().unwrap().pop().unwrap().0;
+            let (_replacement, release) = version.erase(lookup_key).unwrap().into_parts();
+            let release = release.unwrap();
+            assert_eq!(
+                release.original_area_words(),
+                Ok(Some(if shared { 5 } else { 7 }))
+            );
+            assert!(release.is_published());
+            release.retire();
+            assert_eq!(
+                release.original_area_words(),
+                Ok(Some(if shared { 5 } else { 7 }))
+            );
+        }
     }
 
     #[test]
