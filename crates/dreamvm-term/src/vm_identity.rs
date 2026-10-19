@@ -1860,6 +1860,15 @@ impl VmIdentityDomain {
         }
     }
 
+    /// Borrow the current public node name for one synchronous projection.
+    ///
+    /// The active wire snapshot remains alive only for the duration of `f`;
+    /// the callback's result cannot borrow from that snapshot.
+    #[doc(hidden)]
+    pub fn with_node_name<R>(&self, f: impl FnOnce(&NodeName) -> R) -> R {
+        self.with_wire_identity(|wire| f(wire.node()))
+    }
+
     /// Retain the first init process admitted by an explicit runtime boot.
     ///
     /// The caller qualifies the actual live boot process. A later admission

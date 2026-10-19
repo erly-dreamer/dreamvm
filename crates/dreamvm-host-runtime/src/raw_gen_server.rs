@@ -410,6 +410,17 @@ impl<'a> Context<'a> {
     /// the message cannot be represented by DREAM, or
     /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
+        #[cfg(feature = "raw-send-scoped-node-name")]
+        let dest = {
+            let identity_domain = self.host_op_tx.identity_domain();
+            identity_domain
+                .with_node_name(|local_node| {
+                    send_destination(&destination, identity_domain, local_node)
+                })
+                .ok_or_else(|| EffectError::InvalidDestination(destination))?
+        };
+
+        #[cfg(not(feature = "raw-send-scoped-node-name"))]
         let dest = send_destination(
             &destination,
             self.host_op_tx.identity_domain(),
