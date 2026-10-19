@@ -713,9 +713,15 @@ impl ClassicPortResource {
                     .closed
                     .load(std::sync::atomic::Ordering::Acquire)
             })
-            .unwrap_or(false);
-        if closed {
-            crate::tcp::mark_closed(&self.as_resource_ref());
+            .unwrap_or(true);
+        if closed && let Some(state) = resource.take_for_retirement() {
+            let revoked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if state.inner().stats.pending_output_bytes() != 0 {
+                    crate::resource::PreparedSocketOutputClear::prepare(state.inner()).clear();
+                }
+            }));
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)));
+            crate::resource::retain_output_incidents(revoked, retired);
         }
     }
 

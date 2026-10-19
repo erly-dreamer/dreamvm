@@ -73,6 +73,24 @@ impl<T: ResourceState> ResourceInner<T> {
         }
     }
 
+    fn take_for_retirement(&self) -> Option<T> {
+        // Serialize close with owner changes. Once the resource is closed,
+        // `track_owner` must not be able to install a fresh dead hook.
+        let mut registration = self
+            .owner_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(registration) = registration.take() {
+            registration.unregister();
+        }
+        let taken = match self.value.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(registration);
+        taken
+    }
+
     /// Construct a counted inner: bump `count` now, store it for the matching
     /// decrement in `Drop`. Used by the registered resource constructors.
     fn new_counted(value: T, count: &'static AtomicUsize) -> Self {
@@ -101,29 +119,8 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
     }
 
     fn force_close(&self) {
-        // Take the value out even when a callback poisoned the mutex. Poisoning
-        // preserves the protected value; leaving it in place would defer scarce
-        // resource cleanup until the final Arc disappeared.
-        //
-        // Run `T::drop` inside `catch_unwind` so a panicking destructor can
-        // never unwind into the GC collector (`force_close` is called from the
-        // GC drop hook). The value's storage is reclaimed regardless; only the
-        // panic is contained.
-        // Serialize close with owner changes. Once the resource is closed,
-        // `track_owner` must not be able to install a fresh dead hook.
-        let mut registration = self
-            .owner_registration
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(registration) = registration.take() {
-            registration.unregister();
-        }
-        let taken = match self.value.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        drop(registration);
-        drop_caught(taken);
+        // Take even a poisoned value, then contain its destructor offguard.
+        drop_caught(self.take_for_retirement());
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -309,6 +306,23 @@ impl<T: ResourceState> Resource<T> {
         // Take the value out, running T::drop immediately if it was Some. The
         // handle itself remains live, matching `ResourceRef::close`.
         self.inner.force_close();
+    }
+
+    /// Close this allocation and move its value to the original retirement owner.
+    ///
+    /// All aliases become closed before this returns. The value is taken even
+    /// if its access mutex is poisoned; it must only be retired, not resumed as
+    /// normal resource state. Both resource and owner-registration guards end
+    /// before the caller can revoke work or run the value's destructor.
+    /// An already closed allocation returns `None`.
+    ///
+    /// Canonical runtime teardown uses this when retiring the value requires
+    /// settling work that still holds its inner capabilities. Ordinary callers
+    /// should use [`Self::close`], which contains the destructor itself.
+    #[doc(hidden)]
+    #[must_use = "retire the original value outside resource guards"]
+    pub fn take_for_retirement(&self) -> Option<T> {
+        self.inner.take_for_retirement()
     }
 
     /// Borrow the wrapped value, applying `f` to it.

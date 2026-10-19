@@ -3129,6 +3129,7 @@ fn closing_resource(
 async fn poisoned_closing_resource_releases_blocked_output_with_runtime_alive() {
     use classic_output::PreparedClassicSocketSend;
     use std::future::Future;
+    use tokio::io::AsyncReadExt;
     let domain = dreamvm_term::VmIdentityDomain::new();
     let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
     let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
