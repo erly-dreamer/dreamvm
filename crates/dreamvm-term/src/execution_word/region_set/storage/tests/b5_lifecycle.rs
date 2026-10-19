@@ -2391,6 +2391,48 @@ fn collection_exclusion_counts_float_words_once_per_original_object() {
 }
 
 #[test]
+fn collection_exclusion_counts_identity_shells_once_per_original_object() {
+    let domain = Domain::new();
+    let node = Atom::known("marked-copy@identity.test");
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                    identity: domain.vm.mint_ref_words(&[17, 19, 23]).unwrap(),
+                })),
+                Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                    identity: Ref::external(erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap()),
+                })),
+                Some(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                    identity: domain.vm.mint_pid(43, 3).unwrap(),
+                })),
+            ].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 3,
+        },
+    ).unwrap();
+    assert_eq!(owner.heap_word_observation().young_words, 8);
+    // The ordinary root shares the first reference. Only the external
+    // reference is exclusive to the duplicated mailbox range; PID costs zero.
+    let mut roots = [external_word(1), external_word(1), external_word(2), external_word(2), external_word(3)];
+    let commit = owner.compact_stopped_roots_with_excluded_range(
+        &domain.lease, RegionSetCollectionKind::Full, &mut roots,
+        Some(RegionSetCollectionRootRange::new(1, 4)),
+    ).unwrap();
+    assert_eq!(commit.report.excluded.young_heap_words_before, 5);
+    assert_eq!(commit.report.excluded.young_heap_words_after, 5);
+    assert_eq!(commit.report.excluded.young_direct_words_before, 0);
+    assert_eq!(owner.heap_word_observation().young_survivor_words, 8);
+    owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots).unwrap();
+    let observation = owner.heap_word_observation();
+    assert_eq!((observation.young_words, observation.old_words), (0, 8));
+    owner.close();
+}
+
+#[test]
 fn collection_exclusion_tracks_binary_payload_across_a_full_generation_transition() {
     let domain = Domain::new();
     let fixture = binary_graph_fixture(&domain);

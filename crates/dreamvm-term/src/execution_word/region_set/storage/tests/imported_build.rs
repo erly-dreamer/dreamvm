@@ -1,6 +1,7 @@
 //! Imported term build tests.
 
 use super::*;
+use crate::vm_identity::LocalIdentityMaterialization;
 
 #[test]
 fn fused_module_literal_preparation_is_move_only_and_thread_bound() {
@@ -5590,7 +5591,7 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             assert_eq!((observation.young_words, observation.young_fragment_words), (words, fragments));
             assert_eq!(receiver.generation_word_lens().0, 3, "no physical filler words");
             receiver.with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
-                assert_eq!(term.flat_copy_words(), Ok(copied));
+                assert_eq!(term.flat_copy_words(), Ok(copied as u64));
                 let first = term.tuple_element_word(0).unwrap().unwrap();
                 let second = term.tuple_element_word(1).unwrap().unwrap();
                 assert_eq!(first == second, !message);
