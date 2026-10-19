@@ -2185,16 +2185,6 @@ a compound module literal, and repeated creation is the adjacent control. The
 OTP 29.0.5 and pins the lowered update and creation opcode paths. This remains
 a baseline workload and does not select a runtime implementation.
 
-The private direct-crate `native-record-final-admission-buffers` feature
-compares producers that fill exact activated-coordinate and resident-value
-buffers once, including the final nil result slot, with the existing admission
-repack. It keeps activated coordinates boxed in the request and preserves the
-resident holder's input-prefix and result-slot layout. The same benchmark adds
-tiny and steady `isrec2(notrec, pt3)` controls; that fixture path constructs an
-ordinary tuple and does not execute `put_record`. Its result line reports the
-request and `InterpError` layout sizes separately from the fixed-work digest,
-so workload output and request layout remain visible independently.
-
 ## Exceptions and stack traces
 
 BEAM exceptions remain values until they cross the process boundary.

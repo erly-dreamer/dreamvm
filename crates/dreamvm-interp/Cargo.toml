@@ -17,8 +17,6 @@ boolean-guard-short-circuit-consumer = []
 selected-call-trace-and-or-bench = []
 # Shared Harness consumer for the native-record admission comparison.
 native-record-admission-buffer-reuse-bench = []
-# Private measured producer path for exact final native-record buffers.
-native-record-final-admission-buffers = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.
 resident-stacktrace-capture-bench = []
 # Shared owning-Harness consumer for real closure term_to_binary work.

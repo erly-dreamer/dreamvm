@@ -679,3 +679,40 @@
 
 - **Source:** The candidate reused the activated vector only when capacity equaled the admitted count. It reused the input-root vector only when its capacity matched and reserving the final nil slot produced the exact requested capacity; other cases allocated and copied into exact-sized vectors. Those capacity tests and fallback branches have been removed, and direct_prepare.rs is restored to the original exact-buffer preparation. The candidate feature is removed; the shared fixed-work benchmark, fixture, OTP comparison, and baseline tests remain.
 - **Reopen when:** A simpler complete ownership change demonstrates a worthwhile CPU or resource benefit on the same real update and creation consumers without adding capacity-selection branches.
+
+## Native-record final admission buffers
+
+- **Idea:** Have native-record producers count existing and activated fields,
+  reserve the final `E + 1` value buffer and `A` coordinate buffer, and fill
+  those buffers during the source pass so admission need not repack them.
+- **Verdict:** not worth its complexity. This complete producer change showed
+  no CPU benefit in the four measured rows. A separate allocation profile
+  found a small reduction, insufficient to justify the extra counting,
+  capacity, and producer logic. The original F0017 finding remains unresolved;
+  this result does not establish semantic equivalence or close that finding.
+- **Evidence:** Measured 2026-10-19 against the current Interp baseline with
+  ordinary optimized release builds and the maintained
+  `native_record_admission` benchmark. Each row used seven interleaved A/B
+  pairs on CPU 2, with child CPU measured by `wait4` and cycles and instructions
+  collected by `perf`. The host was Linux x86_64 on an Intel Core Ultra 9
+  285HX. Values below are A→B medians; percentages are the median paired
+  change.
+
+  | Row | Child CPU (ms) | Cycles | Instructions |
+  | --- | ---: | ---: | ---: |
+  | register-steady | 1066.274 → 1067.477 (+0.113%) | 5,711,433,993 → 5,712,051,984 (+0.011%) | 15,033,111,107 → 14,961,620,109 (−0.476%) |
+  | literal-steady | 1124.576 → 1125.702 (+0.100%) | 6,009,866,884 → 6,028,056,970 (+0.303%) | 16,720,272,182 → 16,713,000,083 (−0.043%) |
+  | create-steady | 1088.040 → 1089.095 (+0.097%) | 5,815,951,380 → 5,826,384,682 (+0.179%) | 15,650,916,445 → 15,651,651,764 (+0.005%) |
+  | nonrecord-dispatch-tiny | 11.270 → 11.280 (+0.089%) | 94,850,271 → 95,482,154 (+0.666%) | 169,237,554 → 169,213,950 (−0.014%) |
+
+  One `heaptrack --record-only` profile per peer on `literal-steady` reported
+  16,317,002 allocations / 3,309,430,151 requested bytes for A and
+  16,308,809 / 3,309,268,593 for B: a reduction of 8,193 allocations and
+  161,558 bytes against totals of about 16.3 million allocations and 3.31 GB.
+- **Source:** The candidate reserved exact final buffers before the record
+  source pass, wrote existing and activated values directly into them, and
+  appended the final nil once. Its producer counting and capacity logic has
+  been removed; the current baseline remains in place.
+- **Reopen when:** A simpler complete producer change shows a worthwhile CPU
+  or resource benefit against the current baseline while addressing the full
+  admission repacking described by F0017.
