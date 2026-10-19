@@ -87,8 +87,9 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
         words: u64,
     }
     let mut stack: Vec<Frame<SocketMessageObject<'_>>> = Vec::new();
-    let mut completed = HashMap::new();
-    let mut active = HashSet::new();
+    let mut completed: HashMap<_, _, CoordinateHashState> =
+        HashMap::with_hasher(CoordinateHashState);
+    let mut active: HashSet<_, CoordinateHashState> = HashSet::with_hasher(CoordinateHashState);
     let mut value = source.root_value()?;
     loop {
         let words = match value {

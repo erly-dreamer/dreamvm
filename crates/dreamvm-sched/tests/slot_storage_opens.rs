@@ -137,7 +137,7 @@ fn assert_within(function: &str, cost: [f64; 6], ceilings: [f64; 5]) {
 
 #[test]
 fn a_ring_hop_stays_within_its_storage_bounds() {
-    assert_within("hop", per_unit("hop", 50, 150), [46.0, 2.0, 2.0, 0.0, 0.0]);
+    assert_within("hop", per_unit("hop", 50, 150), [22.0, 4.0, 4.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_call_round_trip_stays_within_its_storage_bounds() {
     assert_within(
         "call",
         per_unit("call", 50, 150),
-        [46.0, 2.0, 2.0, 0.0, 2.0],
+        [23.0, 5.0, 5.0, 0.0, 2.0],
     );
 }
 

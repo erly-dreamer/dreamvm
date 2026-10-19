@@ -415,7 +415,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
 #[test]
 fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
     let domain = Domain::new();
-    for (family, wrapped) in [(0, false), (0, true), (1, true), (2, true)] {
+    for (family, wrapped) in [(0, false), (0, true)] {
         let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let mut young = FreshDirectInput::empty();
         young.capacity = 64;
@@ -433,8 +433,7 @@ fn lexical_peer_message_copy_retains_original_shell_fallbacks() {
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let value = match family {
                 0 => builder.tuple(&[])?,
-                1 => builder.pid(domain.vm.mint_pid(0, 0).unwrap())?,
-                _ => builder.reference(domain.vm.mint_ref_words(&[17]).unwrap())?,
+                _ => unreachable!("only the global empty tuple keeps its shell policy"),
             };
             let result = if wrapped {
                 builder.tuple(&[value, value])?
@@ -3289,4 +3288,131 @@ fn copied_large_flat_map_uses_canonical_key_routes_and_repeated_edges() {
     );
     drop(source);
     owner.close();
+}
+
+/// A message holding identity records copies each occurrence into its own cold
+/// descriptor in the receiver, at the flat size OTP counts, with no Fragment.
+#[test]
+fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid(0, 0).unwrap();
+    let reference = domain.vm.mint_ref_words(&[17]).unwrap();
+    let build_receiver = || {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 16,
+            },
+        )
+        .unwrap();
+        // A fresh owner backs no typed records. A stopped growth backs the spare
+        // directory slots, as every resident heap has after its first growth.
+        owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([]),
+                B5Growth {
+                    young_capacity: 128,
+                    old_capacity: 0,
+                    cold_capacity: 32,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("growth: {:?}", failure.rejection))
+            .owner
+    };
+    // (shape, identity records the shape holds)
+    let mut records_by_shape = Vec::new();
+    for shape in 0..5 {
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (pid, reference) = (pid.clone(), reference.clone());
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = match shape {
+                0 => builder.pid(pid.clone())?,
+                1 => builder.reference(reference.clone())?,
+                2 => {
+                    let p = builder.pid(pid.clone())?;
+                    builder.tuple(&[p, p])?
+                }
+                3 => {
+                    let p = builder.pid(pid.clone())?;
+                    let r = builder.reference(reference.clone())?;
+                    builder.tuple(&[p, r, r])?
+                }
+                _ => {
+                    let p = builder.pid(pid.clone())?;
+                    let r = builder.reference(reference.clone())?;
+                    let inner = builder.tuple(&[r, p])?;
+                    let tail = builder.nil()?;
+                    let list = builder.cons(inner, tail)?;
+                    builder.cons(p, list)?
+                }
+            };
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase::default();
+        let root = sender
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+            .unwrap()
+            .exported_root;
+        let flat = sender
+            .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+            .unwrap()
+            .unwrap();
+        let source_before = owner_projection_state(&sender);
+        for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
+            let mut receiver = build_receiver();
+            let cold_before = receiver.occupied_cold_record_words();
+            let commit = receiver
+                .with_prepared_resident_message_copy(
+                    &sender,
+                    &domain.lease,
+                    &[root],
+                    base,
+                    allocation,
+                    |loan| {
+                        loan.unwrap_or_else(|| {
+                            panic!("shape {shape} allocation {allocation:?} copies directly")
+                        })
+                        .commit()
+                        .unwrap()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                commit.allocation_words as u64, flat,
+                "OTP flat size, shape {shape}"
+            );
+            assert!(
+                receiver.occupied_cold_record_words() > cold_before,
+                "identity records are cold descriptors"
+            );
+            records_by_shape.push((shape, receiver.occupied_cold_record_words() - cold_before));
+            assert_eq!(owner_projection_state(&sender), source_before);
+            receiver.close();
+        }
+        sender.close();
+    }
+    // Per-occurrence: {p, p} holds twice the records of p alone.
+    let words = |shape: i32| {
+        records_by_shape
+            .iter()
+            .find(|(candidate, _)| *candidate == shape)
+            .unwrap()
+            .1
+    };
+    assert_eq!(words(2), 2 * words(0));
 }

@@ -698,6 +698,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // block on top, so a parked receiver dies once roughly twice its queued
     // words exceed the limit. An off-heap mailbox stays outside the limit.
     "max_heap_size_mailbox_accounting",
+    // Messages holding pids and references arrive at OTP's flat size and heap
+    // placement in both queue modes. Source: sources/send_identity_message_sizes.erl.
+    "send_identity_message_sizes",
     // Process-owned live data and discarded lists:seq/2 allocation cadence.
     "max_heap_size_policy_probe",
     // Parked-receive suspension differential: nested holds cover a process

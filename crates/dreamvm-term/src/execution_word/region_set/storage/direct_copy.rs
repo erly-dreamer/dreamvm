@@ -244,6 +244,14 @@ fn flatten_message_graph(
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                 }
             }
+            // Each occurrence of an identity record is its own cold descriptor
+            // in the receiver, as the Fragment import path makes it.
+            TermBuildNode::Pid { identity } => TermBuildNode::Pid {
+                identity: identity.clone(),
+            },
+            TermBuildNode::Ref { identity } => TermBuildNode::Ref {
+                identity: identity.clone(),
+            },
             _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
         };
         allocation_words = allocation_words
@@ -542,15 +550,13 @@ impl RegionSetOwner {
             return Ok(callback(None));
         }
         if matches!(purpose, ResidentGraphCopyPurpose::Message(_))
-            && traversal.nodes.iter().any(|node| {
-                !matches!(
-                    node.shape,
-                    FragmentObjectShape::Cons | FragmentObjectShape::Tuple
-                ) || (node.shape == FragmentObjectShape::Tuple && node.source_span == 1)
-            })
+            && traversal
+                .nodes
+                .iter()
+                .any(|node| node.shape == FragmentObjectShape::Tuple && node.source_span == 1)
         {
-            // Zero-word global tuples and identity records need their original
-            // semantic shell policy, not expansion of physical B5 records.
+            // A zero-word global tuple needs its original semantic shell
+            // policy, not expansion of physical B5 records.
             return Ok(callback(None));
         }
         // Coordinate qualification and hashing cost more than a short word

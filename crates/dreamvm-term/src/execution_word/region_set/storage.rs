@@ -19522,9 +19522,69 @@ struct RegionSetDetachNode {
 // Private traversal controls retain the admitting allocation origin through
 // refresh, semantic materialization, seal, and cancellation. Payload owners
 // and supplied root containers keep their existing ownership.
-type DetachMap<K, V> =
-    hashbrown::HashMap<K, V, std::collections::hash_map::RandomState, OriginAllocator>;
-type DetachSet<K> = hashbrown::HashSet<K, std::collections::hash_map::RandomState, OriginAllocator>;
+type DetachMap<K, V> = hashbrown::HashMap<K, V, CoordinateHashState, OriginAllocator>;
+type DetachSet<K> = hashbrown::HashSet<K, CoordinateHashState, OriginAllocator>;
+
+/// Hasher for traversal indexes keyed by heap coordinates and slot numbers.
+///
+/// These keys come from the traversed graph's own positions, not from an
+/// external namespace, so the map needs a cheap multiplicative mix and not
+/// SipHash's collision resistance. A message copy builds one such index per
+/// send, and the keyed hash was a measurable share of the copy.
+#[derive(Clone, Copy, Default)]
+struct CoordinateHashState;
+
+struct CoordinateHasher(u64);
+
+impl std::hash::BuildHasher for CoordinateHashState {
+    type Hasher = CoordinateHasher;
+
+    fn build_hasher(&self) -> CoordinateHasher {
+        CoordinateHasher(0)
+    }
+}
+
+impl CoordinateHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for CoordinateHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.mix(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+}
 
 struct RegionSetDetachTraversal {
     /// A new persistent-term area copies literals rather than retaining
