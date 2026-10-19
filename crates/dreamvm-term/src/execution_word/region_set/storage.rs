@@ -61,6 +61,7 @@ pub use segment::{RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState};
 mod semantic_source;
 mod term_build_plan;
 mod term_ref;
+mod unread_literals;
 #[cfg(test)]
 use collection::collected_descriptor_generation;
 use collection::{
@@ -11894,6 +11895,41 @@ impl RegionSetOwner {
             replacement_old_binary_words: binary_vheap_base.old_binary_words,
             retirement_incident: false,
         })
+    }
+
+    fn graft_unread_literal_field(
+        &mut self,
+        space: DirectSpace,
+        index: usize,
+        copied: ExecutionWord,
+    ) {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .expect("the completed append retains its checked owner");
+        let offset = match space {
+            DirectSpace::Young => source.direct.young_words_offset,
+            DirectSpace::Old => source.direct.old_words_offset,
+        };
+        let base = source.base;
+        assert!(
+            index
+                < match space {
+                    DirectSpace::Young => source.descriptor.young_len,
+                    DirectSpace::Old => source.descriptor.old_len,
+                }
+        );
+        drop(source);
+        // SAFETY: the original stopped message scan validates this execution
+        // field before append. Preserve append changes only the allocation base
+        // and vacant tail, never this field coordinate. The sole mutable owner
+        // excludes intervening collection or publication; ExecutionWord has no
+        // destructor. The complete caller roots are already rewritten.
+        unsafe {
+            base.as_ptr()
+                .add(offset)
+                .cast::<ObjectStorageWord>()
+                .add(index)
+                .write(ObjectStorageWord::execution(copied));
+        }
     }
 
     fn reserve_selected_literal_origin_append(

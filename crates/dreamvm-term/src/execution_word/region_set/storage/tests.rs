@@ -7190,3 +7190,133 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
         })
         .unwrap();
 }
+
+#[test]
+fn unread_literal_edges_append_without_recopying_message_shells() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (value, _weak) = fragments.tuple_root(&[7]);
+    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(
+            OwnedTerm::portable_small(1).unwrap(),
+            value.into_persistent_term_owned().unwrap(),
+        )
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let value = version
+        .lookup(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![value],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let value = imported.exported_roots[0];
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let value = builder.existing(roots.get(0).unwrap())?;
+        let message = builder.tuple(&[value, value])?;
+        builder.select_result(message)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([value]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let value = built
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(value, |roots| roots[0]);
+    let mut roots = [built.exported_root, value];
+    let before = owner.young_word_len();
+    let fragment_before = owner.heap_word_observation().young_fragment_words;
+    let (_, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    release.retire();
+    owner
+        .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+        .unwrap();
+    assert_eq!(owner.young_word_len(), before + 4);
+    assert_eq!(
+        owner.heap_word_observation().young_fragment_words,
+        fragment_before + 4
+    );
+    let fields = {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = roots[0].decode().unwrap() else {
+            panic!()
+        };
+        let (space, index, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        [
+            source
+                .word(space, index + 1)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+            source
+                .word(space, index + 2)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+        ]
+    };
+    assert_ne!(fields[0], fields[1]);
+    assert_ne!(fields[0], roots[1]);
+    assert_ne!(fields[1], roots[1]);
+    let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    assert!(
+        source
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == roots[1]
+                && origin.origin.matches_persistent_source(release.source()))
+    );
+    for root in fields {
+        owner
+            .with_owner_term_ref(root, |tuple| {
+                tuple
+                    .with_tuple_element(0, |value| {
+                        assert!(matches!(
+                            value.as_number().unwrap(),
+                            Some(RegionSetNumber::Small(7))
+                        ));
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+    }
+    drop(source);
+    owner
+        .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+        .unwrap();
+    assert_eq!(
+        owner.young_word_len(),
+        before + 4,
+        "retry must not copy the completed prefix again"
+    );
+}
