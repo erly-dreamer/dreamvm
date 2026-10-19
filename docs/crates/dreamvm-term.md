@@ -930,13 +930,15 @@ lease independently of allocation age and physical generation. The lease
 retains its exact backing byte extent but contributes no process binary-heap
 charge, including after ordinary collection. A copied snapshot key retains its
 ordinary charged role even when it shares backing with the borrowed value.
-Borrowed leases cannot admit active or pinned writer epochs. This metadata
-does not implement the target release service. The selected stopped relocation
-can consume one retired binding's origins and create owned OLD leases after
+Borrowed leases cannot admit active or pinned writer epochs. Their original
+binding source and publication cell identify target release. The selected
+stopped relocation consumes that retired binding's origins and creates owned
+OLD leases after
 the target's ordinary Major. Physical OLD custody does not immediately credit
 the process binary-vheap policy: Minor adds only actual young promotions, and
-Full recomputes usage. Ordered release, late-message and birth publication
-remain unfinished.
+Full recomputes usage. Bindings outside the complete supported graph
+capability retain owning-copy imports and do not create borrowed-release
+work. General map and native-containing release graphs remain unqualified.
 
 Unread literal release uses the existing incoming Message writer for each
 matching retired occurrence. Preserve appends retain each original message

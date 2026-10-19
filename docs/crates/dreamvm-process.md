@@ -1949,8 +1949,9 @@ receive and send settlements retain their service route. Post-Major copy also
 blocks ordinary mutable heap scopes; terminal withdrawal keeps its original
 owner. The native owner publishes any safe unread-message copy prefix before
 retrying that same front, and does not start Major until unread copying ends.
-Other release scheduling and late-admission coverage remains tracked by the
-persistent-term owner.
+Map and native-record-containing bindings retain copied imports and do not
+enter this borrowed-release service. Low-minimum binary-pressure transitions
+remain unqualified by these release and observation controls.
 
 The Inbox supplies each original payload and live trace-label ordinal as one
 message cohort. The complete root inventory qualifies those ordinals before
