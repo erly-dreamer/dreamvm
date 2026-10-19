@@ -47,7 +47,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // fresh budget. Without this stop an exhausted budget never ends the
         // slot, because an external call is no longer a top-of-instruction
         // yield point.
-        if self.process.paid_call_source.is_some() && self.call_prebody_stop_due() {
+        if self.process.gates.paid_call_source().is_some() && self.call_prebody_stop_due() {
             return Some(Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
             }));
