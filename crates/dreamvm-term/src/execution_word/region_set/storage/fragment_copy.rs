@@ -3075,6 +3075,11 @@ impl FragmentCopyPlan {
                 .ok_or(FragmentHeapCopyRejection::Capacity)
         };
         for object in self.objects.iter_mut() {
+            // A reused literal keeps the destination slot of the literal it
+            // reuses; it owns no record in this plan to remap.
+            if object.reused.is_some() {
+                continue;
+            }
             if let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement {
                 *zero_based_slot = rewrite_slot(*zero_based_slot)?;
             }
