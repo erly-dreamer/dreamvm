@@ -33,7 +33,6 @@ use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use indexmap::IndexMap;
 use indexmap::{Equivalent, IndexSet};
 use rustc_hash::FxBuildHasher;
-#[cfg(feature = "indexed-inbound-monitors")]
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -511,12 +510,12 @@ impl DistLinkTable {
 /// `DOP_MONITOR_P_EXIT`. Local targets retain their VM provenance.
 #[derive(Debug, Default)]
 pub struct DistMonitorTable {
+    // The Vec owns each monitor payload and defines traversal order.
     monitors: Vec<RemoteMonitorEntry>,
-    #[cfg(feature = "indexed-inbound-monitors")]
+    // This derived map indexes the first Vec row and duplicate count per ref.
     first_by_ref: HashMap<ErlRef, InboundMonitorRefIndex>,
 }
 
-#[cfg(feature = "indexed-inbound-monitors")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InboundMonitorRefIndex {
     first: usize,
@@ -544,7 +543,6 @@ impl DistMonitorTable {
 
     /// Record a monitor placed by `watcher_pid` on `local_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, local_pid: DreamPid, watcher_pid: ErlPid) {
-        #[cfg(feature = "indexed-inbound-monitors")]
         let index = self.monitors.len();
         let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
@@ -553,7 +551,6 @@ impl DistMonitorTable {
             wire_target,
             remote_watcher: watcher_pid,
         });
-        #[cfg(feature = "indexed-inbound-monitors")]
         Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
@@ -569,7 +566,6 @@ impl DistMonitorTable {
         let should_insert = !self.contains(ref_);
         if should_insert {
             self.monitors.try_reserve(1)?;
-            #[cfg(feature = "indexed-inbound-monitors")]
             self.first_by_ref.try_reserve(1)?;
         }
         Ok(should_insert)
@@ -590,9 +586,7 @@ impl DistMonitorTable {
             return;
         }
         debug_assert!(self.monitors.len() < self.monitors.capacity());
-        #[cfg(feature = "indexed-inbound-monitors")]
         debug_assert!(self.first_by_ref.len() < self.first_by_ref.capacity());
-        #[cfg(feature = "indexed-inbound-monitors")]
         let index = self.monitors.len();
         let wire_target = MonitorTarget::Pid(local_pid.to_erly());
         self.monitors.push(RemoteMonitorEntry {
@@ -601,18 +595,16 @@ impl DistMonitorTable {
             wire_target,
             remote_watcher: watcher_pid,
         });
-        #[cfg(feature = "indexed-inbound-monitors")]
         Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
     /// Reserve one registered-name monitor request without changing its order.
     pub(crate) fn try_reserve_named_insert(
         &mut self,
-        _ref_: &ErlRef,
+        ref_: &ErlRef,
     ) -> Result<(), std::collections::TryReserveError> {
         self.monitors.try_reserve(1)?;
-        #[cfg(feature = "indexed-inbound-monitors")]
-        if !self.first_by_ref.contains_key(_ref_) {
+        if !self.first_by_ref.contains_key(ref_) {
             self.first_by_ref.try_reserve(1)?;
         }
         Ok(())
@@ -626,12 +618,10 @@ impl DistMonitorTable {
         watcher_pid: ErlPid,
     ) {
         debug_assert!(self.monitors.len() < self.monitors.capacity());
-        #[cfg(feature = "indexed-inbound-monitors")]
         debug_assert!(
             self.first_by_ref.contains_key(&ref_)
                 || self.first_by_ref.len() < self.first_by_ref.capacity()
         );
-        #[cfg(feature = "indexed-inbound-monitors")]
         let index = self.monitors.len();
         self.monitors.push(RemoteMonitorEntry {
             ref_,
@@ -639,7 +629,6 @@ impl DistMonitorTable {
             wire_target: MonitorTarget::Name(name),
             remote_watcher: watcher_pid,
         });
-        #[cfg(feature = "indexed-inbound-monitors")]
         Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
@@ -647,7 +636,6 @@ impl DistMonitorTable {
     /// the name. The ref reserves the connection entry immediately, so a
     /// same-poll DEMONITOR_P can cancel it before name resolution completes.
     pub fn insert_named(&mut self, ref_: ErlRef, name: erly_symbols::Atom, watcher_pid: ErlPid) {
-        #[cfg(feature = "indexed-inbound-monitors")]
         let index = self.monitors.len();
         self.monitors.push(RemoteMonitorEntry {
             ref_,
@@ -655,46 +643,30 @@ impl DistMonitorTable {
             wire_target: MonitorTarget::Name(name),
             remote_watcher: watcher_pid,
         });
-        #[cfg(feature = "indexed-inbound-monitors")]
         Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
     /// Bind an unresolved name monitor to the process selected when MONITOR_P
     /// was applied. Returns false when the ref was already demonitored.
     pub fn bind_named(&mut self, ref_: &ErlRef, local_pid: DreamPid) -> bool {
-        #[cfg(feature = "indexed-inbound-monitors")]
-        {
-            let Some(index) = self.first_by_ref.get(ref_) else {
-                return false;
-            };
-            let Some(entry) = self.monitors.get_mut(index.first) else {
-                debug_assert!(false, "inbound monitor index points past the Vec");
-                return false;
-            };
-            debug_assert_eq!(&entry.ref_, ref_);
-            if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
-                return false;
-            }
-            entry.local_target = Some(local_pid);
-            true
+        let Some(index) = self.first_by_ref.get(ref_) else {
+            return false;
+        };
+        let Some(entry) = self.monitors.get_mut(index.first) else {
+            debug_assert!(false, "inbound monitor index points past the Vec");
+            return false;
+        };
+        debug_assert_eq!(&entry.ref_, ref_);
+        if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
+            return false;
         }
-        #[cfg(not(feature = "indexed-inbound-monitors"))]
-        {
-            let Some(entry) = self.monitors.iter_mut().find(|entry| &entry.ref_ == ref_) else {
-                return false;
-            };
-            if !matches!(entry.wire_target, MonitorTarget::Name(_)) {
-                return false;
-            }
-            entry.local_target = Some(local_pid);
-            true
-        }
+        entry.local_target = Some(local_pid);
+        true
     }
 
     /// Remove a monitor by reference (e.g. on `DEMONITOR_P`).
     pub fn remove(&mut self, ref_: &ErlRef) {
         self.monitors.retain(|entry| &entry.ref_ != ref_);
-        #[cfg(feature = "indexed-inbound-monitors")]
         self.rebuild_reference_index();
     }
 
@@ -707,20 +679,12 @@ impl DistMonitorTable {
                 .as_ref()
                 .is_none_or(|target| target != local_pid)
         });
-        #[cfg(feature = "indexed-inbound-monitors")]
         self.rebuild_reference_index();
     }
 
     /// Whether the table holds a monitor under `ref_`.
     pub fn contains(&self, ref_: &ErlRef) -> bool {
-        #[cfg(feature = "indexed-inbound-monitors")]
-        {
-            self.first_by_ref.contains_key(ref_)
-        }
-        #[cfg(not(feature = "indexed-inbound-monitors"))]
-        {
-            self.monitors.iter().any(|entry| &entry.ref_ == ref_)
-        }
+        self.first_by_ref.contains_key(ref_)
     }
 
     /// The `DOP_MONITOR_P_EXIT` messages to send when `local_pid` exits.
@@ -795,15 +759,11 @@ impl DistMonitorTable {
         reason: EtfTerm,
         exit_payload: bool,
     ) -> Option<DistMessage> {
-        #[cfg(feature = "indexed-inbound-monitors")]
         let (index, count) = self
             .first_by_ref
             .get(ref_)
             .map(|entry| (entry.first, entry.count))?;
-        #[cfg(not(feature = "indexed-inbound-monitors"))]
-        let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
         let entry = self.monitors.swap_remove(index);
-        #[cfg(feature = "indexed-inbound-monitors")]
         self.update_index_after_swap_remove(ref_, index, count);
         Some(monitor_exit_signal(
             exit_payload,
@@ -814,7 +774,6 @@ impl DistMonitorTable {
         ))
     }
 
-    #[cfg(feature = "indexed-inbound-monitors")]
     fn record_indexed_append(
         first_by_ref: &mut HashMap<ErlRef, InboundMonitorRefIndex>,
         ref_: &ErlRef,
@@ -834,7 +793,6 @@ impl DistMonitorTable {
         }
     }
 
-    #[cfg(feature = "indexed-inbound-monitors")]
     fn rebuild_reference_index(&mut self) {
         self.first_by_ref.clear();
         for (index, monitor) in self.monitors.iter().enumerate() {
@@ -844,7 +802,6 @@ impl DistMonitorTable {
         self.debug_assert_reference_index_matches_rows();
     }
 
-    #[cfg(feature = "indexed-inbound-monitors")]
     fn update_index_after_swap_remove(
         &mut self,
         removed_ref: &ErlRef,
@@ -893,7 +850,7 @@ impl DistMonitorTable {
         self.debug_assert_ref_index_matches_rows(removed_ref);
     }
 
-    #[cfg(all(feature = "indexed-inbound-monitors", debug_assertions))]
+    #[cfg(debug_assertions)]
     fn debug_assert_ref_index_matches_rows(&self, ref_: &ErlRef) {
         let first = self.monitors.iter().position(|entry| &entry.ref_ == ref_);
         let count = self
@@ -914,7 +871,7 @@ impl DistMonitorTable {
         }
     }
 
-    #[cfg(all(feature = "indexed-inbound-monitors", debug_assertions))]
+    #[cfg(debug_assertions)]
     fn debug_assert_reference_index_matches_rows(&self) {
         let mut actual = HashMap::with_capacity(self.first_by_ref.len());
         for (index, monitor) in self.monitors.iter().enumerate() {
@@ -2528,7 +2485,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "indexed-inbound-monitors")]
     #[test]
     fn inbound_monitor_index_preserves_duplicate_and_swap_remove_laws() {
         let domain = VmIdentityDomain::new();

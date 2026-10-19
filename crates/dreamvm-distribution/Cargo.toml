@@ -8,9 +8,6 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
 default = []
-# Private comparison for the per-peer inbound monitor table. The Vec remains
-# the entry/order authority; this records only each ref's first row and count.
-indexed-inbound-monitors = []
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }

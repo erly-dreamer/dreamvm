@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Inbound monitor reference index, 2026-10-19](inbound-monitor-reference-index-2026-10-19.md)
+
 - [PG member-list tail cursor, 2026-10-19](pg-member-list-tail-cursor-2026-10-19.md)
 
 - [Literal operand move without leaving the instruction, 2026-10-18](literal-operand-move-2026-10-18.md)
