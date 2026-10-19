@@ -21,6 +21,15 @@ candidate value is exactly equal, matching OTP's persistent-term EQ check.
 Rust bootstrap `put_if_changed` uses the same transaction and also reports
 whether it published a replacement.
 
+Standalone Rust tables have no dispatcher or process-release queue. Successful
+mutations still retire the old binding's borrowing eligibility, then retire
+their removed source outside the table lock. Existing snapshots and lookup
+results retain physical ownership. The scheduler environment explicitly owns
+the runtime table instead. Its final scheduler owner drains the remaining
+release queue only after every resident graph and ingress has closed, with
+Environment drop providing the same fail-safe. A separately retained table
+then continues as standalone storage; Arc counts never select this boundary.
+
 Each compound table value retains one binding owner around its actual Fragment.
 Immutable versions share that binding without treating a shared Fragment or
 Store allocation as the semantic value identity. Independent map admission

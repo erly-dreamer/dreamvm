@@ -1270,7 +1270,7 @@ impl Environment {
             code_operation_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-observability")]
             code_service_observation,
-            persistent_term_table: Arc::new(PtTable::new_in_domain(identity_domain.clone())),
+            persistent_term_table: Arc::new(PtTable::new_runtime_in_domain(identity_domain.clone())),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,
@@ -1341,6 +1341,11 @@ impl Drop for Environment {
         if first_panic.is_none() {
             first_panic = native_close.err();
         }
+
+        // Environment Drop is a fail-safe after scheduler owners have gone.
+        // A separately retained Rust table must not retain their release queue.
+        let releases = self.persistent_term_table.finish_runtime_releases();
+        crate::process_kernel::retain_first_panic(releases, &mut first_panic);
 
         {
             let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

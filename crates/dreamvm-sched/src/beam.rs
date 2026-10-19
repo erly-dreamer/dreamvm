@@ -1712,6 +1712,10 @@ impl Drop for Scheduler {
         // own execution graph has reached terminal. A close panic cannot
         // prevent typed route settlement below.
         if self.env.release_scheduler_owner() {
+            retain_first_panic(
+                self.env.persistent_term_table.finish_runtime_releases(),
+                &mut first_panic,
+            );
             let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.env.begin_vm_shutdown();
             }));
