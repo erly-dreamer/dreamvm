@@ -16,18 +16,21 @@ dispatch obligations word, and cheaper microstate accounting.
 
 ## Result
 
+Frame-pointer builds of the base and the final tree, median of three
+interleaved runs per side.
+
 | Row | Base Minstr | New Minstr | Instructions |
 | --- | ---: | ---: | ---: |
-| ring | 46082 | 42635 | -7.5% |
-| gs | 294237 | 283064 | -3.8% |
-| parse | 17576 | 17405 | -1.0% |
-| counters | 20525 | 20545 | +0.1% |
-| ETF | 195572 | 194961 | -0.3% |
-| boot | 654 | 653 | -0.2% |
+| ring | 48408 | 43941 | -9.2% |
+| gs | 306448 | 287531 | -6.2% |
+| ETF | 203914 | 196038 | -3.9% |
+| parse | 18409 | 18058 | -1.9% |
+| boot | 675 | 664 | -1.5% |
+| counters | 21410 | 21412 | 0.0% |
 
-These are the first five commits. The microstate accounting commit takes the
-`msacc/clock/locks` bucket from 1716 to 802 Minstr on ring and from 3508 to
-2191 on gen_server (frame-pointer builds), about a further 1% of ring.
+Task-clock on the shared host moved by -18% to +32% between runs and is not
+reported as evidence. Against the v0.8 binary, ring goes from 4.25x to 3.86x
+and gen_server from 7.05x to 6.61x.
 
 ## Per-bucket attribution (Minstr, frame-pointer builds)
 
