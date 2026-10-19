@@ -7399,6 +7399,17 @@ impl<'owner> LiveB5Source<'owner> {
         fragment: &FragmentHeapCopySource,
         root: ResolvedFragmentRoot,
     ) -> Option<(&ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)> {
+        // Internal PID and Port are BEAM immediates. Their private B5 packing
+        // records cannot retain a pointer into a literal area or select its
+        // release Major. The existing local-payload validator distinguishes
+        // them from manifest-joined external identities, which remain boxed.
+        if matches!(
+            root.shape(),
+            FragmentObjectShape::Pid | FragmentObjectShape::Port
+        ) && fragment.storage().identity_projection(root).is_ok()
+        {
+            return None;
+        }
         if let Some(origin) = fragment.immutable_literal_source_origin() {
             // A table-value role supersedes any older detached provenance in
             // its backing. Retirement cannot reveal that former origin again.

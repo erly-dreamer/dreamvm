@@ -7072,3 +7072,121 @@ fn a_panic_under_a_segment_guard_leaves_the_segment_readable() {
     assert!(in_guard.is_err());
     assert_eq!(describe_with_segment(&segment, root), expected);
 }
+
+#[test]
+fn persistent_internal_pid_port_do_not_gain_literal_origin() {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid(71, 0).unwrap();
+    let port = domain.vm.mint_port(73).unwrap();
+    let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
+        let pid = builder.pid(pid.clone())?;
+        let port = builder.port(port.clone())?;
+        let tuple = builder.tuple(&[pid, port])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let built = seed
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            prepared,
+        )
+        .unwrap();
+    let value = seed
+        .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    drop(seed);
+    let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let value = version
+        .lookup(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![value],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let tuple = imported.exported_roots[0];
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = tuple.decode().unwrap() else {
+        panic!()
+    };
+    let (space, index, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let mut roots = [
+        source
+            .word(space, index + 1)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+        source
+            .word(space, index + 2)
+            .unwrap()
+            .decode_execution()
+            .unwrap(),
+    ];
+    assert!(
+        source
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == tuple)
+    );
+    assert!(roots.iter().all(|root| {
+        !source
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == *root)
+    }));
+    drop(source);
+    let (_, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    release.retire();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert!(
+        !owner
+            .contains_retired_persistent_literals(&domain.lease, &release)
+            .unwrap()
+    );
+    owner
+        .with_owner_term_ref(roots[0], |root| {
+            assert_eq!(root.as_pid().unwrap(), Some(pid))
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(roots[1], |root| {
+            assert_eq!(root.as_port().unwrap(), Some(port))
+        })
+        .unwrap();
+}
