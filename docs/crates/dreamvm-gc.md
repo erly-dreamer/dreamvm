@@ -955,6 +955,18 @@ float and ordinary identity shell words once per descriptor while preserving
 ordinary shared roots and the
 independent binary-payload policy.
 
+Unread literal-copy wrappers publish complete roots and postcollection
+refreshes on both success and a later safe-prefix refusal. Each accepted
+Message append settles its existing binary import report against the original
+policy base. Literal OLD relocation retains its separate deferred credit.
+Readonly memory and GC-info views share one semantic allocated-object census
+and ordinary-root-first exclusion of the original off-heap Inbox range. The
+exclusion follows actual roots across all placements; it does not create a
+second occupancy or binary-credit counter. Ordinary off-heap arrival already
+settles import credit before Inbox publication. The low-minimum-binary-heap
+pressure transition through the stored policy is unqualified by these release
+and observation controls; no receive-time pressure policy is selected here.
+
 The original discarded small-list and boxed-boundary churn controls agree
 with pinned OTP after the Full allocation-cap transition. Deferred Full
 growth, compatibility with OTP's selected frame reserve, complete cold and

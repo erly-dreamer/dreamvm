@@ -938,6 +938,18 @@ the process binary-vheap policy: Minor adds only actual young promotions, and
 Full recomputes usage. Ordered release, late-message and birth publication
 remain unfinished.
 
+Unread literal release uses the existing incoming Message writer for each
+matching retired occurrence. Preserve appends retain each original message
+shell and placement. The checked child visitor can graft words in direct and
+cold descriptor fields without replacing their enclosing owners or topology.
+Each completed append immediately publishes the complete rewritten roots and
+its graft before another fallible edge begins. A later refusal retains that
+safe prefix, its original binary import report and any retirement incident.
+The residual query scans complete root values and ordinary allocated fields,
+including garbage, while skipping immutable-origin bodies. Origin metadata
+alone does not prove that a resident reference remains. Constructed map and
+native-container graft laws qualify custody, not general BEAM map ingress.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

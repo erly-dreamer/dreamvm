@@ -4474,6 +4474,18 @@ recounts on the next slot. Snapshot, `info/0`, and result-import stages retain
 the same request and charge only the bounded work they complete. A collection
 refreshes a suspended detach before its next step.
 
+Parked literal release copies matching unread Message occurrences before
+selecting a resident Major. The same complete inventory remains authoritative
+through every appended prefix and refusal. A lasting Taskless runtime mailbox
+can retain a borrowed child inside an on-heap message shell, so its accepted
+release retains the original Major/Copy phase just like a native owner. The
+actual Full commit advances that same front to Copy before restoring the
+resident. Ordinary, pinned and Action scopes then refuse heap mutation until copying
+or terminal retirement finishes; the dedicated release scope owns that exact
+front. Frozen service dispatch returns to the Taskless owner. Copy refusal
+cannot repeat its completed Major, and a successful copy preserves the actual
+Inbox value. The removed source retires after restoring the resident lease.
+
 Point mutations have one ordered publication boundary. The scheduler first
 withdraws the ready source, builds any scalar result, and consumes a move-only
 target that validates the holder generation, call instruction, destination,

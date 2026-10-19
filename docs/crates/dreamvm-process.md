@@ -1952,6 +1952,15 @@ retrying that same front, and does not start Major until unread copying ends.
 Other release scheduling and late-admission coverage remains tracked by the
 persistent-term owner.
 
+The Inbox supplies each original payload and live trace-label ordinal as one
+message cohort. The complete root inventory qualifies those ordinals before
+unread literal copying; neither the visitor nor the qualifier retains another
+message or queue. Off-heap observations use that same verified Inbox range.
+Shared ordinary roots remain visible, while exclusively unread words stay
+excluded even after collection incorporates their storage into the heap.
+Memory retains the original block capacities and adds only actual Fragment
+extent, so incorporation does not count the same storage twice.
+
 Selected arrival ownership records an exact count of staged public system-task
 requests beside the ordinary message and signal counts. This is a FIFO-drain
 readiness observation, not a priority queue and not a second copy of the
