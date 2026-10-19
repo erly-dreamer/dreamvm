@@ -332,7 +332,7 @@ impl YieldingBifContinuation for Continuation {
                 )
                 .await;
             let value = match result {
-                Ok(sent) => FileReply::ok_value(FileReply::integer(sent)),
+                Ok(sent) => FileReply::ok_value(FileReply::unsigned_integer(sent)),
                 Err(reason) => FileReply::error(reason),
             };
             dreamvm_error::TrapCompletion::Resume(file_resume_recipe(FileTrapTerminal::Return(

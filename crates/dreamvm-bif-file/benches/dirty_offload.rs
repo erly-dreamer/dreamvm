@@ -26,6 +26,7 @@
 //! implementation.
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -101,7 +102,8 @@ fn bench_offload_roundtrip(c: &mut Criterion) {
     // at which offloaded wall-time stops being dominated by the round-trip floor
     // against the inline curve.
     for size in [64usize, 1024, 16_384, 262_144] {
-        let data: Vec<u64> = (0..size as u64).collect();
+        let raw: Vec<u64> = (0..size as u64).collect();
+        let data: Arc<[u64]> = Arc::from(raw.clone().into_boxed_slice());
 
         group.bench_with_input(BenchmarkId::new("inline", size), &data, |b, data| {
             let token = CancelToken::never();
@@ -111,7 +113,7 @@ fn bench_offload_roundtrip(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("offloaded", size), &data, |b, data| {
             b.iter(|| {
                 rt.block_on(async {
-                    let data = data.clone();
+                    let data = Arc::clone(data);
                     let token = CancelToken::new();
                     let closure_token = token.clone();
                     let jh = tokio::task::spawn_blocking(move || {
@@ -121,6 +123,24 @@ fn bench_offload_roundtrip(c: &mut Criterion) {
                 })
             });
         });
+
+        group.bench_with_input(
+            BenchmarkId::new("offloaded_clone", size),
+            &raw,
+            |b, data| {
+                b.iter(|| {
+                    rt.block_on(async {
+                        let data = data.clone();
+                        let token = CancelToken::new();
+                        let closure_token = token.clone();
+                        let jh = tokio::task::spawn_blocking(move || {
+                            work_with_checkpoints(&data, &closure_token, 255)
+                        });
+                        black_box(jh.await.expect("join"))
+                    })
+                });
+            },
+        );
     }
 
     group.finish();

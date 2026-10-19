@@ -905,6 +905,9 @@ fn selected_read(
             return reply(FileReply::atom("eof"));
         }
         let count = remaining.to_usize().unwrap_or(usize::MAX).min(data.len());
+        if bytes.is_empty() && count == data.len() {
+            return reply(FileReply::ok_value(FileReply::binary(data)));
+        }
         if bytes.try_reserve_exact(count).is_err() {
             return reply(FileReply::error_named("enomem"));
         }
@@ -913,8 +916,10 @@ fn selected_read(
         buffer.drain(..count);
         return reply(FileReply::ok_value(FileReply::binary(bytes)));
     }
+    let mut searched = 0usize;
     loop {
-        if let Some(lf) = buffer.iter().position(|byte| *byte == b'\n') {
+        if let Some(rel) = buffer[searched..].iter().position(|byte| *byte == b'\n') {
+            let lf = searched + rel;
             return match take(&mut buffer, lf + 1) {
                 Ok(mut bytes) => {
                     if lf > 0 && bytes[lf - 1] == b'\r' {
@@ -925,6 +930,7 @@ fn selected_read(
                 Err(()) => reply(FileReply::error_named("enomem")),
             };
         }
+        searched = buffer.len();
         let Some(file) = guard.as_mut() else {
             return reply(FileReply::error_named("einval"));
         };
@@ -952,7 +958,7 @@ fn selected_read(
                 ))))
             };
         }
-        if buffer.try_reserve_exact(data.len()).is_err() {
+        if buffer.try_reserve(data.len()).is_err() {
             return reply(FileReply::error_named("enomem"));
         }
         buffer.extend(data);
@@ -1012,7 +1018,7 @@ fn selected_seek(
         SelectedSeekMark::Invalid => return reply(FileReply::error_named("badarg")),
     };
     match file.seek(seek) {
-        Ok(position) => reply(FileReply::ok_value(FileReply::integer(position))),
+        Ok(position) => reply(FileReply::ok_value(FileReply::unsigned_integer(position))),
         Err(error) => reply(crate::reply::selected_error_posix(io_error_to_posix(
             &error,
         ))),

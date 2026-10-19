@@ -120,20 +120,16 @@ impl PathCollector {
         }
         let bytes = std::mem::take(&mut self.bytes);
         self.phase = PathPhase::Done;
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+            PathCollection::Complete(PathBuf::from(OsString::from_vec(bytes)))
+        }
+        #[cfg(not(unix))]
         match std::str::from_utf8(&bytes) {
             Ok(path) => PathCollection::Complete(PathBuf::from(path)),
-            Err(_) => {
-                #[cfg(unix)]
-                {
-                    use std::ffi::OsStr;
-                    use std::os::unix::ffi::OsStrExt as _;
-                    PathCollection::Complete(PathBuf::from(OsStr::from_bytes(&bytes)))
-                }
-                #[cfg(not(unix))]
-                {
-                    PathCollection::Invalid
-                }
-            }
+            Err(_) => PathCollection::Invalid,
         }
     }
 

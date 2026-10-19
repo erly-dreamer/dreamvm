@@ -11,7 +11,6 @@ use dreamvm_error::{
 };
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
-use num_bigint::BigInt;
 
 use crate::handles::SelectedHandleFailure;
 
@@ -23,7 +22,8 @@ use crate::handles::SelectedHandleFailure;
 #[derive(Clone, Debug)]
 pub(crate) enum FileReply {
     Atom(Atom),
-    Integer(BigInt),
+    Integer(i64),
+    UnsignedInteger(u64),
     Binary(Vec<u8>),
     Tuple(Vec<Self>),
     List(Vec<Self>),
@@ -34,8 +34,12 @@ impl FileReply {
         Self::Atom(Atom::from_utf8(name.as_bytes()).expect("file reply atom"))
     }
 
-    pub(crate) fn integer(value: impl Into<BigInt>) -> Self {
+    pub(crate) fn integer(value: impl Into<i64>) -> Self {
         Self::Integer(value.into())
+    }
+
+    pub(crate) fn unsigned_integer(value: impl Into<u64>) -> Self {
+        Self::UnsignedInteger(value.into())
     }
 
     pub(crate) fn binary(bytes: Vec<u8>) -> Self {
@@ -86,7 +90,8 @@ impl FileReply {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
             Self::Atom(atom) => builder.atom(atom),
-            Self::Integer(value) => builder.bigint(value),
+            Self::Integer(value) => builder.signed_integer(value),
+            Self::UnsignedInteger(value) => builder.unsigned_integer(value),
             Self::Binary(bytes) => builder.binary(OwnedBinaryBytes::from_vec(bytes)),
             Self::Tuple(fields) => {
                 let mut built = Vec::new();
@@ -102,6 +107,36 @@ impl FileReply {
                 let mut tail = builder.nil()?;
                 for item in items.into_iter().rev() {
                     let head = item.build(builder)?;
+                    tail = builder.cons(head, tail)?;
+                }
+                Ok(tail)
+            }
+        }
+    }
+
+    pub(crate) fn build_ref<'build>(
+        &self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Atom(atom) => builder.atom(atom.clone()),
+            Self::Integer(value) => builder.signed_integer(*value),
+            Self::UnsignedInteger(value) => builder.unsigned_integer(*value),
+            Self::Binary(bytes) => builder.binary(OwnedBinaryBytes::from_vec(bytes.clone())),
+            Self::Tuple(fields) => {
+                let mut built = Vec::new();
+                built
+                    .try_reserve_exact(fields.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for field in fields {
+                    built.push(field.build_ref(builder)?);
+                }
+                builder.tuple(&built)
+            }
+            Self::List(items) => {
+                let mut tail = builder.nil()?;
+                for item in items.iter().rev() {
+                    let head = item.build_ref(builder)?;
                     tail = builder.cons(head, tail)?;
                 }
                 Ok(tail)
@@ -149,10 +184,9 @@ impl dreamvm_error::RootlessReturnPlan for FileLoaderReturnPlan {
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
     {
-        let reply = self.reply.clone();
-        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let result = reply.build(builder)?;
+            let result = self.reply.build_ref(builder)?;
             builder.select_result(result)
         })
     }
@@ -163,10 +197,9 @@ impl RootlessReturnPlan for FileListDirReturnPlan {
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
     {
-        let reply = self.reply.clone();
-        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let result = reply.build(builder)?;
+            let result = self.reply.build_ref(builder)?;
             builder.select_result(result)
         })
     }

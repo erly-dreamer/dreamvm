@@ -494,7 +494,7 @@ impl EncodeContinuation {
 
     fn write_string(&mut self, bytes: &[u8]) -> Result<(), ()> {
         let text = if self.options.force_utf8 {
-            std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
+            String::from_utf8_lossy(bytes)
         } else {
             std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| ())?)
         };
@@ -523,25 +523,6 @@ impl EncodeContinuation {
         }
         self.out.push(b'"');
         Ok(())
-    }
-
-    fn copy_binary(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-        root: YieldingRootId,
-    ) -> Result<Option<Vec<u8>>, YieldingResumeFailure> {
-        let Some(len) = context.binary_len(root)? else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        bytes.resize(len, 0);
-        if !context.copy_binary_window(root, 0, &mut bytes)? {
-            return Err(YieldingResumeFailure::Projection);
-        }
-        Ok(Some(bytes))
     }
 
     fn raise_invalid(
@@ -585,12 +566,16 @@ impl EncodeContinuation {
             context.release_root(root)?;
             return Ok(true);
         }
-        if let Some(bytes) = self.copy_binary(context, root)? {
-            if self.write_string(&bytes).is_err() {
-                return Ok(false);
+        if let Some(len) = context.binary_len(root)? {
+            let ok = context.with_binary_window(root, 0, len, |bytes| self.write_string(bytes))?;
+            match ok {
+                Some(Ok(())) => {
+                    context.release_root(root)?;
+                    return Ok(true);
+                }
+                Some(Err(())) => return Ok(false),
+                None => return Err(YieldingResumeFailure::Projection),
             }
-            context.release_root(root)?;
-            return Ok(true);
         }
         Ok(false)
     }
@@ -640,12 +625,19 @@ impl EncodeContinuation {
                     context.release_root(root)?;
                     return Ok(None);
                 }
-                if let Some(bytes) = self.copy_binary(context, root)? {
-                    if self.write_string(&bytes).is_err() {
-                        return Self::raise_invalid(context, "invalid_string", root).map(Some);
+                if let Some(len) = context.binary_len(root)? {
+                    let result = context
+                        .with_binary_window(root, 0, len, |bytes| self.write_string(bytes))?;
+                    match result {
+                        Some(Ok(())) => {
+                            context.release_root(root)?;
+                            return Ok(None);
+                        }
+                        Some(Err(())) => {
+                            return Self::raise_invalid(context, "invalid_string", root).map(Some);
+                        }
+                        None => return Err(YieldingResumeFailure::Projection),
                     }
-                    context.release_root(root)?;
-                    return Ok(None);
                 }
                 match context.pop_list_root(root)? {
                     YieldingListCell::Nil => {
@@ -832,15 +824,13 @@ impl EncodeContinuation {
                 if let Some(len) = context.binary_len(piece.root)? {
                     let remaining = len.saturating_sub(piece.offset);
                     let take = remaining.min(16 * 1024);
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(take)
-                        .map_err(|_| YieldingResumeFailure::Allocation)?;
-                    bytes.resize(take, 0);
-                    if !context.copy_binary_window(piece.root, piece.offset, &mut bytes)? {
+                    let copied =
+                        context.with_binary_window(piece.root, piece.offset, take, |bytes| {
+                            self.out.extend_from_slice(bytes);
+                        })?;
+                    if copied.is_none() {
                         return Err(YieldingResumeFailure::Projection);
                     }
-                    self.out.extend_from_slice(&bytes);
                     piece.offset += take;
                     if piece.offset < len {
                         self.tasks.push(EncodeTask::Iodata(piece));
@@ -1218,18 +1208,6 @@ impl DecodeContinuation {
         }
     }
 
-    fn copy_results(&self, count: usize) -> Result<Vec<YieldingRootId>, YieldingResumeFailure> {
-        if count > self.results.len() {
-            return Err(YieldingResumeFailure::BackendInvariant);
-        }
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(count)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        roots.extend_from_slice(&self.results[self.results.len() - count..]);
-        Ok(roots)
-    }
-
     /// Replace the `consumed` topmost results with the container `target`
     /// and release the roots the container no longer needs.
     fn finish_container(
@@ -1253,9 +1231,12 @@ impl DecodeContinuation {
         context: &mut YieldingResumeContext<'_>,
         len: usize,
     ) -> Result<(), YieldingResumeFailure> {
-        let roots = self.copy_results(len)?;
+        if len > self.results.len() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let start = self.results.len() - len;
         let target = self.new_target(context)?;
-        let result = context.replace_root(target, &roots, |builder, local| {
+        let result = context.replace_root(target, &self.results[start..], |builder, local| {
             let mut tail = builder.nil()?;
             for index in (0..local.len()).rev() {
                 let value = builder.existing(
@@ -1271,22 +1252,26 @@ impl DecodeContinuation {
             context.release_root(target)?;
             return Err(error);
         }
-        let first = self.faults.len() - roots.len();
-        let fault = self.faults[first..].iter_mut().find_map(Option::take);
-        self.finish_container(context, target, roots.len(), roots.iter().copied(), fault)
+        let fault = self.faults[start..].iter_mut().find_map(Option::take);
+        self.faults.truncate(start);
+        for root in self.results.drain(start..) {
+            context.release_root(root)?;
+        }
+        self.push_result(target, fault)
     }
 
     /// The out-of-range number jiffy's `finish_decode` reaches first in an
     /// object, looking only at members that survive in the finished value.
     ///
-    /// `all` holds the members' roots, key then value, in document order; the
-    /// values' faults sit on top of `self.faults`.
+    /// `start` indexes the first of the members' roots, key then value, in
+    /// document order; the values' faults sit on top of `self.faults`.
     fn object_fault(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
-        all: &[YieldingRootId],
+        start: usize,
         keep: Option<&[bool]>,
     ) -> Result<Option<Vec<u8>>, YieldingResumeFailure> {
+        let all = &self.results[start..];
         let base = self.faults.len() - all.len();
         let kept = |pair: usize| keep.is_none_or(|keep| keep.get(pair).copied().unwrap_or(true));
         let faulted =
@@ -1328,71 +1313,105 @@ impl DecodeContinuation {
         pairs: usize,
         keep: Option<&[bool]>,
     ) -> Result<(), YieldingResumeFailure> {
-        let consumed = pairs.saturating_mul(2);
-        let all = self.copy_results(consumed)?;
-        let fault = self.object_fault(context, &all, keep)?;
-        // Dropped duplicates stay on the stack until the object is installed.
-        let (roots, dropped) = match keep {
-            None => (all, Vec::new()),
-            Some(keep) => {
-                let mut kept = Vec::new();
-                let mut dropped = Vec::new();
-                kept.try_reserve_exact(all.len())
-                    .and_then(|()| dropped.try_reserve_exact(all.len()))
-                    .map_err(|_| YieldingResumeFailure::Allocation)?;
-                for (index, pair) in all.chunks_exact(2).enumerate() {
-                    if keep.get(index).copied().unwrap_or(true) {
-                        kept.extend_from_slice(pair);
-                    } else {
-                        dropped.extend_from_slice(pair);
-                    }
-                }
-                (kept, dropped)
+        fn build_ejson_object<'build>(
+            builder: &mut dreamvm_term::TermBuilder<'build>,
+            local: dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+            let count = local.len() / 2;
+            let mut tail = builder.nil()?;
+            for pair in (0..count).rev() {
+                let key = builder.existing(
+                    local
+                        .get(pair * 2)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let value = builder.existing(
+                    local
+                        .get(pair * 2 + 1)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let member = builder.tuple(&[key, value])?;
+                tail = builder.cons(member, tail)?;
             }
-        };
-        let count = roots.len() / 2;
-        let target = self.new_target(context)?;
+            let object = builder.tuple(&[tail])?;
+            builder.select_result(object)
+        }
+
+        let consumed = pairs.saturating_mul(2);
+        if consumed > self.results.len() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let start = self.results.len() - consumed;
+        let fault = self.object_fault(context, start, keep)?;
         if self.options.return_maps {
-            let members: Vec<_> = roots
-                .chunks_exact(2)
-                .map(|pair| (pair[0], pair[1]))
-                .collect();
+            let (members, dropped) = match keep {
+                Some(keep) => {
+                    let mut members = Vec::new();
+                    let mut dropped = Vec::new();
+                    members
+                        .try_reserve_exact(pairs)
+                        .and_then(|()| dropped.try_reserve_exact(consumed))
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    for (index, pair) in self.results[start..].chunks_exact(2).enumerate() {
+                        if keep.get(index).copied().unwrap_or(true) {
+                            members.push((pair[0], pair[1]));
+                        } else {
+                            dropped.extend_from_slice(pair);
+                        }
+                    }
+                    (members, Some(dropped))
+                }
+                None => {
+                    let mut members = Vec::new();
+                    members
+                        .try_reserve_exact(pairs)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    members.extend(
+                        self.results[start..]
+                            .chunks_exact(2)
+                            .map(|pair| (pair[0], pair[1])),
+                    );
+                    (members, None)
+                }
+            };
+            let target = self.new_target(context)?;
             if let Err(error) = context.replace_root_with_canonical_map(target, &members) {
                 context.release_root(target)?;
                 return Err(error);
             }
-            // The map transaction consumed the kept members' seats.
-            return self.finish_container(context, target, consumed, dropped, fault);
+            if let Some(dropped) = dropped {
+                return self.finish_container(context, target, consumed, dropped, fault);
+            }
+            self.results.truncate(start);
+            self.faults.truncate(start);
+            return self.push_result(target, fault);
         }
-        let result =
-            context.replace_root(target, &roots, move |builder, local| {
-                let mut tail = builder.nil()?;
-                for pair in (0..count).rev() {
-                    let key =
-                        builder.existing(local.get(pair * 2).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                    let value =
-                        builder.existing(local.get(pair * 2 + 1).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?)?;
-                    let member = builder.tuple(&[key, value])?;
-                    tail = builder.cons(member, tail)?;
+
+        let kept = match keep {
+            Some(keep) => {
+                let mut kept = Vec::new();
+                kept.try_reserve_exact(consumed)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                for (index, pair) in self.results[start..].chunks_exact(2).enumerate() {
+                    if keep.get(index).copied().unwrap_or(true) {
+                        kept.extend_from_slice(pair);
+                    }
                 }
-                let object = builder.tuple(&[tail])?;
-                builder.select_result(object)
-            });
-        if let Err(error) = result {
+                Some(kept)
+            }
+            None => None,
+        };
+        let target = self.new_target(context)?;
+        let roots = kept.as_deref().unwrap_or(&self.results[start..]);
+        if let Err(error) = context.replace_root(target, roots, build_ejson_object) {
             context.release_root(target)?;
             return Err(error);
         }
-        self.finish_container(
-            context,
-            target,
-            consumed,
-            roots.iter().chain(&dropped).copied(),
-            fault,
-        )
+        self.faults.truncate(start);
+        for root in self.results.drain(start..) {
+            context.release_root(root)?;
+        }
+        self.push_result(target, fault)
     }
 
     fn apply(
@@ -1433,6 +1452,7 @@ impl DecodeContinuation {
                                 self.trailer = try_clone_bytes(&self.bytes[at..])?;
                             }
                             self.parsed = true;
+                            self.bytes = Vec::new();
                             Ok(None)
                         }
                         Err(failure) => self.syntax_failure(context, failure).map(Some),

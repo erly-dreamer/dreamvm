@@ -273,7 +273,7 @@ pub(crate) fn run_selected_positioned(
                         return SelectedPositionedTerminal::Reply(FileReply::tuple([
                             FileReply::atom("error"),
                             FileReply::tuple([
-                                FileReply::integer(successes),
+                                FileReply::unsigned_integer(successes as u64),
                                 FileReply::Atom(reason),
                             ]),
                         ]));

@@ -219,19 +219,25 @@ pub(crate) fn selected_file_info_record(info: FileInfo) -> FileReply {
     });
     FileReply::tuple([
         FileReply::atom("file_info"),
-        info.size.map_or_else(undefined, FileReply::integer),
+        info.size
+            .map_or_else(undefined, FileReply::unsigned_integer),
         file_type,
         access,
         info.atime.map_or_else(undefined, selected_file_time),
         info.mtime.map_or_else(undefined, selected_file_time),
         info.ctime.map_or_else(undefined, selected_file_time),
-        info.mode.map_or_else(undefined, FileReply::integer),
-        info.links.map_or_else(undefined, FileReply::integer),
-        info.major_device.map_or_else(undefined, FileReply::integer),
-        info.minor_device.map_or_else(undefined, FileReply::integer),
-        info.inode.map_or_else(undefined, FileReply::integer),
-        info.uid.map_or_else(undefined, FileReply::integer),
-        info.gid.map_or_else(undefined, FileReply::integer),
+        info.mode
+            .map_or_else(undefined, FileReply::unsigned_integer),
+        info.links
+            .map_or_else(undefined, FileReply::unsigned_integer),
+        info.major_device
+            .map_or_else(undefined, FileReply::unsigned_integer),
+        info.minor_device
+            .map_or_else(undefined, FileReply::unsigned_integer),
+        info.inode
+            .map_or_else(undefined, FileReply::unsigned_integer),
+        info.uid.map_or_else(undefined, FileReply::unsigned_integer),
+        info.gid.map_or_else(undefined, FileReply::unsigned_integer),
     ])
 }
 
@@ -298,7 +304,7 @@ mod selected_tests {
             matches!(ok_decoded.as_slice(), [FileReply::Atom(tag), FileReply::List(chars)]
             if tag.as_str() == "ok"
                 && matches!(chars.as_slice(), [FileReply::Integer(value)]
-                    if value == &num_bigint::BigInt::from(255)))
+                    if *value == 255))
         );
     }
 
@@ -314,8 +320,7 @@ mod selected_tests {
         };
         assert!(matches!(latin1.as_slice(),
             [FileReply::Integer(first), FileReply::Integer(second)]
-                if first == &num_bigint::BigInt::from(0xc3)
-                    && second == &num_bigint::BigInt::from(0xa9)));
+                if *first == 0xc3 && *second == 0xa9));
 
         let FileReply::List(utf8) =
             selected_decode_native_name(&bytes, NativeNameEncoding::Utf8).unwrap()
@@ -323,6 +328,6 @@ mod selected_tests {
             panic!("UTF-8 filename must decode to a charlist");
         };
         assert!(matches!(utf8.as_slice(), [FileReply::Integer(value)]
-            if value == &num_bigint::BigInt::from(0xe9)));
+            if *value == 0xe9));
     }
 }

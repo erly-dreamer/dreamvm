@@ -134,7 +134,7 @@ impl ByteCollector {
                 BytePiece::Binary { root, offset, len } => {
                     let copy = len.min(budget);
                     self.bytes
-                        .try_reserve_exact(copy)
+                        .try_reserve(copy)
                         .map_err(|_| YieldingResumeFailure::Allocation)?;
                     let start = self.bytes.len();
                     self.bytes.resize(start + copy, 0);
@@ -614,15 +614,14 @@ impl PositionedContinuation {
             return Ok(step);
         }
 
-        let handle = self
-            .handle
-            .as_ref()
-            .cloned()
-            .ok_or(YieldingResumeFailure::BackendInvariant)?;
         match self.operation {
             Operation::PreadOne => {
                 let offset = position(context, self.roots[1])?;
                 let size = position(context, self.roots[2])?;
+                let handle = self
+                    .handle
+                    .take()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 self.submit(
                     context,
                     SelectedPositionedRequest::PreadOne {
@@ -634,6 +633,10 @@ impl PositionedContinuation {
             }
             Operation::PwriteOne => {
                 let offset = position(context, self.roots[1])?;
+                let handle = self
+                    .handle
+                    .take()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 let data = self
                     .scalar_bytes
                     .take()
@@ -658,6 +661,10 @@ impl PositionedContinuation {
                 {
                     return finish_function_clause(context);
                 }
+                let handle = self
+                    .handle
+                    .take()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 let pairs = std::mem::take(&mut self.pread_pairs);
                 let terminal = self.list_terminal.take();
                 self.submit(
@@ -675,6 +682,10 @@ impl PositionedContinuation {
                 {
                     return Ok(step);
                 }
+                let handle = self
+                    .handle
+                    .take()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 let pairs = std::mem::take(&mut self.pwrite_pairs);
                 let terminal = self.list_terminal.take();
                 self.submit(
