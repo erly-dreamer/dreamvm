@@ -4138,6 +4138,179 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
     }
 }
 
+/// Constructed call-terminal law. The pinned GC wrapper leaves a four-word
+/// option tuple in X1 before its self-GC call; the real unread differentials
+/// cover that loaded wrapper and the resulting post-Minor quantities.
+#[test]
+fn self_gc_external_return_retires_dead_x_before_collection() {
+    use core::convert::Infallible;
+
+    let atoms = Arc::new(make_atom_table());
+    let activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let providers = ProcessBifTable::new();
+    let index = providers
+        .lookup("erts_internal", "garbage_collect", 1)
+        .and_then(|index| providers.selected_index(index))
+        .unwrap();
+    let module = minimal_module(vec![Instruction::Return, Instruction::Return]);
+    let proof = dreamvm_term::execution_word_proof();
+    for (site, destination, self_gc, retire_x) in [
+        (
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            true,
+            true,
+        ),
+        (
+            ResidentStatelessBifSite::CallExtOnly,
+            Register::X(0),
+            true,
+            true,
+        ),
+        (ResidentStatelessBifSite::Bif, Register::X(0), true, false),
+        (ResidentStatelessBifSite::GcBif, Register::X(0), true, false),
+        (
+            ResidentStatelessBifSite::NifStartBifIntercept,
+            Register::X(0),
+            true,
+            false,
+        ),
+        (
+            ResidentStatelessBifSite::CallExt,
+            Register::X(3),
+            true,
+            false,
+        ),
+        (
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            false,
+            false,
+        ),
+    ] {
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(0, 0).unwrap(), scope)
+        });
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let tag = builder.atom(Atom::known("gcopt"))?;
+                let sync = builder.atom(Atom::known("sync"))?;
+                let minor = builder.atom(Atom::known("minor"))?;
+                let options = builder.tuple(&[tag, sync, minor])?;
+                builder.select_result(options)
+            })
+            .unwrap();
+            scope
+                .prepare_term_build(
+                    &activation.lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap_or_else(|_| panic!("the original option tuple fits"))
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut process.x_regs[1]);
+        });
+        let options = process.x_regs[1];
+        process.x_regs[0] = proof.atom(atoms.intern("minor").unwrap().index()).unwrap();
+        process.x_regs[2] = proof.small(19).unwrap();
+        let retained_y = proof.small(37).unwrap();
+        process.y_stack.push(retained_y);
+        process.y_top = 1;
+        process.stack_words = 1;
+        process.seed_activated_dispatch_module(&module);
+        let call = process
+            .prepare_direct_process_bif_call(
+                index,
+                site,
+                destination,
+                Label::NO_FAIL,
+                matches!(
+                    site,
+                    ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::NifStartBifIntercept
+                ),
+                process.dispatch_module.as_ref().unwrap().dispatch_borrow(),
+                1,
+            )
+            .unwrap();
+        let result_atom = atoms.intern("true").unwrap().index();
+        heap.with_term_scope(|scope| {
+            if self_gc {
+                process.finish_direct_self_gc_return_atom(&scope, call, &result_atom)
+            } else {
+                process.finish_direct_process_bif_return_atom(&scope, call, &result_atom)
+            }
+            .unwrap();
+        });
+        let Register::X(result_index) = destination else {
+            unreachable!()
+        };
+        assert_eq!(
+            process.x_regs[result_index as usize],
+            proof.atom(result_atom).unwrap()
+        );
+        assert_eq!(process.y_stack, [retained_y]);
+        if retire_x {
+            assert!(
+                process.x_regs[1..]
+                    .iter()
+                    .all(|word| *word == process.nil_word)
+            );
+        } else {
+            assert_eq!(process.x_regs[1], options);
+            assert_eq!(process.x_regs[2], proof.small(19).unwrap());
+        }
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: process.x_regs.len(),
+            y_extent: process.y_stack.len(),
+        };
+        let root_count = process
+            .execution_root_counts(lifecycle, false)
+            .counts
+            .iter()
+            .sum();
+        heap.collect_with_region_root_inventory(
+            &activation.lease,
+            dreamvm_term::RegionSetCollectionKind::Full,
+            |admission| {
+                let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                process.visit_execution_roots_mut(
+                    lifecycle,
+                    |_, root| {
+                        admission.admit(*root).unwrap();
+                        roots.push(root);
+                    },
+                    |_, _, _, _, _| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _, _, _, _| unreachable!(),
+                    |_, _, _, _, _, _| unreachable!(),
+                );
+                Ok::<_, Infallible>((roots, dreamvm_gc::ProcessRegionPostCollection::none()))
+            },
+        )
+        .unwrap();
+        assert_eq!(heap.observation().young_len, if retire_x { 0 } else { 4 });
+        assert_eq!(process.y_stack, [retained_y]);
+    }
+}
+
 /// Constructed original-entry custody law; the paired loaded prim_inet
 /// consumer proves the actual provider refusal and BEAM fallback behavior.
 #[test]

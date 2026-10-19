@@ -2583,6 +2583,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             (None, Some(fallback)) => task
                                 .interp
                                 .finish_direct_monitor_node_fallback(call, fallback),
+                            (None, None) if self_gc.is_some() => task
+                                .interp
+                                .finish_direct_self_gc_return_atom(heap_scope, call, &atom),
                             (None, None) => task
                                 .interp
                                 .finish_direct_process_bif_return_atom(heap_scope, call, &atom),

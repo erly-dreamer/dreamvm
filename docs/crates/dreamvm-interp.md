@@ -8,6 +8,13 @@ so reentry neither reads discarded arguments nor rearms a finite timer.
 Zero timeouts, pending-message retries, errors and ordinary yields retain
 their existing X-register behavior.
 
+A successful selected self-GC external call commits its X0 result and retires
+dead X values above it before the requested collection. Its original call
+metadata distinguishes `call_ext` and tail external calls from inline BIF and
+native-entry sites. Y slots and independent operation holders keep their
+original root roles. This prevents the synchronous OTP GC wrapper's discarded
+option record from surviving the collection merely through stale X storage.
+
 An unsent busy-port send retains the same selected send holder and original
 argument roots. Its non-reusable attempt generation and instruction position
 qualify the drain-only resume. Successful resumption retires that attempt and

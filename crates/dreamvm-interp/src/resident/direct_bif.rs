@@ -1131,6 +1131,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Commit the selected self-GC result before collecting its caller.
+    ///
+    /// A successful external call returns only X0. OTP's synchronous
+    /// `erlang:garbage_collect/2` wrapper leaves its dead option record above
+    /// that return slot. Retire those X values at this validated call terminal,
+    /// while inline opcodes and materialized operands retain their own roots.
+    #[doc(hidden)]
+    pub fn finish_direct_self_gc_return_atom(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let retire_x = matches!(
+            call.site,
+            ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly
+        ) && call.destination == Register::X(0)
+            && call.materialized_target.is_none();
+        self.finish_direct_process_bif_return_atom(scope, call, atom)?;
+        if retire_x {
+            self.x_regs[1..].fill(self.nil_word);
+        }
+        Ok(())
+    }
+
     /// Publish one projected small integer through the current owner scope.
     #[doc(hidden)]
     pub fn finish_direct_process_bif_return_small(
