@@ -20,7 +20,9 @@
          message_fit_strict_boundaries/0, message_fit_strict_target/2,
          introspection_reply_limit/0, introspection_reply_target/1,
          cold_message_edges/0, cold_message_edges_raw/0, cold_message_target/2,
-         cold_port_monitor_reason/0]).
+         cold_port_monitor_reason/0,
+         float_message_edges/0, float_message_edges_raw/0,
+         float_port_monitor_reason/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -862,3 +864,36 @@ cold_port_monitor_reason() ->
         {true, erts_debug:same(element(1, Received), element(2, Received)),
          erts_debug:flat_size(Received)}
     after 5000 -> error(cold_port_down_timeout) end.
+
+
+%% A dynamic boxed float uses two words. Repeated tuple edges require seven
+%% copied words, between the same receiver's eight and six free-word cases.
+float_message_edges() ->
+    [{Count, SourceSame, ReceivedSame, FlatWords, Fragmented}
+     || {Count, SourceSame, ReceivedSame, FlatWords, Fragmented, _Info}
+        <- float_message_edges_raw()].
+
+float_message_edges_raw() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Float = float(erlang:unique_integer([positive])) / 8,
+    2 = erts_debug:flat_size(Float),
+    Payload = {Float, Float},
+    true = erts_debug:same(element(1, Payload), element(2, Payload)),
+    7 = erts_debug:flat_size(Payload),
+    [cold_message_boundary(Count, Payload) || Count <- [108,109,110]].
+
+float_port_monitor_reason() ->
+    Float = float(erlang:unique_integer([positive])) / 8,
+    2 = erts_debug:flat_size(Float),
+    Reason = {Float, Float},
+    true = erts_debug:same(element(1, Reason), element(2, Reason)),
+    Port = open_port({spawn, "/bin/cat"}, [binary]),
+    Monitor = erlang:monitor(port, Port),
+    true = unlink(Port),
+    true = exit(Port, Reason),
+    receive {'DOWN', Monitor, port, Port, Received} ->
+        Reason = Received,
+        {true, erts_debug:same(element(1, Received), element(2, Received)),
+         erts_debug:flat_size(Received)}
+    after 5000 -> error(float_port_down_timeout) end.
