@@ -13,12 +13,107 @@ impl ProcessKernel {
     /// Finish a native target that has no installed reference to this source.
     ///
     /// This borrows the actual resident heap, independently of its execution
-    /// home. No root inventory or collection is needed to prove absence.
+    /// home. Taskless unread messages use their original complete inventory
+    /// before resident-reference selection, without recording a collection.
     #[cfg(feature = "beam")]
     pub(crate) fn complete_unreferenced_persistent_literal_release(
         &mut self,
         pid: &DreamPid,
     ) -> Result<bool, ()> {
+        if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless) {
+            let (state, residents, absence) = self.split_resident_gc_owner(pid).map_err(|_| ())?;
+            let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
+                return Ok(false);
+            };
+            let mut incident = false;
+            let source =
+                lease
+                    .with_taskless_gc_scope(|process, mut heap, store| {
+                        if !process.advance_persistent_literal_release_dependency(None) {
+                            return Ok(None);
+                        }
+                        let source = process
+                            .ready_persistent_literal_release()
+                            .expect("the original source is ready after its dependency prefix")
+                            .clone();
+                        let mut messages = Vec::new();
+                        let mut refused = false;
+                        process.inbox.visit_message_root_cohorts(|payload, label| {
+                            if refused {
+                                return;
+                            }
+                            if messages.try_reserve(1).is_err() {
+                                refused = true;
+                                return;
+                            }
+                            messages.push((payload, label));
+                        });
+                        if refused {
+                            return Err(());
+                        }
+                        let plan = RootCountPlan::taskless(process);
+                        let roots = RootScope::split_taskless(
+                            process,
+                            TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            },
+                            TasklessNativeOwnerAuthority { absence },
+                        );
+                        let mut zero = None;
+                        let copied = heap.copy_retired_persistent_message_literals(
+                            state.term_domain_lease(),
+                            &source,
+                            |admission| {
+                                let inventory = RootInventory::admit(roots, plan, admission)?;
+                                inventory.qualify_message_root_cohorts(&mut messages);
+                                let (roots, zero_roots, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, messages,
+                                ))
+                            },
+                        );
+                        drop(zero);
+                        let references = match copied {
+                    Ok((commit, references)) if !commit.retirement_incident => references,
+                    Ok(_) => { incident = true; return Err(()); }
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure))
+                        if failure.retirement_incident => { incident = true; return Err(()); }
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
+                        retirement_incident: true, .. }) => { incident = true; return Err(()); }
+                    Err(_) => return Err(()),
+                };
+                        if references {
+                            return Err(());
+                        }
+                        Ok(Some(
+                            process
+                                .take_ready_persistent_literal_release()
+                                .expect("the same original source remains ready")
+                                .source,
+                        ))
+                    })
+                    .map_err(|_| ());
+            lease
+                .restore_origin()
+                .expect("taskless unread copying restores its original resident");
+            let _ = state;
+            if incident {
+                self.exit_process_with_contained_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    Box::new("unread literal copy retired a contained destructor panic"),
+                );
+                return Err(());
+            }
+            let Some(source) = source?? else {
+                return Ok(false);
+            };
+            retire_persistent_literal_release(source);
+            return Ok(true);
+        }
         debug_assert_ne!(
             self.resident_execution_kind(pid),
             Some(ResidentExecutionKind::Beam)

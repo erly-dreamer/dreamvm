@@ -2555,14 +2555,18 @@ impl ProcessKernel {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| panic!("one admitted GC seat"));
-            let (state, residents, _) = self.split_resident_gc_owner(pid)?;
+            let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
             let Some(mut lease) = residents.lease_pid(pid).expect("coherent parked GC owner")
             else {
                 return Ok(None);
             };
+            lease
+                .prevalidate_gc_root_scope()
+                .map_err(|_| TasklessGcBlock::NotBeam)?;
+            let mut unread_incident = false;
             let initialized = lease
                 .with_active_beam(|scope| {
-                    let (task, heap, _, mut resident) = scope.into_parts();
+                    let (task, mut heap, store, mut resident) = scope.into_parts();
                     let process = resident.process();
                     if !literal_release
                         && (process.flags.gc_request.is_none() || !process.has_pending_system_gc())
@@ -2570,11 +2574,46 @@ impl ProcessKernel {
                         return None;
                     }
                     if literal_release {
-                        let source = process.ready_persistent_literal_release()?;
-                        if !heap
-                            .contains_retired_persistent_literals(state.term_domain_lease(), source)
-                            .ok()?
-                        {
+                        let source = process.ready_persistent_literal_release()?.clone();
+                        let mut messages = Vec::new();
+                        let mut refused = false;
+                        process.inbox.visit_message_root_cohorts(|payload, label| {
+                            if refused { return; }
+                            if messages.try_reserve(1).is_err() { refused = true; return; }
+                            messages.push((payload, label));
+                        });
+                        if refused { return None; }
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let plan = RootCountPlan::running(process, &task.interp,
+                            x_extent, y_extent, task.parked_apply_task());
+                        let authority = task.interp.current_dispatch_literal_semantic_authority()?;
+                        let mut task_roots = task.split_gc_roots();
+                        let roots = RootScope::split_running(resident.process_mut(), &mut task_roots,
+                            TaskNativeOwnerAuthority { absence: absence.reborrow() }, x_extent, y_extent,
+                            BeamResidentRootAuthorities { state: state.gc_root_authorities(), store });
+                        let inventory = RunningRootInventory::new(roots, plan);
+                        let mut zero = None;
+                        let outcome = authority.consume(|capability| {
+                            heap.copy_retired_persistent_message_literals_lexical(
+                                state.term_domain_lease(), &capability, &source, |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    inventory.qualify_message_root_cohorts(&mut messages);
+                                    let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
+                                    zero = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, messages))
+                                })
+                        });
+                        drop(zero);
+                        let resident_references = match outcome {
+                            Ok((commit, references)) if !commit.retirement_incident => references,
+                            Ok(_) => { unread_incident = true; return None; }
+                            Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure))
+                                if failure.retirement_incident => { unread_incident = true; return None; }
+                            Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
+                                retirement_incident: true, .. }) => { unread_incident = true; return None; }
+                            Err(_) => return None,
+                        };
+                        if !resident_references {
                             let request = resident
                                 .process_mut()
                                 .take_ready_persistent_literal_release()
@@ -2670,6 +2709,15 @@ impl ProcessKernel {
                 .restore_origin()
                 .expect("GC purpose restores original membership");
             let _ = state;
+            if unread_incident {
+                return Ok(Some((
+                    0,
+                    false,
+                    Some(Box::new(
+                        "unread literal copy retired a contained destructor panic",
+                    )),
+                )));
+            }
             if initialized.is_none() {
                 return Ok(None);
             }
