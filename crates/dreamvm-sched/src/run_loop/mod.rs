@@ -1054,7 +1054,9 @@ pub(crate) fn selected_gc_reclaimed_words(
     before: dreamvm_process::inbox::ResidentGcTraceInfo,
     after: dreamvm_gc::ProcessHeapObservation,
 ) -> usize {
-    before.values[7].saturating_add(before.values[6])
+    before.values[7]
+        .saturating_add(before.values[3])
+        .saturating_add(before.values[6])
         .saturating_sub(after.young_len.saturating_add(after.old_len))
 }
 
@@ -1069,34 +1071,135 @@ fn old_integer_trace_reclamation_uses_qualified_before_generations() {
     let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
         let big = builder.bigint((1_u128 << 80).into())?;
         builder.select_result(big)
-    }).unwrap();
-    heap.with_term_scope(|mut scope| scope.prepare_term_build(&lease, plan,
-        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-        |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
-        |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
-    ).unwrap().build().unwrap().into_parts().0.publish_into(&mut root));
+    })
+    .unwrap();
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut root)
+    });
     for _ in 0..2 {
-        heap.with_term_scope(|mut scope| scope.collect_with_region_root_inventory(
-            &lease, dreamvm_term::RegionSetCollectionKind::Minor, |admission| {
-                admission.admit(root).unwrap();
-                let mut roots = dreamvm_gc::Rootset::with_capacity(1);
-                roots.push(&mut root);
-                Ok::<_, Infallible>((roots, dreamvm_gc::ProcessRegionPostCollection::none()))
-            }).unwrap());
+        heap.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory(
+                    &lease,
+                    dreamvm_term::RegionSetCollectionKind::Minor,
+                    |admission| {
+                        admission.admit(root).unwrap();
+                        let mut roots = dreamvm_gc::Rootset::with_capacity(1);
+                        roots.push(&mut root);
+                        Ok::<_, Infallible>((
+                            roots,
+                            dreamvm_gc::ProcessRegionPostCollection::none(),
+                        ))
+                    },
+                )
+                .unwrap()
+        });
     }
-    assert_eq!(heap.observation().old_len, 0, "the boxed integer has no direct padding");
+    assert_eq!(
+        heap.observation().old_len,
+        0,
+        "the boxed integer has no direct padding"
+    );
     let before = heap.with_term_scope(|scope| scope.gc_info_observation());
     assert_eq!(before.old_len, 3);
     let start = selected_gc_trace_info(before, 0, 0);
-    heap.with_term_scope(|mut scope| scope.collect_with_region_root_inventory(
-        &lease, dreamvm_term::RegionSetCollectionKind::Full,
-        |_| Ok::<_, Infallible>((dreamvm_gc::Rootset::with_capacity(0), dreamvm_gc::ProcessRegionPostCollection::none())),
-    ).unwrap());
+    heap.with_term_scope(|mut scope| {
+        scope
+            .collect_with_region_root_inventory(
+                &lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                |_| {
+                    Ok::<_, Infallible>((
+                        dreamvm_gc::Rootset::with_capacity(0),
+                        dreamvm_gc::ProcessRegionPostCollection::none(),
+                    ))
+                },
+            )
+            .unwrap()
+    });
     let after = heap.with_term_scope(|scope| scope.gc_info_observation());
     let reclaimed = selected_gc_reclaimed_words(start, after);
     assert_eq!(reclaimed, 3);
     let end = selected_gc_trace_info(after, 0, reclaimed);
-    assert_eq!((start.values[6], end.values[0], end.values[6], end.values[7]), (3, 3, 0, 0));
+    assert_eq!(
+        (start.values[6], end.values[0], end.values[6], end.values[7]),
+        (3, 3, 0, 0)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn discarded_fragment_trace_reclamation_includes_message_words() {
+    use core::convert::Infallible;
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let source = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+        let big = builder.bigint((1_u128 << 80).into())?;
+        let pair = builder.tuple(&[big, big])?;
+        builder.select_result(pair)
+    })
+    .unwrap();
+    let (plan, owned) = source.prepare_incoming_message_copy(&[]).unwrap();
+    assert!(owned.is_empty());
+    let mut root = heap.with_term_scope(|scope| scope.nil());
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .with_incoming_message_allocation(Some(
+                dreamvm_term::RegionSetIncomingMessageAllocation::new(0),
+            ))
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut root)
+    });
+    let before = heap.with_term_scope(|scope| scope.gc_info_observation());
+    let start = selected_gc_trace_info(before, 0, 0);
+    assert_eq!(
+        (start.values[3], start.values[6], start.values[7]),
+        (9, 0, 0)
+    );
+    heap.with_term_scope(|mut scope| {
+        scope
+            .collect_with_region_root_inventory(
+                &lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                |_| {
+                    Ok::<_, Infallible>((
+                        dreamvm_gc::Rootset::with_capacity(0),
+                        dreamvm_gc::ProcessRegionPostCollection::none(),
+                    ))
+                },
+            )
+            .unwrap()
+    });
+    let after = heap.with_term_scope(|scope| scope.gc_info_observation());
+    assert_eq!(selected_gc_reclaimed_words(start, after), 9);
+    assert_eq!((after.young_len, after.old_len), (0, 0));
 }
 
 /// Clears the selected collector's process-local allocation-pressure cap at
