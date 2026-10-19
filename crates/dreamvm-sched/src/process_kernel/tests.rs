@@ -7538,7 +7538,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 let mut root = heap.nil();
                 let dictionary_key = heap.small(1).unwrap();
                 let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-                    let value = builder.existing(&roots[0])?;
+                    let value = builder.existing(roots.first().unwrap())?;
                     builder.select_result(value)
                 })
                 .unwrap();
@@ -7634,13 +7634,15 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 max_heap_reported: false
             }))
         );
-        let after_major = kernel
-            .residents
-            .process_heap_observation(&pid)
-            .unwrap()
-            .unwrap();
-        assert_eq!(after_major.old_len, 0);
-        assert_eq!(after_major.young_survivor_len, after_major.young_len);
+        assert_eq!(
+            kernel
+                .residents
+                .process_heap_observation(&pid)
+                .unwrap()
+                .unwrap()
+                .minor_gcs,
+            0
+        );
         // A subsequent drained-GC pass cannot repeat the completed Major.
         kernel.collect_drained_rust_host_heaps();
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
@@ -7661,6 +7663,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         lease
             .with_rust_host_literal_release_scope(attachment, |process, mut heap, _| {
                 let before = heap.observation();
+                assert_eq!(before.old_len, 0);
+                assert_eq!(before.young_survivor_len, before.young_len);
                 let roots = process.native_process_dictionary().to_vec();
                 let allocation = heap
                     .prepare_retired_persistent_literal_allocation(

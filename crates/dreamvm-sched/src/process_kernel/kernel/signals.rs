@@ -117,7 +117,10 @@ impl ProcessKernel {
         let rust_host = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost);
         if rust_host
             && self
-                .with_resident(pid, dreamvm_process::Process::persistent_literal_release_freezes_source)
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::persistent_literal_release_freezes_source,
+                )
                 .unwrap_or(false)
         {
             return self.complete_rust_host_persistent_literal_release(pid);
