@@ -339,7 +339,6 @@ pub use resident_ops::ProcessTermContext;
 pub use resident_ops::ResidentWritableAppendFailure;
 
 #[doc(hidden)]
-#[doc(hidden)]
 pub use resident_ops::SelectedSignalAdmission;
 
 pub use resident_ops::{
@@ -398,11 +397,6 @@ pub use signals::{ExitReason, MonitorRef, SignalDispatch};
 
 #[doc(hidden)]
 pub use dist_signal::{DistOutboxClaim, DistSignal, DistSignalSeq, Stamped};
-/// Rustler `enif_send` prepare/trace/commit compatibility token.
-///
-/// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
-/// semantics or the public native-process messaging APIs.
-#[doc(hidden)]
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///
 /// Both physical owners of a scheduler's residents run these exact bodies, so

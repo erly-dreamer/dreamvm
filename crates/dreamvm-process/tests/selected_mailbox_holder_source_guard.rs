@@ -10,30 +10,6 @@ fn process_source(name: &str) -> String {
     module_source::module_source(name)
 }
 
-fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
-    let body_start = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .expect("declaration body must open");
-    let mut depth = 0usize;
-    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
-        match *byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1).expect("declaration braces balance");
-                if depth == 0 {
-                    return &source[start..body_start + offset + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("declaration body must close: {declaration}")
-}
-
 #[test]
 fn selected_signal_holder_remains_resident_and_recipe_driven() {
     let inbox = process_source("inbox.rs");
@@ -95,7 +71,7 @@ fn reservation_is_safe_exact_and_borrow_free() {
         assert!(inbox.contains(law), "missing reservation law {law}");
     }
 
-    let reservation = declaration_body(&inbox, "struct InboxPublicationReservation");
+    let reservation = rust_source::item(&inbox, "struct InboxPublicationReservation");
     for required in [
         "brand: Arc<InboxPublicationBrand>",
         "epoch: NonZeroU64",
@@ -117,14 +93,14 @@ fn reservation_is_safe_exact_and_borrow_free() {
 #[test]
 fn postcommit_publication_is_borrow_bound_and_infallible() {
     let inbox = process_source("inbox.rs");
-    let session = declaration_body(
+    let session = rust_source::item(
         &inbox,
         "pub struct PreparedSchedulerResidentInboxPostcommitPublication<'inbox>",
     );
     assert!(session.contains("inbox: &'inbox mut Inbox"));
     assert!(session.contains("publication: SchedulerResidentInboxPostcommitPublication"));
 
-    let publish = declaration_body(&inbox, "fn publish_scheduler_resident_inbox_postcommit(");
+    let publish = rust_source::item(&inbox, "fn publish_scheduler_resident_inbox_postcommit(");
     for forbidden in [
         ".expect(",
         "assert!(",

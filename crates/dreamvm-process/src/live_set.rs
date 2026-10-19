@@ -33,8 +33,8 @@ const SHARD_MASK: usize = NUM_SHARDS - 1;
 
 type CloseObserver = Arc<dyn Fn(&Pid) + Send + Sync>;
 
-fn checked_route_home(home: usize) -> Result<u16, RouteUpdateError> {
-    u16::try_from(home).map_err(|_| RouteUpdateError::HomeOutOfRange)
+fn checked_route_home(home: usize) -> Result<u16, PidRouteUpdateError> {
+    u16::try_from(home).map_err(|_| PidRouteUpdateError::HomeOutOfRange)
 }
 
 /// Pick the shard that owns `pid`. Local pids have monotonically-increasing
@@ -844,10 +844,8 @@ impl ProcessPublication {
         &self,
         pid: &Pid,
         generation: DirectoryGeneration,
-    ) -> Result<PreparedPendingSpawnActivation<'_>, PendingSpawnActivationError> {
-        let key = self
-            .local_key(pid)
-            .ok_or(PendingSpawnActivationError::ForeignPid)?;
+    ) -> Result<PreparedPendingSpawnActivation<'_>, PidActivationError> {
+        let key = self.local_key(pid).ok_or(PidActivationError::ForeignPid)?;
         // Retain the exact shard through publication. Exit, migration, and a
         // stale generation therefore cannot replace or remove the cell between
         // validation and the scheduler's private task seating.
@@ -859,9 +857,9 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(PendingSpawnActivationError::NotLive)?;
+            .ok_or(PidActivationError::NotLive)?;
         if cell.generation != generation {
-            return Err(PendingSpawnActivationError::StaleGeneration);
+            return Err(PidActivationError::StaleGeneration);
         }
         {
             let state = cell
@@ -870,16 +868,16 @@ impl ProcessPublication {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let decoded = cell
                 .decode(&state)
-                .map_err(|_| PendingSpawnActivationError::CorruptState)?;
+                .map_err(|_| PidActivationError::CorruptState)?;
             if !matches!(decoded.phase, ArrivalPhase::PendingSpawn) {
-                return Err(PendingSpawnActivationError::NotPendingSpawn);
+                return Err(PidActivationError::NotPendingSpawn);
             }
         }
         Ok(PreparedPendingSpawnActivation { guard, key, cell })
     }
 
-    fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
-        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+    fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
         self.resolve_route_key(key)
     }
 
@@ -887,18 +885,15 @@ impl ProcessPublication {
         &self,
         pid: &Pid,
         owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> Result<ResolvedRoute, RouteMigrationError> {
+    ) -> Result<ResolvedRoute, PidMigrationError> {
         let key = LocalLivePidKey::for_runtime(pid, &self.domain, owner)
-            .ok_or(RouteMigrationError::ForeignPid)?;
+            .ok_or(PidMigrationError::ForeignPid)?;
         self.resolve_route_key(key)
     }
 
-    fn resolve_route_key(
-        &self,
-        key: LocalLivePidKey,
-    ) -> Result<ResolvedRoute, RouteMigrationError> {
+    fn resolve_route_key(&self, key: LocalLivePidKey) -> Result<ResolvedRoute, PidMigrationError> {
         if !self.routes_enabled.load(Ordering::Acquire) {
-            return Err(RouteMigrationError::RoutesDisabled);
+            return Err(PidMigrationError::RoutesDisabled);
         }
         let guard = self.shards[shard_of_key(key)]
             .read()
@@ -908,27 +903,15 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(RouteMigrationError::NotLive)?;
+            .ok_or(PidMigrationError::NotLive)?;
         let state = cell
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let decoded = cell
             .decode(&state)
-            .map_err(|_| RouteMigrationError::CorruptState)?;
-        let phase = match decoded.phase {
-            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-            ArrivalPhase::Active => ResolvedRoutePhase::Active {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-
-            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
-            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
-                return Err(RouteMigrationError::NotLive);
-            }
-        };
+            .map_err(|_| PidMigrationError::CorruptState)?;
+        let phase = decoded_route_phase(decoded)?;
 
         drop(state);
         #[cfg(feature = "test-observability")]
@@ -948,20 +931,20 @@ impl ProcessPublication {
         expected: &ResolvedRoute,
         destination: usize,
         fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
-    ) -> Result<StartedRouteMigration, RouteMigrationError> {
-        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+    ) -> Result<StartedRouteMigration, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
         if !self.routes_enabled.load(Ordering::Acquire) {
-            return Err(RouteMigrationError::RoutesDisabled);
+            return Err(PidMigrationError::RoutesDisabled);
         }
         let destination =
-            u16::try_from(destination).map_err(|_| RouteMigrationError::HomeOutOfRange)?;
+            u16::try_from(destination).map_err(|_| PidMigrationError::HomeOutOfRange)?;
         let (source_phase, source) = match expected.phase {
             ResolvedRoutePhase::PendingSpawn { home } => (PublicationPhase::PendingSpawn, home),
             ResolvedRoutePhase::Active { home } => (PublicationPhase::Active, home),
-            ResolvedRoutePhase::Moving { .. } => return Err(RouteMigrationError::NotActive),
+            ResolvedRoutePhase::Moving { .. } => return Err(PidMigrationError::NotActive),
         };
         if source == destination {
-            return Err(RouteMigrationError::SameDestination);
+            return Err(PidMigrationError::SameDestination);
         }
 
         let guard = self.shards[shard_of_key(key)]
@@ -972,9 +955,9 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(RouteMigrationError::NotLive)?;
+            .ok_or(PidMigrationError::NotLive)?;
         if cell.generation != expected.generation || !Arc::ptr_eq(&cell, &expected.cell) {
-            return Err(RouteMigrationError::StaleGeneration);
+            return Err(PidMigrationError::StaleGeneration);
         }
         let mut state = cell
             .state
@@ -983,23 +966,23 @@ impl ProcessPublication {
 
         if let Some(ingress) = cell.ingress() {
             if !fence.is_some_and(|fence| fence.matches(ingress)) {
-                return Err(RouteMigrationError::ArrivalIngressInstalled);
+                return Err(PidMigrationError::ArrivalIngressInstalled);
             }
         } else if fence.is_some() {
-            return Err(RouteMigrationError::ArrivalIngressInstalled);
+            return Err(PidMigrationError::ArrivalIngressInstalled);
         }
         let decoded = cell
             .decode(&state)
-            .map_err(|_| RouteMigrationError::CorruptState)?;
+            .map_err(|_| PidMigrationError::CorruptState)?;
         if PublicationPhase::from_arrival(decoded.phase) != Some(source_phase) {
-            return Err(RouteMigrationError::NotActive);
+            return Err(PidMigrationError::NotActive);
         }
         if decoded.epoch != expected.epoch {
-            return Err(RouteMigrationError::StaleEpoch);
+            return Err(PidMigrationError::StaleEpoch);
         }
-        let actual_source = decoded.home.ok_or(RouteMigrationError::MissingRoute)?;
+        let actual_source = decoded.home.ok_or(PidMigrationError::MissingRoute)?;
         if actual_source != source {
-            return Err(RouteMigrationError::StaleSource);
+            return Err(PidMigrationError::StaleSource);
         }
         let Some(epoch) = decoded.epoch.checked_next() else {
             let ingress = cell.ingress().cloned();
@@ -1013,7 +996,7 @@ impl ProcessPublication {
             let seal = self.seal_closing_ingress(key, &cell, source_phase, ingress);
             match seal {
                 Some(ClosingSealState::Closing { claimed: _ }) | Some(ClosingSealState::Dead) => {}
-                None => return Err(RouteMigrationError::CorruptState),
+                None => return Err(PidMigrationError::CorruptState),
             }
             #[cfg(feature = "test-observability")]
             {
@@ -1028,7 +1011,7 @@ impl ProcessPublication {
             if let Some(observer) = self.close_observer.get() {
                 observer(pid);
             }
-            return Err(RouteMigrationError::RouteEpochExhausted);
+            return Err(PidMigrationError::RouteEpochExhausted);
         };
 
         state.control = state
@@ -1053,8 +1036,8 @@ impl ProcessPublication {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> Result<PreparedRouteMigrationActivation<'_>, RouteMigrationError> {
-        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+    ) -> Result<PreparedRouteMigrationActivation<'_>, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
         let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1063,7 +1046,7 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(RouteMigrationError::NotLive)?;
+            .ok_or(PidMigrationError::NotLive)?;
         validate_moving_state(&cell, migration)?;
         Ok(PreparedRouteMigrationActivation {
             guard,
@@ -1077,8 +1060,8 @@ impl ProcessPublication {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> Result<PreparedRouteMigrationRestoration<'_>, RouteMigrationError> {
-        let key = self.local_key(pid).ok_or(RouteMigrationError::ForeignPid)?;
+    ) -> Result<PreparedRouteMigrationRestoration<'_>, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
         let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1087,7 +1070,7 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(RouteMigrationError::NotLive)?;
+            .ok_or(PidMigrationError::NotLive)?;
         validate_moving_state(&cell, migration)?;
         Ok(PreparedRouteMigrationRestoration {
             guard,
@@ -1127,7 +1110,7 @@ impl ProcessPublication {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.finish_movement(migration.source, migration.source_phase);
             }
-            Err(RouteMigrationError::NotActive | RouteMigrationError::NotLive) => {
+            Err(PidMigrationError::NotActive | PidMigrationError::NotLive) => {
                 return RouteMigrationAbandonment::AlreadySettled;
             }
             Err(_) => return RouteMigrationAbandonment::Inconclusive,
@@ -1141,23 +1124,23 @@ impl ProcessPublication {
         pid: &Pid,
         generation: DirectoryGeneration,
         home: usize,
-    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
-        let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
+    ) -> Result<PreparedInitialRoute<'_>, PidRouteUpdateError> {
+        let key = self.local_key(pid).ok_or(PidRouteUpdateError::ForeignPid)?;
         let home = checked_route_home(home)?;
         let guard = self.shards[shard_of_key(key)]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.routes_enabled.load(Ordering::Acquire) {
-            return Err(RouteUpdateError::RoutesDisabled);
+            return Err(PidRouteUpdateError::RoutesDisabled);
         }
         let cell = guard
             .entries
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()
-            .ok_or(RouteUpdateError::NotLive)?;
+            .ok_or(PidRouteUpdateError::NotLive)?;
         if cell.generation != generation {
-            return Err(RouteUpdateError::StaleGeneration);
+            return Err(PidRouteUpdateError::StaleGeneration);
         }
         let state = cell
             .state
@@ -1165,15 +1148,15 @@ impl ProcessPublication {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let decoded = cell
             .decode(&state)
-            .map_err(|_| RouteUpdateError::CorruptState)?;
+            .map_err(|_| PidRouteUpdateError::CorruptState)?;
         if !matches!(
             decoded.phase,
             ArrivalPhase::PendingSpawn | ArrivalPhase::Active
         ) {
-            return Err(RouteUpdateError::NotLive);
+            return Err(PidRouteUpdateError::NotLive);
         }
         if decoded.home.is_some() {
-            return Err(RouteUpdateError::RouteAlreadyPresent);
+            return Err(PidRouteUpdateError::RouteAlreadyPresent);
         }
         drop(state);
         Ok(PreparedInitialRoute {
@@ -1427,16 +1410,42 @@ pub(crate) enum PublicationReservationError {
     CorruptState,
 }
 
+/// Failure to seed or update one exact PID-directory generation's route.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteUpdateError {
+pub enum PidRouteUpdateError {
+    /// The PID does not belong to this directory's VM identity domain.
     ForeignPid,
+    /// The exact local PID has no published directory record.
     NotLive,
+    /// The one-shot initial route was already filled.
     RouteAlreadyPresent,
+    /// The supplied directory generation no longer names the live record.
     StaleGeneration,
+    /// Cross-scheduler routes have not been enabled for this VM.
     RoutesDisabled,
+    /// A scheduler home cannot be represented by the checked u16 topology.
     HomeOutOfRange,
+    /// The packed route state failed total validation.
     CorruptState,
 }
+
+impl std::fmt::Display for PidRouteUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ForeignPid => "the pid belongs to a different VM identity domain",
+            Self::NotLive => "the pid has no live directory generation",
+            Self::RouteAlreadyPresent => "the live pid already has a route",
+            Self::StaleGeneration => "the supplied directory generation is stale",
+            Self::RoutesDisabled => "cross-scheduler routes are disabled",
+            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
+            Self::CorruptState => "the packed route state is invalid",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for PidRouteUpdateError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedRoutePhase {
@@ -1451,6 +1460,21 @@ pub(crate) enum ResolvedRoutePhase {
         destination: u16,
         source_phase: PublicationPhase,
     },
+}
+
+fn decoded_route_phase(decoded: DecodedArrival) -> Result<ResolvedRoutePhase, PidMigrationError> {
+    match decoded.phase {
+        ArrivalPhase::PendingSpawn => Ok(ResolvedRoutePhase::PendingSpawn {
+            home: decoded.home.ok_or(PidMigrationError::MissingRoute)?,
+        }),
+        ArrivalPhase::Active => Ok(ResolvedRoutePhase::Active {
+            home: decoded.home.ok_or(PidMigrationError::MissingRoute)?,
+        }),
+        ArrivalPhase::Moving => Err(PidMigrationError::NotActive),
+        ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
+            Err(PidMigrationError::NotLive)
+        }
+    }
 }
 
 pub(crate) struct ResolvedRoute {
@@ -1490,44 +1514,20 @@ impl Drop for ResolvedRoute {
 
 impl ResolvedRoute {
     /// Observe an existing ingress without installing or claiming one.
-    pub(crate) fn has_staged_arrival(&self) -> Result<bool, RouteMigrationError> {
+    pub(crate) fn has_staged_arrival(&self) -> Result<bool, PidMigrationError> {
         let state = self
             .cell
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.cell.generation != self.generation {
-            return Err(RouteMigrationError::StaleGeneration);
-        }
-        let decoded = self
-            .cell
-            .decode(&state)
-            .map_err(|_| RouteMigrationError::CorruptState)?;
-        if decoded.epoch != self.epoch {
-            return Err(RouteMigrationError::StaleEpoch);
-        }
-        let current_phase = match decoded.phase {
-            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-            ArrivalPhase::Active => ResolvedRoutePhase::Active {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
-            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
-                return Err(RouteMigrationError::NotLive);
-            }
-        };
-        if current_phase != self.phase {
-            return Err(RouteMigrationError::NotActive);
-        }
+        self.validate_ingress_route(&state)?;
         Ok(self
             .cell
             .ingress()
             .is_some_and(|ingress| ingress.has_staged()))
     }
 
-    pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, RouteMigrationError> {
+    pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, PidMigrationError> {
         // The installed ingress never changes. Returning it still requires a
         // coherent live-route check, but does not mutate the arrival cell.
         if let Some(ingress) = self.cell.ingress() {
@@ -1554,7 +1554,7 @@ impl ResolvedRoute {
         self.cell
             .ingress
             .set(Arc::clone(&ingress))
-            .map_err(|_| RouteMigrationError::CorruptState)?;
+            .map_err(|_| PidMigrationError::CorruptState)?;
         drop(state);
         Ok(ingress)
     }
@@ -1565,7 +1565,7 @@ impl ResolvedRoute {
     /// traffic. The cell moves to `Moving`, `Closing` or `Dead` before the
     /// directory can retire or replace it, so a retained observation that still
     /// matches its cell is still the directory's route for the PID.
-    pub(crate) fn revalidate_current(&self) -> Result<(), RouteMigrationError> {
+    pub(crate) fn revalidate_current(&self) -> Result<(), PidMigrationError> {
         let state = self
             .cell
             .state
@@ -1574,31 +1574,20 @@ impl ResolvedRoute {
         self.validate_ingress_route(&state)
     }
 
-    fn validate_ingress_route(&self, state: &ArrivalState) -> Result<(), RouteMigrationError> {
+    fn validate_ingress_route(&self, state: &ArrivalState) -> Result<(), PidMigrationError> {
         if self.cell.generation != self.generation {
-            return Err(RouteMigrationError::StaleGeneration);
+            return Err(PidMigrationError::StaleGeneration);
         }
         let decoded = self
             .cell
             .decode(state)
-            .map_err(|_| RouteMigrationError::CorruptState)?;
+            .map_err(|_| PidMigrationError::CorruptState)?;
         if decoded.epoch != self.epoch {
-            return Err(RouteMigrationError::StaleEpoch);
+            return Err(PidMigrationError::StaleEpoch);
         }
-        let current_phase = match decoded.phase {
-            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-            ArrivalPhase::Active => ResolvedRoutePhase::Active {
-                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
-            },
-            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
-            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
-                return Err(RouteMigrationError::NotLive);
-            }
-        };
+        let current_phase = decoded_route_phase(decoded)?;
         if current_phase != self.phase {
-            return Err(RouteMigrationError::NotActive);
+            return Err(PidMigrationError::NotActive);
         }
         Ok(())
     }
@@ -1631,67 +1620,114 @@ pub(crate) enum RouteMigrationAbandonment {
     Inconclusive,
 }
 
+/// A declined route movement, activation, or restoration.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteMigrationError {
+pub enum PidMigrationError {
+    /// The requested PID belongs to another VM.
     ForeignPid,
+    /// Cross-scheduler routes are not enabled.
     RoutesDisabled,
+    /// The exact PID no longer has a live publication.
     NotLive,
+    /// The live generation has no cross-scheduler route.
     MissingRoute,
+    /// Only a visible pending-spawn or active route can begin movement.
     NotActive,
+    /// The directory generation changed after observation.
     StaleGeneration,
+    /// The route epoch changed after observation.
     StaleEpoch,
+    /// The source home changed after observation.
     StaleSource,
+    /// The prepared movement's destination no longer matches.
     StaleDestination,
+    /// Source and destination are the same scheduler home.
     SameDestination,
+    /// A scheduler home cannot be represented by the checked u16 topology.
     HomeOutOfRange,
+    /// The route epoch reached its terminal value and cannot advance.
     RouteEpochExhausted,
-
+    /// Selected movement is excluded once a cross-owner ingress exists.
     ArrivalIngressInstalled,
+    /// The packed route state failed total validation.
     CorruptState,
 }
+
+impl std::fmt::Display for PidMigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::ForeignPid => "the pid belongs to another VM",
+            Self::RoutesDisabled => "cross-scheduler routes are disabled",
+            Self::NotLive => "the pid has no live directory generation",
+            Self::MissingRoute => "the live pid has no cross-scheduler route",
+            Self::NotActive => "the exact route is not in a movable visible phase",
+            Self::StaleGeneration => "the observed directory generation is stale",
+            Self::StaleEpoch => "the observed route epoch is stale",
+            Self::StaleSource => "the observed source home is stale",
+            Self::StaleDestination => "the movement destination is stale",
+            Self::SameDestination => "source and destination homes are identical",
+            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
+            Self::RouteEpochExhausted => "the route epoch is exhausted",
+
+            Self::ArrivalIngressInstalled => "selected arrival ingress prevents route movement",
+            Self::CorruptState => "the packed route state is invalid",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for PidMigrationError {}
 
 fn validate_moving_state(
     cell: &Arc<ArrivalCell>,
     migration: &StartedRouteMigration,
-) -> Result<(), RouteMigrationError> {
+) -> Result<(), PidMigrationError> {
     if cell.generation != migration.generation {
-        return Err(RouteMigrationError::StaleGeneration);
+        return Err(PidMigrationError::StaleGeneration);
     }
     let state = cell
         .state
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !Arc::ptr_eq(cell, &migration.cell) {
-        return Err(RouteMigrationError::StaleGeneration);
+        return Err(PidMigrationError::StaleGeneration);
     }
     let decoded = cell
         .decode(&state)
-        .map_err(|_| RouteMigrationError::CorruptState)?;
+        .map_err(|_| PidMigrationError::CorruptState)?;
     if !matches!(decoded.phase, ArrivalPhase::Moving) {
-        return Err(RouteMigrationError::NotActive);
+        return Err(PidMigrationError::NotActive);
     }
     if decoded.epoch != migration.epoch {
-        return Err(RouteMigrationError::StaleEpoch);
+        return Err(PidMigrationError::StaleEpoch);
     }
     if decoded.home != Some(migration.source) {
-        return Err(RouteMigrationError::StaleSource);
+        return Err(PidMigrationError::StaleSource);
     }
     if decoded.destination != Some(migration.destination) {
-        return Err(RouteMigrationError::StaleDestination);
+        return Err(PidMigrationError::StaleDestination);
     }
     if decoded.source_phase != Some(migration.source_phase) {
-        return Err(RouteMigrationError::CorruptState);
+        return Err(PidMigrationError::CorruptState);
     }
 
     Ok(())
 }
 
+/// Failure to bind activation to one exact pending-spawn directory cell.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PendingSpawnActivationError {
+pub enum PidActivationError {
+    /// The PID does not belong to this directory's VM identity domain.
     ForeignPid,
+    /// The exact local PID has no published directory record.
     NotLive,
+    /// The supplied generation does not name the current record.
     StaleGeneration,
+    /// The exact generation is not in `PendingSpawn`.
     NotPendingSpawn,
+    /// The packed route state failed total validation.
     CorruptState,
 }
 
@@ -2095,11 +2131,11 @@ impl LiveSet {
         &self,
         pid: &Pid,
         owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> Result<ResolvedRoute, RouteMigrationError> {
+    ) -> Result<ResolvedRoute, PidMigrationError> {
         self.publication.resolve_route_in_runtime(pid, owner)
     }
 
-    pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, RouteMigrationError> {
+    pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, PidMigrationError> {
         self.publication.resolve_route(pid)
     }
 
@@ -2109,7 +2145,7 @@ impl LiveSet {
         expected: &ResolvedRoute,
         destination: usize,
         fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
-    ) -> Result<StartedRouteMigration, RouteMigrationError> {
+    ) -> Result<StartedRouteMigration, PidMigrationError> {
         self.publication
             .begin_route_migration(pid, expected, destination, fence)
     }
@@ -2118,7 +2154,7 @@ impl LiveSet {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> Result<PreparedRouteMigrationActivation<'_>, RouteMigrationError> {
+    ) -> Result<PreparedRouteMigrationActivation<'_>, PidMigrationError> {
         self.publication
             .prepare_route_migration_activation(pid, migration)
     }
@@ -2127,7 +2163,7 @@ impl LiveSet {
         &self,
         pid: &Pid,
         migration: &StartedRouteMigration,
-    ) -> Result<PreparedRouteMigrationRestoration<'_>, RouteMigrationError> {
+    ) -> Result<PreparedRouteMigrationRestoration<'_>, PidMigrationError> {
         self.publication
             .prepare_route_migration_restoration(pid, migration)
     }
@@ -2145,7 +2181,7 @@ impl LiveSet {
         pid: &Pid,
         generation: DirectoryGeneration,
         home: usize,
-    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
+    ) -> Result<PreparedInitialRoute<'_>, PidRouteUpdateError> {
         self.publication
             .prepare_initial_route(pid, generation, home)
     }
@@ -2233,7 +2269,7 @@ impl LiveSet {
         &self,
         pid: &Pid,
         generation: DirectoryGeneration,
-    ) -> Result<PreparedPendingSpawnActivation<'_>, PendingSpawnActivationError> {
+    ) -> Result<PreparedPendingSpawnActivation<'_>, PidActivationError> {
         self.publication
             .prepare_pending_spawn_activation(pid, generation)
     }

@@ -6,8 +6,8 @@
 //! no worker constructs an owning VM term or stages a raw trap send.
 
 use dreamvm_error::{
-    FilenameWarning, PrimFileListDirReturnPlan, ResumeContext, ResumeDisposition, ResumeFailure,
-    ResumeRecipe, YieldingBifStep, YieldingResumeContext, YieldingResumeFailure,
+    FilenameWarning, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe,
+    RootlessReturnPlan, YieldingBifStep, YieldingResumeContext, YieldingResumeFailure,
 };
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
 use erly_symbols::Atom;
@@ -144,7 +144,7 @@ struct FileLoaderReturnPlan {
     reply: FileReply,
 }
 
-impl dreamvm_error::LoaderFileReturnPlan for FileLoaderReturnPlan {
+impl dreamvm_error::RootlessReturnPlan for FileLoaderReturnPlan {
     fn prepare_plan(
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
@@ -158,7 +158,7 @@ impl dreamvm_error::LoaderFileReturnPlan for FileLoaderReturnPlan {
     }
 }
 
-impl PrimFileListDirReturnPlan for FileListDirReturnPlan {
+impl RootlessReturnPlan for FileListDirReturnPlan {
     fn prepare_plan(
         &self,
     ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>

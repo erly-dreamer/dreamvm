@@ -6883,7 +6883,7 @@ pub(super) fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + 
     }
 }
 
-fn retain_first_selected_incident<T>(
+pub(super) fn retain_first_selected_incident<T>(
     result: std::thread::Result<T>,
     first: &mut Option<Box<dyn std::any::Any + Send>>,
 ) {

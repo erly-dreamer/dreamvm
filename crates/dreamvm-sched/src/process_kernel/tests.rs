@@ -5148,7 +5148,7 @@ fn selected_trap_resident_snapshot(
 struct SelectedListDirTestReturn;
 
 #[cfg(all(feature = "beam", feature = "test-observability"))]
-impl dreamvm_error::PrimFileListDirReturnPlan for SelectedListDirTestReturn {
+impl dreamvm_error::RootlessReturnPlan for SelectedListDirTestReturn {
     fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());

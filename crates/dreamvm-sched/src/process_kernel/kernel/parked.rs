@@ -1220,7 +1220,7 @@ impl ProcessKernel {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResumeFailure, ResumeFailureKind};
         use dreamvm_gc::ProcessRegionOwnedTermCohortInstallPreparationFailure as PreparationFailure;
 
-        let (metadata, terms) = exception.into_resident_install_parts().into_parts();
+        let (metadata, terms) = exception.into_resident_install_parts();
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(pid)

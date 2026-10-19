@@ -26,10 +26,9 @@ pub use catch_frame::CatchFrame;
 pub use class::Class;
 #[doc(hidden)]
 pub use exception::{
-    OwnedException, OwnedExceptionConstructionRejection, OwnedExceptionResidentInstallParts,
-    OwnedExceptionTermLayout, OwnedExceptionTermLayoutRejection, OwnedExceptionTermRole,
-    OwnedExceptionTermRoleIter, RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentException,
-    ResidentExceptionInstallMetadata,
+    OwnedException, OwnedExceptionConstructionRejection, OwnedExceptionTermLayout,
+    OwnedExceptionTermLayoutRejection, OwnedExceptionTermRole, OwnedExceptionTermRoleIter,
+    RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentException, ResidentExceptionInstallMetadata,
 };
 pub use flags::ExceptionFlags;
 pub use mailbox::*;
@@ -287,10 +286,12 @@ impl FilenameWarning {
 /// Process-independent source for one selected `prim_file:list_dir/1` return.
 ///
 /// A prepared term plan is scheduler-thread-bound and cannot be retained by a
-/// `Send` trap recipe. This host-only source seals a fresh one for each
-/// destination attempt without repeating the filesystem operation.
+/// Sealed thread-bound return plan from immutable host data.
+///
+/// This host-only source seals a fresh rootless plan for each destination attempt
+/// without repeating the underlying I/O or loader operation.
 #[doc(hidden)]
-pub trait PrimFileListDirReturnPlan: Send + 'static {
+pub trait RootlessReturnPlan: Send + 'static {
     /// Seal one rootless return plan from immutable host data.
     fn prepare_plan(
         &self,
@@ -305,13 +306,13 @@ pub trait PrimFileListDirReturnPlan: Send + 'static {
 #[must_use = "a list_dir resume request must publish, retry, or retire"]
 pub struct PrimFileListDirResumeRequest {
     warnings: Vec<FilenameWarning>,
-    return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+    return_source: Box<dyn RootlessReturnPlan + Send>,
 }
 
 impl PrimFileListDirResumeRequest {
     fn new(
         warnings: Vec<FilenameWarning>,
-        return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+        return_source: Box<dyn RootlessReturnPlan + Send>,
     ) -> Self {
         Self {
             warnings,
@@ -338,12 +339,7 @@ impl PrimFileListDirResumeRequest {
 
     /// Consume the exact request into its retry-owned sources.
     #[must_use]
-    pub fn into_parts(
-        self,
-    ) -> (
-        Vec<FilenameWarning>,
-        Box<dyn PrimFileListDirReturnPlan + Send>,
-    ) {
+    pub fn into_parts(self) -> (Vec<FilenameWarning>, Box<dyn RootlessReturnPlan + Send>) {
         (self.warnings, self.return_source)
     }
 }
@@ -430,25 +426,16 @@ impl LoaderFileError {
     }
 }
 
-/// Process-independent result recipe paired with one loader error event.
-#[doc(hidden)]
-pub trait LoaderFileReturnPlan: Send + 'static {
-    /// Seal a fresh rootless plan for this destination attempt.
-    fn prepare_plan(
-        &self,
-    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>;
-}
-
 /// Retry-owned loader error and return source, with no resident or term word.
 #[doc(hidden)]
 #[must_use = "a loader file request must publish, retry, or retire"]
 pub struct LoaderFileResumeRequest {
     error: LoaderFileError,
-    return_source: Box<dyn LoaderFileReturnPlan + Send>,
+    return_source: Box<dyn RootlessReturnPlan + Send>,
 }
 
 impl LoaderFileResumeRequest {
-    fn new(error: LoaderFileError, return_source: Box<dyn LoaderFileReturnPlan + Send>) -> Self {
+    fn new(error: LoaderFileError, return_source: Box<dyn RootlessReturnPlan + Send>) -> Self {
         Self {
             error,
             return_source,
@@ -1092,7 +1079,7 @@ impl<'resume> ResumeContext<'resume> {
     pub fn return_prim_file_list_dir(
         &mut self,
         warnings: Vec<FilenameWarning>,
-        return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+        return_source: Box<dyn RootlessReturnPlan + Send>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.return_prim_file_list_dir_request(PrimFileListDirResumeRequest::new(
             warnings,
@@ -1109,7 +1096,7 @@ impl<'resume> ResumeContext<'resume> {
     pub fn return_loader_file_error(
         &mut self,
         error: LoaderFileError,
-        return_source: Box<dyn LoaderFileReturnPlan + Send>,
+        return_source: Box<dyn RootlessReturnPlan + Send>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         self.return_loader_file_error_request(LoaderFileResumeRequest::new(error, return_source))
     }
@@ -1785,7 +1772,7 @@ mod resume_context_tests {
 
     struct TestListDirReturnSource(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-    impl PrimFileListDirReturnPlan for TestListDirReturnSource {
+    impl RootlessReturnPlan for TestListDirReturnSource {
         fn prepare_plan(
             &self,
         ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>

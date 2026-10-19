@@ -67,13 +67,7 @@ impl SelectedTraceChangeRequest {
                 ack.complete(outcome);
             })),
         ] {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else {
-                    crate::table::retire_caught_incident_contained(incident);
-                }
-            }
+            crate::table::retain_first_selected_incident(result, &mut first);
         }
         first.map_or(Ok(()), Err)
     }
@@ -146,13 +140,7 @@ impl SelectedTraceAssociationProbe {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state))),
             admission.map_or(Ok(()), |admission| admission.retire()),
         ] {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else {
-                    crate::table::retire_caught_incident_contained(incident);
-                }
-            }
+            crate::table::retain_first_selected_incident(result, &mut first);
         }
         first.map_or(Ok(()), Err)
     }
@@ -179,13 +167,7 @@ impl SelectedTraceChangeProbe {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(proposed))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(snapshot))),
         ] {
-            if let Err(incident) = result {
-                if first.is_none() {
-                    first = Some(incident);
-                } else {
-                    crate::table::retire_caught_incident_contained(incident);
-                }
-            }
+            crate::table::retain_first_selected_incident(result, &mut first);
         }
         first.map_or(Ok(()), Err)
     }

@@ -3,32 +3,11 @@
 #[path = "support/module_source.rs"]
 mod module_source;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn source(name: &str) -> String {
     module_source::module_source(name)
-}
-
-fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
-    let body_start = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .expect("declaration body must open");
-    let mut depth = 0usize;
-    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
-        match *byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[start..body_start + offset + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("declaration body must close: {declaration}")
 }
 
 #[test]
@@ -84,7 +63,7 @@ fn deferred_replacement_excludes_fixed_and_consumed_roles() {
 #[test]
 fn containment_releases_metadata_and_publishes_peer_retirement() {
     let table = source("table.rs");
-    let cleanup = declaration_body(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
+    let cleanup = rust_source::item(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
     for required in [
         "owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel)",
         "inbound_dist_name_monitors",
@@ -104,8 +83,8 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
     assert!(!cleanup.contains("remove_incoming_monitor"));
     assert!(table.contains("each local origin monitor retains one prepared route"));
 
-    let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
-    let contain = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");
+    let commit = rust_source::item(&table, "pub fn commit_selected_owner_exit(");
+    let contain = rust_source::item(&table, "pub fn contain_prepared_selected_owner_exit(");
     assert!(commit.contains("cleanup_prepared_selected_owner_exit_metadata("));
     assert!(commit.contains("catch_unwind"));
     assert!(commit.contains("commit_prepared_selected_owner_exit_publication"));

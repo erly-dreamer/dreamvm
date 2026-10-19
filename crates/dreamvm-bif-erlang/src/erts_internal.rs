@@ -1388,7 +1388,7 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // Trace session management (OTP 27+, kernel:trace)
 // ---------------------------------------------------------------------------
 //
-// `TraceSessionHandle` and the session allocator live in `crate::trace`
+// `SelectedTraceSessionHandle` and the session allocator live in `crate::trace`
 // so that the session-scoped `erts_internal:trace/4` and
 // `erts_internal:trace_pattern/4` BIFs can downcast the handle and route
 // to the correct per-session `TraceRegistry` inside `SessionMap`.

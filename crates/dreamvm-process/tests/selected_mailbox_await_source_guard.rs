@@ -3,38 +3,17 @@
 #[path = "support/module_source.rs"]
 mod module_source;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn process_source(name: &str) -> String {
     module_source::module_source(name)
-}
-
-fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
-    let body_start = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .expect("declaration body must open");
-    let mut depth = 0usize;
-    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
-        match *byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1).expect("declaration braces balance");
-                if depth == 0 {
-                    return &source[start..body_start + offset + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("declaration body must close: {declaration}")
 }
 
 #[test]
 fn selected_mailbox_await_state_has_one_named_resident_root() {
     let process = process_source("process.rs");
-    let state = declaration_body(&process, "enum SelectedMailboxAwaitState");
+    let state = rust_source::item(&process, "enum SelectedMailboxAwaitState");
     assert!(state.contains("Scanning"));
     assert!(state.contains("Matched"));
     assert!(state.contains("SelectingTerminal"));
@@ -48,7 +27,7 @@ fn selected_mailbox_await_state_has_one_named_resident_root() {
         );
     }
 
-    let message = declaration_body(&process, "struct SelectedMailboxAwaitMessage");
+    let message = rust_source::item(&process, "struct SelectedMailboxAwaitMessage");
     assert_eq!(message.matches("ExecutionWord").count(), 1);
     assert!(message.contains("removal: Option<PreparedResidentMailboxAwaitRemoval>"));
     assert!(message.contains("receive_trace_prepared: bool"));
@@ -60,7 +39,7 @@ fn selected_mailbox_await_state_has_one_named_resident_root() {
 #[test]
 fn selected_terminal_prepares_receive_trace_once_and_snapshots_no_authority() {
     let process = process_source("process.rs");
-    let words = declaration_body(
+    let words = rust_source::item(
         &process,
         "fn with_selected_mailbox_await_receive_trace_words<R>(",
     );
@@ -69,7 +48,7 @@ fn selected_terminal_prepares_receive_trace_once_and_snapshots_no_authority() {
     assert!(words.contains("with_resident_mailbox_await_candidate_words"));
     assert!(words.contains("lend(message_word, live_trace)"));
 
-    let mark = declaration_body(
+    let mark = rust_source::item(
         &process,
         "fn mark_selected_mailbox_await_receive_trace_prepared(",
     );
@@ -77,19 +56,19 @@ fn selected_terminal_prepares_receive_trace_once_and_snapshots_no_authority() {
     assert!(mark.contains("message.receive_trace_prepared = true"));
 
     let ops = process_source("resident_ops.rs");
-    let prepare = declaration_body(&ops, "pub fn prepare_selected_mailbox_await_receive_trace(");
+    let prepare = rust_source::item(&ops, "pub fn prepare_selected_mailbox_await_receive_trace(");
     assert!(prepare.contains("detach_owned_term_cohort(lease, &[message, label])"));
     assert!(prepare.contains("mark_selected_mailbox_await_receive_trace_prepared"));
     assert!(prepare.contains("OwnedSeqTraceToken::new(label, metadata)"));
 
-    let commit = declaration_body(&ops, "fn commit_selected_mailbox_await_token(");
+    let commit = rust_source::item(&ops, "fn commit_selected_mailbox_await_token(");
     assert!(commit.contains("token.monitor_down_ref()"));
     assert!(commit.contains("delivered_monitor, monitor"));
     assert!(commit.contains("token.into_seq_trace_token()"));
-    let terminal = declaration_body(&ops, "pub fn commit_exact_current_selected_mailbox_await(");
+    let terminal = rust_source::item(&ops, "pub fn commit_exact_current_selected_mailbox_await(");
     assert!(terminal.contains("&cleanup.monitor"));
 
-    let snapshot = declaration_body(&process, "pub struct SelectedMailboxAwaitCleanupSnapshot");
+    let snapshot = rust_source::item(&process, "pub struct SelectedMailboxAwaitCleanupSnapshot");
     for field in ["reply_alias", "monitor", "target", "timeout_ref"] {
         assert!(
             snapshot.contains(field),
@@ -107,16 +86,16 @@ fn selected_terminal_prepares_receive_trace_once_and_snapshots_no_authority() {
 #[test]
 fn selected_scan_uses_its_own_cursor_and_never_detaches_the_message() {
     let process = process_source("process.rs");
-    let next = declaration_body(&process, "fn next_selected_mailbox_await_candidate(");
-    let advance = declaration_body(&process, "fn advance_selected_mailbox_await_candidate(");
-    for body in [next, advance] {
+    let next = rust_source::item(&process, "fn next_selected_mailbox_await_candidate(");
+    let advance = rust_source::item(&process, "fn advance_selected_mailbox_await_candidate(");
+    for body in [&next, &advance] {
         assert!(body.contains("resident_mailbox_await_candidate"));
         assert!(!body.contains("resident_receive_candidate"));
         assert!(!body.contains("save_ptr"));
     }
 
     let ops = process_source("resident_ops.rs");
-    let prepare = declaration_body(&ops, "pub fn prepare_next_selected_mailbox_await(");
+    let prepare = rust_source::item(&ops, "pub fn prepare_next_selected_mailbox_await(");
     for required in [
         "next_selected_mailbox_await_candidate",
         "selected_mailbox_await_scan_view",
@@ -142,7 +121,7 @@ fn selected_scan_uses_its_own_cursor_and_never_detaches_the_message() {
 #[test]
 fn selected_process_alias_reservation_keeps_rootless_generation_state() {
     let aliases = process_source("alias_registry.rs");
-    let reservation = declaration_body(&aliases, "pub struct SelectedProcessAliasReservation");
+    let reservation = rust_source::item(&aliases, "pub struct SelectedProcessAliasReservation");
     assert!(reservation.contains("generation: core::num::NonZeroU64"));
     assert!(reservation.contains("active: bool"));
     for forbidden in ["Term", "ExecutionWord", "OwnedTerm"] {
@@ -158,16 +137,16 @@ fn selected_process_alias_reservation_keeps_rootless_generation_state() {
 #[test]
 fn selected_admission_refusal_retains_the_once_only_recipe() {
     let process = process_source("process.rs");
-    let failure = declaration_body(&process, "pub struct SelectedMailboxAwaitAdmissionFailure");
+    let failure = rust_source::item(&process, "pub struct SelectedMailboxAwaitAdmissionFailure");
     assert!(failure.contains("reason: SelectedMailboxAwaitAdmissionFailureReason"));
     assert!(failure.contains("recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>"));
 
-    let parts = declaration_body(&process, "pub fn into_parts(");
+    let parts = rust_source::item(&process, "pub fn into_parts(");
     assert!(parts.contains("SelectedMailboxAwaitAdmissionFailureReason"));
     assert!(parts.contains("Box<dyn dreamvm_error::MailboxResumeRecipe + Send>"));
     assert!(parts.contains("(self.reason, self.recipe)"));
 
-    let prepare = declaration_body(&process, "pub fn prepare_selected_mailbox_await(");
+    let prepare = rust_source::item(&process, "pub fn prepare_selected_mailbox_await(");
     assert_eq!(
         prepare
             .matches("SelectedMailboxAwaitAdmissionFailure::new")
@@ -180,18 +159,18 @@ fn selected_admission_refusal_retains_the_once_only_recipe() {
 #[test]
 fn selected_owner_exit_retires_mailbox_await_external_state_exactly_once() {
     let table = process_source("table.rs");
-    let snapshot = declaration_body(&table, "struct SelectedOwnerExitSnapshot");
+    let snapshot = rust_source::item(&table, "struct SelectedOwnerExitSnapshot");
     assert!(
         snapshot
             .contains("mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>")
     );
 
-    let cleanup = declaration_body(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
+    let cleanup = rust_source::item(&table, "fn cleanup_prepared_selected_owner_exit_metadata(");
     assert!(cleanup.contains("owner.state_mut().cancel_receive_timer_ref(timer)"));
     assert!(cleanup.contains("cancel_pending_owned_mailbox_await"));
     assert!(cleanup.contains("cancelled_mailbox_monitor.as_ref() == Some(reference)"));
 
-    let cancellation = declaration_body(&table, "pub fn cancel_pending_owned_mailbox_await(");
+    let cancellation = rust_source::item(&table, "pub fn cancel_pending_owned_mailbox_await(");
     for identity in ["monitor_ref", "reply_alias"] {
         assert!(
             cancellation.contains(identity),

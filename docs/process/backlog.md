@@ -1097,7 +1097,14 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
     `deferred_replacement_excludes_fixed_and_consumed_roles` with a behavioural
     test through the `prepare_selected_owner_exit` harness: call
     `replace_deferred_reason` and assert fixed-recipe and noproc reasons stay
-    unchanged while owner-reason recipes adopt the replacement.
+    unchanged while owner-reason recipes adopt the replacement. Likewise replace
+    the remaining behavioral substring assertions across all four
+    `tests/selected_*_source_guard.rs` files (`selected_monitor_down_mailbox_source_guard.rs`,
+    `selected_owner_exit_replacement_source_guard.rs`,
+    `selected_resident_message_publication_source_guard.rs`, and
+    `selected_system_monitor_publication_source_guard.rs`) with behavioral tests
+    over the real APIs, keeping only the true privacy/constructor-capability
+    guards.
   Land these together in one lane, since they touch the same publication code.
 
 - **`gen_tcp:recv/2,3` length wraps as an int32 in OTP.** `prim_inet.erl` (line

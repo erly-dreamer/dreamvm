@@ -311,7 +311,7 @@ impl ResidentExceptionInstallMetadata {
     /// adds no synthetic frame and never omits the caller for a tail opcode.
     #[must_use]
     pub fn call_fun_badfun() -> Self {
-        Self::call_fun_error(10)
+        Self::generic_reason_code_error(10)
     }
 
     /// Prepare one opcode-local OTP `error:{badarity, {Fun, Args}}` terminal.
@@ -321,7 +321,7 @@ impl ResidentExceptionInstallMetadata {
     /// adds no synthetic frame and never omits the caller for a tail opcode.
     #[must_use]
     pub fn call_fun_badarity() -> Self {
-        Self::call_fun_error(11)
+        Self::generic_reason_code_error(11)
     }
 
     /// Prepare one opcode-local OTP `error:{badmatch, Value}` terminal.
@@ -331,7 +331,7 @@ impl ResidentExceptionInstallMetadata {
     /// exact raise site and no synthetic BIF metadata is added.
     #[must_use]
     pub fn opcode_badmatch() -> Self {
-        Self::map_error(5)
+        Self::generic_reason_code_error(5)
     }
 
     /// Prepare one opcode-local OTP `error:{badmap, Value}` terminal.
@@ -341,7 +341,7 @@ impl ResidentExceptionInstallMetadata {
     /// exact raise site and no synthetic BIF metadata is added.
     #[must_use]
     pub fn map_badmap() -> Self {
-        Self::map_error(18)
+        Self::generic_reason_code_error(18)
     }
 
     /// Prepare one opcode-local OTP `error:{badkey, Key}` terminal.
@@ -351,20 +351,10 @@ impl ResidentExceptionInstallMetadata {
     /// exact raise site and no synthetic BIF metadata is added.
     #[must_use]
     pub fn map_badkey() -> Self {
-        Self::map_error(19)
+        Self::generic_reason_code_error(19)
     }
 
-    fn map_error(reason_code: u8) -> Self {
-        Self {
-            class: Class::Error,
-            flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
-            stack_trace: StackTrace::empty(),
-            omit_raise_site_frame: false,
-            layout: OwnedExceptionTermLayout::default(),
-        }
-    }
-
-    fn call_fun_error(reason_code: u8) -> Self {
+    fn generic_reason_code_error(reason_code: u8) -> Self {
         Self {
             class: Class::Error,
             flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
@@ -924,38 +914,6 @@ impl ResidentExceptionInstallMetadata {
     }
 }
 
-/// Scalar metadata and typed terms prepared for one resident transaction.
-#[doc(hidden)]
-pub struct OwnedExceptionResidentInstallParts {
-    class: Class,
-    flags: ExceptionFlags,
-    stack_trace: StackTrace,
-    omit_raise_site_frame: bool,
-    layout: OwnedExceptionTermLayout,
-    terms: OwnedTermCohort,
-}
-
-impl OwnedExceptionResidentInstallParts {
-    /// Consume the complete resident installation state in one operation.
-    ///
-    /// Moving the intact one-backing cohort and scalar metadata together lets
-    /// the scheduler pass the cohort directly to the atomic ProcessHeap
-    /// coordinator. No caller can split compound exception fields across
-    /// independent heap-copy transactions.
-    pub fn into_parts(self) -> (ResidentExceptionInstallMetadata, OwnedTermCohort) {
-        (
-            ResidentExceptionInstallMetadata {
-                class: self.class,
-                flags: self.flags,
-                stack_trace: self.stack_trace,
-                omit_raise_site_frame: self.omit_raise_site_frame,
-                layout: self.layout,
-            },
-            self.terms,
-        )
-    }
-}
-
 /// Opaque process-resident exception under the selected execution-word heap.
 ///
 /// All term roles are owner-qualified execution words in one fixed inline
@@ -1104,16 +1062,19 @@ impl OwnedException {
     }
 
     /// Consume the exception into scalar metadata and its atomic term cohort.
-    #[must_use]
-    pub fn into_resident_install_parts(self) -> OwnedExceptionResidentInstallParts {
-        OwnedExceptionResidentInstallParts {
-            class: self.class,
-            flags: self.flags,
-            stack_trace: self.stack_trace,
-            omit_raise_site_frame: self.omit_raise_site_frame,
-            layout: self.layout,
-            terms: self.terms,
-        }
+    pub fn into_resident_install_parts(
+        self,
+    ) -> (ResidentExceptionInstallMetadata, OwnedTermCohort) {
+        (
+            ResidentExceptionInstallMetadata {
+                class: self.class,
+                flags: self.flags,
+                stack_trace: self.stack_trace,
+                omit_raise_site_frame: self.omit_raise_site_frame,
+                layout: self.layout,
+            },
+            self.terms,
+        )
     }
 }
 
@@ -1162,8 +1123,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exception.term_count(), 8);
-        let parts = exception.into_resident_install_parts();
-        let (metadata, terms) = parts.into_parts();
+        let (metadata, terms) = exception.into_resident_install_parts();
         assert_eq!(metadata.term_count(), 8);
         assert_eq!(terms.len(), 8);
         let roles = metadata.roles().collect::<Vec<_>>();
@@ -1203,7 +1163,7 @@ mod tests {
             OwnedTermCohort::new(vec![one_value.clone()]).unwrap(),
         )
         .unwrap();
-        let (one_metadata, one_terms) = one.into_resident_install_parts().into_parts();
+        let (one_metadata, one_terms) = one.into_resident_install_parts();
         drop(one_terms);
         let mut one_installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
         one_installed[0] = dreamvm_term::execution_word_proof().small(23).unwrap();
@@ -1219,7 +1179,7 @@ mod tests {
             OwnedTermCohort::new(vec![one_value]).unwrap(),
         )
         .unwrap();
-        let (invalid_metadata, invalid_terms) = invalid.into_resident_install_parts().into_parts();
+        let (invalid_metadata, invalid_terms) = invalid.into_resident_install_parts();
         drop(invalid_terms);
         let mut invalid_installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
         invalid_installed[0] = dreamvm_term::execution_word_proof().small(23).unwrap();

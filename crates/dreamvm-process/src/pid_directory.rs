@@ -20,11 +20,10 @@ use crate::live_set::LifecycleObservation;
 #[cfg(feature = "test-observability")]
 use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
-    ClosingProcessPublication, DirectoryGeneration, PendingSpawnActivationError,
-    PreparedInitialRoute, PreparedPendingSpawnActivation, PreparedProcessPublication,
-    PreparedRouteMigrationActivation, PreparedRouteMigrationRestoration, PublicationPhase,
-    ResolvedRoute, ResolvedRoutePhase, RouteEpoch, RouteMigrationError, RouteUpdateError,
-    SharedLiveSet, StartedRouteMigration, new_shared,
+    ClosingProcessPublication, DirectoryGeneration, PreparedInitialRoute,
+    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
+    PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
+    RouteEpoch, SharedLiveSet, StartedRouteMigration, new_shared,
 };
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -338,7 +337,6 @@ impl PidDirectory {
         self.live_set
             .prepare_initial_route(pid, generation, home)
             .map(|prepared| PreparedRuntimeInitialRoute { prepared })
-            .map_err(Into::into)
     }
 
     /// Fill the initial route of one already-live directory generation once.
@@ -379,8 +377,7 @@ impl PidDirectory {
         let result = self
             .live_set
             .resolve_route(pid)
-            .map(|route| ResolvedPidRoute::from_route(pid.clone(), route))
-            .map_err(Into::into);
+            .map(|route| ResolvedPidRoute::from_route(pid.clone(), route));
         #[cfg(feature = "test-observability")]
         if matches!(result, Err(PidMigrationError::CorruptState)) {
             self.migration_counters.mark_inconclusive();
@@ -401,8 +398,7 @@ impl PidDirectory {
         let result = self
             .live_set
             .resolve_route_in_runtime(pid, owner)
-            .map(|route| ResolvedPidRoute::from_route(pid.clone(), route))
-            .map_err(Into::into);
+            .map(|route| ResolvedPidRoute::from_route(pid.clone(), route));
         #[cfg(feature = "test-observability")]
         if matches!(result, Err(PidMigrationError::CorruptState)) {
             self.migration_counters.mark_inconclusive();
@@ -495,7 +491,6 @@ impl PidDirectory {
             Ok((pid, resolved)) => self
                 .live_set
                 .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
-                .map_err(Into::into)
                 .map(|migration| PidMigration {
                     owner: Arc::clone(self),
                     pid,
@@ -674,7 +669,6 @@ impl PidDirectory {
                 inner,
                 pid: pid.clone(),
             })
-            .map_err(Into::into)
     }
 }
 
@@ -915,7 +909,7 @@ impl ResolvedPidRoute {
     /// Rejects a stale generation, epoch, or publication phase.
     #[doc(hidden)]
     pub fn has_staged_arrival(&self) -> Result<bool, PidMigrationError> {
-        self.route.has_staged_arrival().map_err(Into::into)
+        self.route.has_staged_arrival()
     }
 
     /// Re-prove this observation against its own arrival cell, without a
@@ -927,7 +921,7 @@ impl ResolvedPidRoute {
     /// state, or a cell that is no longer live.
     #[doc(hidden)]
     pub fn revalidate_current(&self) -> Result<(), PidMigrationError> {
-        self.route.revalidate_current().map_err(Into::into)
+        self.route.revalidate_current()
     }
 
     /// Lazily install or retrieve the selected ingress for this still-current route.
@@ -937,7 +931,7 @@ impl ResolvedPidRoute {
     /// Rejects a stale generation or epoch, invalid packed state, missing route,
     /// or a route whose current phase no longer admits this arrival owner.
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
-        self.route.open_arrival_ingress().map_err(Into::into)
+        self.route.open_arrival_ingress()
     }
 
     pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<crate::ArrivalIngress>) -> bool {
@@ -966,86 +960,8 @@ impl PartialEq for ResolvedPidRoute {
 
 impl Eq for ResolvedPidRoute {}
 
-/// A declined route movement, activation, or restoration.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PidMigrationError {
-    /// The requested PID belongs to another VM.
-    ForeignPid,
-    /// Cross-scheduler routes are not enabled.
-    RoutesDisabled,
-    /// The exact PID no longer has a live publication.
-    NotLive,
-    /// The live generation has no cross-scheduler route.
-    MissingRoute,
-    /// Only a visible pending-spawn or active route can begin movement.
-    NotActive,
-    /// The directory generation changed after observation.
-    StaleGeneration,
-    /// The route epoch changed after observation.
-    StaleEpoch,
-    /// The source home changed after observation.
-    StaleSource,
-    /// The prepared movement's destination no longer matches.
-    StaleDestination,
-    /// Source and destination are the same scheduler home.
-    SameDestination,
-    /// A scheduler home cannot be represented by the checked u16 topology.
-    HomeOutOfRange,
-    /// The route epoch reached its terminal value and cannot advance.
-    RouteEpochExhausted,
-    /// Selected movement is excluded once a cross-owner ingress exists.
-    ArrivalIngressInstalled,
-    /// The packed route state failed total validation.
-    CorruptState,
-}
-
-impl From<RouteMigrationError> for PidMigrationError {
-    fn from(value: RouteMigrationError) -> Self {
-        match value {
-            RouteMigrationError::ForeignPid => Self::ForeignPid,
-            RouteMigrationError::RoutesDisabled => Self::RoutesDisabled,
-            RouteMigrationError::NotLive => Self::NotLive,
-            RouteMigrationError::MissingRoute => Self::MissingRoute,
-            RouteMigrationError::NotActive => Self::NotActive,
-            RouteMigrationError::StaleGeneration => Self::StaleGeneration,
-            RouteMigrationError::StaleEpoch => Self::StaleEpoch,
-            RouteMigrationError::StaleSource => Self::StaleSource,
-            RouteMigrationError::StaleDestination => Self::StaleDestination,
-            RouteMigrationError::SameDestination => Self::SameDestination,
-            RouteMigrationError::HomeOutOfRange => Self::HomeOutOfRange,
-            RouteMigrationError::RouteEpochExhausted => Self::RouteEpochExhausted,
-
-            RouteMigrationError::ArrivalIngressInstalled => Self::ArrivalIngressInstalled,
-            RouteMigrationError::CorruptState => Self::CorruptState,
-        }
-    }
-}
-
-impl std::fmt::Display for PidMigrationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::ForeignPid => "the pid belongs to another VM",
-            Self::RoutesDisabled => "cross-scheduler routes are disabled",
-            Self::NotLive => "the pid has no live directory generation",
-            Self::MissingRoute => "the live pid has no cross-scheduler route",
-            Self::NotActive => "the exact route is not in a movable visible phase",
-            Self::StaleGeneration => "the observed directory generation is stale",
-            Self::StaleEpoch => "the observed route epoch is stale",
-            Self::StaleSource => "the observed source home is stale",
-            Self::StaleDestination => "the movement destination is stale",
-            Self::SameDestination => "source and destination homes are identical",
-            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
-            Self::RouteEpochExhausted => "the route epoch is exhausted",
-
-            Self::ArrivalIngressInstalled => "selected arrival ingress prevents route movement",
-            Self::CorruptState => "the packed route state is invalid",
-        };
-        f.write_str(message)
-    }
-}
-
-impl std::error::Error for PidMigrationError {}
+pub use crate::live_set::{PidActivationError, PidMigrationError, PidRouteUpdateError};
 
 /// Process-private precursor for one exact route movement.
 #[doc(hidden)]
@@ -1146,8 +1062,7 @@ impl PidMigration {
         let inner = self
             .owner
             .live_set
-            .prepare_route_migration_activation(&self.pid, &self.migration)
-            .map_err(PidMigrationError::from);
+            .prepare_route_migration_activation(&self.pid, &self.migration);
         #[cfg(feature = "test-observability")]
         if matches!(inner, Err(PidMigrationError::CorruptState)) {
             self.owner.migration_counters.mark_inconclusive();
@@ -1181,8 +1096,7 @@ impl PidMigration {
         let inner = self
             .owner
             .live_set
-            .prepare_route_migration_restoration(&self.pid, &self.migration)
-            .map_err(PidMigrationError::from);
+            .prepare_route_migration_restoration(&self.pid, &self.migration);
         #[cfg(feature = "test-observability")]
         if matches!(inner, Err(PidMigrationError::CorruptState)) {
             self.owner.migration_counters.mark_inconclusive();
@@ -1756,54 +1670,6 @@ pub struct PidLifecycleReserveFailure {
     pub permit: TraceLifecyclePermit,
 }
 
-/// Failure to seed or update one exact PID-directory generation's route.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PidRouteUpdateError {
-    /// The PID does not belong to this directory's VM identity domain.
-    ForeignPid,
-    /// The exact local PID has no published directory record.
-    NotLive,
-    /// The one-shot initial route was already filled.
-    RouteAlreadyPresent,
-    /// The supplied directory generation no longer names the live record.
-    StaleGeneration,
-    /// Cross-scheduler routes have not been enabled for this VM.
-    RoutesDisabled,
-    /// A scheduler home cannot be represented by the checked u16 topology.
-    HomeOutOfRange,
-    /// The packed route state failed total validation.
-    CorruptState,
-}
-
-/// Failure to bind activation to one exact pending-spawn directory cell.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PidActivationError {
-    /// The PID does not belong to this directory's VM identity domain.
-    ForeignPid,
-    /// The exact local PID has no published directory record.
-    NotLive,
-    /// The supplied generation does not name the current record.
-    StaleGeneration,
-    /// The exact generation is not in `PendingSpawn`.
-    NotPendingSpawn,
-    /// The packed route state failed total validation.
-    CorruptState,
-}
-
-impl From<PendingSpawnActivationError> for PidActivationError {
-    fn from(value: PendingSpawnActivationError) -> Self {
-        match value {
-            PendingSpawnActivationError::ForeignPid => Self::ForeignPid,
-            PendingSpawnActivationError::NotLive => Self::NotLive,
-            PendingSpawnActivationError::StaleGeneration => Self::StaleGeneration,
-            PendingSpawnActivationError::NotPendingSpawn => Self::NotPendingSpawn,
-            PendingSpawnActivationError::CorruptState => Self::CorruptState,
-        }
-    }
-}
-
 /// Move-only publication authority for one exact pending-spawn generation.
 #[doc(hidden)]
 #[must_use = "a pending-spawn activation must be published or abandoned"]
@@ -1836,37 +1702,6 @@ impl PendingSpawnActivation<'_> {
     #[doc(hidden)]
     pub fn publish(self) {
         self.inner.publish();
-    }
-}
-
-impl std::fmt::Display for PidRouteUpdateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::ForeignPid => "the pid belongs to a different VM identity domain",
-            Self::NotLive => "the pid has no live directory generation",
-            Self::RouteAlreadyPresent => "the live pid already has a route",
-            Self::StaleGeneration => "the supplied directory generation is stale",
-            Self::RoutesDisabled => "cross-scheduler routes are disabled",
-            Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
-            Self::CorruptState => "the packed route state is invalid",
-        };
-        f.write_str(message)
-    }
-}
-
-impl std::error::Error for PidRouteUpdateError {}
-
-impl From<RouteUpdateError> for PidRouteUpdateError {
-    fn from(value: RouteUpdateError) -> Self {
-        match value {
-            RouteUpdateError::ForeignPid => Self::ForeignPid,
-            RouteUpdateError::NotLive => Self::NotLive,
-            RouteUpdateError::RouteAlreadyPresent => Self::RouteAlreadyPresent,
-            RouteUpdateError::StaleGeneration => Self::StaleGeneration,
-            RouteUpdateError::RoutesDisabled => Self::RoutesDisabled,
-            RouteUpdateError::HomeOutOfRange => Self::HomeOutOfRange,
-            RouteUpdateError::CorruptState => Self::CorruptState,
-        }
     }
 }
 

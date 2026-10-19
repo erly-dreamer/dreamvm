@@ -2,7 +2,7 @@
 //!
 //! The container-independent trace state types: the per-MFA pattern table
 //! ([`TraceRegistry`]), the per-session map ([`SessionMap`]), the opaque
-//! session handle ([`TraceSessionHandle`]), and the stored match-spec value
+//! session handle ([`SelectedTraceSessionHandle`]), and the stored match-spec value
 //! ([`MatchSpecValue`]). They hold trace state but know nothing about where
 //! that state is owned: the per-VM container (`VmRegistries` in
 //! `dreamvm-bif-erlang`) embeds a [`SessionMap`] and the BIF surface drives
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use dreamvm_term::OwnedTerm;
-use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort, Ref};
+use dreamvm_term::{Pid as ErlPid, Port as ErlPort, Ref};
 use erly_symbols::Atom;
 
 use crate::message::SystemMonitorSnapshot;
@@ -986,35 +986,6 @@ impl SelectedTraceSessionRetirementSource {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.handle))),
         );
         first.map_or(Ok(()), Err)
-    }
-}
-
-/// Opaque trace session handle stored in the resource slot of the strong
-/// `{Resource, WeakRef}` Erlang session term.
-///
-/// Allocated by `erts_internal:trace_session_create/3` and freed by
-/// `erts_internal:trace_session_destroy/1`. The `id` is the key into
-/// [`SessionMap`] on the per-VM `VmRegistries` (in `dreamvm-bif-erlang`).
-///
-/// OTP analog: `ErtsTraceSession`.
-pub struct TraceSessionHandle {
-    /// Per-VM-unique session identifier. 0 is reserved for the default session.
-    pub id: u64,
-    /// Name copied into the weak half of the strong session handle.
-    pub name: String,
-    /// Weak identity copied into the weak half of the strong session handle.
-    pub weak_id: u64,
-}
-
-impl ErasedResource for TraceSessionHandle {
-    fn is_closed(&self) -> bool {
-        false
-    }
-
-    fn force_close(&self) {}
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
@@ -3820,6 +3791,42 @@ mod selected_proc_route_tests {
             SelectedTraceeAssociation::Session(Arc::downgrade(&first)),
         );
         assert_eq!(order(&sessions), [first_id, second_id, SESSION_DEFAULT]);
+    }
+
+    #[test]
+    fn port_trace_disable_all_clears_defaults_and_port_tracees() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let port = domain.mint_port(1).expect("original local port");
+        let identity = SelectedPortTraceIdentity::qualify(&port, &domain).unwrap();
+        let custom = session(1, "disable-all", pid(2));
+        let weak = Arc::downgrade(&custom);
+        let id = custom.identity().id();
+        let mut sessions = SessionMap::default();
+        sessions.sessions.insert(
+            id,
+            TraceRegistry {
+                selected_session_handle: Some(weak.clone()),
+                selected_new_port_trace: Some((
+                    crate::flags::TRACE_PORTS,
+                    SelectedTraceeAssociation::Session(weak.clone()),
+                )),
+                ..TraceRegistry::default()
+            },
+        );
+        let mut birth = sessions
+            .prepare_selected_port_trace_birth(identity, &domain)
+            .unwrap();
+        sessions.commit_selected_port_trace_birth(&mut birth, &domain);
+        assert!(sessions.sessions[&id].selected_new_port_trace.is_some());
+        assert_eq!(sessions.sessions[&id].selected_port_tracees.len(), 1);
+
+        let disable_reservation = sessions
+            .prepare_selected_port_trace_disable_all(id)
+            .expect("prepare port trace disable all succeeds");
+        let retirement = sessions.commit_selected_port_trace_disable_all(&disable_reservation);
+        assert!(sessions.sessions[&id].selected_new_port_trace.is_none());
+        assert!(sessions.sessions[&id].selected_port_tracees.is_empty());
+        retirement.retire().expect("retire port disable all");
     }
 }
 

@@ -2384,12 +2384,11 @@ impl ProcessKernel {
             return Ok(Ok(false));
         };
         // The global canonical Live index excludes every private reservation.
-        // Port tracee/default setters have no active selected authority today;
         // Port tracer destinations remain ordinary process associations.
-        let count = if self.with_beam_task(pid, |task| {
+        let includes_ports = self.with_beam_task(pid, |task| {
             task.interp.resident_trace_process_domain_includes_ports()
-        }) == Some(true)
-        {
+        }) == Some(true);
+        let count = if includes_ports {
             count.checked_add(live_ports).ok_or(Outcome::Retired)?
         } else {
             count
@@ -2413,16 +2412,26 @@ impl ProcessKernel {
         let reservation;
         let mut publication;
         let mut displaced = None;
+        let mut port_retirement = None;
         let committed = {
             let mut sessions = vm
                 .trace
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reservation = Some(match sessions.reserve_selected_tracee(session_id, 0) {
-                Ok(reservation) => reservation,
-                Err(Rejection::Allocation) => return Ok(Ok(false)),
-                Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
-                Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
+            reservation = Some(if operation.is_none() && includes_ports {
+                match sessions.prepare_selected_port_trace_disable_all(session_id) {
+                    Ok(reservation) => reservation,
+                    Err(Rejection::Allocation) => return Ok(Ok(false)),
+                    Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
+                    Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
+                }
+            } else {
+                match sessions.reserve_selected_tracee(session_id, 0) {
+                    Ok(reservation) => reservation,
+                    Err(Rejection::Allocation) => return Ok(Ok(false)),
+                    Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
+                    Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
+                }
             });
             publication = Some(if let Some(operation) = &operation {
                 use dreamvm_error::YieldingTraceDestination;
@@ -2488,6 +2497,12 @@ impl ProcessKernel {
                                         publication.take().expect("one future-process publication"),
                                     )
                                     .expect("same guard retains the prepared session");
+                                if operation.is_none() && includes_ports {
+                                    port_retirement =
+                                        Some(sessions.commit_selected_port_trace_disable_all(
+                                            reservation.as_ref().expect("same prepared session"),
+                                        ));
+                                }
                             })
                         })
                 })
@@ -2524,6 +2539,9 @@ impl ProcessKernel {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))),
             &mut first,
         );
+        if let Some(port_retirement) = port_retirement {
+            retain_first_panic(port_retirement.retire(), &mut first);
+        }
         if let Some(incident) = first {
             let controls = self
                 .with_beam_task_mut(pid, |task| task.interp.fail_resident_trace_process_domain());
