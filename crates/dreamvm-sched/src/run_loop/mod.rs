@@ -14721,6 +14721,7 @@ mod persistent_literal_birth_tests {
                                 .unwrap(),
                             pid
                         );
+                        scheduler.kernel.claim_resident_home().unwrap();
                         let mut lease =
                             scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
                         lease
