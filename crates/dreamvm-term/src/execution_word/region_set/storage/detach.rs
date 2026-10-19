@@ -349,6 +349,32 @@ pub(super) fn encode_detached_execution_word(
     }
 }
 
+pub(super) fn encode_detached_execution_word_with_occurrence(
+    source: &LiveB5Source<'_>,
+    nodes: &[RegionSetDetachNode],
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    segment: SegmentId,
+    word: ExecutionWord,
+    location: RelocationWordLocation,
+    occurrence: Option<usize>,
+) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
+    let Some(occurrence) = occurrence else {
+        return encode_detached_execution_word(source, nodes, index, segment, word, location);
+    };
+    let node = nodes
+        .get(occurrence)
+        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    Ok(FragmentStorageWord::from_region_set_local(
+        if node.shape == FragmentObjectShape::Cons {
+            FragmentReferenceKind::Cons
+        } else {
+            FragmentReferenceKind::Boxed
+        },
+        segment,
+        node.offset,
+    ))
+}
+
 pub(super) fn reserve_detach_vec<T>(
     values: &mut BuildVec<T>,
     additional: usize,

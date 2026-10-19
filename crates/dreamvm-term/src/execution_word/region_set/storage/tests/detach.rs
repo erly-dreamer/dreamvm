@@ -3,6 +3,169 @@
 use super::*;
 
 #[test]
+fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
+    fn fields(owner: &RegionSetOwner, root: ExecutionWord) -> Vec<ExecutionWord> {
+        let source = LiveB5Source::open(owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+            panic!()
+        };
+        let (space, index, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let end = direct_object_end(&source, space, index).unwrap();
+        (index + 1..end)
+            .map(|index| {
+                source
+                    .word(space, index)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap()
+            })
+            .collect()
+    }
+    let domain = Domain::new();
+    let bytes = vec![0x5a; 1024];
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                EtfTerm::Binary(bytes.clone()),
+            ]))],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let literal = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let literal = builder.existing(roots.get(0).unwrap())?;
+        let small = builder.small(37)?;
+        let leaf = builder.tuple(&[small])?;
+        let runtime = builder.tuple(&[leaf, leaf])?;
+        let root = builder.tuple(&[literal, literal, runtime, runtime])?;
+        builder.select_result(root)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([literal]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let before = owner_projection_state(&owner);
+    for copy_literals in [false, true] {
+        for fault in [
+            None,
+            Some(RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(
+                1,
+            )),
+        ] {
+            let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            let mut traversal = trace_region_set_detach_cohort(
+                &source,
+                &[root],
+                RegionSetFragmentDetachFaultSelector::default(),
+            )
+            .unwrap();
+            traversal.copy_literals = copy_literals;
+            drop(source);
+            let detached = seal_region_set_detach_traversal(
+                &owner,
+                &domain.lease,
+                &[root],
+                traversal,
+                fault.map_or_else(
+                    RegionSetFragmentDetachFaultSelector::default,
+                    RegionSetFragmentDetachFaultSelector::selected,
+                ),
+            );
+            assert_eq!(owner_projection_state(&owner), before);
+            if fault.is_some() {
+                assert!(matches!(
+                    detached,
+                    Err(RegionSetFragmentDetachRejection::AllocationFailure)
+                ));
+                continue;
+            }
+            let detached = detached.unwrap();
+            assert_eq!(
+                detached.report.copied_objects,
+                if copy_literals { 7 } else { 5 }
+            );
+            assert_eq!(
+                detached.report.segment_live_words,
+                if copy_literals { 24 } else { 17 }
+            );
+            assert_eq!(
+                detached.report.manifest_leases,
+                if copy_literals { 2 } else { 1 }
+            );
+            let terms = detached
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .collect();
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                terms,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let mut target = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let copied = target
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .exported_roots[0];
+            let copied = fields(&target, copied);
+            assert_eq!(copied[0] == copied[1], !copy_literals);
+            assert_eq!(copied[2], copied[3]);
+            let runtime = fields(&target, copied[2]);
+            assert_eq!(runtime[0], runtime[1]);
+            target
+                .with_owner_term_ref(runtime[0], |tuple| {
+                    assert_eq!(
+                        tuple
+                            .with_tuple_element(0, |value| value.as_small())
+                            .unwrap(),
+                        Some(Some(37))
+                    );
+                })
+                .unwrap();
+            let binaries = [fields(&target, copied[0])[0], fields(&target, copied[1])[0]];
+            assert_eq!(binaries[0] == binaries[1], !copy_literals);
+            for binary in binaries {
+                target
+                    .with_owner_term_ref(binary, |value| {
+                        assert_eq!(value.as_binary_bytes().unwrap(), Some(bytes.clone()));
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn production_b5_root_batch_detaches_without_source_authority() {
     let domain = Domain::new();
     let fixture_fragments = HamtFragmentDomain::new(&domain.vm);
