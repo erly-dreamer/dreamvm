@@ -536,7 +536,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.resident_put_record.is_some() {
             return Err(PutRecordMaterializationFailure::StaleRequest.into());
         }
-        #[cfg(not(feature = "native-record-activated-vec"))]
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         let activated = {
             let activated_count = activated.len();
             let mut exact_activated = Vec::new();
@@ -549,6 +549,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             exact_activated.extend(activated);
             exact_activated
         };
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        if activated.capacity() != activated.len() {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| PutRecordMaterializationFailure::DestinationReservation)?;
@@ -556,19 +560,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ip
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::DestinationReservation)?;
-        let existing_input_count = existing_inputs.len();
-        let value_count = existing_input_count
-            .checked_add(1)
-            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(value_count)
-            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        values.extend(existing_inputs);
-        values.push(self.nil_word);
-        if values.capacity() != value_count {
-            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-        }
+        // The candidate path receives the terminal result slot from its
+        // producer; the default path appends it at this admission boundary.
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
+        let (existing_input_count, values) = {
+            let existing_input_count = existing_inputs.len();
+            let value_count = existing_input_count
+                .checked_add(1)
+                .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(value_count)
+                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+            values.extend(existing_inputs);
+            values.push(self.nil_word);
+            if values.capacity() != value_count {
+                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+            }
+            (existing_input_count, values.into_boxed_slice())
+        };
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let (existing_input_count, values) = {
+            if existing_inputs.capacity() != existing_inputs.len() {
+                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+            }
+            let existing_input_count = existing_inputs
+                .len()
+                .checked_sub(1)
+                .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+            (existing_input_count, existing_inputs.into_boxed_slice())
+        };
         let generation = self
             .next_resident_put_record_generation
             .ok_or(PutRecordMaterializationFailure::GenerationExhausted)?;
@@ -586,7 +607,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             definition_owner: definition_owner.as_ref().map(|owner| owner.shared()),
             existing_input_count,
             kind,
-            values: values.into_boxed_slice(),
+            values,
             ready: false,
         });
         Err(InterpError::PutRecordMaterializationRequested {
@@ -598,9 +619,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 definition_owner,
                 existing_input_count,
                 kind,
-                #[cfg(feature = "native-record-activated-vec")]
-                activated,
-                #[cfg(not(feature = "native-record-activated-vec"))]
                 activated: activated.into_boxed_slice(),
                 recipe,
                 _thread_bound: core::marker::PhantomData,

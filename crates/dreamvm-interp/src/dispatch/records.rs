@@ -2,6 +2,18 @@
 
 use crate::*;
 
+#[cfg(feature = "native-record-final-admission-buffers")]
+fn reserve_exact_native_record_buffer<T>(count: usize) -> Result<Vec<T>, InterpError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(count)
+        .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+    if buffer.capacity() != count {
+        return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+    }
+    Ok(buffer)
+}
+
 #[allow(clippy::result_large_err)]
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// is_any_native_record {fail, src} -- OTP-29 native-record type test
@@ -294,6 +306,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if fields.capacity() != updates.len() || sources.capacity() != updates.len() {
             return Err(PutRecordMaterializationFailure::HolderAllocation.into());
         }
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let mut existing_update_count = 0usize;
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let mut activated_count = 0usize;
         for (field, value) in updates {
             let Operand::Literal(field) = field else {
                 return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
@@ -332,50 +348,76 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     value: **value,
                 },
             };
+            #[cfg(feature = "native-record-final-admission-buffers")]
+            match &source {
+                ResidentRecordFieldSource::Existing(_) => {
+                    existing_update_count = existing_update_count
+                        .checked_add(1)
+                        .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                }
+                ResidentRecordFieldSource::Activated { .. } => {
+                    activated_count = activated_count
+                        .checked_add(1)
+                        .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                }
+            }
             sources.push(source);
         }
 
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         let existing_update_count = sources
             .iter()
             .filter(|source| matches!(source, ResidentRecordFieldSource::Existing(_)))
             .count();
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
+        let activated_count = sources.len() - existing_update_count;
         let existing_count = existing_update_count
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
-        let activated_count = sources.len() - existing_update_count;
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         let mut existing = Vec::new();
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         let mut activated = Vec::new();
         let mut recipe_updates = Vec::new();
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         existing
             .try_reserve_exact(existing_count)
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         activated
             .try_reserve_exact(activated_count)
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
         recipe_updates
             .try_reserve_exact(updates.len())
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        if existing.capacity() != existing_count
-            || activated.capacity() != activated_count
-            || recipe_updates.capacity() != updates.len()
-        {
+        if recipe_updates.capacity() != updates.len() {
             return Err(PutRecordMaterializationFailure::HolderAllocation.into());
         }
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
+        if existing.capacity() != existing_count || activated.capacity() != activated_count {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         existing.push(source_word);
         let mut existing_ordinal = 1usize;
         let mut activated_ordinal = 0usize;
         for source in &sources {
             let ordinal = match source {
-                ResidentRecordFieldSource::Existing(word) => {
-                    existing.push(*word);
+                ResidentRecordFieldSource::Existing(_word) => {
+                    #[cfg(not(feature = "native-record-final-admission-buffers"))]
+                    existing.push(*_word);
                     let ordinal = existing_ordinal;
                     existing_ordinal += 1;
                     ordinal
                 }
-                ResidentRecordFieldSource::Activated { owner, value } => {
+                ResidentRecordFieldSource::Activated {
+                    owner: _owner,
+                    value: _value,
+                } => {
+                    #[cfg(not(feature = "native-record-final-admission-buffers"))]
                     activated.push(ResidentActivatedOperandCoordinate {
-                        owner: *owner,
-                        value: *value,
+                        owner: *_owner,
+                        value: *_value,
                     });
                     let ordinal = existing_count + activated_ordinal;
                     activated_ordinal += 1;
@@ -423,16 +465,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         match observation {
             Observation::NotRecord => {
-                existing.truncate(1);
-                self.process.request_put_record_materialization(
-                    destination,
-                    execution_owner.shared(),
-                    None,
-                    PutRecordMaterializationKind::Exception,
-                    existing,
-                    Vec::new(),
-                    PutRecordBuildRecipe::BadRecord,
-                )
+                #[cfg(not(feature = "native-record-final-admission-buffers"))]
+                {
+                    existing.truncate(1);
+                    self.process.request_put_record_materialization(
+                        destination,
+                        execution_owner.shared(),
+                        None,
+                        PutRecordMaterializationKind::Exception,
+                        existing,
+                        Vec::new(),
+                        PutRecordBuildRecipe::BadRecord,
+                    )
+                }
+                #[cfg(feature = "native-record-final-admission-buffers")]
+                {
+                    let mut existing = reserve_exact_native_record_buffer(2)?;
+                    existing.push(source_word);
+                    existing.push(self.process.nil_word);
+                    self.process.request_put_record_materialization(
+                        destination,
+                        execution_owner.shared(),
+                        None,
+                        PutRecordMaterializationKind::Exception,
+                        existing,
+                        Vec::new(),
+                        PutRecordBuildRecipe::BadRecord,
+                    )
+                }
             }
             Observation::Missing {
                 module,
@@ -452,22 +512,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 name,
                 is_exported,
                 field_count,
-            } => self.process.request_put_record_materialization(
-                destination,
-                execution_owner.shared(),
-                None,
-                PutRecordMaterializationKind::Record,
-                existing,
-                activated,
-                PutRecordBuildRecipe::RecordUpdate {
-                    module,
-                    name,
-                    is_exported,
-                    field_count,
-                    updates: recipe_updates.into_boxed_slice(),
-                    local_root_count: sources.len() + 1,
-                },
-            ),
+            } => {
+                #[cfg(not(feature = "native-record-final-admission-buffers"))]
+                let (existing, activated) = (existing, activated);
+                #[cfg(feature = "native-record-final-admission-buffers")]
+                let (existing, activated) = {
+                    let value_count = existing_count
+                        .checked_add(1)
+                        .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                    let mut existing = reserve_exact_native_record_buffer(value_count)?;
+                    let mut activated = reserve_exact_native_record_buffer(activated_count)?;
+                    existing.push(source_word);
+                    for source in &sources {
+                        match source {
+                            ResidentRecordFieldSource::Existing(word) => existing.push(*word),
+                            ResidentRecordFieldSource::Activated { owner, value } => {
+                                activated.push(ResidentActivatedOperandCoordinate {
+                                    owner: *owner,
+                                    value: *value,
+                                });
+                            }
+                        }
+                    }
+                    existing.push(self.process.nil_word);
+                    (existing, activated)
+                };
+                self.process.request_put_record_materialization(
+                    destination,
+                    execution_owner.shared(),
+                    None,
+                    PutRecordMaterializationKind::Record,
+                    existing,
+                    activated,
+                    PutRecordBuildRecipe::RecordUpdate {
+                        module,
+                        name,
+                        is_exported,
+                        field_count,
+                        updates: recipe_updates.into_boxed_slice(),
+                        local_root_count: sources.len() + 1,
+                    },
+                )
+            }
         }
     }
 
@@ -482,16 +568,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                          id_value: ModuleValue,
                          owner: ExecutionModuleDispatchBorrow|
          -> Result<DispatchStep, InterpError> {
-            process.request_put_record_materialization(
-                destination,
-                owner,
-                None,
-                PutRecordMaterializationKind::Exception,
+            #[cfg(not(feature = "native-record-final-admission-buffers"))]
+            let (existing, activated) = (
                 Vec::new(),
                 vec![ResidentActivatedOperandCoordinate {
                     owner: ResidentActivatedOperandOwner::Execution,
                     value: id_value,
                 }],
+            );
+            #[cfg(feature = "native-record-final-admission-buffers")]
+            let (existing, activated) = {
+                let mut existing = reserve_exact_native_record_buffer(1)?;
+                existing.push(process.nil_word);
+                let mut activated = reserve_exact_native_record_buffer(1)?;
+                activated.push(ResidentActivatedOperandCoordinate {
+                    owner: ResidentActivatedOperandOwner::Execution,
+                    value: id_value,
+                });
+                (existing, activated)
+            };
+            process.request_put_record_materialization(
+                destination,
+                owner,
+                None,
+                PutRecordMaterializationKind::Exception,
+                existing,
+                activated,
                 PutRecordBuildRecipe::BadRecord,
             )
         };
@@ -583,6 +685,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         sources
             .try_reserve_exact(definition.fields.len())
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let mut existing_count = 0usize;
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let mut activated_count = 0usize;
         for field in &definition.fields {
             let field_name = definition_owner
                 .activated_module()
@@ -618,8 +724,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         value: **value,
                     },
                 };
+                #[cfg(feature = "native-record-final-admission-buffers")]
+                match &source {
+                    ResidentRecordFieldSource::Existing(_) => {
+                        existing_count = existing_count
+                            .checked_add(1)
+                            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                    }
+                    ResidentRecordFieldSource::Activated { .. } => {
+                        activated_count = activated_count
+                            .checked_add(1)
+                            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                    }
+                }
                 sources.push(source);
             } else if let Some(default) = field.default.as_ref() {
+                #[cfg(feature = "native-record-final-admission-buffers")]
+                {
+                    activated_count = activated_count
+                        .checked_add(1)
+                        .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+                }
                 sources.push(ResidentRecordFieldSource::Activated {
                     owner: ResidentActivatedOperandOwner::Definition,
                     value: *default,
@@ -652,20 +777,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
         }
 
-        let mut existing = Vec::new();
-        let mut activated = Vec::new();
-        for source in &sources {
-            match source {
-                ResidentRecordFieldSource::Existing(word) => existing.push(*word),
-                ResidentRecordFieldSource::Activated { owner, value } => {
-                    activated.push(ResidentActivatedOperandCoordinate {
-                        owner: *owner,
-                        value: *value,
-                    });
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
+        let (existing, activated) = {
+            let mut existing = Vec::new();
+            let mut activated = Vec::new();
+            for source in &sources {
+                match source {
+                    ResidentRecordFieldSource::Existing(word) => existing.push(*word),
+                    ResidentRecordFieldSource::Activated { owner, value } => {
+                        activated.push(ResidentActivatedOperandCoordinate {
+                            owner: *owner,
+                            value: *value,
+                        });
+                    }
                 }
             }
-        }
+            (existing, activated)
+        };
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
         let existing_count = existing.len();
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let (existing, activated) = {
+            let value_count = existing_count
+                .checked_add(1)
+                .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+            let mut existing = reserve_exact_native_record_buffer(value_count)?;
+            let mut activated = reserve_exact_native_record_buffer(activated_count)?;
+            for source in &sources {
+                match source {
+                    ResidentRecordFieldSource::Existing(word) => existing.push(*word),
+                    ResidentRecordFieldSource::Activated { owner, value } => {
+                        activated.push(ResidentActivatedOperandCoordinate {
+                            owner: *owner,
+                            value: *value,
+                        });
+                    }
+                }
+            }
+            existing.push(self.process.nil_word);
+            (existing, activated)
+        };
         let mut recipe_fields = Vec::new();
         recipe_fields
             .try_reserve_exact(definition.fields.len())
@@ -726,12 +877,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         execution_owner: ExecutionModuleDispatchBorrow,
         definition_owner: Option<ExecutionModuleDispatchBorrow>,
     ) -> Result<DispatchStep, InterpError> {
+        #[cfg(not(feature = "native-record-final-admission-buffers"))]
+        let existing = Vec::new();
+        #[cfg(feature = "native-record-final-admission-buffers")]
+        let existing = {
+            let mut values = reserve_exact_native_record_buffer(1)?;
+            values.push(self.process.nil_word);
+            values
+        };
         self.process.request_put_record_materialization(
             destination,
             execution_owner,
             definition_owner,
             PutRecordMaterializationKind::Exception,
-            Vec::new(),
+            existing,
             Vec::new(),
             PutRecordBuildRecipe::FieldException {
                 tag: Atom::known(tag),
