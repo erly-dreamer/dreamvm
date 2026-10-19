@@ -3489,6 +3489,14 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
                 },
             )
             .unwrap_or_else(|error| panic!("shape {shape}: {error:?}"));
+        // The tuple, then each binary as OTP's heap binary: header, bit size and
+        // payload machine words. The detached import accounts the same words.
+        let binary_words = 2 + (payload.len() * 8).div_ceil(64);
+        assert_eq!(
+            commit.allocation_words,
+            3 + 2 * binary_words,
+            "shape {shape}"
+        );
         let output = commit.take_cohort_outputs().unwrap()[0];
         for element in 0..2 {
             let mut field = ExecutionWord::nil();
