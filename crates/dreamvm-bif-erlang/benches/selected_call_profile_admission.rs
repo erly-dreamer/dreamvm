@@ -112,11 +112,7 @@ mod linux {
             .split(',')
             .map(|value| value.parse::<usize>().unwrap_or_else(|_| usage()))
             .collect::<Vec<_>>();
-        assert_eq!(
-            cpus.len(),
-            row.workers,
-            "one CPU per scheduler driver"
-        );
+        assert_eq!(cpus.len(), row.workers, "one CPU per scheduler driver");
         let allowed = rustix::thread::sched_getaffinity(None).expect("read allowed CPUs");
         for (index, &cpu) in cpus.iter().enumerate() {
             assert!(cpu < rustix::thread::CpuSet::MAX_CPU && allowed.is_set(cpu));
@@ -133,15 +129,13 @@ mod linux {
     }
 
     fn activate_fixture(scheduler: &mut Scheduler) -> Arc<ActivatedExecutionModule> {
-        let parsed = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::fixture_bytes("profile_admission_probe"),
-        )
+        let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "profile_admission_probe",
+        ))
         .expect("parse fixed call-profile fixture");
-        let lowered = dreamvm_ir::lower(
-            &parsed,
-            scheduler.arc_environment().bifs.bif_table.as_ref(),
-        )
-        .expect("lower fixed call-profile fixture");
+        let lowered =
+            dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .expect("lower fixed call-profile fixture");
         scheduler
             .activate_portable_module(Arc::new(lowered))
             .expect("activate fixed call-profile fixture")
@@ -158,7 +152,10 @@ mod linux {
             OwnedTerm::portable_small(row.workers as i64).expect("worker count is small"),
         ];
         let entry = EntryPoint {
-            function: scheduler.atom_table().intern("run").expect("fixture entry name"),
+            function: scheduler
+                .atom_table()
+                .intern("run")
+                .expect("fixture entry name"),
             args,
         };
         let pid = scheduler.spawn_activated_module(
@@ -222,7 +219,11 @@ mod linux {
             .collect::<Vec<_>>();
         drop(ready_tx);
         let mut sibling_ids = (0..cpus.len() - 1)
-            .map(|_| ready_rx.recv_timeout(DEADLINE).expect("sibling scheduler ready"))
+            .map(|_| {
+                ready_rx
+                    .recv_timeout(DEADLINE)
+                    .expect("sibling scheduler ready")
+            })
             .collect::<Vec<_>>();
         sibling_ids.sort_unstable();
         assert_eq!(sibling_ids, [2, 3, 4]);
@@ -251,7 +252,9 @@ mod linux {
                 panic!("{context}: unexpected exit after fixture completion: {pid:?} {reason:?}")
             }
             RunResult::Exception(pid, error) => {
-                panic!("{context}: unexpected exception after fixture completion: {pid:?} {error:?}")
+                panic!(
+                    "{context}: unexpected exception after fixture completion: {pid:?} {error:?}"
+                )
             }
             other => panic!("{context}: expected a clean final drain, got {other:?}"),
         }
@@ -311,8 +314,16 @@ mod linux {
         let calls_per_worker = i64::try_from(ITERATIONS + 1).expect("fixed calls fit i64");
         let total_calls = calls_per_worker * i64::try_from(row.workers).unwrap();
         let count = repeated(count_sessions, total_calls);
-        let time_value = if row.name == "unassociated" { 0 } else { calls_per_worker };
-        let memory_value = if row.name == "unassociated" { 0 } else { calls_per_worker };
+        let time_value = if row.name == "unassociated" {
+            0
+        } else {
+            calls_per_worker
+        };
+        let memory_value = if row.name == "unassociated" {
+            0
+        } else {
+            calls_per_worker
+        };
         let time = repeated(time_sessions, time_value);
         let memory = repeated(memory_sessions, memory_value);
         let memory_positive = vec![row.name != "unassociated"; memory_sessions];
@@ -367,8 +378,11 @@ mod linux {
         let count = integer_list(&fields[5], &expected_count, "call_count observations");
         let time = integer_list(&fields[6], &expected_time, "call_time observations");
         let memory = integer_list(&fields[7], &expected_memory, "call_memory observations");
-        let memory_positive =
-            boolean_list(&fields[8], &expected_positive, "call_memory allocated words");
+        let memory_positive = boolean_list(
+            &fields[8],
+            &expected_positive,
+            "call_memory allocated words",
+        );
         assert_eq!(integer(&fields[9], "destroyed sessions"), destroyed as i64);
         expect_atom(&fields[10], "true", "normal worker exits");
         assert_eq!(results.len(), row.workers, "completed workers");

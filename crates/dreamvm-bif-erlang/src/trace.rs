@@ -7092,26 +7092,30 @@ mod selected_profile_tests {
             arity: 0,
         };
         let mut preparation = SelectedTraceCallPatternPreparation::default();
-        assert!(preparation
-            .resume(&[(module.clone(), function.clone(), 0)], 64, |_| {})
-            .expect("function-row preparation"));
-        assert!(publish_selected_call_pattern_options_if_generation(
-            &vm,
-            selected_trace_pattern_generation(&vm),
-            SESSION_DEFAULT,
-            (
-                key.clone(),
-                SelectedTraceCallPatternOptions {
-                    call_count: Some(SelectedCallCountOperation::Enable),
-                    ..Default::default()
-                },
-                None,
-            ),
-            &mut preparation,
-            SelectedTracePatternPublication::Enable,
-            |_| {},
-        )
-        .is_ok());
+        assert!(
+            preparation
+                .resume(&[(module.clone(), function.clone(), 0)], 64, |_| {})
+                .expect("function-row preparation")
+        );
+        assert!(
+            publish_selected_call_pattern_options_if_generation(
+                &vm,
+                selected_trace_pattern_generation(&vm),
+                SESSION_DEFAULT,
+                (
+                    key.clone(),
+                    SelectedTraceCallPatternOptions {
+                        call_count: Some(SelectedCallCountOperation::Enable),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+                &mut preparation,
+                SelectedTracePatternPublication::Enable,
+                |_| {},
+            )
+            .is_ok()
+        );
 
         // Count profiles are independent of process trace association. This
         // caller has no selected tracee row and enters without TRACE_CALLS.

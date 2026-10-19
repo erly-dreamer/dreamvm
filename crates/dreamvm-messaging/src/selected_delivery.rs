@@ -1101,7 +1101,10 @@ enum MetadataTask {
     #[cfg(feature = "selected-node-info-list-tail-cursor")]
     NodeKeyCursor(OwnedTerm),
     #[cfg(feature = "selected-node-info-list-tail-cursor")]
-    NodeValueCursor { key: Atom, pair: OwnedTerm },
+    NodeValueCursor {
+        key: Atom,
+        pair: OwnedTerm,
+    },
     NodeMap {
         root: OwnedTermRolePath,
         index: usize,
@@ -1192,9 +1195,7 @@ impl SelectedMetadata {
         let path = match &task {
             MetadataTask::NodeStart(path)
             | MetadataTask::PgList(path)
-            | MetadataTask::PgHead(path) => {
-                Some(path.clone())
-            }
+            | MetadataTask::PgHead(path) => Some(path.clone()),
             #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
             MetadataTask::NodeList(path) | MetadataTask::NodePair(path) => Some(path.clone()),
             MetadataTask::NodeKey { key, .. } => Some(key.clone()),
@@ -1290,8 +1291,7 @@ impl SelectedMetadata {
                     let root_path = OwnedTermRolePath::root();
                     let head_path = root_path.cons_head().map_err(storage)?;
                     let tail_path = root_path.cons_tail().map_err(storage)?;
-                    let [head, tail] =
-                        select_metadata_roles(&root, [head_path, tail_path])?;
+                    let [head, tail] = select_metadata_roles(&root, [head_path, tail_path])?;
                     next.push(MetadataTask::NodeListCursor(tail));
                     next.push(MetadataTask::NodePairCursor(head));
                 }
@@ -1329,8 +1329,7 @@ impl SelectedMetadata {
                                     | "send_net_tick_failed"
                                     | "connection_closed"
                             )
-                    )
-                {
+                    ) {
                     let path = OwnedTermRolePath::root().tuple_field(1).map_err(storage)?;
                     let [value] = select_metadata_roles(&pair, [path])?;
                     Some(value)

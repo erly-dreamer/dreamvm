@@ -184,7 +184,16 @@ pub(crate) fn run() {
     let mut anchor = ProcessTable::new(atoms.clone());
     let domain = anchor.identity_domain().clone();
     let directory = anchor.pid_directory_handle();
-    let lease = anchor.term_domain_lease().clone();
+    let leases = (0..input.cpus.len())
+        .map(|_| {
+            anchor
+                ._standalone_term_domain_owner
+                .as_ref()
+                .expect("benchmark anchor retains the term-domain owner")
+                .acquire_scheduler_lease()
+                .expect("same-VM sibling scheduler lease admits")
+        })
+        .collect::<Vec<_>>();
     let registry = anchor.alias_registry_handle();
     let background: Vec<_> = (0..input.retained_owners)
         .map(|_| publish(&mut anchor))
@@ -229,14 +238,13 @@ pub(crate) fn run() {
     let mut receipts = vec![None; input.cpus.len()];
     std::thread::scope(|scope| {
         let mut commands = Vec::new();
-        for (index, cpu) in input.cpus.iter().copied().enumerate() {
+        for (index, (cpu, lease)) in input.cpus.iter().copied().zip(leases).enumerate() {
             let (send, receive) = mpsc::channel::<Instant>();
             commands.push(send);
             let phase_send = phase_send.clone();
             let atoms = atoms.clone();
             let domain = domain.clone();
             let directory = directory.clone();
-            let lease = lease.clone();
             let registry = registry.clone();
             let input = &input;
             std::thread::Builder::new()

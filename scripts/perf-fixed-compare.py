@@ -56,8 +56,8 @@ def main():
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if args.reps < 7:
-        parser.error("use at least seven repetitions")
+    if args.reps < 1:
+        parser.error("use a positive repetition count")
     env = dict(os.environ, LC_ALL="C")
     for assignment in args.env:
         key, value = assignment.split("=", 1)

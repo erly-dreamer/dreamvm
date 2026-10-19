@@ -560,8 +560,8 @@ fn run_fixed_node_info_row(row_name: &str) {
         .expect("persistent scheduler seed activates");
     let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let node = runtime.node().clone();
-    let expected_node = NodeName::parse("node_info_peer@127.0.0.1")
-        .expect("fixed benchmark node name is valid");
+    let expected_node =
+        NodeName::parse("node_info_peer@127.0.0.1").expect("fixed benchmark node name is valid");
 
     let (subscriber_ready_tx, subscriber_ready_rx) = sync_channel(1);
     let (subscriber_done_tx, subscriber_done_rx) = sync_channel(1);
@@ -597,7 +597,10 @@ fn run_fixed_node_info_row(row_name: &str) {
                         .as_resource_ref()
                         .expect("foreign reason is a resource")
                         .expect("foreign reason resource remains present");
-                    assert!(actual.ptr_eq(expected), "foreign reason keeps resource identity");
+                    assert!(
+                        actual.ptr_eq(expected),
+                        "foreign reason keeps resource identity"
+                    );
                 }
                 other => panic!("expected the selected NodeInfo delivery, got {other:?}"),
             }
@@ -628,9 +631,7 @@ fn run_fixed_node_info_row(row_name: &str) {
                 .expect("report installed exit monitor");
             loop {
                 match context.recv::<u64>().await {
-                    Some(Delivery::Down { mref, reason, .. })
-                        if &mref == monitor.reference() =>
-                    {
+                    Some(Delivery::Down { mref, reason, .. }) if &mref == monitor.reference() => {
                         assert_eq!(
                             reason.as_portable_atom().map(Atom::as_str),
                             Some("normal"),
