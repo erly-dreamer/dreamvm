@@ -204,7 +204,9 @@ fn count(table: &PortTable, expected: usize) {
         .classic_ports
         .values()
         .map(|seat| match seat {
-            ClassicPortSeat::Pending { .. } | ClassicPortSeat::Live { accepts: None, .. } => 0,
+            ClassicPortSeat::Pending { .. }
+            | ClassicPortSeat::Closing { .. }
+            | ClassicPortSeat::Live { accepts: None, .. } => 0,
             ClassicPortSeat::Live {
                 accepts: Some(accepts),
                 ..

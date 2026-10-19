@@ -15,6 +15,8 @@ pub(crate) struct SocketStatsHistory {
     pub(super) empty_out_batches: Option<Vec<OutputSubscriptionBatch>>,
     pub(crate) output_cohort: Arc<SocketOutputCohort>,
     pub(crate) output_busy: bool,
+    // Original Home owns the Closing seat until this exact output reaches zero.
+    pub(super) closing_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 // Original weak resource avoids a Stats -> SocketInner -> Stats ownership cycle.

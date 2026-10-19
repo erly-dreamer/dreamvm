@@ -204,6 +204,7 @@ impl PreparedClassicSocketSend {
             reply: notice.map(|notice| (notice, result)),
             retired_caller: None,
             terminal: None,
+            closing_notify: None,
             retired: None,
             wake: None,
             deferred: None,

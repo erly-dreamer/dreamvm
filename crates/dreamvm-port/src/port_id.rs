@@ -145,7 +145,6 @@ impl PortIdGenerator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
             .get(&id)
-            .filter(|row| row.phase == SelectedPortPhase::Live)
             .map(|row| row.parallelism)
     }
 
@@ -213,9 +212,7 @@ impl PortIdGenerator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ids
-            .values()
-            .filter(|row| row.phase == SelectedPortPhase::Live)
-            .count()
+            .len()
     }
 
     /// Snapshot exact committed identities without borrowing sibling tables.
@@ -226,10 +223,7 @@ impl PortIdGenerator {
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let live = state
-            .ids
-            .values()
-            .filter(|row| row.phase == SelectedPortPhase::Live);
+        let live = state.ids.values();
         let mut ports = Vec::new();
         ports
             .try_reserve(live.clone().count())

@@ -449,10 +449,8 @@ impl PreparedSelectedPortCloseTrace {
         let source = &mut self.storage[0];
         assert!(source.closing_name_route.is_none());
         source.closing_name_route = closed.take_closing_name_route();
-        assert!(
-            source.closing_name_route.is_some(),
-            "accepted close retains its original Closing route"
-        );
+        // A still-flushing driver has already transferred this exact token
+        // back to its original query-only Closing seat.
     }
 
     pub(crate) fn retain_natural_sources(
@@ -490,6 +488,28 @@ impl PreparedSelectedPortCloseTrace {
     ) {
         assert!(self.storage[0].close_sources.is_none());
         self.storage[0].close_sources = Some(SelectedPortCloseSources::Bang(closed, reason));
+    }
+
+    pub(crate) fn finish_close_callbacks(&mut self) {
+        match self.storage[0].close_sources.as_mut() {
+            Some(SelectedPortCloseSources::Exit(committed)) => committed.finish_close_callbacks(),
+            Some(SelectedPortCloseSources::Bang(closed, reason)) => {
+                let _ = closed.finish_close_callbacks(reason, reason);
+            }
+            Some(SelectedPortCloseSources::Natural(..)) | None => {}
+        }
+    }
+
+    pub(crate) fn retain_classic_flush(&mut self, table: &mut dreamvm_port::PortTable) {
+        match self.storage[0].close_sources.as_mut() {
+            Some(SelectedPortCloseSources::Exit(committed)) => {
+                committed.retain_classic_flush(table);
+            }
+            Some(SelectedPortCloseSources::Bang(closed, _)) => {
+                closed.retain_classic_flush(table);
+            }
+            Some(SelectedPortCloseSources::Natural(..)) | None => {}
+        }
     }
 
     pub(crate) fn finish_close_sources(&mut self) -> std::thread::Result<()> {

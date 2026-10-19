@@ -2029,16 +2029,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map(|origin| (origin.port, origin.home)),
             ResidentPortCallRecipe::BoundCommand { port, home, .. } => Some((port.clone(), *home)),
             _ => match home_port {
-                Some(port) => port_table
-                    .selected_port_home(&port)
-                    .or_else(|error| match error {
-                        dreamvm_port::PortIdentityError::Storage => Err(error),
-                        dreamvm_port::PortIdentityError::NonLocalPort
-                        | dreamvm_port::PortIdentityError::NonLocalPid
-                        | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
-                    })
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                    .map(|home| (port, home)),
+                Some(port) => (if matches!(&recipe, ResidentPortCallRecipe::Info { .. }) {
+                    port_table.selected_port_info_home(&port)
+                } else {
+                    port_table.selected_port_home(&port)
+                })
+                .or_else(|error| match error {
+                    dreamvm_port::PortIdentityError::Storage => Err(error),
+                    dreamvm_port::PortIdentityError::NonLocalPort
+                    | dreamvm_port::PortIdentityError::NonLocalPid
+                    | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .map(|home| (port, home)),
                 None => None,
             },
         };

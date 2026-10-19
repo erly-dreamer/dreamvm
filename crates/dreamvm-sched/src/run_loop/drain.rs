@@ -15019,6 +15019,18 @@ impl Scheduler {
         }
         self.publish_pending_native_messages();
 
+        // The graph is already withdrawn. A Closing driver retains its exact
+        // source and index token only until the original output becomes empty.
+        if let Some(retired) = self.io.port_table.take_completed_classic_flush() {
+            let notify = Arc::clone(self.io.port_table.data_notify());
+            if let Err(incident) = retired.retire() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            // Give another completed seat a bounded turn, without holding the
+            // table loan across notification or source destruction.
+            notify.notify_one();
+        }
+
         // The accepted CONNECT keeps its original descriptor operation even
         // when its caller disappears. Only recipient publication is discarded.
         self.io.port_table.advance_linked_tcp_connect();

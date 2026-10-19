@@ -671,6 +671,33 @@ impl ClassicPortResource {
         }
     }
 
+    /// Retain this already closed driver's original Home until output drains.
+    /// Registration and the queue check share its existing history loan, so a
+    /// final write cannot pass between the check and notification admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retain_output_flush(&self, notify: &std::sync::Arc<tokio::sync::Notify>) -> bool {
+        let ClassicResource::Connected(resource) = &self.resource else {
+            return false;
+        };
+        let Ok(inner) = resource.with_value(SocketState::clone_inner) else {
+            return false;
+        };
+        crate::resource::retain_output_flush_notify(&inner, notify)
+    }
+
+    /// Whether the original ordinary output still owns accepted bytes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn output_flush_pending(&self) -> bool {
+        match &self.resource {
+            ClassicResource::Connected(resource) => resource
+                .with_value(|state| state.inner().stats.pending_output_bytes() != 0)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// Prepare a weak provider locator for this already qualified live seat.
     /// The caller supplies the canonical port, not a resource-derived identity.
     #[must_use]

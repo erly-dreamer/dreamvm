@@ -509,6 +509,7 @@ impl PreparedSocketOutputClear {
             retired_caller: None,
             reply: None,
             terminal: None,
+            closing_notify: history.closing_notify.take(),
         }
     }
 }
@@ -547,6 +548,7 @@ struct PendingOutputDrain {
     retired_caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     reply: Option<PendingInetReply>,
     terminal: Option<Arc<tokio::sync::Notify>>,
+    closing_notify: Option<Arc<tokio::sync::Notify>>,
     retired: Option<crate::socket_descriptor::QueuedWriteRetirement>,
     wake: Option<Arc<SocketOutputCohort>>,
     deferred: Option<PreparedDeferredShutdown>,
@@ -569,6 +571,7 @@ impl PendingOutputDrain {
         let retired_caller = self.retired_caller.take();
         let reply = self.reply.take();
         let terminal = self.terminal.take();
+        let closing_notify = self.closing_notify.take();
         let wake = self.wake.take();
         let deferred = self.deferred.take();
         let first = self.first.take();
@@ -605,6 +608,11 @@ impl PendingOutputDrain {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(terminal) = terminal {
                     terminal.notify_waiters();
+                }
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(notify) = closing_notify {
+                    notify.notify_one();
                 }
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -824,9 +832,10 @@ impl PendingSocketSend {
                 history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
                 history.empty_out_batches.take(),
+                history.closing_notify.take(),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         drop(history);
         (
@@ -843,6 +852,7 @@ impl PendingSocketSend {
                 batches: notices.2,
                 retired_caller: None,
                 terminal: None,
+                closing_notify: notices.3,
             },
         )
     }
@@ -911,6 +921,7 @@ impl PendingSocketSend {
             timer_wake: None,
             reply,
             terminal: wake.then(|| Arc::clone(&inner.shutdown)),
+            closing_notify: None,
             retired_caller: None,
             retired: None,
             wake: None,
@@ -1003,9 +1014,10 @@ impl Drop for PendingSocketSend {
                 history.deferred_shutdown.take(),
                 history.empty_out_first.take(),
                 history.empty_out_batches.take(),
+                history.closing_notify.take(),
             )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         drop(history);
         PendingOutputDrain {
@@ -1020,6 +1032,7 @@ impl Drop for PendingSocketSend {
             batches: notices.2,
             retired_caller: None,
             terminal: None,
+            closing_notify: notices.3,
         }
         .finish();
     }
@@ -1899,6 +1912,24 @@ pub(crate) fn socket_close_classic(inner: &SocketInner, force_discard: bool) {
     clear.clear_if(|socket| {
         force_discard || !socket.has_write_interest() || inner.tcp_callback.linger_zero()
     });
+}
+
+// Register the existing Home under the same loan as the last output debit.
+// The source is already closed; this is completion custody, not new admission.
+pub(crate) fn retain_output_flush_notify(
+    inner: &SocketInner,
+    notify: &Arc<tokio::sync::Notify>,
+) -> bool {
+    let mut history = inner.stats.history.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.closed.load(std::sync::atomic::Ordering::Acquire)
+        || inner.stats.pending_output_bytes() == 0
+    {
+        return false;
+    }
+    assert!(history.closing_notify.is_none(), "one original Closing handoff");
+    history.closing_notify = Some(Arc::clone(notify));
+    true
 }
 
 /// Close a socket and discard any output still queued behind a stalled peer.

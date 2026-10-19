@@ -1224,6 +1224,11 @@ pub(super) enum ClassicPortSeat {
         resource: dreamvm_bif_inet::ClassicPortResource,
         accepts: Option<ClassicPortOperations>,
     },
+    Closing {
+        port: DreamPort,
+        resource: dreamvm_bif_inet::ClassicPortResource,
+        retirement: crate::port_id::SelectedPortLiveRetirement,
+    },
 }
 
 /// Detached admission for one exact unpublished canonical classic port seat.

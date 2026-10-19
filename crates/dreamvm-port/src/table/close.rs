@@ -454,6 +454,43 @@ impl SelectedClosedPort {
         self.live_close_observer.take()
     }
 
+    /// Return a still-flushing original classic driver to its same table.
+    /// The graph is already withdrawn; this seat serves only queries until
+    /// the actual accepted output becomes empty. No command authority returns.
+    #[doc(hidden)]
+    pub fn retain_classic_flush(&mut self, table: &mut PortTable) -> bool {
+        assert!(
+            !self.callbacks_pending,
+            "close callbacks precede flush handoff"
+        );
+        let Some(resource) = self.classic_resource.as_ref() else {
+            return false;
+        };
+        if !resource.retain_output_flush(&table.data_notify) {
+            return false;
+        }
+        let id = self
+            .port
+            .local_parts(&table.identity_domain)
+            .expect("the closed Port retains its original identity");
+        assert!(!table.classic_ports.contains_key(&id));
+        table.classic_ports.insert(
+            id,
+            ClassicPortSeat::Closing {
+                port: self.port.clone(),
+                resource: self
+                    .classic_resource
+                    .take()
+                    .expect("one original classic source"),
+                retirement: self
+                    .live_close_observer
+                    .take()
+                    .expect("the original flush retains its sole Closing token"),
+            },
+        );
+        true
+    }
+
     /// Split committed identities from all sources awaiting retirement.
     ///
     /// # Panics
@@ -738,6 +775,39 @@ impl PortTable {
     #[cfg(test)]
     pub(super) fn fail_next_shutdown_port_close_for_test(&mut self) {
         self.fail_next_shutdown_port_close = true;
+    }
+
+    /// Withdraw one actually drained Closing source for off-loan retirement.
+    /// Every final debit or clear wakes this same original Home; unrelated
+    /// operations remain eligible while another driver's output is pending.
+    #[doc(hidden)]
+    pub fn take_completed_classic_flush(&mut self) -> Option<SelectedPortRetirement> {
+        let id = self
+            .classic_ports
+            .iter()
+            .find_map(|(id, seat)| match seat {
+                ClassicPortSeat::Closing { resource, .. } if !resource.output_flush_pending() => {
+                    Some(*id)
+                }
+                _ => None,
+            })?;
+        let Some(ClassicPortSeat::Closing {
+            resource,
+            retirement,
+            ..
+        }) = self.classic_ports.remove(&id)
+        else {
+            unreachable!("the completed flush retains its original seat");
+        };
+        Some(SelectedPortRetirement {
+            driver_retirement: None,
+            closing_name_route: Some(retirement),
+            port_data: None,
+            classic_resource: Some(resource),
+            close_incident: None,
+            observer_incident: None,
+            observer_activity: None,
+        })
     }
 
     /// Validate one selected live port and reserve its complete monitor-DOWN

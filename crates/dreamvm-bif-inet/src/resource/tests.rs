@@ -2999,3 +2999,40 @@ async fn canonical_owned_close_uses_driver_linger_and_native_close_keeps_kernel_
         assert_eq!(inner.stats.pending_output_bytes(), 0);
     }
 }
+
+#[tokio::test]
+async fn closing_output_wakes_home_after_final_write_cancel_or_clear() {
+    for disposition in ["write", "cancel", "clear"] {
+        let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let inner = SocketState::new(
+            AcceptedStream::Unix(sender), None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        ).unwrap().clone_inner();
+        // Author the actual selected output interest before canonical close.
+        let mut filled = 0;
+        loop {
+            match inner.socket_fd.try_write(&[7; 4096]) {
+                Ok(n) => { assert!(n > 0); filled += n; assert!(filled <= 1 << 20); }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded physical fill: {result:?}"),
+            }
+        }
+        let mut pending = PendingSocketSend::admit(&inner, 3).unwrap();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert!(!retain_output_flush_notify(&inner, &notify));
+        socket_close_classic(&inner, false);
+        assert!(retain_output_flush_notify(&inner, &notify));
+        assert!(pending.written(1));
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, notify.notified()).await.is_err());
+        match disposition {
+            "write" => { assert!(pending.written(2)); drop(pending); }
+            "cancel" => drop(pending),
+            "clear" => { PreparedSocketOutputClear::prepare(&inner).clear(); drop(pending); }
+            _ => unreachable!(),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), notify.notified()).await.unwrap();
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        assert!(!retain_output_flush_notify(&inner, &notify));
+        assert!(tokio::time::timeout(std::time::Duration::ZERO, notify.notified()).await.is_err());
+    }
+}

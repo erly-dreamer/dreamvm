@@ -348,8 +348,31 @@ impl Drop for PortTable {
             self.installed_classic_accepts = 0;
         }
         for (id, seat) in self.classic_ports.drain() {
-            let ClassicPortSeat::Live { resource, .. } = seat else {
-                continue;
+            let resource = match seat {
+                ClassicPortSeat::Live { resource, .. } => resource,
+                ClassicPortSeat::Closing {
+                    resource,
+                    retirement,
+                    ..
+                } => {
+                    let retired = SelectedPortRetirement {
+                        driver_retirement: None,
+                        closing_name_route: Some(retirement),
+                        port_data: None,
+                        classic_resource: Some(resource),
+                        close_incident: None,
+                        observer_incident: None,
+                        observer_activity: None,
+                    }
+                    .retire();
+                    if let Err(incident) = retired {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(incident)
+                        }));
+                    }
+                    continue;
+                }
+                ClassicPortSeat::Pending { .. } => continue,
             };
             self.id_gen.retire_selected_port(id);
             let normal = normal_owned_down_reason();
@@ -801,6 +824,19 @@ impl PortTable {
         Ok(self.id_gen.selected_port_home(port, &self.identity_domain))
     }
 
+    /// Route a selected info query through the actual retained Closing row.
+    /// Command and graph admissions still use the separate Live-only locator.
+    #[doc(hidden)]
+    pub fn selected_port_info_home(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<usize>, PortIdentityError> {
+        self.require_local_port(port)?;
+        Ok(self
+            .id_gen
+            .selected_port_name_home(port, &self.identity_domain))
+    }
+
     /// Qualify a synchronous command attempt at this exact original Home.
     /// The canonical hint only blocks asynchronous callers. Busy OS commands
     /// remain on their existing queued path.
@@ -1082,7 +1118,11 @@ impl PortTable {
                 os_pid: None,
             }));
         }
-        if let Some(ClassicPortSeat::Live { port, resource, .. }) = self.classic_ports.get(&id) {
+        if let Some(
+            ClassicPortSeat::Live { port, resource, .. }
+            | ClassicPortSeat::Closing { port, resource, .. },
+        ) = self.classic_ports.get(&id)
+        {
             let Some(snapshot) = resource.info_snapshot() else {
                 return Ok(None);
             };
@@ -1184,7 +1224,9 @@ impl PortTable {
             .chain(self.ram_files.values().map(|(_, id, _)| id.clone()))
             .chain(self.inet_port_ids())
             .chain(self.classic_ports.values().filter_map(|seat| match seat {
-                ClassicPortSeat::Live { port, .. } => Some(port.clone()),
+                ClassicPortSeat::Live { port, .. } | ClassicPortSeat::Closing { port, .. } => {
+                    Some(port.clone())
+                }
                 ClassicPortSeat::Pending { .. } => None,
             }))
             .chain(self.ip_tracers.values().map(|(_, id, _, _)| id.clone()))
@@ -1220,9 +1262,9 @@ impl PortTable {
                     io.as_ref().is_some_and(PendingClassicAsyncIo::is_nominated)
                 }))
             || self.classic_ports.values().any(|seat| match seat {
-                ClassicPortSeat::Pending { .. } | ClassicPortSeat::Live { accepts: None, .. } => {
-                    false
-                }
+                ClassicPortSeat::Pending { .. }
+                | ClassicPortSeat::Closing { .. }
+                | ClassicPortSeat::Live { accepts: None, .. } => false,
                 ClassicPortSeat::Live {
                     accepts: Some(accepts),
                     ..

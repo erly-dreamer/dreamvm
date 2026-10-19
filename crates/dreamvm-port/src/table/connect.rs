@@ -534,7 +534,12 @@ impl PortTable {
         port: &DreamPort,
     ) -> Result<Option<PreparedPortInfoActivity>, PortIdentityError> {
         let id = self.require_local_port(port)?;
-        if !self.port_exists(id) {
+        if !self.port_exists(id)
+            && !matches!(
+                self.classic_ports.get(&id),
+                Some(ClassicPortSeat::Closing { .. })
+            )
+        {
             return Ok(None);
         }
         let profile_activity = self
@@ -612,7 +617,10 @@ impl PortTable {
         if let Some((tracer, _, _, _)) = self.ip_tracers.get(&port_id) {
             return Arc::clone(&tracer.profile_active_workers);
         }
-        if let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&port_id) {
+        if let Some(
+            ClassicPortSeat::Live { resource, .. } | ClassicPortSeat::Closing { resource, .. },
+        ) = self.classic_ports.get(&port_id)
+        {
             return resource
                 .activity_source()
                 .expect("a published classic seat retains its original activity source")

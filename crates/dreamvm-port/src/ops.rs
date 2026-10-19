@@ -187,6 +187,12 @@ impl SelectedCommittedPortExit {
             .finish_close_callbacks(&self.reason, original_reason);
     }
 
+    /// Return the original still-flushing driver after callbacks have finished.
+    #[doc(hidden)]
+    pub fn retain_classic_flush(&mut self, table: &mut PortTable) -> bool {
+        self.closed.retain_classic_flush(table)
+    }
+
     /// Whether this committed driver callback captured a runnable-port edge.
     #[must_use]
     pub fn profile_captured(&self) -> bool {

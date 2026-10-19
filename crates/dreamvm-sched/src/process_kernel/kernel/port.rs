@@ -1056,6 +1056,10 @@ impl ProcessKernel {
                 }
             }
             retain_first_panic(trace.publish_link_notifications(self, table), &mut first);
+            // Callback effects run before borrowing the table for the source
+            // handoff. The same cold header then retires every other source.
+            trace.finish_close_callbacks();
+            trace.retain_classic_flush(table);
             retain_first_panic(trace.finish_close_sources(), &mut first);
             let source = &mut trace.storage[0];
             if let Some(event) = source.connect_receive.as_mut() {
