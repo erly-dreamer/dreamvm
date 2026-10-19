@@ -138,9 +138,25 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     );
     assert!(allocation.total_words > allocation.limit && allocation.kill);
     assert_eq!(heap.observation(), before_literal_copy);
-    heap.region_set
-        .copy_retired_persistent_literals(&lease, &mut values, &release)
-        .unwrap();
+    heap.with_term_scope(|mut scope| {
+        let refused = scope
+            .copy_retired_persistent_literals(&lease, &release, allocation, |_| Err::<_, ()>(()));
+        assert!(matches!(
+            refused,
+            Err(ProcessRegionCollectionFailure::Inventory(()))
+        ));
+        assert_eq!(scope.observation(), before_literal_copy);
+        scope
+            .copy_retired_persistent_literals(&lease, &release, allocation, |admission| {
+                let mut roots = Rootset::with_capacity(values.len());
+                for value in &mut values {
+                    admission.admit(*value).unwrap();
+                    roots.push(value);
+                }
+                Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+            })
+            .unwrap();
+    });
     assert!(heap.old_len() > 0);
     assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), (0, 0));
 

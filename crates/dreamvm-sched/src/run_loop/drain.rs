@@ -2466,7 +2466,12 @@ impl Scheduler {
             && !self.kernel.resident_has_staged_high_priority_signal(pid)
             && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
         {
-            if !self.service_selected_parked_system_tasks(pid) { return ParkedFoldOutcome::Yielded; }
+            let completed = if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
+                self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
+            } else {
+                self.service_selected_parked_system_tasks(pid)
+            };
+            if !completed { return ParkedFoldOutcome::Yielded; }
             if !self.kernel.resident_is_alive(pid) || self.kernel.resident_has_pending_owner_exit(pid) { return ParkedFoldOutcome::Terminated; }
         }
         {

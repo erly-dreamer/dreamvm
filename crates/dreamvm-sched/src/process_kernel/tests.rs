@@ -7458,9 +7458,7 @@ fn native_literal_release_without_references_finishes_without_collection() {
 #[cfg(feature = "beam")]
 #[test]
 fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
-    use crate::root_inventory::{
-        RootCountPlan, RootScope, RustHostResidentRootAuthorities, RustHostRootInventory,
-    };
+    use crate::root_inventory::{RootCountPlan, RootScope, RustHostRootInventory};
     use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
 
     struct Host(Arc<AtomicUsize>);
@@ -7470,7 +7468,12 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             Vec::new()
         }
     }
-    for kill in [false, true] {
+    enum Finish {
+        Copy,
+        MaxHeapKill,
+        DirectKill,
+    }
+    for finish in [Finish::Copy, Finish::MaxHeapKill, Finish::DirectKill] {
         let mut kernel = claimed_kernel();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let pid = kernel
@@ -7579,6 +7582,29 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         let source = source.unwrap();
         source.retire();
         drop((version, empty, source_heap));
+        // A real queued message would invoke user code if the release retry
+        // accidentally reopened the host body after its completed Major.
+        let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+            OwnedTerm::portable_small(11).unwrap(),
+        )
+        .into_local_message(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+        );
+        let arrival = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_user_message_recover(message)
+            .unwrap_or_else(|_| panic!("same host route"));
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, arrival)
+                })
+                .unwrap()
+        );
         let delivery = kernel
             .state
             .prepare_resident_delivery_route(&pid)
@@ -7618,57 +7644,119 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         // A subsequent drained-GC pass cannot repeat the completed Major.
         kernel.collect_drained_rust_host_heaps();
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
-        if kill {
-            kernel.with_resident_mut(&pid, |process| {
-                process.flags.max_heap_size = Some(1);
-                process.flags.max_heap_size_kill = true;
-                process.flags.max_heap_size_error_logger = false;
-            });
-            assert!(
-                kernel
-                    .complete_rust_host_persistent_literal_release(&pid)
-                    .is_err()
-            );
-            assert!(
-                !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
-            );
-        } else {
-            assert_eq!(
-                kernel.complete_rust_host_persistent_literal_release(&pid),
-                Ok(true)
-            );
-            assert!(!kernel.gc_source_is_frozen(&pid));
-            assert_eq!(
-                kernel.with_resident(&pid, |process| process
-                    .has_pending_persistent_literal_release()),
-                Some(false)
-            );
-            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
-            lease
-                .with_rust_host_gc_scope(attachment, |process, mut heap, _| {
-                    let roots = process.native_process_dictionary();
-                    assert_eq!(roots.len(), 2);
-                    assert_eq!(roots[0].1, roots[1].0);
-                    assert_eq!(roots[0].1, roots[1].1);
-                    heap.with_term_ref(roots[0].1, |value| {
-                        assert_eq!(value.tuple_arity().unwrap(), Some(1));
+        // The ordinary native scope cannot mutate the completed Major heap.
+        let (directory, attachment) = kernel.host_attachments.active_identity(&pid).unwrap();
+        let (state, residents, _) = kernel
+            .split_rust_host_gc_owner(
+                &pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+            )
+            .unwrap();
+        let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
+        assert_eq!(
+            lease.with_rust_host_gc_scope(attachment, |_, _, _| panic!("frozen ordinary body")),
+            Err::<(), _>(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease)
+        );
+        lease
+            .with_rust_host_literal_release_scope(attachment, |process, mut heap, _| {
+                let before = heap.observation();
+                let roots = process.native_process_dictionary().to_vec();
+                let allocation = heap
+                    .prepare_retired_persistent_literal_allocation(
+                        &source,
+                        dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: None,
+                            kill: false,
+                            include_shared_binaries: false,
+                            off_heap_mailbox: true,
+                            check_minor_before_full: false,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                let refused = heap.copy_retired_persistent_literals(
+                    state.term_domain_lease(),
+                    &source,
+                    allocation,
+                    |_| {
+                        Err::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        )
+                    },
+                );
+                assert!(matches!(
+                    refused,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation
+                    ))
+                ));
+                assert_eq!(heap.observation(), before);
+                assert_eq!(process.native_process_dictionary(), roots);
+                assert!(process.persistent_literal_release_freezes_source());
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+        match finish {
+            Finish::MaxHeapKill => {
+                kernel.with_resident_mut(&pid, |process| {
+                    process.flags.max_heap_size = Some(1);
+                    process.flags.max_heap_size_kill = true;
+                    process.flags.max_heap_size_error_logger = false;
+                });
+                assert!(
+                    kernel
+                        .complete_rust_host_persistent_literal_release(&pid)
+                        .is_err()
+                );
+                assert!(
+                    !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
+                );
+            }
+            Finish::Copy => {
+                let (progressed, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
+                assert!(progressed);
+                assert!(exits.is_empty());
+
+                assert!(!kernel.gc_source_is_frozen(&pid));
+                assert_eq!(
+                    kernel.with_resident(&pid, |process| process
+                        .has_pending_persistent_literal_release()),
+                    Some(false)
+                );
+                let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                lease
+                    .with_rust_host_gc_scope(attachment, |process, mut heap, _| {
+                        let roots = process.native_process_dictionary();
+                        assert_eq!(roots.len(), 2);
+                        assert_eq!(roots[0].1, roots[1].0);
+                        assert_eq!(roots[0].1, roots[1].1);
+                        heap.with_term_ref(roots[0].1, |value| {
+                            assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                            assert_eq!(
+                                value.with_tuple_element(0, |item| item.as_small()).unwrap(),
+                                Some(Some(7))
+                            );
+                        })
+                        .unwrap();
                         assert_eq!(
-                            value.with_tuple_element(0, |item| item.as_small()).unwrap(),
-                            Some(Some(7))
+                            heap.contains_retired_persistent_literals(
+                                kernel.state.term_domain_lease(),
+                                &source
+                            ),
+                            Ok(false)
                         );
+                        assert!(heap.observation().old_len > 0);
                     })
                     .unwrap();
-                    assert_eq!(
-                        heap.contains_retired_persistent_literals(
-                            kernel.state.term_domain_lease(),
-                            &source
-                        ),
-                        Ok(false)
-                    );
-                    assert!(heap.observation().old_len > 0);
-                })
-                .unwrap();
-            lease.restore_origin().unwrap();
+                lease.restore_origin().unwrap();
+            }
+            Finish::DirectKill => {
+                kernel.exit_process(&pid, ExitReason::Killed);
+                assert!(
+                    !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
+                );
+            }
         }
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);

@@ -3010,123 +3010,134 @@ impl ProcessKernel {
         let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
             return Ok(false);
         };
+        if !lease
+            .process_mut()
+            .advance_persistent_literal_release_dependency(None)
+        {
+            lease
+                .restore_origin()
+                .expect("native release readiness restores membership");
+            return Ok(false);
+        }
         let term_lease = state.term_domain_lease();
-        let attempted = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
-            if matches!(
-                process.status,
-                ProcessStatus::Exiting(_) | ProcessStatus::Exited
-            ) || process.has_deferred_message_builders()
-                || !process.advance_persistent_literal_release_dependency(None)
-            {
-                return (false, None, None, false, false);
-            }
-            // This clone cannot be a final user owner: the same accepted front
-            // retains its original source throughout every fallible operation.
-            let source = process.ready_persistent_literal_release().unwrap().clone();
-            let phase = process.persistent_literal_release_native_phase().unwrap();
-            if phase == Phase::Major {
-                match heap.contains_retired_persistent_literals(term_lease, &source) {
-                    Ok(false) => {
-                        return (
-                            true,
-                            Some(
-                                process
-                                    .take_ready_persistent_literal_release()
-                                    .unwrap()
-                                    .source,
-                            ),
-                            None,
-                            false,
-                            false,
-                        );
-                    }
-                    Ok(true) => {
-                        process.request_gc(GcRequest::Major);
-                        return (false, None, None, true, false);
-                    }
-                    Err(_) => return (false, None, None, false, false),
+        let attempted =
+            lease.with_rust_host_literal_release_scope(key, |process, mut heap, mut store| {
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) || process.has_deferred_message_builders()
+                    || !process.advance_persistent_literal_release_dependency(None)
+                {
+                    return (false, None, None, false, false);
                 }
-            }
-            let Phase::Copy { max_heap_reported } = phase else {
-                unreachable!()
-            };
-            let flags = &process.flags;
-            let policy = dreamvm_gc::ProcessRegionMaxHeapPolicy {
-                limit: flags.max_heap_size,
-                kill: flags.max_heap_size_kill,
-                include_shared_binaries: flags.max_heap_size_include_shared_binaries,
-                off_heap_mailbox: flags.message_queue_data_off_heap,
-                check_minor_before_full: false,
-            };
-            let Ok(Some(allocation)) =
-                heap.prepare_retired_persistent_literal_allocation(&source, policy)
-            else {
-                return (false, None, None, false, false);
-            };
-            let exceeded = allocation.total_words > allocation.limit;
-            let report = (exceeded && !max_heap_reported).then_some((
-                allocation.total_words,
-                allocation.limit,
-                flags.max_heap_size_error_logger,
-                allocation.kill,
-            ));
-            if exceeded {
-                process.set_persistent_literal_release_native_phase(Phase::Copy {
-                    max_heap_reported: true,
-                });
-                if allocation.kill {
-                    process.transition_to_exiting(dreamvm_process::ExitStatusReason {
-                        is_normal: false,
+                // This clone cannot be a final user owner: the same accepted front
+                // retains its original source throughout every fallible operation.
+                let source = process.ready_persistent_literal_release().unwrap().clone();
+                let phase = process.persistent_literal_release_native_phase().unwrap();
+                if phase == Phase::Major {
+                    match heap.contains_retired_persistent_literals(term_lease, &source) {
+                        Ok(false) => {
+                            return (
+                                true,
+                                Some(
+                                    process
+                                        .take_ready_persistent_literal_release()
+                                        .unwrap()
+                                        .source,
+                                ),
+                                None,
+                                false,
+                                false,
+                            );
+                        }
+                        Ok(true) => {
+                            process.request_gc(dreamvm_process::GcRequest::Major);
+                            return (false, None, None, true, false);
+                        }
+                        Err(_) => return (false, None, None, false, false),
+                    }
+                }
+                let Phase::Copy { max_heap_reported } = phase else {
+                    unreachable!()
+                };
+                let flags = &process.flags;
+                let policy = dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                    limit: flags.max_heap_size,
+                    kill: flags.max_heap_size_kill,
+                    include_shared_binaries: flags.max_heap_size_include_shared_binaries,
+                    off_heap_mailbox: flags.message_queue_data_off_heap,
+                    check_minor_before_full: false,
+                };
+                let Ok(Some(allocation)) =
+                    heap.prepare_retired_persistent_literal_allocation(&source, policy)
+                else {
+                    return (false, None, None, false, false);
+                };
+                let exceeded = allocation.total_words > allocation.limit;
+                let report = (exceeded && !max_heap_reported).then_some((
+                    allocation.total_words,
+                    allocation.limit,
+                    flags.max_heap_size_error_logger,
+                    allocation.kill,
+                ));
+                if exceeded {
+                    process.set_persistent_literal_release_native_phase(Phase::Copy {
+                        max_heap_reported: true,
                     });
-                    return (false, None, report, false, false);
+                    if allocation.kill {
+                        process.transition_to_exiting(dreamvm_process::ExitStatusReason {
+                            is_normal: false,
+                        });
+                        return (false, None, report, false, false);
+                    }
                 }
-            }
-            let plan = RootCountPlan::rust_host(process);
-            let authorities = RustHostResidentRootAuthorities {
-                state: state.gc_root_authorities(),
-                store: store.reborrow(),
-            };
-            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-            let inventory = RustHostRootInventory::new(scope, plan);
-            let mut zero_roots = None;
-            let copied = heap.copy_retired_persistent_literals(
-                term_lease,
-                &source,
-                allocation,
-                |admission| {
-                    let inventory = inventory.admit(admission)?;
-                    let (roots, zero, post) = inventory.into_process_region_collection_parts();
-                    zero_roots = Some(zero);
-                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post))
-                },
-            );
-            drop(zero_roots);
-            match copied {
-                Ok(commit) => (
-                    true,
-                    Some(
-                        process
-                            .take_ready_persistent_literal_release()
-                            .unwrap()
-                            .source,
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store: store.reborrow(),
+                };
+                let scope =
+                    RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let mut zero_roots = None;
+                let copied = heap.copy_retired_persistent_literals(
+                    term_lease,
+                    &source,
+                    allocation,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post))
+                    },
+                );
+                drop(zero_roots);
+                match copied {
+                    Ok(commit) => (
+                        true,
+                        Some(
+                            process
+                                .take_ready_persistent_literal_release()
+                                .unwrap()
+                                .source,
+                        ),
+                        report,
+                        false,
+                        commit.retirement_incident,
                     ),
-                    report,
-                    false,
-                    commit.retirement_incident,
-                ),
-                Err(
-                    dreamvm_gc::ProcessRegionCollectionFailure::Collection(
-                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
-                    )
-                    | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
-                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    Err(
+                        dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )
+                        | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        ),
+                    ) => (false, None, report, false, false),
+                    Err(failure) => panic!(
+                        "native literal copy preserves the complete mature root owner: {failure:?}"
                     ),
-                ) => (false, None, report, false, false),
-                Err(failure) => panic!(
-                    "native literal copy preserves the complete mature root owner: {failure:?}"
-                ),
-            }
-        });
+                }
+            });
         lease
             .restore_origin()
             .expect("native literal release restores exact membership");
@@ -3166,6 +3177,9 @@ impl ProcessKernel {
 
     #[cfg(feature = "beam")]
     fn collect_rust_host_heap(&mut self, pid: &DreamPid, literal_release: bool) {
+        if !literal_release && self.gc_source_is_frozen(pid) {
+            return;
+        }
         let accounting = Arc::clone(&self.gc_accounting);
         let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
             return;

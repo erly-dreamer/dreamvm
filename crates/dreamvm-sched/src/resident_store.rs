@@ -558,6 +558,8 @@ pub(crate) enum ResidentExecutionKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResidentRootAuthorityBlock {
     Execution(ResidentExecutionKind),
+    #[cfg(feature = "beam")]
+    LiteralRelease,
 }
 
 /// Owner-minted proof for detached resident-store state.
@@ -9955,6 +9957,47 @@ impl<'store> RunLease<'store> {
             RustHostResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.with_rust_host_gc_scope_inner(expected, false, run)
+    }
+
+    /// Advance only the same ready release while its completed Major freezes
+    /// ordinary native heap access. Terminal scopes keep their original owner.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_rust_host_literal_release_scope<R>(
+        &mut self,
+        expected: HostAttachmentKey,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            RustHostResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if self.process().ready_persistent_literal_release().is_none() {
+            return Err(ResidentRootAuthorityBlock::LiteralRelease);
+        }
+        self.with_rust_host_gc_scope_inner(expected, true, run)
+    }
+
+    #[cfg(feature = "beam")]
+    fn with_rust_host_gc_scope_inner<R>(
+        &mut self,
+        expected: HostAttachmentKey,
+        literal_release: bool,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            RustHostResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if !literal_release
+            && self.process().persistent_literal_release_freezes_source()
+            && !matches!(
+                self.process().status,
+                dreamvm_process::ProcessStatus::Exiting(_) | dreamvm_process::ProcessStatus::Exited
+            )
+        {
+            return Err(ResidentRootAuthorityBlock::LiteralRelease);
+        }
         self.validate_gc_root_authority()?;
         let ResidentExecution::Active(ActiveExecution::RustHost(installed)) =
             &self.body().execution

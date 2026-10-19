@@ -10109,6 +10109,9 @@ impl Process {
     }
 
     /// Publish progress only on the original ready native request.
+    ///
+    /// # Panics
+    /// Panics if the original accepted front is not ready.
     #[doc(hidden)]
     pub fn set_persistent_literal_release_native_phase(
         &mut self,
