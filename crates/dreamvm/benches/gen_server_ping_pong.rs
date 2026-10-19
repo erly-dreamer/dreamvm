@@ -629,22 +629,20 @@ fn run_fixed_node_info_row(row_name: &str) {
             watcher_ready_tx
                 .send(())
                 .expect("report installed exit monitor");
-            loop {
-                match context.recv::<u64>().await {
-                    Some(Delivery::Down { mref, reason, .. }) if &mref == monitor.reference() => {
-                        assert_eq!(
-                            reason.as_portable_atom().map(Atom::as_str),
-                            Some("normal"),
-                            "subscriber exits normally after its stop marker"
-                        );
-                        normal_down_tx
-                            .send(())
-                            .expect("report normal subscriber DOWN");
-                        return Ok(());
-                    }
-                    Some(other) => panic!("unexpected monitor watcher delivery: {other:?}"),
-                    None => panic!("watcher mailbox closed before subscriber DOWN"),
+            match context.recv::<u64>().await {
+                Some(Delivery::Down { mref, reason, .. }) if &mref == monitor.reference() => {
+                    assert_eq!(
+                        reason.as_portable_atom().map(Atom::as_str),
+                        Some("normal"),
+                        "subscriber exits normally after its stop marker"
+                    );
+                    normal_down_tx
+                        .send(())
+                        .expect("report normal subscriber DOWN");
+                    Ok(())
                 }
+                Some(other) => panic!("unexpected monitor watcher delivery: {other:?}"),
+                None => panic!("watcher mailbox closed before subscriber DOWN"),
             }
         }))
         .expect("spawn NodeInfo exit watcher");
