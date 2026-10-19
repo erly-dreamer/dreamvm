@@ -11603,12 +11603,13 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 .with_taskless_gc_scope(|process, mut heap, _| {
                     assert_eq!(process.inbox.message_len(), 1);
                     let mut payload = None;
-                    let authority = process.inbox.visit_roots_mut(|kind, word| {
-                        if matches!(kind, dreamvm_process::InboxRootKind::Message) {
-                            assert!(payload.replace(*word).is_none());
-                        }
-                    });
-                    drop(authority);
+                    {
+                        let _authority = process.inbox.visit_roots_mut(|kind, word| {
+                            if matches!(kind, dreamvm_process::InboxRootKind::Message) {
+                                assert!(payload.replace(*word).is_none());
+                            }
+                        });
+                    }
                     heap.with_term_ref(payload.unwrap(), |outer| {
                         assert_eq!(outer.tuple_arity().unwrap(), Some(1));
                         outer

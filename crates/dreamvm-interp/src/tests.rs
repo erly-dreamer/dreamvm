@@ -6490,6 +6490,10 @@ fn link_exit_for_unlinking_link_is_dropped() {
 // -----------------------------------------------------------------------
 
 #[test]
+#[allow(
+    clippy::result_large_err,
+    reason = "the boundary law observes the original move-only dispatch terminal without boxing"
+)]
 fn accepted_wait_releases_x_and_retains_the_original_timeout() {
     use dreamvm_bif_erlang::ProcessBifTable;
     use dreamvm_process::{ProcessTable, SpawnOpts};
