@@ -89,7 +89,8 @@ header probes. The typed call plan reuses the call-header parser and retains
 only its reply-tag path; a typed cast needs no role vector. `get_reference`
 still requests a MagicRef reread at its existing schema position. Before that
 special request is allowed to advance, the candidate makes a transient
-fallible reservation; ordinary missing headers do not allocate role storage.
+fallible reservation; ordinary missing headers do not allocate role-vector
+capacity.
 The completed role vector is not retained across suspension, so the special
 MagicRef path can reserve again after its publication retry. The source and
 deferred-publication behavior remain owned by the existing probe session.
