@@ -911,8 +911,6 @@ pub enum DistEvent {
     },
 }
 
-impl DistEvent {}
-
 /// The pid-or-registered-name object carried by a distributed process monitor.
 ///
 /// Kept in this inbox rather than using the wire crate's `MonitorTarget`, so

@@ -450,130 +450,7 @@ impl Encode for Arc<dreamvm_bif_traits::NifCallTermDocument> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum NifCallBuildSource<'a> {
-    Call(&'a dreamvm_bif_traits::NifCallTermDocument),
-    FlatList(
-        &'a [Arc<dreamvm_bif_traits::NifCallTermDocument>],
-        &'a dreamvm_bif_traits::NifCallTermDocument,
-    ),
-    Bounded(
-        &'a dreamvm_bif_traits::NifLoadTermDocument,
-        dreamvm_bif_traits::NifLoadTermNodeId,
-    ),
-}
-
-impl<'a> NifCallBuildSource<'a> {
-    fn normalize(mut self) -> Self {
-        loop {
-            match self {
-                Self::Call(dreamvm_bif_traits::NifCallTermDocument::Bounded { document, node }) => {
-                    return Self::Bounded(document, *node);
-                }
-                Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list))
-                    if list.remaining_heads().is_empty() =>
-                {
-                    self = Self::Call(list.final_tail());
-                }
-                Self::FlatList([], tail) => self = Self::Call(tail),
-                _ => return self,
-            }
-        }
-    }
-
-    fn bounded(
-        self,
-    ) -> Option<(
-        &'a dreamvm_bif_traits::NifLoadTermDocument,
-        dreamvm_bif_traits::NifLoadTermNodeId,
-    )> {
-        match self {
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Bounded { document, node }) => {
-                Some((document, *node))
-            }
-            Self::Bounded(document, node) => Some((document, node)),
-            _ => None,
-        }
-    }
-
-    fn child(self, index: usize) -> Option<Self> {
-        match self {
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Tuple(fields)) => {
-                fields.get(index).map(|field| Self::Call(field))
-            }
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Cons(head, tail)) => match index {
-                0 => Some(Self::Call(head)),
-                1 => Some(Self::Call(tail)),
-                _ => None,
-            },
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list)) => {
-                Self::FlatList(list.remaining_heads(), list.final_tail()).child(index)
-            }
-            Self::FlatList(heads, tail) => {
-                if let Some((head, rest)) = heads.split_first() {
-                    match index {
-                        0 => Some(Self::Call(head)),
-                        1 if rest.is_empty() => Some(Self::Call(tail)),
-                        1 => Some(Self::FlatList(rest, tail)),
-                        _ => None,
-                    }
-                } else {
-                    Self::Call(tail).child(index)
-                }
-            }
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Map(pairs)) => {
-                let (key, value) = pairs.get(index / 2)?;
-                Some(Self::Call(if index.is_multiple_of(2) {
-                    key
-                } else {
-                    value
-                }))
-            }
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Bounded { document, node }) => {
-                Some(Self::Bounded(document, document.child_at(*node, index)?))
-            }
-            Self::Bounded(document, node) => {
-                Some(Self::Bounded(document, document.child_at(node, index)?))
-            }
-            _ => None,
-        }
-    }
-
-    fn child_count(self) -> Option<usize> {
-        use dreamvm_bif_traits::NifLoadTermNodeKind as Kind;
-        if let Self::Call(document) = self {
-            match document {
-                dreamvm_bif_traits::NifCallTermDocument::Tuple(fields) => {
-                    return Some(fields.len());
-                }
-                dreamvm_bif_traits::NifCallTermDocument::Cons(_, _) => return Some(2),
-                dreamvm_bif_traits::NifCallTermDocument::FlatList(list)
-                    if !list.remaining_heads().is_empty() =>
-                {
-                    return Some(2);
-                }
-                dreamvm_bif_traits::NifCallTermDocument::Map(pairs) => {
-                    return pairs.len().checked_mul(2);
-                }
-                _ => {}
-            }
-        }
-        if matches!(self, Self::FlatList(heads, _) if !heads.is_empty()) {
-            return Some(2);
-        }
-        let (document, node) = self.bounded()?;
-        match document.kind(node)? {
-            Kind::Tuple { arity } => Some(*arity),
-            Kind::Cons => Some(2),
-            Kind::Map { pair_count } => pair_count.checked_mul(2),
-            Kind::Fun(header) => Some(header.env_len),
-            Kind::NativeRecord { field_names, .. } => {
-                Some(document.native_field_names(*field_names)?.len())
-            }
-            _ => None,
-        }
-    }
-}
+type NifCallBuildSource<'a> = dreamvm_bif_traits::NifCallDocumentView<'a>;
 
 enum NifCallBuildWork<'a> {
     Visit(NifCallBuildSource<'a>),
@@ -606,8 +483,7 @@ fn encode_nif_call_term<'build>(
     context: &mut SelectedEncodeContext<'build, '_>,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     use dreamvm_bif_traits::{
-        FragmentBigIntSign, FunKind, NifCallTermDocument as CallDocument,
-        NifLoadTermNodeKind as Kind,
+        FunKind, NifCallTermDocument as CallDocument, NifLoadTermNodeKind as Kind,
     };
 
     let mut work = vec![NifCallBuildWork::Visit(NifCallBuildSource::Call(source))];
@@ -675,19 +551,11 @@ fn encode_nif_call_term<'build>(
                             Kind::Nil => context.nil()?,
                             Kind::Float(bits) => context.float(f64::from_bits(*bits))?,
                             Kind::BigInt { sign, limbs } => {
-                                let mut value = BigInt::from(0_u8);
-                                for limb in document
+                                let limbs = document
                                     .limbs(*limbs)
-                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                                    .iter()
-                                    .rev()
-                                {
-                                    value = (value << 64) + BigInt::from(*limb);
-                                }
-                                if matches!(sign, FragmentBigIntSign::Negative) {
-                                    value = -value;
-                                }
-                                context.bigint(value)?
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                                context
+                                    .bigint(dreamvm_bif_traits::bigint_from_limbs(*sign, limbs))?
                             }
                             Kind::Reference(identity) => context.reference(identity.clone())?,
                             Kind::Port(identity) => context.port(identity.clone())?,

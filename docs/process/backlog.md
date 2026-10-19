@@ -828,6 +828,34 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   lower them through `runtime_system_info.rs` / `system.rs`, and route in `dreamvm-bif-erlang` matching
   OTP `erts/emulator/beam/erl_bif_info.c`.
 
+- **Migrate built-in OTP NIF resource emulations to `MagicPayload`-backed references.**
+  On pinned OTP 29.0.5, every NIF resource term created via `enif_make_resource`
+  resolves through `erts_mk_magic_ref` to an internal magic reference: it prints
+  as `#Ref<0.x.y.z>` (`erts_internal:term_to_string/2`, `io_lib:format("~p", [R])`),
+  `ref_to_list/1` formats it as `"#Ref<0.x.y.z>"`, `term_to_binary/1` encodes it
+  successfully as `NEWER_REFERENCE_EXT` (tag 90, creation 0), and `binary_to_term/1`
+  round-trips to the same term while the resource remains alive in the same VM.
+  While DREAM's Rustler NIF layer (`crates/dreamvm-resources/src/native_resource.rs`)
+  and compiled BIF handles (`re:compile/1`, `ets:match_spec_compile/1`, `binary:compile_pattern/1`)
+  already mint `MagicPayload`-backed references (`builder.magic_reference(reference, payload)`),
+  DREAM's built-in OTP NIF emulations (`prim_buffer`, `prim_file`, `prim_socket`, `prim_tty`,
+  `zlib`, and `crypto` cipher/streaming state) still construct legacy `ResourceRef`
+  (`LexicalTermClass::Resource`, documented in `crates/dreamvm-term/src/resource.rs:105-112`
+  as a "legacy DREAM-only representation"). While `is_reference/1` and `erts_internal:term_type/1`
+  treat `LexicalTermClass::Resource` as a reference, it diverges on:
+  1. `erts_internal:term_to_string/2` / `io_lib:format`: prints `#Resource<...>` instead of `#Ref<0.x.y.z>`.
+  2. `erlang:term_to_binary/1`: raises `badarg` instead of encoding `NEWER_REFERENCE_EXT` with weak same-VM recovery.
+  3. `erlang:ref_to_list/1`: raises `badarg` even though `is_reference(R)` returns `true`.
+  Implementation plan:
+  1. For each built-in resource producer (`prim_buffer`, `prim_file`, `prim_socket`,
+     `prim_tty`, `zlib`, `crypto`), mint a magic reference via `vm_registries::current_or_fallback().mint_magic_ref()`
+     (with weak same-VM recovery via `MagicPayload::with_save_hook` or a shared built-in resource
+     recovery registry analogous to `NativeResourceDomain::save_magic_reference`) and construct
+     the term using `builder.magic_reference(reference, payload)`.
+  2. Update consumer BIFs in those modules to extract handles via `value.with_magic_ref(...)`
+     (accepting either `with_magic_ref` or `with_resource` during migration).
+  3. Retire `LexicalTermClass::Resource` and `ResourceRef` once all built-ins are migrated.
+
 - **jiffy `copy_strings` and sub-binary decoding.** jiffy returns decoded
   strings as sub-binaries of the input unless `copy_strings` is set, so a small
   string keeps the whole input alive. DREAM always builds an owned copy and

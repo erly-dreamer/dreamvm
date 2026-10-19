@@ -1509,9 +1509,9 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<SelectedEtfRuntime, SelectedEtfEncodeAdvance> {
         let minor = match self.encode.minor_version {
-            YieldingEtfMinorVersion::V0 => dreamvm_etf::SelectedEtfMinorVersion::V0,
-            YieldingEtfMinorVersion::V1 => dreamvm_etf::SelectedEtfMinorVersion::V1,
-            YieldingEtfMinorVersion::V2 => dreamvm_etf::SelectedEtfMinorVersion::V2,
+            YieldingEtfMinorVersion::V0 => dreamvm_etf::MinorVersion::V0,
+            YieldingEtfMinorVersion::V1 => dreamvm_etf::MinorVersion::V1,
+            YieldingEtfMinorVersion::V2 => dreamvm_etf::MinorVersion::V2,
         };
         let compression = self.encode.compression.map_or(
             dreamvm_etf::SelectedEtfCompression::Disabled,

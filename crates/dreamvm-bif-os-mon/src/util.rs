@@ -280,29 +280,13 @@ pub fn util_rel(new: &[CpuStat], old: &[CpuStat], detailed: bool, per_cpu: bool)
     }
 }
 
-/// Read `/proc/stat`, diff against the current VM's previous snapshot, and
-/// return the utilization result. The first call after VM start diffs against
-/// an empty old snapshot ("since boot", matching OTP's documented priming
-/// value).
-///
-/// Returns `None` on a `/proc/stat` read failure / non-Linux host so the BIF
-/// can emit OTP's `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
-pub fn sample(detailed: bool, per_cpu: bool) -> Option<UtilResult> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let new = proc::read_proc_stat().ok()?;
-    Some(sample_snapshot(new, detailed, per_cpu))
-}
-
 /// Read `/proc/stat` and advance a caller-owned previous sample.
 ///
 /// The interpreter uses this path for `cpu_sup:util/0,1`, because OTP keeps a
 /// separate delta window for each calling process. Keeping the sample on the
 /// interpreter process also makes process exit reclaim it without a side
 /// registry or monitor callback.
-#[doc(hidden)]
-pub fn sample_with_previous(
+pub(crate) fn sample_with_previous(
     previous: &mut std::sync::Arc<[CpuStat]>,
     detailed: bool,
     per_cpu: bool,
@@ -319,8 +303,7 @@ pub fn sample_with_previous(
 /// Advance a caller-owned sample using already parsed counters.
 ///
 /// This is the deterministic counterpart to [`sample_with_previous`].
-#[doc(hidden)]
-pub fn sample_snapshot_with_previous(
+pub(crate) fn sample_snapshot_with_previous(
     new: Vec<CpuStat>,
     previous: &mut std::sync::Arc<[CpuStat]>,
     detailed: bool,
@@ -333,8 +316,8 @@ pub fn sample_snapshot_with_previous(
 
 /// Sample a supplied `/proc/stat` parse result through the current VM state.
 ///
-/// This follows the same baseline transition as [`sample`] without depending
-/// on host timing.
+/// This computes CPU utilization across consecutive `/proc/stat` samples without
+/// depending on host timing.
 pub fn sample_snapshot(new: Vec<CpuStat>, detailed: bool, per_cpu: bool) -> UtilResult {
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
         let new = std::sync::Arc::<[CpuStat]>::from(new);

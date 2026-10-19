@@ -101,11 +101,7 @@ pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,
 };
-pub use util::{
-    UtilResult, UtilValue, sample as sample_util, sample_snapshot as sample_util_snapshot,
-    sample_snapshot_with_previous as sample_util_snapshot_with_previous,
-    sample_with_previous as sample_util_with_previous, util_rel,
-};
+pub use util::{UtilResult, UtilValue, sample_snapshot as sample_util_snapshot, util_rel};
 
 /// Retain the selected `os_mon` application callbacks in the final binary.
 #[doc(hidden)]

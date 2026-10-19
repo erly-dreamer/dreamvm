@@ -856,24 +856,13 @@ impl TimerWheel {
         }
         let reference = self.fresh_timer_ref();
         let deadline = now.saturating_add(paused.remaining_ms);
-        let seq = self.seq;
-        self.seq += 1;
-        self.entries.insert(
+        self.insert_admitted_live_timer(
             reference.clone(),
-            LiveTimer {
-                destination: paused.destination,
-                payload: paused.payload,
-                deadline,
-                kind: paused.kind,
-                seq,
-                recipient: None,
-            },
-        );
-        self.heap.push(Reverse(HeapSlot {
             deadline,
-            seq,
-            timer_ref: reference.clone(),
-        }));
+            paused.destination,
+            paused.payload,
+            paused.kind,
+        );
         Ok(reference)
     }
 
@@ -895,24 +884,13 @@ impl TimerWheel {
         {
             return Err((timer_ref, destination, payload));
         }
-        let seq = self.seq;
-        self.seq += 1;
-        self.entries.insert(
-            timer_ref.clone(),
-            LiveTimer {
-                destination,
-                payload: Some(SelectedTimerPayload::new(payload)),
-                deadline,
-                kind,
-                seq,
-                recipient: None,
-            },
-        );
-        self.heap.push(Reverse(HeapSlot {
-            deadline,
-            seq,
+        self.insert_admitted_live_timer(
             timer_ref,
-        }));
+            deadline,
+            destination,
+            Some(SelectedTimerPayload::new(payload)),
+            kind,
+        );
         Ok(())
     }
 
@@ -937,24 +915,13 @@ impl TimerWheel {
         {
             return Err((timer_ref, resident));
         }
-        let seq = self.seq;
-        self.seq += 1;
-        self.entries.insert(
-            timer_ref.clone(),
-            LiveTimer {
-                destination: SelectedTimerDestination::Pid(resident),
-                payload: None,
-                deadline,
-                kind,
-                seq,
-                recipient: None,
-            },
-        );
-        self.heap.push(Reverse(HeapSlot {
-            deadline,
-            seq,
+        self.insert_admitted_live_timer(
             timer_ref,
-        }));
+            deadline,
+            SelectedTimerDestination::Pid(resident),
+            None,
+            kind,
+        );
         Ok(())
     }
 
@@ -977,6 +944,24 @@ impl TimerWheel {
         self.heap
             .try_reserve(1)
             .expect("resident timer deadline capacity");
+        self.insert_admitted_live_timer(
+            timer_ref.clone(),
+            deadline,
+            SelectedTimerDestination::Pid(resident),
+            None,
+            kind,
+        );
+        timer_ref
+    }
+
+    fn insert_admitted_live_timer(
+        &mut self,
+        timer_ref: Ref,
+        deadline: u64,
+        destination: SelectedTimerDestination,
+        payload: Option<SelectedTimerPayload>,
+        kind: DeliveryKind,
+    ) {
         let seq = self.seq;
         self.seq = self
             .seq
@@ -985,8 +970,8 @@ impl TimerWheel {
         self.entries.insert(
             timer_ref.clone(),
             LiveTimer {
-                destination: SelectedTimerDestination::Pid(resident),
-                payload: None,
+                destination,
+                payload,
                 deadline,
                 kind,
                 seq,
@@ -996,9 +981,8 @@ impl TimerWheel {
         self.heap.push(Reverse(HeapSlot {
             deadline,
             seq,
-            timer_ref: timer_ref.clone(),
+            timer_ref,
         }));
-        timer_ref
     }
 
     /// Remaining milliseconds until the timer fires, or `None` if the ref is

@@ -74,6 +74,7 @@ pub enum OwnedTermVisitEvent {
 
 /// Complete semantic metadata for one owned fun.
 #[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnedTermFunHeader {
     /// Local closure or external export.
     pub kind: FunKind,

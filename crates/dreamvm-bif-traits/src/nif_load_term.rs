@@ -1,6 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
-pub use dreamvm_term::{FragmentBigIntSign, FunKind};
+pub use dreamvm_term::{FragmentBigIntSign, FunKind, OwnedTermFunHeader as NifLoadFunHeader};
 use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref, RetainedBinaryRange};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
@@ -317,19 +317,7 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
             OwnedTermBoundedVisitEvent::BeginFun(header) => {
                 let expected_children = header.env_len;
                 self.begin(
-                    NifLoadTermNodeKind::Fun(NifLoadFunHeader {
-                        kind: header.kind,
-                        module: header.module,
-                        function: header.function,
-                        arity: header.arity,
-                        fun_label: header.fun_label,
-                        index: header.index,
-                        old_index: header.old_index,
-                        old_uniq: header.old_uniq,
-                        new_uniq: header.new_uniq,
-                        creator: header.creator,
-                        env_len: header.env_len,
-                    }),
+                    NifLoadTermNodeKind::Fun(header),
                     OpenFrameKind::Compound { expected_children },
                 )?;
             }
@@ -518,33 +506,6 @@ impl NifLoadTermRange {
     fn into_range(self) -> std::ops::Range<usize> {
         self.start..self.end
     }
-}
-
-/// Complete metadata for one source-free fun node.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NifLoadFunHeader {
-    /// Local closure or external export.
-    pub kind: FunKind,
-    /// Defining module.
-    pub module: Atom,
-    /// Function name retained by the VM representation.
-    pub function: Atom,
-    /// Declared arity.
-    pub arity: u32,
-    /// Loader-local label.
-    pub fun_label: u32,
-    /// ETF fun index.
-    pub index: u32,
-    /// Legacy fun index.
-    pub old_index: i32,
-    /// Legacy uniq value.
-    pub old_uniq: u32,
-    /// OTP MD5 uniq for a local closure.
-    pub new_uniq: Option<[u8; 16]>,
-    /// Creator for a local closure.
-    pub creator: Option<Pid>,
-    /// Exact environment value count.
-    pub env_len: usize,
 }
 
 /// Scalar or compound family retained in a source-free semantic document.
@@ -1147,7 +1108,8 @@ impl Iterator for NifCallMapPairs<'_> {
 impl ExactSizeIterator for NifCallMapPairs<'_> {}
 
 /// Assemble one signed integer from little-endian 64-bit limbs.
-fn bigint_from_limbs(sign: FragmentBigIntSign, limbs: &[u64]) -> BigInt {
+#[doc(hidden)]
+pub fn bigint_from_limbs(sign: FragmentBigIntSign, limbs: &[u64]) -> BigInt {
     let mut value = BigInt::from(0_u8);
     for limb in limbs.iter().rev() {
         value = (value << 64) + BigInt::from(*limb);
@@ -1158,12 +1120,16 @@ fn bigint_from_limbs(sign: FragmentBigIntSign, limbs: &[u64]) -> BigInt {
     value
 }
 
+/// Normalized structural view over a NIF call term document.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-enum NifCallSemanticRef<'a> {
+pub enum NifCallDocumentView<'a> {
     Call(&'a NifCallTermDocument),
     FlatList(&'a [Arc<NifCallTermDocument>], &'a NifCallTermDocument),
     Bounded(&'a NifLoadTermDocument, NifLoadTermNodeId),
 }
+
+pub(crate) type NifCallSemanticRef<'a> = NifCallDocumentView<'a>;
 
 enum NifCallSemanticKind<'a> {
     Integer(Cow<'a, BigInt>),
@@ -1208,7 +1174,64 @@ impl NifCallSemanticKind<'_> {
     }
 }
 
-impl<'a> NifCallSemanticRef<'a> {
+impl<'a> NifCallDocumentView<'a> {
+    pub fn normalize(mut self) -> Self {
+        loop {
+            match self {
+                Self::Call(NifCallTermDocument::Bounded { document, node }) => {
+                    return Self::Bounded(document, *node);
+                }
+                Self::Call(NifCallTermDocument::FlatList(list))
+                    if list.remaining_heads().is_empty() =>
+                {
+                    self = Self::Call(list.final_tail());
+                }
+                Self::FlatList([], tail) => self = Self::Call(tail),
+                _ => return self,
+            }
+        }
+    }
+
+    pub fn bounded(self) -> Option<(&'a NifLoadTermDocument, NifLoadTermNodeId)> {
+        match self {
+            Self::Call(NifCallTermDocument::Bounded { document, node }) => Some((document, *node)),
+            Self::Bounded(document, node) => Some((document, node)),
+            _ => None,
+        }
+    }
+
+    pub fn child_count(self) -> Option<usize> {
+        if let Self::Call(document) = self {
+            match document {
+                NifCallTermDocument::Tuple(fields) => {
+                    return Some(fields.len());
+                }
+                NifCallTermDocument::Cons(_, _) => return Some(2),
+                NifCallTermDocument::FlatList(list) if !list.remaining_heads().is_empty() => {
+                    return Some(2);
+                }
+                NifCallTermDocument::Map(pairs) => {
+                    return pairs.len().checked_mul(2);
+                }
+                _ => {}
+            }
+        }
+        if matches!(self, Self::FlatList(heads, _) if !heads.is_empty()) {
+            return Some(2);
+        }
+        let (document, node) = self.bounded()?;
+        match document.kind(node)? {
+            NifLoadTermNodeKind::Tuple { arity } => Some(*arity),
+            NifLoadTermNodeKind::Cons => Some(2),
+            NifLoadTermNodeKind::Map { pair_count } => pair_count.checked_mul(2),
+            NifLoadTermNodeKind::Fun(header) => Some(header.env_len),
+            NifLoadTermNodeKind::NativeRecord { field_names, .. } => {
+                Some(document.native_field_names(*field_names)?.len())
+            }
+            _ => None,
+        }
+    }
+
     fn kind(self) -> NifCallSemanticKind<'a> {
         match self {
             Self::Call(document) => match document {
@@ -1313,7 +1336,7 @@ impl<'a> NifCallSemanticRef<'a> {
         }
     }
 
-    fn child(self, index: usize) -> Option<Self> {
+    pub fn child(self, index: usize) -> Option<Self> {
         match self {
             Self::Call(NifCallTermDocument::Tuple(fields)) => {
                 fields.get(index).map(|field| Self::Call(field))

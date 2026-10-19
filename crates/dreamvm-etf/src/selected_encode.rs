@@ -40,17 +40,8 @@ const TAG_LOCAL_EXT: u8 = 121;
 const VERSION_BYTE: u8 = 131;
 
 /// OTP ETF minor-version policy for a selected lexical encoder.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
-pub enum SelectedEtfMinorVersion {
-    /// Legacy floats and Latin-1 atoms when representable.
-    V0,
-    /// IEEE floats and Latin-1 atoms when representable.
-    V1,
-    /// IEEE floats and UTF-8 atoms.
-    #[default]
-    V2,
-}
+pub use erly_etf::MinorVersion as SelectedEtfMinorVersion;
 
 /// Normalized `{compressed, Level}` policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +80,6 @@ impl From<EtfError> for SelectedEtfEncodeFailure {
 #[doc(hidden)]
 pub struct SelectedEtfEncodeOptions {
     minor_version: SelectedEtfMinorVersion,
-    deterministic: bool,
     local_domain: Option<VmIdentityDomain>,
     compression: SelectedEtfCompression,
 }
@@ -128,7 +118,6 @@ impl SelectedEtfEncodeOptions {
         }
         Ok(Self {
             minor_version,
-            deterministic,
             local_domain,
             compression,
         })
@@ -147,7 +136,6 @@ impl SelectedEtfEncodeOptions {
     pub fn otp_default() -> Self {
         Self {
             minor_version: SelectedEtfMinorVersion::V2,
-            deterministic: false,
             local_domain: None,
             compression: SelectedEtfCompression::Disabled,
         }
@@ -334,10 +322,6 @@ impl SelectedEtfMagicSaveCursor {
 }
 
 fn projection(reason: &'static str) -> EtfError {
-    EtfError::OwnedTermProjection { reason }
-}
-
-fn storage(reason: &'static str) -> EtfError {
     EtfError::OwnedTermProjection { reason }
 }
 
@@ -576,7 +560,7 @@ impl SelectedEtfChunkVisitor {
         if !self.size_only {
             self.chunks
                 .try_reserve(1)
-                .map_err(|_| storage("ETF segment table allocation rejected"))?;
+                .map_err(|_| projection("ETF segment table allocation rejected"))?;
         }
         Ok(())
     }
@@ -592,7 +576,7 @@ impl SelectedEtfChunkVisitor {
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(capacity)
-            .map_err(|_| storage(reason))?;
+            .map_err(|_| projection(reason))?;
         Ok(SelectedEtfSegment::Bytes(bytes))
     }
 
@@ -609,7 +593,7 @@ impl SelectedEtfChunkVisitor {
         self.admit_segment(segment_len)?;
         self.frames
             .try_reserve(1)
-            .map_err(|_| storage("ETF compound stack allocation rejected"))?;
+            .map_err(|_| projection("ETF compound stack allocation rejected"))?;
         Ok(())
     }
 
@@ -628,7 +612,7 @@ impl SelectedEtfChunkVisitor {
         if let SelectedEtfSegment::Bytes(bytes) = segment {
             self.chunks
                 .try_reserve(2)
-                .map_err(|_| storage("ETF segment table allocation rejected"))?;
+                .map_err(|_| projection("ETF segment table allocation rejected"))?;
             self.flush_scalar_bytes()?;
             self.chunks
                 .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
@@ -652,7 +636,7 @@ impl SelectedEtfChunkVisitor {
             if self.scalar_bytes.capacity() < self.scalar_bytes.len() + bytes.len() {
                 self.scalar_bytes
                     .try_reserve(128.max(bytes.len()))
-                    .map_err(|_| storage("ETF scalar buffer allocation rejected"))?;
+                    .map_err(|_| projection("ETF scalar buffer allocation rejected"))?;
             }
             self.scalar_bytes.extend_from_slice(bytes);
         }
@@ -664,7 +648,7 @@ impl SelectedEtfChunkVisitor {
         if !self.scalar_bytes.is_empty() {
             self.chunks
                 .try_reserve(1)
-                .map_err(|_| storage("ETF segment table allocation rejected"))?;
+                .map_err(|_| projection("ETF segment table allocation rejected"))?;
             let bytes = core::mem::take(&mut self.scalar_bytes);
             self.chunks
                 .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
@@ -979,7 +963,7 @@ impl SelectedEtfChunkVisitor {
                 let mut header = Vec::new();
                 header
                     .try_reserve_exact(3)
-                    .map_err(|_| storage("ETF bignum header allocation rejected"))?;
+                    .map_err(|_| projection("ETF bignum header allocation rejected"))?;
                 header.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits as u8, sign_byte]);
                 self.chunks[header_chunk] = EncodedEtfChunk::from(header.into_boxed_slice());
             }
@@ -1356,7 +1340,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
         let byte_len = range.bytes().len();
         let wire_len = byte_len
             .checked_add(5)
-            .ok_or_else(|| storage("ETF binary wire width overflow"))?;
+            .ok_or_else(|| projection("ETF binary wire width overflow"))?;
         u32::try_from(byte_len).map_err(|_| EtfError::UnsupportedTermShape {
             reason: "binary exceeds the ETF u32 byte width",
         })?;
@@ -1369,7 +1353,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
         }
         self.chunks
             .try_reserve(if byte_len == 0 { 1 } else { 2 })
-            .map_err(|_| storage("ETF binary segment table allocation rejected"))?;
+            .map_err(|_| projection("ETF binary segment table allocation rejected"))?;
         let mut header = self.allocate_segment(5, "ETF binary header allocation rejected")?;
         header.push(TAG_BINARY_EXT);
         header.extend_from_slice(&(byte_len as u32).to_be_bytes());
@@ -1379,8 +1363,9 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
             None
         } else {
             Some(
-                EncodedEtfChunk::try_from_owner(SelectedEtfRetainedBinary(range))
-                    .map_err(|_source| storage("ETF retained binary owner allocation rejected"))?,
+                EncodedEtfChunk::try_from_owner(SelectedEtfRetainedBinary(range)).map_err(
+                    |_source| projection("ETF retained binary owner allocation rejected"),
+                )?,
             )
         };
         self.append(header)?;
@@ -2042,23 +2027,6 @@ impl SelectedEtfEncodedTerm {
         (self.bytes.into_chunks(), self.deferred_magic)
     }
 
-    /// Consume encoded chunks, deferred saves, and exact iovec segmentation.
-    /// An empty segment manifest denotes one copied element covering all
-    /// chunks; compression always uses that single-element form.
-    pub fn into_iovec_parts(
-        self,
-    ) -> (
-        Vec<EncodedEtfChunk>,
-        SelectedEtfMagicSaveCursor,
-        Vec<SelectedEtfIovecSegment>,
-    ) {
-        (
-            self.bytes.into_chunks(),
-            self.deferred_magic,
-            self.iovec_segments,
-        )
-    }
-
     /// Move completed storage, deferred saves and iovec geometry to the runtime.
     /// A contiguous buffer can be admitted without flattening its bytes again.
     pub fn into_buffered_iovec_parts(
@@ -2197,7 +2165,6 @@ impl SelectedEtfEncodeFinishSession {
                 }
                 SelectedEtfEncodeFinishState::Finalize { body } => {
                     let complete_body = std::mem::take(body);
-                    let _deterministic = self.options.deterministic;
                     match self.options.compression {
                         SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
                             if self.options.has_contiguous_output() {
@@ -3233,7 +3200,7 @@ mod tests {
             match finish.resume(2) {
                 SelectedEtfEncodeFinishProgress::Pending { session, .. } => finish = session,
                 SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
-                    break encoded.into_iovec_parts().2;
+                    break encoded.into_buffered_iovec_parts().2;
                 }
                 SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
                     panic!("selected local iovec encode failed: {error:?}")
@@ -3278,8 +3245,8 @@ mod tests {
             match finish.resume(7) {
                 SelectedEtfEncodeFinishProgress::Pending { session, .. } => finish = session,
                 SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
-                    let (chunks, _, segments) = encoded.into_iovec_parts();
-                    break (chunks, segments);
+                    let (bytes, _, segments) = encoded.into_buffered_iovec_parts();
+                    break (bytes.into_chunks(), segments);
                 }
                 SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
                     panic!("selected iovec encode failed: {error:?}")

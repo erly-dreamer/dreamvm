@@ -31,11 +31,11 @@ pub use kernel::{KernelMask, Sig};
 pub use nif_load_process::{NifCallOutcome, NifLoadProcessEnv, ProcessIndependentNifEnv};
 #[doc(hidden)]
 pub use nif_load_term::{
-    FragmentBigIntSign, FunKind, NifCallFlatList, NifCallTermDocument, NifLoadFunHeader,
-    NifLoadTermDocument, NifLoadTermDocumentCapacityFailure, NifLoadTermDocumentCapacityRequest,
-    NifLoadTermDocumentParts, NifLoadTermDocumentProgress, NifLoadTermDocumentRejection,
-    NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection, NifLoadTermNode,
-    NifLoadTermNodeId, NifLoadTermNodeKind, NifLoadTermRange,
+    FragmentBigIntSign, FunKind, NifCallDocumentView, NifCallFlatList, NifCallTermDocument,
+    NifLoadFunHeader, NifLoadTermDocument, NifLoadTermDocumentCapacityFailure,
+    NifLoadTermDocumentCapacityRequest, NifLoadTermDocumentParts, NifLoadTermDocumentProgress,
+    NifLoadTermDocumentRejection, NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection,
+    NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind, NifLoadTermRange, bigint_from_limbs,
 };
 pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 pub use selected::{

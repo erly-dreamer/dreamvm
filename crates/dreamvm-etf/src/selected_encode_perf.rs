@@ -82,15 +82,10 @@ fn scalar_encoding() {
 }
 
 fn assert_scalar_encoding(term: erly_etf::Term, minor: SelectedEtfMinorVersion) {
-    let generic_minor = match minor {
-        SelectedEtfMinorVersion::V0 => erly_etf::MinorVersion::V0,
-        SelectedEtfMinorVersion::V1 => erly_etf::MinorVersion::V1,
-        SelectedEtfMinorVersion::V2 => erly_etf::MinorVersion::V2,
-    };
     let expected = erly_etf::encode_with_prefix_opts(
         &term,
         erly_etf::EncodeOpts {
-            minor_version: generic_minor,
+            minor_version: minor,
         },
     );
     let mut wire = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
