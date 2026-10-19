@@ -11,112 +11,403 @@ enum LiteralReleaseTargetAttempt {
 }
 
 impl ProcessKernel {
+    /// Finish the same Taskless release through its retained Major/Copy phase.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_taskless_persistent_literal_release(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<bool, ()> {
+        use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
+
+        let (state, residents, absence) = self.split_resident_gc_owner(pid).map_err(|_| ())?;
+        let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
+            return Ok(false);
+        };
+        if !lease
+            .process_mut()
+            .advance_persistent_literal_release_dependency(None)
+        {
+            lease
+                .restore_origin()
+                .expect("native release readiness restores membership");
+            return Ok(false);
+        }
+        let term_lease = state.term_domain_lease();
+        let attempted =
+            lease.with_taskless_literal_release_scope( |process, mut heap, store| {
+                if matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                ) || process.has_deferred_message_builders()
+                    || !process.advance_persistent_literal_release_dependency(None)
+                {
+                    return (false, None, None, false, false);
+                }
+                // This clone cannot be a final user owner: the same accepted front
+                // retains its original source throughout every fallible operation.
+                let source = process.ready_persistent_literal_release().unwrap().clone();
+                let phase = process.persistent_literal_release_native_phase().unwrap();
+                if phase == Phase::Major {
+                    // Unread messages retain Message copy semantics. A refused
+                    // later edge can still publish an earlier safe prefix, so
+                    // keep this same Major front until the whole pass succeeds.
+                    let mut count = 0usize;
+                    process.inbox.visit_message_root_cohorts(|_, _| count += 1);
+                    let mut messages = Vec::new();
+                    if messages.try_reserve_exact(count).is_err() {
+                        return (false, None, None, false, false);
+                    }
+                    process.inbox.visit_message_root_cohorts(|payload, label| {
+                        messages.push((payload, label));
+                    });
+                    let plan = RootCountPlan::taskless(process);
+                    let authorities = TasklessResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store,
+                    };
+                    let scope = RootScope::split_taskless(
+                        process, authorities, TasklessNativeOwnerAuthority { absence: absence.reborrow() },
+                    );
+                    let inventory = RunningRootInventory::new(scope, plan);
+                    let mut zero_roots = None;
+                    let unread = heap.copy_retired_persistent_message_literals(
+                        term_lease,
+                        &source,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            inventory.qualify_message_root_cohorts(&mut messages);
+                            let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                            zero_roots = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots, post, messages,
+                            ))
+                        },
+                    );
+                    drop(zero_roots);
+                    match unread {
+                        Ok((commit, false)) => {
+                            return (
+                                true,
+                                Some(process.take_ready_persistent_literal_release().unwrap().source),
+                                None,
+                                false,
+                                commit.retirement_incident,
+                            );
+                        }
+                        Ok((commit, true)) => {
+                            process.request_gc(dreamvm_process::GcRequest::Major);
+                            return (false, None, None, true, commit.retirement_incident);
+                        }
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
+                            return (false, None, None, false, failure.retirement_incident);
+                        }
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
+                            retirement_incident, ..
+                        }) => return (false, None, None, false, retirement_incident),
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )) => return (false, None, None, false, false),
+                        Err(failure) => panic!(
+                            "taskless unread release preserves its original complete root owner: {failure:?}"
+                        ),
+                    }
+                }
+                let Phase::Copy { max_heap_reported } = phase else {
+                    unreachable!()
+                };
+                let flags = &process.flags;
+                let policy = dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                    limit: flags.max_heap_size,
+                    kill: flags.max_heap_size_kill,
+                    include_shared_binaries: flags.max_heap_size_include_shared_binaries,
+                    off_heap_mailbox: flags.message_queue_data_off_heap,
+                    check_minor_before_full: false,
+                };
+                let Ok(Some(allocation)) =
+                    heap.prepare_retired_persistent_literal_allocation(&source, policy)
+                else {
+                    return (false, None, None, false, false);
+                };
+                let exceeded = allocation.total_words > allocation.limit;
+                let report = (exceeded && !max_heap_reported).then_some((
+                    allocation.total_words,
+                    allocation.limit,
+                    flags.max_heap_size_error_logger,
+                    allocation.kill,
+                ));
+                if exceeded {
+                    process.set_persistent_literal_release_native_phase(Phase::Copy {
+                        max_heap_reported: true,
+                    });
+                    if allocation.kill {
+                        process.transition_to_exiting(dreamvm_process::ExitStatusReason {
+                            is_normal: false,
+                        });
+                        return (false, None, report, false, false);
+                    }
+                }
+                let plan = RootCountPlan::taskless(process);
+                let authorities = TasklessResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store,
+                };
+                let scope =
+                    RootScope::split_taskless(process, authorities, TasklessNativeOwnerAuthority { absence: absence.reborrow() });
+                let inventory = RunningRootInventory::new(scope, plan);
+                let mut zero_roots = None;
+                let copied = heap.copy_retired_persistent_literals(
+                    term_lease,
+                    &source,
+                    allocation,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post))
+                    },
+                );
+                drop(zero_roots);
+                match copied {
+                    Ok(commit) => (
+                        true,
+                        Some(
+                            process
+                                .take_ready_persistent_literal_release()
+                                .unwrap()
+                                .source,
+                        ),
+                        report,
+                        false,
+                        commit.retirement_incident,
+                    ),
+                    Err(
+                        dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )
+                        | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        ),
+                    ) => (false, None, report, false, false),
+                    Err(failure) => panic!(
+                        "taskless literal copy preserves the complete mature root owner: {failure:?}"
+                    ),
+                }
+            });
+        lease
+            .restore_origin()
+            .expect("taskless literal release restores exact membership");
+        let (completed, source, report, major, incident) = attempted.map_err(|_| ())?;
+        if let Some(source) = source {
+            super::signals::retire_persistent_literal_release(source);
+        }
+        if incident {
+            tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");
+        }
+        if let Some((total, limit, error_logger, kill)) = report {
+            if error_logger {
+                tracing::error!(
+                    total_heap_words = total,
+                    limit_words = limit,
+                    kill,
+                    "max_heap_size limit reached"
+                );
+            }
+            if kill {
+                self.exit_process(pid, ExitReason::Killed);
+            }
+        }
+        if major {
+            self.collect_taskless_literal_release_heap(pid);
+        }
+        if completed { Ok(true) } else { Err(()) }
+    }
+
+    #[cfg(feature = "beam")]
+    fn collect_taskless_literal_release_heap(&mut self, pid: &DreamPid) {
+        let accounting = Arc::clone(&self.gc_accounting);
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+            return;
+        };
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("a Taskless release has coherent resident authority")
+        else {
+            return;
+        };
+        let term_lease = state.term_domain_lease();
+        let collected = lease.with_taskless_literal_release_scope(|process, mut heap, store| {
+            if process.flags.gc_request.is_none()
+                || process.has_deferred_message_builders()
+                || matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                )
+            {
+                return None;
+            }
+            let min_heap_size = process.flags.min_heap_size;
+            let exclude_mailbox = process.flags.message_queue_data_off_heap;
+            let plan = RootCountPlan::taskless(process);
+            let authorities = TasklessResidentRootAuthorities {
+                state: state.gc_root_authorities(),
+                store,
+            };
+            let scope = RootScope::split_taskless(
+                process,
+                authorities,
+                TasklessNativeOwnerAuthority {
+                    absence: absence.reborrow(),
+                },
+            );
+            let inventory = RunningRootInventory::new(scope, plan);
+            let commit = {
+                let mut zero_roots = None;
+                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                    term_lease,
+                    dreamvm_term::RegionSetCollectionKind::Full,
+                    min_heap_size,
+                    dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let excluded =
+                            exclude_mailbox.then(|| inventory.selected_mailbox_root_range());
+                        let (roots, zero, post_collection) =
+                            inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots,
+                            post_collection,
+                            excluded,
+                        ))
+                    },
+                );
+                match commit {
+                    Ok(commit) => commit,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    )) => return None,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    )) => return None,
+                    Err(failure) => return Some(Err(failure)),
+                }
+            };
+            let _ = process.take_gc_request();
+            process.set_persistent_literal_release_native_phase(
+                dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
+                    max_heap_reported: false,
+                },
+            );
+            let observation = heap.observation();
+            let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                let excluded = commit.excluded;
+                let off_heap = process.flags.message_queue_data_off_heap;
+                let excluded_before = if off_heap {
+                    excluded
+                        .young_direct_words_before
+                        .saturating_add(excluded.old_direct_words_before)
+                } else {
+                    0
+                };
+                let excluded_after = if off_heap {
+                    excluded
+                        .young_direct_words_after
+                        .saturating_add(excluded.old_direct_words_after)
+                } else {
+                    0
+                };
+                let peak = commit
+                    .stats
+                    .young_kept
+                    .saturating_add(commit.stats.young_dropped)
+                    .saturating_add(commit.stats.old_kept)
+                    .saturating_add(commit.stats.old_dropped)
+                    .saturating_sub(excluded_before);
+                let live = observation
+                    .young_len
+                    .saturating_add(observation.old_len)
+                    .saturating_sub(excluded_after);
+                let logical = live.max(peak);
+                let reservation = if off_heap {
+                    observation.max_heap_young_limit.saturating_add(
+                        observation
+                            .old_len
+                            .saturating_sub(excluded.old_direct_words_after),
+                    )
+                } else {
+                    0
+                };
+                let mut total = reservation.max(logical);
+                // Literal Major also retains unread mailbox roots through
+                // this same complete inventory and its original exclusions.
+                if process.flags.max_heap_size_include_shared_binaries {
+                    let shared = observation
+                        .bin_vheap
+                        .saturating_add(observation.bin_old_vheap)
+                        .saturating_sub(if off_heap {
+                            excluded
+                                .young_binary_words_after
+                                .saturating_add(excluded.old_binary_words_after)
+                        } else {
+                            0
+                        });
+                    total = total.saturating_add(shared);
+                }
+                (total > limit).then_some((
+                    total,
+                    limit,
+                    process.flags.max_heap_size_error_logger,
+                    process.flags.max_heap_size_kill,
+                ))
+            });
+            Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+        });
+        lease
+            .restore_origin()
+            .expect("taskless collection restores its exact membership");
+        let collected =
+            collected.expect("an exact Taskless collection retains its execution authority");
+        if let Some(collected) = collected {
+            let (stats, retirement_incident, max_heap) = collected
+                .expect("canonical Taskless collection preserves its complete root invariant");
+            accounting.record(&stats);
+            if retirement_incident {
+                tracing::error!(target: "dreamvm_sched::rust_host", "taskless collection committed after contained owner retirement panic");
+            }
+            if let Some((total, limit, error_logger, kill)) = max_heap {
+                if error_logger {
+                    tracing::error!(
+                        total_heap_words = total,
+                        limit_words = limit,
+                        kill,
+                        "max_heap_size limit reached"
+                    );
+                }
+                if kill {
+                    self.exit_process(pid, ExitReason::Killed);
+                }
+            }
+        }
+    }
+
     /// Advance the original accepted native literal-release front.
     ///
-    /// Taskless unread messages use their complete inventory without an
-    /// invented collection. Active RustHost references use the same native
-    /// root owner, retaining completed Major progress through copy retries.
+    /// Unread copies use the original complete inventory first. Actual
+    /// residual references require one retained Major, followed by Copy under
+    /// the same frozen native or Taskless owner.
     #[cfg(feature = "beam")]
     pub(crate) fn complete_native_persistent_literal_release(
         &mut self,
         pid: &DreamPid,
     ) -> Result<bool, ()> {
         if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless) {
-            let (state, residents, absence) = self.split_resident_gc_owner(pid).map_err(|_| ())?;
-            let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
-                return Ok(false);
-            };
-            let mut incident = false;
-            let source =
-                lease
-                    .with_taskless_gc_scope(|process, mut heap, store| {
-                        if !process.advance_persistent_literal_release_dependency(None) {
-                            return Ok(None);
-                        }
-                        let source = process
-                            .ready_persistent_literal_release()
-                            .expect("the original source is ready after its dependency prefix")
-                            .clone();
-                        let mut messages = Vec::new();
-                        let mut refused = false;
-                        process.inbox.visit_message_root_cohorts(|payload, label| {
-                            if refused {
-                                return;
-                            }
-                            if messages.try_reserve(1).is_err() {
-                                refused = true;
-                                return;
-                            }
-                            messages.push((payload, label));
-                        });
-                        if refused {
-                            return Err(());
-                        }
-                        let plan = RootCountPlan::taskless(process);
-                        let roots = RootScope::split_taskless(
-                            process,
-                            TasklessResidentRootAuthorities {
-                                state: state.gc_root_authorities(),
-                                store,
-                            },
-                            TasklessNativeOwnerAuthority { absence },
-                        );
-                        let mut zero = None;
-                        let copied = heap.copy_retired_persistent_message_literals(
-                            state.term_domain_lease(),
-                            &source,
-                            |admission| {
-                                let inventory = RootInventory::admit(roots, plan, admission)?;
-                                inventory.qualify_message_root_cohorts(&mut messages);
-                                let (roots, zero_roots, post) =
-                                    inventory.into_process_region_collection_parts();
-                                zero = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                    roots, post, messages,
-                                ))
-                            },
-                        );
-                        drop(zero);
-                        let references = match copied {
-                    Ok((commit, references)) if !commit.retirement_incident => references,
-                    Ok(_) => { incident = true; return Err(()); }
-                    Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure))
-                        if failure.retirement_incident => { incident = true; return Err(()); }
-                    Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
-                        retirement_incident: true, .. }) => { incident = true; return Err(()); }
-                    Err(_) => return Err(()),
-                };
-                        if references {
-                            return Err(());
-                        }
-                        Ok(Some(
-                            process
-                                .take_ready_persistent_literal_release()
-                                .expect("the same original source remains ready")
-                                .source,
-                        ))
-                    })
-                    .map_err(|_| ());
-            lease
-                .restore_origin()
-                .expect("taskless unread copying restores its original resident");
-            let _ = state;
-            if incident {
-                self.exit_process_with_contained_incident(
-                    pid,
-                    ExitReason::SystemLimit,
-                    Box::new("unread literal copy retired a contained destructor panic"),
-                );
-                return Err(());
-            }
-            let Some(source) = source?? else {
-                return Ok(false);
-            };
-            retire_persistent_literal_release(source);
-            return Ok(true);
+            return self.complete_taskless_persistent_literal_release(pid);
         }
-        let rust_host = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost);
-        if rust_host && self.host_attachments.active_identity(pid).is_some() {
+        if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost)
+            && self.host_attachments.active_identity(pid).is_some()
+        {
             return self.complete_rust_host_persistent_literal_release(pid);
         }
         debug_assert_ne!(

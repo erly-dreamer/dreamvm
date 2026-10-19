@@ -2167,6 +2167,8 @@ impl Scheduler {
             {
                 if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
                     self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
+                } else if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::Taskless) {
+                    self.kernel.complete_native_persistent_literal_release(pid).unwrap_or(false)
                 } else {
                     self.service_selected_parked_system_tasks(pid)
                 }
@@ -2468,6 +2470,8 @@ impl Scheduler {
         {
             let completed = if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
                 self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
+            } else if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::Taskless) {
+                self.kernel.complete_native_persistent_literal_release(pid).unwrap_or(false)
             } else {
                 self.service_selected_parked_system_tasks(pid)
             };

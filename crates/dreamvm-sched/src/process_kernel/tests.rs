@@ -11415,3 +11415,195 @@ fn selected_native_timer_owner_exit_retires_prepared_and_published_payloads() {
             .is_none()
     );
 }
+
+#[cfg(feature = "beam")]
+#[test]
+fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
+    use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
+    for kill in [false, true] {
+        let mut kernel = claimed_kernel();
+        let reservation = kernel.state.pid_directory_handle().reserve_fresh().unwrap();
+        let pid = reservation.pid().clone();
+        assert!(
+            kernel
+                .residents
+                .publish_runtime_mailbox(&mut kernel.state, &pid, reservation)
+        );
+        let term_lease = kernel.state.term_domain_lease();
+        let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
+        let value = source_heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let mut root = scope.nil();
+            let (built, _, _, incident) = scope
+                .prepare_term_build(
+                    term_lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts();
+            assert!(!incident);
+            built.publish_into(&mut root);
+            scope.detach_owned_term(term_lease, root).unwrap()
+        });
+        let key = || OwnedTerm::portable_small(1).unwrap();
+        let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
+            kernel.state.identity_domain().clone(),
+        )
+        .put(key(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+
+        let shell = source_heap.with_term_scope(|mut heap| {
+            let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                let child = builder.existing(roots.first().unwrap())?;
+                let tuple = builder.tuple(&[child])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let prepared = heap
+                .prepare_same_vm_owned_term_term_build(
+                    term_lease,
+                    vec![version.lookup(key()).unwrap().unwrap()],
+                    plan,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap();
+            let (built, _, _, incident) = prepared.install().unwrap().into_parts();
+            assert!(!incident);
+            let mut word = heap.nil();
+            built.publish_into(&mut word);
+            heap.detach_owned_term(term_lease, word).unwrap()
+        });
+        kernel
+            .publish_selected_mailbox_payload(
+                &pid,
+                SelectedMailboxPayload::Owned(shell),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                false,
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let (empty, source) = version.erase(key()).unwrap().into_parts();
+        let source = source.unwrap();
+        source.retire();
+        drop((version, empty, source_heap));
+        let delivery = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_persistent_term_release_request(source.clone())
+            .unwrap();
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        let before = kernel.gc_accounting.totals();
+        kernel.drain_native_process_signals_with_service(&pid, true, None, None, None);
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process
+                .persistent_literal_release_native_phase()),
+            Some(Some(Phase::Copy {
+                max_heap_reported: false
+            }))
+        );
+        assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+        assert!(kernel.gc_source_is_frozen(&pid));
+        let (state, residents, _) = kernel.split_resident_gc_owner(&pid).unwrap();
+        let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
+        assert_eq!(
+            lease.with_taskless_gc_scope(|_, _, _| panic!("frozen ordinary scope")),
+            Err::<(), _>(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease)
+        );
+        lease
+            .with_taskless_literal_release_scope(|process, mut heap, _| {
+                let before = heap.observation();
+                let allocation = heap
+                    .prepare_retired_persistent_literal_allocation(
+                        &source,
+                        dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: None,
+                            kill: false,
+                            include_shared_binaries: false,
+                            off_heap_mailbox: false,
+                            check_minor_before_full: false,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                let refused = heap.copy_retired_persistent_literals(
+                    state.term_domain_lease(),
+                    &source,
+                    allocation,
+                    |_| {
+                        Err::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        )
+                    },
+                );
+                assert!(matches!(
+                    refused,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation
+                    ))
+                ));
+                assert_eq!(heap.observation(), before);
+                assert!(process.persistent_literal_release_freezes_source());
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+        if kill {
+            kernel.exit_process(&pid, ExitReason::Killed);
+            assert!(
+                !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
+            );
+        } else {
+            assert_eq!(
+                kernel.complete_native_persistent_literal_release(&pid),
+                Ok(true)
+            );
+            assert!(!kernel.gc_source_is_frozen(&pid));
+            assert_eq!(
+                kernel.with_resident(&pid, |process| process
+                    .has_pending_persistent_literal_release()),
+                Some(false)
+            );
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_taskless_gc_scope(|process, heap, _| {
+                    assert_eq!(process.inbox.message_len(), 1);
+                    assert!(heap.observation().old_len > 0);
+                    assert!(!heap.has_persistent_literal_origins());
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+        }
+        assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+    }
+}

@@ -9831,6 +9831,52 @@ impl<'store> RunLease<'store> {
             TasklessResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.with_taskless_gc_scope_inner(false, run)
+    }
+
+    /// Advance only the same accepted release while its Copy phase freezes
+    /// ordinary Taskless heap mutation.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_taskless_literal_release_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if self.process().ready_persistent_literal_release().is_none() {
+            return Err(ResidentRootAuthorityBlock::LiteralRelease);
+        }
+        self.with_taskless_gc_scope_inner(true, run)
+    }
+
+    #[cfg(feature = "beam")]
+    fn validate_taskless_literal_release_access(&self) -> Result<(), ResidentRootAuthorityBlock> {
+        if self.process().persistent_literal_release_freezes_source()
+            && !matches!(
+                self.process().status,
+                dreamvm_process::ProcessStatus::Exiting(_) | dreamvm_process::ProcessStatus::Exited
+            )
+        {
+            return Err(ResidentRootAuthorityBlock::LiteralRelease);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    fn with_taskless_gc_scope_inner<R>(
+        &mut self,
+        literal_release: bool,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if !literal_release {
+            self.validate_taskless_literal_release_access()?;
+        }
         self.validate_gc_root_authority()?;
         if self.body().execution.kind() != ResidentExecutionKind::Taskless {
             return Err(ResidentRootAuthorityBlock::Execution(
@@ -9868,6 +9914,7 @@ impl<'store> RunLease<'store> {
             TasklessResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_taskless_literal_release_access()?;
         self.validate_gc_root_authority_with(|lease| {
             lease.prevalidate_pinned_activation(activation)
         })?;
@@ -9907,6 +9954,7 @@ impl<'store> RunLease<'store> {
             Option<CurrentPendingResidentAction<'scope>>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_taskless_literal_release_access()?;
         self.validate_gc_root_authority()?;
         if self.body().execution.kind() != ResidentExecutionKind::Taskless {
             return Err(ResidentRootAuthorityBlock::Execution(
