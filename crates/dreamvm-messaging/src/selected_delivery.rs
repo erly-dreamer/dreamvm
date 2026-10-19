@@ -682,7 +682,6 @@ enum NodeReasonDraft {
     SendNetTickFailed,
     ConnectionClosed,
     Foreign(usize),
-    #[cfg(feature = "selected-node-info-list-tail-cursor")]
     ForeignOwned(OwnedTerm),
 }
 
@@ -704,7 +703,6 @@ impl NodeInfoDraft {
             Some(NodeReasonDraft::Foreign(role)) => {
                 Some(NodeDownReason::Foreign(roles.get_mut(role)?.take()?))
             }
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             Some(NodeReasonDraft::ForeignOwned(owner)) => Some(NodeDownReason::Foreign(owner)),
         };
         Some(NodeInfo {
@@ -1090,17 +1088,9 @@ enum MetadataKind {
 #[derive(Clone)]
 enum MetadataTask {
     NodeStart(OwnedTermRolePath),
-    #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-    NodeList(OwnedTermRolePath),
-    #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-    NodePair(OwnedTermRolePath),
-    #[cfg(feature = "selected-node-info-list-tail-cursor")]
     NodeListCursor(OwnedTerm),
-    #[cfg(feature = "selected-node-info-list-tail-cursor")]
     NodePairCursor(OwnedTerm),
-    #[cfg(feature = "selected-node-info-list-tail-cursor")]
     NodeKeyCursor(OwnedTerm),
-    #[cfg(feature = "selected-node-info-list-tail-cursor")]
     NodeValueCursor {
         key: Atom,
         pair: OwnedTerm,
@@ -1196,12 +1186,9 @@ impl SelectedMetadata {
             MetadataTask::NodeStart(path)
             | MetadataTask::PgList(path)
             | MetadataTask::PgHead(path) => Some(path.clone()),
-            #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-            MetadataTask::NodeList(path) | MetadataTask::NodePair(path) => Some(path.clone()),
             MetadataTask::NodeKey { key, .. } => Some(key.clone()),
             MetadataTask::NodeValue { value, .. } => Some(value.clone()),
             MetadataTask::NodeMap { .. } => None,
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             MetadataTask::NodeListCursor(_)
             | MetadataTask::NodePairCursor(_)
             | MetadataTask::NodeKeyCursor(_)
@@ -1216,15 +1203,12 @@ impl SelectedMetadata {
         } else {
             match &task {
                 MetadataTask::NodeMap { .. } => None,
-                #[cfg(feature = "selected-node-info-list-tail-cursor")]
                 MetadataTask::NodeListCursor(owner) | MetadataTask::NodePairCursor(owner) => {
                     Some(read_metadata_root_header(owner)?)
                 }
-                #[cfg(feature = "selected-node-info-list-tail-cursor")]
                 MetadataTask::NodeKeyCursor(pair) => {
                     Some(read_metadata_tuple_field_header(pair, 0)?)
                 }
-                #[cfg(feature = "selected-node-info-list-tail-cursor")]
                 MetadataTask::NodeValueCursor { pair, .. } => {
                     Some(read_metadata_tuple_field_header(pair, 1)?)
                 }
@@ -1249,42 +1233,14 @@ impl SelectedMetadata {
                 }),
                 EnvelopeHeader::Nil => {}
                 EnvelopeHeader::Cons => {
-                    #[cfg(feature = "selected-node-info-list-tail-cursor")]
-                    {
-                        let tail_path = root.cons_tail().map_err(storage)?;
-                        let head_path = root.cons_head().map_err(storage)?;
-                        let [tail, head] = select_metadata_roles(source, [tail_path, head_path])?;
-                        next.push(MetadataTask::NodeListCursor(tail));
-                        next.push(MetadataTask::NodePairCursor(head));
-                    }
-                    #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-                    {
-                        next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
-                        next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
-                    }
+                    let tail_path = root.cons_tail().map_err(storage)?;
+                    let head_path = root.cons_head().map_err(storage)?;
+                    let [tail, head] = select_metadata_roles(source, [tail_path, head_path])?;
+                    next.push(MetadataTask::NodeListCursor(tail));
+                    next.push(MetadataTask::NodePairCursor(head));
                 }
                 _ => return Ok(MetadataStep::Mismatch),
             },
-            #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-            MetadataTask::NodeList(root) => match header.unwrap() {
-                EnvelopeHeader::Nil => {}
-                EnvelopeHeader::Cons => {
-                    next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
-                    next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
-                }
-                _ => return Ok(MetadataStep::Mismatch),
-            },
-            #[cfg(not(feature = "selected-node-info-list-tail-cursor"))]
-            MetadataTask::NodePair(root) => {
-                if !matches!(header.unwrap(), EnvelopeHeader::Tuple(2)) {
-                    return Ok(MetadataStep::Mismatch);
-                }
-                next.push(MetadataTask::NodeKey {
-                    key: root.tuple_field(0).map_err(storage)?,
-                    value: root.tuple_field(1).map_err(storage)?,
-                });
-            }
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             MetadataTask::NodeListCursor(root) => match header.unwrap() {
                 EnvelopeHeader::Nil => {}
                 EnvelopeHeader::Cons => {
@@ -1297,14 +1253,12 @@ impl SelectedMetadata {
                 }
                 _ => return Ok(MetadataStep::Mismatch),
             },
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             MetadataTask::NodePairCursor(pair) => {
                 if !matches!(header.unwrap(), EnvelopeHeader::Tuple(2)) {
                     return Ok(MetadataStep::Mismatch);
                 }
                 next.push(MetadataTask::NodeKeyCursor(pair));
             }
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             MetadataTask::NodeKeyCursor(pair) => {
                 if let EnvelopeHeader::Atom(key) = header.unwrap()
                     && matches!(
@@ -1315,7 +1269,6 @@ impl SelectedMetadata {
                     next.push(MetadataTask::NodeValueCursor { key, pair });
                 }
             }
-            #[cfg(feature = "selected-node-info-list-tail-cursor")]
             MetadataTask::NodeValueCursor { key, pair } => {
                 let header = header.unwrap();
                 let foreign_reason = if key.as_str() == "nodedown_reason"
@@ -1532,7 +1485,6 @@ fn read_metadata_root_header(source: &OwnedTerm) -> Result<EnvelopeHeader, Metad
         .ok_or(MetadataRejection::Storage)
 }
 
-#[cfg(feature = "selected-node-info-list-tail-cursor")]
 fn read_metadata_tuple_field_header(
     source: &OwnedTerm,
     index: usize,

@@ -101,17 +101,14 @@ Across cooperative suspension, the cursor retains the original source plus its
 current same-backing child owners. The 64-member unit control resumes with a
 one-transition budget and checks that at most one PID is added per slice.
 
-NodeInfo proplist decoding remains on its root-relative role paths in the
-ordinary build. The owning-crate-only, default-off
-`selected-node-info-list-tail-cursor` feature compares a constant-depth cursor
-for the application-shaped `{nodeup|nodedown, Node, Info}` list case. The
-candidate retains the existing map path and preserves list order, last-
-duplicate-wins fields, ignored unknown keys, same-backing foreign reasons, and
-original-source fallback for malformed metadata. It adds no facade feature or
-runtime dependency. For an unknown down reason, the candidate retains the
-value from the current pair owner directly; the completed result may return
-the original envelope for retirement while that reason owner still shares its
-backing.
+NodeInfo proplist decoding uses a same-backing tail cursor for the
+application-shaped `{nodeup|nodedown, Node, Info}` list case. Map metadata keeps
+its existing path. The cursor preserves list order, last-duplicate-wins
+fields, ignored unknown keys, same-backing foreign reasons, and original-source
+fallback for malformed metadata. For an unknown down reason, it retains the
+value from the current pair owner directly; the completed result may return the
+original envelope for retirement while that reason owner still shares its
+backing. This adds no facade feature or runtime dependency.
 
 The maintained `dreamvm` `gen_server_ping_pong` consumer also has three fixed
 NodeInfo rows. Each starts an async process, arms `AsyncContext::monitor_nodes`,
