@@ -411,7 +411,7 @@ impl<'a> Context<'a> {
     /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
         let dest = send_destination(&destination, self.host_op_tx)
-        .ok_or_else(|| EffectError::InvalidDestination(destination))?;
+            .ok_or_else(|| EffectError::InvalidDestination(destination))?;
 
         self.queue_selected_send(dest, &message)
     }
@@ -659,10 +659,7 @@ pub enum EffectError {
     VmStopped,
 }
 
-fn send_destination(
-    destination: &EtfTerm,
-    host_op_tx: &RuntimeHostEffects,
-) -> Option<SendDest> {
+fn send_destination(destination: &EtfTerm, host_op_tx: &RuntimeHostEffects) -> Option<SendDest> {
     match destination {
         EtfTerm::Pid(pid) => {
             let identity_domain = host_op_tx.identity_domain();
