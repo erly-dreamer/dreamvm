@@ -30,50 +30,48 @@ fn container_words(
     if let Some(words) = semantic_container_copy_words(header)? {
         return Ok(words);
     }
-    match header {
-        SemanticObjectHeader::Map { pair_count, .. } => {
-            return match object {
-                SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
-                    store.flat_copy_hamt_words(std::iter::empty())
-                }
-                SocketMessageObject::Live(LiveSemanticObject::Resident(
-                    LiveResidentSemanticObject::Descriptor(reference),
-                )) if reference.kind == DescriptorRecordKind::HamtMap => {
-                    let descriptor = source
-                        .live
-                        .owner
-                        .project_hamt_descriptor(reference)
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    descriptor
-                        .store
-                        .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
-                }
-                _ => {
-                    // Large Flat descriptors and raw Fragment pair payloads
-                    // have no cached routes. Reuse canonical key hashing over
-                    // their original borrowed fields, as map iteration does.
-                    let mut routes = Vec::new();
-                    routes.try_reserve_exact(pair_count).map_err(|_| {
-                        PersistentMapRejection::Storage {
-                            stage: "copied map routes",
-                        }
-                    })?;
-                    for key in 0..pair_count {
-                        routes.push(canonical_map_field_hash(source, object, key)?);
-                    }
-                    crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(
-                        |error| match error {
-                            crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
-                            crate::otp_hamt::OtpHamtError::Storage(stage) => {
-                                PersistentMapRejection::Storage { stage }
-                            }
-                            _ => PersistentMapRejection::InvalidFragmentProjection,
-                        },
-                    )
-                }
-            };
+    let SemanticObjectHeader::Map { pair_count, .. } = header else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    match object {
+        SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
+            store.flat_copy_hamt_words(std::iter::empty())
         }
-        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        SocketMessageObject::Live(LiveSemanticObject::Resident(
+            LiveResidentSemanticObject::Descriptor(reference),
+        )) if reference.kind == DescriptorRecordKind::HamtMap => {
+            let descriptor = source
+                .live
+                .owner
+                .project_hamt_descriptor(reference)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            descriptor
+                .store
+                .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
+        }
+        _ => {
+            // Large Flat descriptors and raw Fragment pair payloads
+            // have no cached routes. Reuse canonical key hashing over
+            // their original borrowed fields, as map iteration does.
+            let mut routes = Vec::new();
+            routes
+                .try_reserve_exact(pair_count)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "copied map routes",
+                })?;
+            for key in 0..pair_count {
+                routes.push(canonical_map_field_hash(source, object, key)?);
+            }
+            crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(|error| {
+                match error {
+                    crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
+                    crate::otp_hamt::OtpHamtError::Storage(stage) => {
+                        PersistentMapRejection::Storage { stage }
+                    }
+                    _ => PersistentMapRejection::InvalidFragmentProjection,
+                }
+            })
+        }
     }
 }
 

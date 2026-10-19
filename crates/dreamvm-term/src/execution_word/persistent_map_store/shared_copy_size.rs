@@ -99,17 +99,10 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
         pending.push(Work::Complete(identity, resolved));
         let backing = source.backing()?;
         for index in (0..fields).rev() {
-            let field = if resolved.shape() == FragmentObjectShape::NativeRecord {
-                backing
-                    .native_record_projection(resolved)?
-                    .value(index)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-            } else {
-                *backing
-                    .object_fields(resolved)?
-                    .get(index)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-            };
+            let field = *backing
+                .object_fields(resolved)?
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             match field.decode()? {
                 DecodedFragmentStorageWord::Local(reference) => {
                     pending.push(Work::Object(root, backing.resolve_reference(reference)?));

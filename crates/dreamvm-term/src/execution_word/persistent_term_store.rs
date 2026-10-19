@@ -1446,17 +1446,16 @@ mod tests {
             let vm = VmIdentityDomain::new();
             let key = tuple_fixture(vm.clone(), 17);
             let value = tuple_fixture(vm.clone(), 17);
-            let value_owner = if shared {
-                key.owned.clone()
+            let empty = ResidentPersistentTermStoreVersion::new(vm);
+            let mutation = if shared {
+                let cohort = OwnedTermCohort::new(vec![key.owned.clone(), key.owned]).unwrap();
+                empty
+                    .put_cohort(cohort)
+                    .unwrap_or_else(|_| panic!("the original pair retains its complete cohort"))
             } else {
-                value.owned
+                empty.put(key.owned, value.owned).unwrap()
             };
-            let cohort = OwnedTermCohort::new(vec![key.owned, value_owner]).unwrap();
-            let version = ResidentPersistentTermStoreVersion::new(vm)
-                .put_cohort(cohort)
-                .unwrap_or_else(|_| panic!("the original pair retains its complete cohort"))
-                .into_version()
-                .unwrap();
+            let version = mutation.into_version().unwrap();
             let lookup_key = version.snapshot().unwrap().pop().unwrap().0;
             let (_replacement, release) = version.erase(lookup_key).unwrap().into_parts();
             let release = release.unwrap();
