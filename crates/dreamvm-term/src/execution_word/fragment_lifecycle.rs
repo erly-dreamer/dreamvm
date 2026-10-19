@@ -5970,7 +5970,7 @@ impl FragmentHeapCopySource {
                 .filter_map(|source| source.persistent_borrows.get())
                 .flatten()
                 .find(|borrow| Arc::ptr_eq(&borrow.publication, publication))
-                .map_or_else(|| publication.is_published(), |borrow| borrow.eligible);
+                .map_or_else(|| publication.can_borrow(), |borrow| borrow.eligible);
             borrows.push(PreparedPersistentLiteralBorrow {
                 publication: Arc::clone(publication),
                 eligible,

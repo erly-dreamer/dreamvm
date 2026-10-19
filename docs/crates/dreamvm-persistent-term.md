@@ -136,12 +136,23 @@ preserve sharing before scalar projection. Capacity publishes only after the
 physical copy commits; an exceeded limit retains the original post-Major max
 edge before refusal or a non-killing copy.
 
+Each real new binding selects its borrowing capability from the complete
+sealed key/value area before publication. The same publication cell retains
+that immutable area alongside its one-way retirement state. Equality reuses
+the original selection; lookup and release do not recompute it. Final import
+captures borrowing once per original binding for that destination attempt,
+including detached descendants. Failure retires those invocation-local copy
+sources, so the next attempt observes current eligibility again.
+
 Unique internal-map and native-record container sizing remains unqualified.
-Those sources return no complete quantity rather than authorizing a partial
-OLD reservation. This is a private checkpoint, not a new supported refusal for
-persistent maps. Unread-message purpose and the late ingress/private-birth
-cutoff also remain unfinished. The partial runtime join does not qualify
-borrowing for publication.
+A binding containing either in its key or value keeps ordinary owning-copy
+imports for the whole binding and never queues target literal collection.
+The table-value role still masks inherited module or global origins, so this
+fallback cannot restore an older borrow through its backing. These values
+remain accepted, with their existing global identity/accounting gap. No partial
+or zero area authorizes a reservation. Unread-message purpose and the late
+private-birth cutoff also remain unfinished; the partial runtime join does not
+qualify borrowing for publication.
 
 Each dispatcher pass attempts one captured target or retires one completed
 table source. The same cursor remains retry authority. Normal and fatal target

@@ -227,22 +227,26 @@ impl ResidentPersistentTermRelease {
         self.source.retire();
     }
 
-    /// Count the original sharing-preserving key/value literal area.
+    /// Whether this binding can have process-owned immutable references.
+    ///
+    /// A binding whose complete original area is not qualified retains the
+    /// ordinary owning-copy import path and needs no target literal collection.
+    #[must_use]
+    pub fn requires_literal_collection(&self) -> bool {
+        self.source.publication.literal_area_words().is_some()
+    }
+
+    /// Return the original sharing-preserving key/value literal area.
     ///
     /// The quantity includes the enclosing pair and all original literal
     /// objects, including those no target process still reaches. `None` means
-    /// that an internal container has no qualified unique size yet.
+    /// that this entire binding retains ordinary owning-copy imports. The
+    /// source selects this capability once before its original publication.
     ///
     /// # Errors
-    /// Returns storage refusal, arithmetic overflow or invalid source custody
-    /// before any process heap or release state changes.
+    /// The cached quantity performs no allocation or source traversal.
     pub fn original_area_words(&self) -> Result<Option<usize>, ResidentPersistentTermRejection> {
-        let value = PersistentRoot::from_persistent_term_source(Arc::clone(&self.source));
-        super::persistent_map_store::persistent_literal_area_words(&self.key, &value)?
-            .map(|words| {
-                usize::try_from(words).map_err(|_| ResidentPersistentTermRejection::SystemLimit)
-            })
-            .transpose()
+        Ok(self.source.publication.literal_area_words())
     }
 
     /// Retain the original key and value roots for release-size preparation.
@@ -1064,10 +1068,15 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
     }
 }
 
-fn owned_value_into_root(owned: OwnedTerm) -> PersistentRoot {
+fn owned_value_into_root(
+    owned: OwnedTerm,
+    literal_area_words: Option<core::num::NonZeroUsize>,
+) -> PersistentRoot {
     match owned.storage {
         OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
-        OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_persistent_term_value(root),
+        OwnedTermStorage::FragmentRoot(root) => {
+            PersistentRoot::from_persistent_term_value(root, literal_area_words)
+        }
         OwnedTermStorage::PersistentTermValue(_) => {
             unreachable!("new table sources require the original detached write role")
         }
@@ -1087,7 +1096,35 @@ fn detached_mutation_inputs(
             rejection: ResidentPersistentTermRejection::Invariant,
         });
     }
-    Ok((owned_into_root(key), owned_value_into_root(value)))
+    let area = {
+        let key = key.clone_persistent_root_for_semantics();
+        let value = value.clone_persistent_root_for_semantics();
+        super::persistent_map_store::persistent_literal_area_words(&key, &value)
+            .map_err(ResidentPersistentTermRejection::from)
+            .and_then(|area| {
+                area.map(|words| {
+                    usize::try_from(words)
+                        .ok()
+                        .and_then(core::num::NonZeroUsize::new)
+                        .ok_or(ResidentPersistentTermRejection::SystemLimit)
+                })
+                .transpose()
+            })
+    };
+    let literal_area_words = match area {
+        Ok(area) => area,
+        Err(rejection) => {
+            return Err(ResidentPersistentTermMutationFailure {
+                key,
+                value,
+                rejection,
+            });
+        }
+    };
+    Ok((
+        owned_into_root(key),
+        owned_value_into_root(value, literal_area_words),
+    ))
 }
 
 // A fresh candidate source has never been returned by a lookup or published

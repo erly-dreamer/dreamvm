@@ -262,11 +262,20 @@ pub(super) struct PersistentTermValueSource {
 // Keeping the cell alive retains no term, resource, or user destructor.
 pub(super) struct PersistentTermValuePublication {
     retired: std::sync::atomic::AtomicBool,
+    literal_area_words: Option<core::num::NonZeroUsize>,
 }
 
 impl PersistentTermValuePublication {
     pub(super) fn is_published(&self) -> bool {
         !self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn can_borrow(&self) -> bool {
+        self.literal_area_words.is_some() && self.is_published()
+    }
+
+    pub(super) fn literal_area_words(&self) -> Option<usize> {
+        self.literal_area_words.map(core::num::NonZeroUsize::get)
     }
 
     pub(super) fn retire(&self) {
@@ -469,12 +478,16 @@ const _: () = {
 };
 
 impl PersistentRoot {
-    pub(super) fn from_persistent_term_value(root: SharedFragmentRoot) -> Self {
+    pub(super) fn from_persistent_term_value(
+        root: SharedFragmentRoot,
+        literal_area_words: Option<core::num::NonZeroUsize>,
+    ) -> Self {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
                 publication: Arc::new(PersistentTermValuePublication {
                     retired: std::sync::atomic::AtomicBool::new(false),
+                    literal_area_words,
                 }),
             })),
         }

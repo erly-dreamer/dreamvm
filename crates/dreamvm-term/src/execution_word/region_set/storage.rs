@@ -7399,8 +7399,12 @@ impl<'owner> LiveB5Source<'owner> {
         fragment: &FragmentHeapCopySource,
         root: ResolvedFragmentRoot,
     ) -> Option<(&ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)> {
-        if let Some(origin) = fragment.borrowed_literal_source_origin() {
-            return Some((origin, root));
+        if let Some(origin) = fragment.immutable_literal_source_origin() {
+            // A table-value role supersedes any older detached provenance in
+            // its backing. Retirement cannot reveal that former origin again.
+            return fragment
+                .can_borrow_literal_origin(origin)
+                .then_some((origin, root));
         }
         fragment
             .detached_module_literal_origins()

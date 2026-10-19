@@ -91,7 +91,7 @@ impl PersistentTermState {
         if let Some(release) = release {
             release.retire();
             self.version = replacement;
-            if self.runtime_attached {
+            if self.runtime_attached && release.requires_literal_collection() {
                 self.releases.push_back(release.into());
                 None
             } else {
@@ -505,7 +505,7 @@ impl PersistentTermTable {
     /// Returns a storage rejection before publication or binding retirement.
     pub fn erase_all(&self) -> Result<(), ResidentPersistentTermRejection> {
         let mut current = self.write();
-        let releases = current.version.prepare_all_releases()?;
+        let mut releases = current.version.prepare_all_releases()?;
         if current.runtime_attached {
             current.releases.try_reserve(releases.len()).map_err(|_| {
                 ResidentPersistentTermRejection::Allocation {
@@ -518,14 +518,15 @@ impl PersistentTermTable {
         }
         current.version = ResidentPersistentTermStoreVersion::new(self.vm.clone());
         if current.runtime_attached {
-            current
-                .releases
-                .extend(releases.into_iter().map(Into::into));
-        } else {
-            drop(current);
-            retire_release_roots(releases)
-                .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+            current.releases.extend(
+                releases
+                    .extract_if(.., |release| release.requires_literal_collection())
+                    .map(Into::into),
+            );
         }
+        drop(current);
+        retire_release_roots(releases)
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
 
@@ -725,6 +726,61 @@ mod tests {
         assert_eq!(stopped.persistent_value_is_published(), Some(false));
         assert!(table.take_retired_value().is_none());
         table.put(small(1), tuple(59)).unwrap();
+        table.erase_all().unwrap();
+        assert!(table.take_retired_value().is_none());
+        table.finish_runtime_releases().unwrap();
+    }
+
+    #[test]
+    fn copy_only_bindings_retire_without_dispatcher_work() {
+        use dreamvm_term::external_manifest::ExternalManifestVmOwner;
+        use dreamvm_term::{
+            FragmentObjectShape, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
+            WordCount, WordOffset, execution_word_proof,
+        };
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, fragments) = FragmentVmOwner::new(vm.clone(), manifest).unwrap();
+        let map = || {
+            let proof = execution_word_proof();
+            let id = SegmentId::new(1).unwrap();
+            let offset = WordOffset::new(0).unwrap();
+            let segment = proof.structural_fragment_segment(
+                id,
+                WordCount::new(3).unwrap(),
+                vec![
+                    proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                    proof.fragment_small(1).unwrap(),
+                    proof.fragment_small(7).unwrap(),
+                ],
+                vec![proof.fragment_object_start(offset, FragmentObjectShape::FlatMap)],
+            );
+            let candidate = proof.fragment_storage_seal_candidate(
+                vec![segment],
+                vec![proof.fragment_root_location(FragmentRootShape::Boxed, id, offset)],
+            );
+            let (storage, _) = candidate.seal().unwrap().into_parts();
+            fragments
+                .begin_local(storage, fragments.empty_local_manifest().unwrap())
+                .unwrap()
+                .seal()
+                .unwrap()
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap()
+        };
+        let table = PersistentTermTable::new_runtime_in_domain(vm);
+        table.put(small(1), map()).unwrap();
+        let retained = table.lookup(small(1)).unwrap().unwrap();
+        table.put(small(1), map()).unwrap();
+        assert_eq!(retained.persistent_value_is_published(), Some(true));
+        table.put(small(2), map()).unwrap();
+        assert!(table.erase(small(1)).unwrap());
+        assert_eq!(retained.persistent_value_is_published(), Some(false));
+        assert!(table.take_retired_value().is_none());
         table.erase_all().unwrap();
         assert!(table.take_retired_value().is_none());
         table.finish_runtime_releases().unwrap();
