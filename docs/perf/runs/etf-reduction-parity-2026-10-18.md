@@ -87,12 +87,33 @@ heap large enough that nothing collects; at the default heap it bills 1,599
 against OTP's 557, and a 10,000-deep decode bills 61,262 against 26,931. That
 is garbage-collection billing, not the codec.
 
+## Second pass
+
+The precharge API in dreamvm-term and dreamvm-gc is deleted, and the stateless
+resident BIF growth path stops billing its count and inventory passes. More
+rates now match the pinned OTP, per call:
+
+| case | before | after | OTP |
+|---|---|---|---|
+| `re:run`, early match, 240 KB subject | 30,014 | 22 | 1 |
+| `re:run`, no match, 240 KB subject | 30,017 | 1,891 | 1,876 |
+| `binary:copy`, 1 MB | 15,626 | 4,016 | 4,001 |
+| `binary:decode_unsigned`, 200 KB | 396 | 8 | 1 |
+| `maps:from_list`, 1000 pairs | 702 | 641 | 635 to 664 |
+| `maps:from_list`, 10 pairs | 5 | 2 | 1 |
+| `binary:longest_common_prefix` | 316,461 | 316,460 | 316,465 |
+
+OTP's `binary:copy` copies everything left on its trap in one step and bumps
+the process by at most the reductions it has left, so a call bills one slot's
+worth however large the result is.
+
 ## Open
 
 - OTP's Aho-Corasick cost is not linear in the subject (200 KB bills 4,004,
   800 KB bills 8,006); DREAM bills fifty bytes a reduction.
-- Small `maps:from_list` calls bill one reduction an association where OTP
-  bills a flat two up to 32 associations.
 - Garbage-collection billing at the default heap, above.
-- Other yielding BIFs were not measured: `binary:copy`,
-  `binary:longest_common_*`, `re`, `zlib`, jiffy.
+- `re:run` with `global` bills about 40,000 for 20,000 matches where OTP bills
+  60,000: the per-match tuple and loop work is not matched.
+- The `=:=` on a large term in the ETF row, owned by the equality engine
+  design.
+- Not measured: `zlib`, jiffy, the file BIFs.
