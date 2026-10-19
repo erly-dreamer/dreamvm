@@ -3062,18 +3062,8 @@ async fn closing_output_wakes_home_after_final_write_cancel_or_clear() {
 
 #[tokio::test]
 async fn canonical_close_keeps_same_resource_until_output_retirement() {
-    struct ClosingMembership;
-    impl dreamvm_resources::port_membership::SelectedPortMembership for ClosingMembership {
-        fn is_live(&self, _: u64) -> bool {
-            false
-        }
-        fn linked_ports(&self, _: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
-            Ok(Vec::new())
-        }
-    }
     let domain = dreamvm_term::VmIdentityDomain::new();
     let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-    let port = domain.mint_port(1).unwrap();
     let owner = domain.mint_pid(1, 0).unwrap();
     let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
     let resource = dreamvm_resources::Resource::new_unregistered(
@@ -3093,16 +3083,7 @@ async fn canonical_close_keeps_same_resource_until_output_retirement() {
         }
     }
     let pending = crate::resource::PendingSocketSend::admit(&inner, 3).unwrap();
-    let canonical = crate::ClassicPortResource::from_resource_ref(
-        &resource.as_resource_ref(),
-        crate::ClassicBirthRegistry::Tcp(Arc::new(crate::tcp::TcpRegistry::new())),
-        port,
-        domain.clone(),
-        Arc::new(ClosingMembership),
-        Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
-        Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
-    )
-    .unwrap();
+    let canonical = closing_resource(&resource, &domain);
     let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
     canonical.close_with_reason(&normal, &normal).unwrap();
     assert!(resource.with_value(|_| ()).is_ok());
@@ -3117,4 +3098,93 @@ async fn canonical_close_keeps_same_resource_until_output_retirement() {
     canonical.finish_output_flush();
     assert!(resource.with_value(|_| ()).is_err());
     assert!(canonical.as_resource_ref().is_closed());
+}
+
+fn closing_resource(
+    resource: &dreamvm_resources::Resource<SocketState>,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> crate::ClassicPortResource {
+    struct ClosingMembership;
+    impl dreamvm_resources::port_membership::SelectedPortMembership for ClosingMembership {
+        fn is_live(&self, _: u64) -> bool {
+            false
+        }
+        fn linked_ports(&self, _: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+            Ok(Vec::new())
+        }
+    }
+    crate::ClassicPortResource::from_resource_ref(
+        &resource.as_resource_ref(),
+        crate::ClassicBirthRegistry::Tcp(Arc::new(crate::tcp::TcpRegistry::new())),
+        domain.mint_port(1).unwrap(),
+        domain.clone(),
+        Arc::new(ClosingMembership),
+        Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+        Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone())),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn poisoned_closing_resource_releases_blocked_output_with_runtime_alive() {
+    use classic_output::PreparedClassicSocketSend;
+    use std::future::Future;
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    let resource = dreamvm_resources::Resource::new_unregistered(
+        SocketState::new(
+            AcceptedStream::Unix(sender),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap(),
+    );
+    let inner = resource.with_value(SocketState::clone_inner).unwrap();
+    let total = 1 << 20;
+    let mut first = PreparedClassicSocketSend::prepare(inner.clone(), vec![7; total], false);
+    first.admit();
+    let queued = inner.stats.pending_output_bytes();
+    assert!(queued > 0 && queued < u64::try_from(total).unwrap());
+    let physical = total - usize::try_from(queued).unwrap();
+    let mut second = PreparedClassicSocketSend::prepare(inner.clone(), b"stale".to_vec(), false);
+    second.admit();
+    let mut first = Box::pin(first.finish());
+    let mut second = Box::pin(second.finish());
+    assert!(std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending())).await);
+    assert!(std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await);
+    let canonical = closing_resource(&resource, &domain);
+    let alias = resource.as_resource_ref();
+    let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+    canonical.close_with_reason(&normal, &normal).unwrap();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = resource.with_value(|_| panic!("poison the retained original value"));
+        }))
+        .is_err()
+    );
+    canonical.stop_output_flush();
+    canonical.finish_output_flush();
+    tokio::time::timeout(std::time::Duration::from_secs(3), first)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inner.stats.pending_output_bytes(), 0);
+    drop(inner);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        peer.read_to_end(&mut bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(bytes, vec![7; physical]);
+    assert!(alias.is_closed());
+    // Both Resource aliases and the external Tokio runtime still exist here.
+    tokio::task::yield_now().await;
 }
