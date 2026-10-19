@@ -41,6 +41,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(self.advance_after_intercept(is_tail));
             }
         }
+        // A paid original call whose slot is exhausted stops before more table
+        // work, whether the call is fresh or a settlement already under way:
+        // the settlement keeps its state and continues from the next slot's
+        // fresh budget. Without this stop an exhausted budget never ends the
+        // slot, because an external call is no longer a top-of-instruction
+        // yield point.
+        if self.process.paid_call_source.is_some() && self.call_prebody_stop_due() {
+            return Some(Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            }));
+        }
         let (operation, static_function) = if static_module == "erts_internal" {
             dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?
         } else {
