@@ -7181,7 +7181,7 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
     );
     owner
         .with_owner_term_ref(roots[0], |root| {
-            assert_eq!(root.as_pid().unwrap(), Some(pid))
+            assert_eq!(root.with_pid(|value| value == &pid).unwrap(), Some(true))
         })
         .unwrap();
     owner
