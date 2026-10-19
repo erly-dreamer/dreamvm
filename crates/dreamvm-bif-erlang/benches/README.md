@@ -100,20 +100,14 @@ Compare matched frozen binaries with seven A/A and seven interleaved A/B pairs,
 reporting instructions, cycles, total child CPU and peak RSS. Retain populated
 and multiworker controls, all digests, source/fixture hashes and build metadata.
 
-# Selected call-profile admission
+# Call-profile admission workload
 
 `selected_call_profile_admission` runs the committed `profile_admission_probe`
-fixture through the ordinary BIF scheduler. Build the baseline and candidate
-with the same command and ordinary release profile; enable only the owning
-crate's `selected-call-profile-demand-marks` feature for the candidate:
+fixture through the ordinary BIF scheduler:
 
 ```sh
 cargo build --release -p dreamvm-bif-erlang \
   --bench selected_call_profile_admission --message-format=json-render-diagnostics
-cargo build --release -p dreamvm-bif-erlang \
-  --bench selected_call_profile_admission \
-  --features selected-call-profile-demand-marks \
-  --message-format=json-render-diagnostics
 ```
 
 Run one fixed row per invocation, with one CPU per scheduler driver in
@@ -140,7 +134,3 @@ command prints exact stable profile-count arrays and a
 count-only `work_digest`; it omits volatile PIDs, elapsed time, and allocated
 word totals. Setup, profile readback/destruction, stop/reap, VM construction,
 fixture activation, and scheduler drain remain included in child CPU and RSS.
-
-Compare the baseline against the feature-enabled candidate on the same CPU
-set. Retain all seven rows, exact stdout, 7 A/A and 7 interleaved A/B pairs,
-instructions, cycles, child CPU, peak RSS, and full ordinary build bindings.

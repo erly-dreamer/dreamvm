@@ -6523,8 +6523,6 @@ pub fn admit_selected_call_profiles(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rows = Vec::new();
     rows.try_reserve_exact(sessions.sessions.len())?;
-    #[cfg(not(feature = "selected-call-profile-demand-marks"))]
-    marks.try_reserve_exact(sessions.sessions.len().saturating_mul(2))?;
     for (session, registry) in &mut sessions.sessions {
         let count = if profile_pattern_is_active(&registry.call_count_patterns, &concrete) {
             registry.call_counts.try_reserve(1)?;
@@ -6557,7 +6555,6 @@ pub fn admit_selected_call_profiles(
                         .map(|mfa| (mfa, frame.incarnation))
                 })
                 .transpose()?;
-            #[cfg(feature = "selected-call-profile-demand-marks")]
             marks.try_reserve(1)?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,
@@ -6599,7 +6596,6 @@ pub fn admit_selected_call_profiles(
                         .map(|mfa| (mfa, frame.incarnation))
                 })
                 .transpose()?;
-            #[cfg(feature = "selected-call-profile-demand-marks")]
             marks.try_reserve(1)?;
             marks.push(SelectedCallTimeReturnMark {
                 session_id: *session,

@@ -146,12 +146,10 @@ restoring the previous installed cursor on return or caught unwind without
 incrementing it again. Paused installed classes retain allocation accounting
 for existing frames; disabled or restarted cursors reject stale return marks.
 
-The private `selected-call-profile-demand-marks` selector compares return-mark
-reservation against actual profile-class matches. The harness-free
-`selected_call_profile_admission` consumer drives the same allocating
-`work/2` fixture through off, count-only, unassociated time/memory, associated
-time, associated memory, and mixed-session rows. Its threaded row places one
-worker on each of four `SchedulerSet` homes with DREAM's selected `spawn_opt/4`
+The harness-free `selected_call_profile_admission` consumer drives the same
+allocating `work/2` fixture through off, count-only, unassociated time/memory,
+associated time, associated memory, and mixed-session rows. The threaded row
+places one worker on each of four `SchedulerSet` homes with DREAM's selected `spawn_opt/4`
 scheduler option and checks each worker's reported `system_info(scheduler_id)`.
 Every call-count session observes all four workers, while each time/memory
 session is associated with its own worker. The consumer checks exact call

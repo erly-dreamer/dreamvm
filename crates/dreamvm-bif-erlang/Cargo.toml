@@ -12,10 +12,6 @@ default = []
 # Private owning-crate consumer for the selected Unicode conversion window.
 unicode-borrowed-window-consumer = []
 
-# Compare demand-driven return-mark reservation with the default eager reserve.
-# This is a private, default-off profiling admission experiment.
-selected-call-profile-demand-marks = []
-
 # Private normal-library workload; the scheduler support is a dev dependency.
 prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
 
