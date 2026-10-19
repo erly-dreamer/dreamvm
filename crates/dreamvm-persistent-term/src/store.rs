@@ -87,40 +87,69 @@ impl PersistentTermState {
         &mut self,
         replacement: ResidentPersistentTermStoreVersion,
         release: Option<ResidentPersistentTermRelease>,
-    ) -> Option<ResidentPersistentTermRelease> {
-        if let Some(release) = release {
+    ) -> RetiredPublication {
+        if let Some(release) = release.as_ref() {
             release.retire();
-            self.version = replacement;
+        }
+        let previous = std::mem::replace(&mut self.version, replacement);
+        let release = release.and_then(|release| {
             if self.runtime_attached && release.requires_literal_collection() {
                 self.releases.push_back(release.into());
                 None
             } else {
                 Some(release)
             }
-        } else {
-            self.version = replacement;
-            None
-        }
+        });
+        RetiredPublication { previous, release }
     }
+}
+
+// The previous Store also retains compound keys whose value is immediate.
+// Its canonical consuming visitor retires each root independently off-loan.
+struct RetiredPublication {
+    previous: ResidentPersistentTermStoreVersion,
+    release: Option<ResidentPersistentTermRelease>,
+}
+
+fn retire_publication(
+    retired: Option<RetiredPublication>,
+    unused: impl IntoIterator<Item = OwnedTerm>,
+) -> std::thread::Result<()> {
+    let (previous, release) = retired.map_or((None, None), |retired| {
+        (Some(retired.previous), retired.release)
+    });
+    let roots = release
+        .into_iter()
+        .flat_map(|source| {
+            let (key, value) = source.into_original_roots();
+            [key, value]
+        })
+        .chain(unused);
+    let incident = retire_owned_roots(roots);
+    drop(previous);
+    incident
 }
 
 fn retire_release_roots(
     releases: impl IntoIterator<Item = ResidentPersistentTermRelease>,
 ) -> std::thread::Result<()> {
-    let mut first = None;
-    for source in releases {
+    retire_owned_roots(releases.into_iter().flat_map(|source| {
         let (key, value) = source.into_original_roots();
-        for root in [key, value] {
-            if let Err(incident) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root)))
+        [key, value]
+    }))
+}
+
+fn retire_owned_roots(roots: impl IntoIterator<Item = OwnedTerm>) -> std::thread::Result<()> {
+    let mut first = None;
+    for root in roots {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root)))
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else if let Err(nested) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
             {
-                if first.is_none() {
-                    first = Some(incident);
-                } else if let Err(nested) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-                {
-                    std::mem::forget(nested);
-                }
+                std::mem::forget(nested);
             }
         }
     }
@@ -219,7 +248,7 @@ impl PersistentTermTable {
         &self,
         key: OwnedTerm,
     ) -> Result<Option<OwnedTerm>, ResidentPersistentTermLookupFailure> {
-        self.read().version.lookup(key)
+        self.snapshot_version().lookup(key)
     }
 
     /// Atomically install one key-value pair unless the value is exactly equal.
@@ -241,10 +270,12 @@ impl PersistentTermTable {
                 key, value,
             ));
         }
-        let (replacement, release) = current.version.put(key, value)?.into_parts();
-        let unqueued = replacement.and_then(|replacement| current.publish(replacement, release));
+        let mut mutation = current.version.put(key, value)?;
+        let unused = mutation.take_unused_inputs();
+        let (replacement, release) = mutation.into_parts();
+        let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_release_roots(unqueued)
+        retire_publication(retired, unused.into_iter().flatten())
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
@@ -270,10 +301,12 @@ impl PersistentTermTable {
         if !current.reserve_release() {
             return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(cohort));
         }
-        let (replacement, release) = current.version.put_cohort(cohort)?.into_parts();
-        let unqueued = replacement.and_then(|replacement| current.publish(replacement, release));
+        let mut mutation = current.version.put_cohort(cohort)?;
+        let unused = mutation.take_unused_inputs();
+        let (replacement, release) = mutation.into_parts();
+        let retired = replacement.map(|replacement| current.publish(replacement, release));
         drop(current);
-        retire_release_roots(unqueued)
+        retire_publication(retired, unused.into_iter().flatten())
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
@@ -309,27 +342,21 @@ impl PersistentTermTable {
                 key, value,
             ));
         }
-        let mutation = current.version.put_if_changed(key, value)?;
-        match mutation.outcome() {
-            ResidentPersistentTermPutNewOutcome::Inserted => {
-                let (replacement, release) = mutation.into_parts();
-                let unqueued = current.publish(
-                    replacement.expect("a changed persistent term prepares one Store version"),
-                    release,
-                );
-                drop(current);
-                retire_release_roots(unqueued)
-                    .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
-                Ok(true)
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
-                debug_assert!(mutation.into_version().is_none());
-                Ok(false)
-            }
-            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
+        let mut mutation = current.version.put_if_changed(key, value)?;
+        let changed = match mutation.outcome() {
+            ResidentPutNewOutcome::Inserted => true,
+            ResidentPutNewOutcome::AlreadyPresentSame => false,
+            ResidentPutNewOutcome::AlreadyPresentDifferent => {
                 unreachable!("put_if_changed replaces every different value")
             }
-        }
+        };
+        let unused = mutation.take_unused_inputs();
+        let (replacement, release) = mutation.into_parts();
+        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        drop(current);
+        retire_publication(retired, unused.into_iter().flatten())
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        Ok(changed)
     }
 
     /// Atomically install an absent key or compare its existing value exactly.
@@ -349,15 +376,14 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        let mutation = current.version.put_new(key, value)?;
+        let mut mutation = current.version.put_new(key, value)?;
         let outcome = mutation.outcome();
-        if outcome == ResidentPutNewOutcome::Inserted {
-            current.version = mutation
-                .into_version()
-                .expect("an inserted persistent term prepares one Store version");
-        } else {
-            debug_assert!(mutation.into_version().is_none());
-        }
+        let unused = mutation.take_unused_inputs();
+        let (replacement, release) = mutation.into_parts();
+        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        drop(current);
+        retire_publication(retired, unused.into_iter().flatten())
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(outcome)
     }
 
@@ -385,15 +411,14 @@ impl PersistentTermTable {
         cohort: OwnedTermCohort,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
-        let mutation = current.version.put_new_cohort(cohort)?;
+        let mut mutation = current.version.put_new_cohort(cohort)?;
         let outcome = mutation.outcome();
-        if outcome == ResidentPutNewOutcome::Inserted {
-            current.version = mutation
-                .into_version()
-                .expect("an inserted persistent-term cohort prepares one Store version");
-        } else {
-            debug_assert!(mutation.into_version().is_none());
-        }
+        let unused = mutation.take_unused_inputs();
+        let (replacement, release) = mutation.into_parts();
+        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        drop(current);
+        retire_publication(retired, unused.into_iter().flatten())
+            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(outcome)
     }
 
@@ -408,12 +433,13 @@ impl PersistentTermTable {
         if !current.reserve_release() {
             return Err(ResidentPersistentTermEraseFailure::allocation_refused(key));
         }
-        let erased = current.version.erase(key)?;
+        let mut erased = current.version.erase(key)?;
+        let unused_key = erased.take_unused_key();
         let removed = erased.removed();
         let (replacement, release) = erased.into_parts();
-        let unqueued = current.publish(replacement, release);
+        let retired = current.publish(replacement, release);
         drop(current);
-        retire_release_roots(unqueued)
+        retire_publication(Some(retired), unused_key)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(removed)
     }
@@ -516,7 +542,10 @@ impl PersistentTermTable {
         for release in &releases {
             release.retire();
         }
-        current.version = ResidentPersistentTermStoreVersion::new(self.vm.clone());
+        let previous = std::mem::replace(
+            &mut current.version,
+            ResidentPersistentTermStoreVersion::new(self.vm.clone()),
+        );
         if current.runtime_attached {
             current.releases.extend(
                 releases
@@ -525,8 +554,9 @@ impl PersistentTermTable {
             );
         }
         drop(current);
-        retire_release_roots(releases)
-            .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
+        let incident = retire_release_roots(releases);
+        drop(previous);
+        incident.unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
     }
 
@@ -558,6 +588,120 @@ mod tests {
 
     fn small(value: i64) -> OwnedTerm {
         OwnedTerm::portable_small(value).unwrap()
+    }
+
+    struct ReentrantResource {
+        table: std::sync::Weak<PersistentTermTable>,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+        unlocked: Arc<std::sync::atomic::AtomicBool>,
+        panic: bool,
+    }
+
+    impl Drop for ReentrantResource {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            let table = self.table.upgrade().unwrap();
+            self.unlocked
+                .fetch_and(table.current.try_write().is_ok(), Ordering::SeqCst);
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            if self.panic {
+                panic!("persistent table test resource retirement");
+            }
+        }
+    }
+
+    impl dreamvm_term::ErasedResource for ReentrantResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn table_retires_query_candidates_and_inline_value_keys_outside_loans() {
+        use dreamvm_term::{
+            AtomIndex, PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
+            ResourceRef, TermBuildRootMap, VmIdentityRuntimeOwner,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = Arc::new(PersistentTermTable::new_runtime_in_domain(vm));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let resource = |panic| {
+            let resource = ResourceRef::from_erased(
+                Arc::new(ReentrantResource {
+                    table: Arc::downgrade(&table),
+                    drops: drops.clone(),
+                    unlocked: unlocked.clone(),
+                    panic,
+                }),
+                "ReentrantResource",
+            );
+            let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
+                let resource = builder.resource(resource)?;
+                builder.select_result(resource)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+            let mut heap = RegionSetOwner::build_empty(&lease).unwrap();
+            let built = heap
+                .install_prepared_term_build(
+                    &lease,
+                    Box::new([]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    prepared,
+                )
+                .unwrap();
+            let value = heap
+                .detach_fragment_root_batch(&lease, &[built.exported_root])
+                .unwrap()
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap();
+            heap.close();
+            value
+        };
+        // A missing lookup releases its query only after the read snapshot.
+        assert!(table.lookup(resource(false)).unwrap().is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        // Insert-if-absent consumes this different candidate without storing it.
+        table.put(small(1), small(7)).unwrap();
+        assert_eq!(
+            table.put_new(small(1), resource(false)).unwrap(),
+            ResidentPutNewOutcome::AlreadyPresentDifferent
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        let key = resource(false);
+        let query = key.clone();
+        table.put(key, small(7)).unwrap();
+        table.put(query.clone(), small(7)).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(table.erase(query).unwrap());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        // The original Store terminal independently contains both hostile keys.
+        table.put(resource(true), small(7)).unwrap();
+        table.put(resource(true), small(9)).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table.erase_all())).is_ok()
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        assert!(unlocked.load(Ordering::SeqCst));
+        assert!(table.take_retired_value().is_none());
+        assert_eq!(table.info().unwrap().0, 0);
     }
 
     #[test]

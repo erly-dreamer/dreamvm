@@ -289,6 +289,7 @@ pub struct ResidentPersistentTermMutation {
     version: Option<ResidentPersistentTermStoreVersion>,
     outcome: ResidentPersistentTermPutNewOutcome,
     release: Option<ResidentPersistentTermRelease>,
+    unused_inputs: Option<[OwnedTerm; 2]>,
 }
 
 impl ResidentPersistentTermMutation {
@@ -296,6 +297,17 @@ impl ResidentPersistentTermMutation {
     #[must_use]
     pub const fn outcome(&self) -> ResidentPersistentTermPutNewOutcome {
         self.outcome
+    }
+
+    /// Withdraw candidate roles that comparison leaves unused.
+    ///
+    /// The table takes these before consuming the result and retires each
+    /// outside its publication loan. Ordinary standalone consumers may drop
+    /// the complete mutation result normally.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_unused_inputs(&mut self) -> Option<[OwnedTerm; 2]> {
+        self.unused_inputs.take()
     }
 
     /// Consume a changing mutation into its unpublished Store version.
@@ -322,9 +334,17 @@ pub struct ResidentPersistentTermErase {
     version: ResidentPersistentTermStoreVersion,
     removed: bool,
     release: Option<ResidentPersistentTermRelease>,
+    unused_key: Option<OwnedTerm>,
 }
 
 impl ResidentPersistentTermErase {
+    /// Withdraw the original query key for retirement outside a table loan.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_unused_key(&mut self) -> Option<OwnedTerm> {
+        self.unused_key.take()
+    }
+
     /// Whether the exact key was present.
     #[must_use]
     pub const fn removed(&self) -> bool {
@@ -790,14 +810,12 @@ impl ResidentPersistentTermStoreVersion {
             self.store.persistent_term_cohort_value_equals(&key, &value)
         };
         match comparison {
-            Ok(Some(true)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
-                    release: None,
-                })
-            }
+            Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                release: None,
+            }),
             Ok(Some(false) | None) => {
                 let (key, value) = match detached_mutation_inputs(key, value) {
                     Ok(pair) => pair,
@@ -809,6 +827,7 @@ impl ResidentPersistentTermStoreVersion {
                 match self.store.persistent_term_put_cohort(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
+                        unused_inputs: None,
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                         release,
                     }),
@@ -842,19 +861,18 @@ impl ResidentPersistentTermStoreVersion {
             self.store.persistent_term_value_equals(&key, &value)
         };
         match comparison {
-            Ok(Some(true)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
-                    release: None,
-                })
-            }
+            Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                release: None,
+            }),
             Ok(Some(false) | None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
                 match self.store.persistent_term_put_with_release(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
+                        unused_inputs: None,
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                         release,
                     }),
@@ -886,27 +904,24 @@ impl ResidentPersistentTermStoreVersion {
             self.store.persistent_term_value_equals(&key, &value)
         };
         match comparison {
-            Ok(Some(true)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
-                    release: None,
-                })
-            }
-            Ok(Some(false)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
-                    release: None,
-                })
-            }
+            Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                release: None,
+            }),
+            Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                release: None,
+            }),
             Ok(None) => {
                 let (key, value) = detached_mutation_inputs(key, value)?;
                 match self.store.persistent_term_put_with_release(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
+                        unused_inputs: None,
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                         release,
                     }),
@@ -944,22 +959,18 @@ impl ResidentPersistentTermStoreVersion {
             self.store.persistent_term_cohort_value_equals(&key, &value)
         };
         match comparison {
-            Ok(Some(true)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
-                    release: None,
-                })
-            }
-            Ok(Some(false)) => {
-                drop((key, value));
-                Ok(ResidentPersistentTermMutation {
-                    version: None,
-                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
-                    release: None,
-                })
-            }
+            Ok(Some(true)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                release: None,
+            }),
+            Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
+                version: None,
+                unused_inputs: Some([key, value]),
+                outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                release: None,
+            }),
             Ok(None) => {
                 let (key, value) = match detached_mutation_inputs(key, value) {
                     Ok(pair) => pair,
@@ -971,6 +982,7 @@ impl ResidentPersistentTermStoreVersion {
                 match self.store.persistent_term_put_cohort(key, value) {
                     Ok((store, release)) => Ok(ResidentPersistentTermMutation {
                         version: Some(Self { store }),
+                        unused_inputs: None,
                         outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                         release,
                     }),
@@ -992,14 +1004,12 @@ impl ResidentPersistentTermStoreVersion {
     ) -> Result<ResidentPersistentTermErase, ResidentPersistentTermEraseFailure> {
         let key = owned_into_root(key);
         match self.store.persistent_term_remove(&key) {
-            Ok((store, removed, release)) => {
-                drop(key);
-                Ok(ResidentPersistentTermErase {
-                    version: Self { store },
-                    removed,
-                    release,
-                })
-            }
+            Ok((store, removed, release)) => Ok(ResidentPersistentTermErase {
+                version: Self { store },
+                removed,
+                release,
+                unused_key: Some(root_into_owned(key)),
+            }),
             Err(rejection) => Err(ResidentPersistentTermEraseFailure {
                 key: root_into_owned(key),
                 rejection: rejection.into(),
