@@ -189,9 +189,8 @@ did not hold.
   JIT feature, and needs S4's agreement.
 
 Measured against the structural baseline (instructions:u, same workloads,
-interleaved, frame-pointer builds): ring -9.2% (4.25x to 3.86x of the v0.8
-binary), gen_server -6.2% (7.05x to 6.61x), ETF -3.9%, parse -1.9%, boot
--1.5%, counters unchanged. The projection in this decision (ring about 3.1x,
+interleaved, frame-pointer builds): ring -9.0%, gen_server -6.1%, ETF -3.9%, parse
+-1.7%, boot -2.0%, counters unchanged. The projection in this decision (ring about 3.1x,
 gen_server about 3.5x) assumed the send, ingress and install paths read
 through the segment too. They call term functions that open the owner
 afresh, and a ring hop still opens storage 45 times, down from about 60. An

@@ -16,21 +16,20 @@ dispatch obligations word, and cheaper microstate accounting.
 
 ## Result
 
-Frame-pointer builds of the base and the final tree, median of three
-interleaved runs per side.
+Frame-pointer builds of the integration tip before the change and of the tree
+with it, median of three interleaved runs per side.
 
 | Row | Base Minstr | New Minstr | Instructions |
 | --- | ---: | ---: | ---: |
-| ring | 48408 | 43941 | -9.2% |
-| gs | 306448 | 287531 | -6.2% |
-| ETF | 203914 | 196038 | -3.9% |
-| parse | 18409 | 18058 | -1.9% |
-| boot | 675 | 664 | -1.5% |
-| counters | 21410 | 21412 | 0.0% |
+| ring | 49690 | 45227 | -9.0% |
+| gs | 262410 | 246526 | -6.1% |
+| ETF | 204076 | 196160 | -3.9% |
+| parse | 17989 | 17676 | -1.7% |
+| boot | 544 | 533 | -2.0% |
+| counters | 21269 | 21268 | 0.0% |
 
-Task-clock on the shared host moved by -18% to +32% between runs and is not
-reported as evidence. Against the v0.8 binary, ring goes from 4.25x to 3.86x
-and gen_server from 7.05x to 6.61x.
+Task-clock on the shared host moved by -12% to +16% between runs and is not
+reported as evidence.
 
 ## Per-bucket attribution (Minstr, frame-pointer builds)
 
