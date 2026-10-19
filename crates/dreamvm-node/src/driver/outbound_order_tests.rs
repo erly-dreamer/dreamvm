@@ -198,8 +198,8 @@ impl Wire {
         self.runtime.drive(&mut self.primary, &handle);
     }
 
-    /// Frames the raw peer has received since the last call, waiting briefly.
-    fn peer_frames(&mut self) -> Vec<&'static str> {
+    /// Messages the raw peer has received since the last call, waiting briefly.
+    fn peer_messages(&mut self) -> Vec<DistMessage> {
         let events = self
             .rt
             .block_on(self.peer.poll_with_timeout(Duration::from_millis(20)))
@@ -207,10 +207,41 @@ impl Wire {
         events
             .into_iter()
             .filter_map(|event| match event {
-                WireEvent::Message(message) => Some(frame_kind(&message)),
+                WireEvent::Message(message) => Some(*message),
                 _ => None,
             })
             .collect()
+    }
+
+    /// Drive the node until it has nothing outbound left and the peer has been
+    /// quiet for a settle window, returning the messages the peer saw.
+    fn flush_messages(&mut self, route: Route) -> Vec<DistMessage> {
+        self.flush_messages_running(route, false)
+    }
+
+    /// [`Self::flush_messages`], also giving the owning scheduler a slot each turn so
+    /// processes the traffic starts (an inbound spawn) can run.
+    fn flush_messages_running(&mut self, route: Route, run_primary: bool) -> Vec<DistMessage> {
+        let mut messages = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            if run_primary {
+                let _ = self.primary.run_one();
+            }
+            self.turn(route);
+            let chunk = self.peer_messages();
+            if !chunk.is_empty() || self.runtime.node().selected_dist_outbound_pending() {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(300) {
+                return messages;
+            }
+            messages.extend(chunk);
+        }
+        panic!(
+            "the outbound drain never settled; saw {} messages",
+            messages.len()
+        );
     }
 
     /// Drive the node until it has nothing outbound left and the peer has been
@@ -223,23 +254,10 @@ impl Wire {
     /// [`Self::flush`], also giving the owning scheduler a slot each turn so
     /// processes the traffic starts (an inbound spawn) can run.
     fn flush_running(&mut self, route: Route, run_primary: bool) -> Vec<&'static str> {
-        let mut kinds = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut quiet_since = Instant::now();
-        while Instant::now() < deadline {
-            if run_primary {
-                let _ = self.primary.run_one();
-            }
-            self.turn(route);
-            let frames = self.peer_frames();
-            if !frames.is_empty() || self.runtime.node().selected_dist_outbound_pending() {
-                quiet_since = Instant::now();
-            } else if quiet_since.elapsed() >= Duration::from_millis(300) {
-                return kinds;
-            }
-            kinds.extend(frames);
-        }
-        panic!("the outbound drain never settled; saw {kinds:?}");
+        self.flush_messages_running(route, run_primary)
+            .into_iter()
+            .map(|message| frame_kind(&message))
+            .collect()
     }
 
     /// Spawn the fixture, let it produce its signals, and return every frame
@@ -267,6 +285,7 @@ fn frame_kind(message: &DistMessage) -> &'static str {
         DistMessage::GroupLeader { .. } => "group_leader",
         DistMessage::MonitorP { .. } => "monitor",
         DistMessage::DemonitorP { .. } => "demonitor",
+        DistMessage::SpawnRequest { .. } => "spawn_request",
         DistMessage::SpawnReply { .. } => "spawn_reply",
         _ => "other",
     }
@@ -484,4 +503,233 @@ fn a_spawn_reply_reaches_the_wire_before_its_childs_exit() {
         .expect("the SPAWN_REQUEST flushes");
     let kinds = wire.flush_running(Route::Primary, true);
     assert_eq!(kinds, ["spawn_reply", "link_exit"]);
+}
+
+/// A remote send whose payload exceeds the 16 MiB write-buffer watermark is
+/// encoded and streamed to the peer in quanta rather than failing ETF encoding
+/// or rejecting admission.
+#[test]
+fn remote_send_exceeding_write_buffer_watermark_is_delivered_in_full() {
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
+    use dreamvm_nif::Bytes;
+    use dreamvm_sched::fiber::spawn_fiber;
+
+    let mut wire = Wire::new();
+    let remote = wire.remote.clone();
+    let payload_len = 20 * 1024 * 1024;
+    let fiber = FiberFuture::from_body(
+        FiberBuild {
+            label: "large-send".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            fiber
+                .send(remote, Bytes::from(vec![42u8; payload_len]))
+                .expect("a 20 MiB remote payload must admit");
+            selected_normal_completion()
+        },
+    )
+    .expect("alloc large-send fiber");
+    let _sender = spawn_fiber(&mut wire.primary, fiber);
+
+    for _ in 0..100 {
+        if matches!(wire.primary.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+
+    let messages = wire.flush_messages(Route::Primary);
+    let send_message = messages
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                DistMessage::Send { .. } | DistMessage::SendSender { .. }
+            )
+        })
+        .expect("peer must receive the 20 MiB send message");
+    let payload = match send_message {
+        DistMessage::Send { message, .. } | DistMessage::SendSender { message, .. } => message,
+        _ => unreachable!(),
+    };
+    let Term::Binary(ref bytes) = payload else {
+        panic!("expected Term::Binary payload; got {payload:?}");
+    };
+    assert_eq!(bytes.len(), payload_len);
+    assert_eq!(bytes[0], 42);
+    assert_eq!(bytes[payload_len - 1], 42);
+}
+
+/// A remote spawn request whose argument ETF exceeds the 16 MiB write-buffer
+/// watermark is admitted and delivered to the peer, without synthesizing an
+/// artificial `noconnection` reply.
+#[test]
+fn remote_spawn_request_with_large_args_reaches_peer_without_noconnection() {
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
+    use dreamvm_process::DistSpawnReplyState;
+    use dreamvm_sched::fiber::spawn_fiber;
+
+    let mut wire = Wire::new();
+    let peer_node = NodeName::parse("order-peer@127.0.0.1").unwrap();
+    let request_ref = wire
+        .primary
+        .vm_identity_domain()
+        .mint_ref([888, 0, 0])
+        .expect("valid request ref");
+
+    // Spawn a requester fiber on primary that waits for a reply.
+    let fiber = FiberFuture::from_body(
+        FiberBuild {
+            label: "spawn-requester".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            let _ = fiber.recv::<()>();
+            selected_normal_completion()
+        },
+    )
+    .expect("alloc spawn requester fiber");
+    let requester = spawn_fiber(&mut wire.primary, fiber);
+
+    // Let the requester run to wait in recv.
+    for _ in 0..100 {
+        if matches!(wire.primary.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+
+    // Record spawn reply state on the requester.
+    wire.primary.test_with_resident_ops(|residents| {
+        residents.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                connection_epoch: None,
+                peer_node: peer_node.clone(),
+                reply_tag: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "spawn_reply",
+                )),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+    });
+
+    let arg_len = 20 * 1024 * 1024;
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        assert!(roots.is_empty());
+        let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+            42u8;
+            arg_len
+        ]))?;
+        let nil = builder.nil()?;
+        let list = builder.cons(binary, nil)?;
+        builder.select_result(list)
+    })
+    .expect("term plan for 20 MiB spawn argument");
+
+    let (args, incident) = wire
+        .primary
+        .test_with_resident_ops(|residents| {
+            residents.with_term_domain_lease(|lease| {
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    lease,
+                    plan,
+                    |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> {
+                        unreachable!()
+                    },
+                )
+            })
+        })
+        .expect("build large spawn argument");
+    assert!(!incident);
+
+    let request = dreamvm_process::PendingDistSpawnRequest {
+        target_node: peer_node,
+        connection_epoch: None,
+        from: requester.clone(),
+        group_leader: requester.clone(),
+        module: erly_symbols::Atom::known("dist_signal_order"),
+        function: erly_symbols::Atom::known("quick_exit"),
+        arity: 1,
+        args,
+        options: dreamvm_term::OwnedTerm::portable_nil(),
+        trace_token: None,
+        request_ref: request_ref.clone(),
+    };
+
+    wire.primary.test_with_resident_ops(|residents| {
+        residents.queue_dist_spawn_request(request);
+    });
+
+    let messages = wire.flush_messages_running(Route::Primary, true);
+    let spawn_request = messages
+        .into_iter()
+        .find(|message| matches!(message, DistMessage::SpawnRequest { .. }))
+        .expect("peer must receive DistMessage::SpawnRequest");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        from,
+        module,
+        function,
+        arity,
+        arg_list,
+        ..
+    } = spawn_request
+    else {
+        unreachable!();
+    };
+
+    assert_eq!(request_id, request_ref.to_erly());
+    assert_eq!(from, requester.to_erly());
+    assert_eq!(module.as_str(), "dist_signal_order");
+    assert_eq!(function.as_str(), "quick_exit");
+    assert_eq!(arity, 1);
+
+    let Term::List {
+        ref elements,
+        ref tail,
+    } = arg_list
+    else {
+        panic!("expected Term::List; got {arg_list:?}");
+    };
+    assert_eq!(elements.len(), 1);
+    let Term::Binary(bytes) = &elements[0] else {
+        panic!("expected Term::Binary; got {:?}", elements[0]);
+    };
+    assert_eq!(bytes.len(), arg_len);
+    assert_eq!(bytes[0], 42);
+    assert_eq!(bytes[arg_len - 1], 42);
+    assert!(matches!(tail.as_ref(), Term::Nil));
+
+    // Requester must NOT have received an artificial noconnection spawn reply.
+    let (inbox_len, has_reply) = wire
+        .primary
+        .test_with_resident(&requester, |process| {
+            let replies = &process
+                .rare_opt()
+                .expect("rare state")
+                .dist_spawn_reply_state;
+            (
+                process.inbox.message_len(),
+                replies.contains_key(&request_ref),
+            )
+        })
+        .expect("requester must remain resident");
+    assert_eq!(
+        inbox_len, 0,
+        "requester must not receive an artificial noconnection reply"
+    );
+    assert!(
+        has_reply,
+        "pending reply state must remain registered while awaiting peer"
+    );
 }
