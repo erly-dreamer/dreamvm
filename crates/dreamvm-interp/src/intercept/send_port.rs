@@ -766,7 +766,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .port_table
                         .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .selected_port_home(port)
+                        .selected_port_info_home(port)
                         .map(|home| home.is_some())
                     {
                         Ok(true) => {}
