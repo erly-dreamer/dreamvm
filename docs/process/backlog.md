@@ -899,16 +899,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   (`artifact.rs`, `manifest.rs`, `diagnostics.rs`) first, since it touches the
   same lines.
 
-- **ssl client OCSP stapling (`{stapling, ...}` connect option).** OTP's `ssl`
-  client negotiates a certificate status request and validates the staple with
-  `public_key:pkix_ocsp_validate/5` (`lib/ssl/src/tls_handshake_1_3.erl`,
-  `lib/public_key/src/public_key.erl`). `dreamvm-bif-crypto::ocsp`
-  (`validate_staple`, `cert_is_issuer_of`) is a differential-tested mirror of
-  the validator with no production caller, and `public_key:pkix_ocsp_validate/5`
-  has no BIF surface. Expose the validator to BEAM code as
-  `public_key:pkix_ocsp_validate/5` so OTP's `ssl.beam` can call it. The node-wide `[tls] stapling` `dream.toml` knob was removed: OTP has
-  no such switch.
-
 - **Bounded diagnostic rendering.** Large failing ETF values can amplify into
   enormous stderr and expensive Common Test failure processing. Qualify current
   diagnostic output separately from decode/collection, and bound rendering

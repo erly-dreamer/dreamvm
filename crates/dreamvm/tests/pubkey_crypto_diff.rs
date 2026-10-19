@@ -1,13 +1,13 @@
-//! End-to-end differential sweep: `public_key` PEM/DER/sign/verify/pkix + `crypto`
+//! End-to-end differential sweep: `public_key` PEM/DER/sign/verify/pkix/ocsp + `crypto`
 //! hash/mac/sign/verify/generate_key/cipher surfaces -- DREAM vs OTP 29.0.5.
 //!
 //! ## What this proves
 //!
 //! `public_key` is pure-BEAM OTP bytecode (`public_key.beam`, `pubkey_pem.beam`,
-//! etc.); DREAM runs it directly. This probe loads it onto the DREAM scheduler and
-//! drives the full PEM/DER/sign/verify/pkix cycle against real committed PEM
-//! fixtures (RSA 2048, EC P-256, X.509 cert, PKCS#8), verifying that DREAM's
-//! output matches C BEAM OTP 29.0.5 on the same inputs.
+//! `pubkey_ocsp.beam`, etc.); DREAM runs it directly. This probe loads it onto
+//! the DREAM scheduler and drives the full PEM/DER/sign/verify/pkix cycle and the
+//! OCSP stapling validation suite against real fixtures and generated test PKI,
+//! verifying that DREAM's output matches C BEAM OTP 29.0.5 on the same inputs.
 //!
 //! The `crypto` surface (hash/mac/sign/verify/generate_key/cipher) is exercised
 //! as well: deterministic KATs verify byte equality (hash, MAC, RSA PKCS1v1.5
@@ -790,6 +790,504 @@ fn pubkey_crypto_surface_matches_otp() {
     assert!(
         failures.is_empty(),
         "public_key/crypto surface diverged from OTP 29.0.5:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OCSP Stapling & public_key:pkix_ocsp_validate/5 differential test
+// ---------------------------------------------------------------------------
+
+const OCSP_DRIVER_SRC: &str = r#"-module(pubkey_ocsp_probe).
+-export([run/2]).
+-include_lib("public_key/include/public_key.hrl").
+
+-record(ctx, {
+    ca_cert, ca_key,
+    leaf_cert, leaf_key,
+    resp_cert, resp_key,
+    unauth_resp_cert, unauth_resp_key,
+    cert_id
+}).
+
+setup() ->
+    CAKey = public_key:generate_key({namedCurve, ?'secp256r1'}),
+    CAPub = #'ECPoint'{point = CAKey#'ECPrivateKey'.publicKey},
+    CASubject = {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"RootCA">>}}]]},
+    CATbs = #'OTPTBSCertificate'{
+        version = v3,
+        serialNumber = 1,
+        signature = #'SignatureAlgorithm'{algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE},
+        issuer = CASubject,
+        validity = #'Validity'{notBefore = {utcTime, "240101000000Z"}, notAfter = {utcTime, "340101000000Z"}},
+        subject = CASubject,
+        subjectPublicKeyInfo = #'OTPSubjectPublicKeyInfo'{
+            algorithm = #'PublicKeyAlgorithm'{algorithm = ?'id-ecPublicKey', parameters = {namedCurve, ?'secp256r1'}},
+            subjectPublicKey = CAPub
+        },
+        extensions = [
+            #'Extension'{extnID = ?'id-ce-basicConstraints', critical = true, extnValue = #'BasicConstraints'{cA = true}},
+            #'Extension'{extnID = ?'id-ce-keyUsage', critical = false, extnValue = [keyCertSign, cRLSign]}
+        ]
+    },
+    CADer = public_key:pkix_sign(CATbs, CAKey),
+    CACert = public_key:pkix_decode_cert(CADer, otp),
+
+    %% Designated Responder Cert (with id-kp-OCSPSigning)
+    RespKey = public_key:generate_key({namedCurve, ?'secp256r1'}),
+    RespPub = #'ECPoint'{point = RespKey#'ECPrivateKey'.publicKey},
+    RespSubject = {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"OCSPResponder">>}}]]},
+    RespTbs = #'OTPTBSCertificate'{
+        version = v3,
+        serialNumber = 2,
+        signature = #'SignatureAlgorithm'{algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE},
+        issuer = CASubject,
+        validity = #'Validity'{notBefore = {utcTime, "240101000000Z"}, notAfter = {utcTime, "340101000000Z"}},
+        subject = RespSubject,
+        subjectPublicKeyInfo = #'OTPSubjectPublicKeyInfo'{
+            algorithm = #'PublicKeyAlgorithm'{algorithm = ?'id-ecPublicKey', parameters = {namedCurve, ?'secp256r1'}},
+            subjectPublicKey = RespPub
+        },
+        extensions = [
+            #'Extension'{extnID = ?'id-ce-basicConstraints', critical = false, extnValue = #'BasicConstraints'{cA = false}},
+            #'Extension'{extnID = ?'id-ce-keyUsage', critical = false, extnValue = [digitalSignature]},
+            #'Extension'{extnID = ?'id-ce-extKeyUsage', critical = false, extnValue = [?'id-kp-OCSPSigning']}
+        ]
+    },
+    RespDer = public_key:pkix_sign(RespTbs, CAKey),
+    RespPlainCert = public_key:der_decode('Certificate', RespDer),
+
+    %% Unauthorized Responder Cert (lacks id-kp-OCSPSigning)
+    UnauthKey = public_key:generate_key({namedCurve, ?'secp256r1'}),
+    UnauthPub = #'ECPoint'{point = UnauthKey#'ECPrivateKey'.publicKey},
+    UnauthSubject = {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"UnauthResponder">>}}]]},
+    UnauthTbs = #'OTPTBSCertificate'{
+        version = v3,
+        serialNumber = 3,
+        signature = #'SignatureAlgorithm'{algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE},
+        issuer = CASubject,
+        validity = #'Validity'{notBefore = {utcTime, "240101000000Z"}, notAfter = {utcTime, "340101000000Z"}},
+        subject = UnauthSubject,
+        subjectPublicKeyInfo = #'OTPSubjectPublicKeyInfo'{
+            algorithm = #'PublicKeyAlgorithm'{algorithm = ?'id-ecPublicKey', parameters = {namedCurve, ?'secp256r1'}},
+            subjectPublicKey = UnauthPub
+        },
+        extensions = [
+            #'Extension'{extnID = ?'id-ce-basicConstraints', critical = false, extnValue = #'BasicConstraints'{cA = false}},
+            #'Extension'{extnID = ?'id-ce-keyUsage', critical = false, extnValue = [digitalSignature]}
+        ]
+    },
+    UnauthDer = public_key:pkix_sign(UnauthTbs, CAKey),
+    UnauthPlainCert = public_key:der_decode('Certificate', UnauthDer),
+
+    %% Leaf cert
+    LeafKey = public_key:generate_key({namedCurve, ?'secp256r1'}),
+    LeafPub = #'ECPoint'{point = LeafKey#'ECPrivateKey'.publicKey},
+    LeafSubject = {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"Leaf">>}}]]},
+    LeafTbs = #'OTPTBSCertificate'{
+        version = v3,
+        serialNumber = 100,
+        signature = #'SignatureAlgorithm'{algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE},
+        issuer = CASubject,
+        validity = #'Validity'{notBefore = {utcTime, "240101000000Z"}, notAfter = {utcTime, "340101000000Z"}},
+        subject = LeafSubject,
+        subjectPublicKeyInfo = #'OTPSubjectPublicKeyInfo'{
+            algorithm = #'PublicKeyAlgorithm'{algorithm = ?'id-ecPublicKey', parameters = {namedCurve, ?'secp256r1'}},
+            subjectPublicKey = LeafPub
+        },
+        extensions = [
+            #'Extension'{extnID = ?'id-ce-basicConstraints', critical = false, extnValue = #'BasicConstraints'{cA = false}},
+            #'Extension'{extnID = ?'id-ce-keyUsage', critical = false, extnValue = [digitalSignature]}
+        ]
+    },
+    LeafDer = public_key:pkix_sign(LeafTbs, CAKey),
+    LeafCert = public_key:pkix_decode_cert(LeafDer, otp),
+
+    IssuerNameHash = crypto:hash(sha, public_key:der_encode('Name', CASubject)),
+    IssuerKeyHash = crypto:hash(sha, CAKey#'ECPrivateKey'.publicKey),
+    CertID = #'CertID'{
+        hashAlgorithm = #'CertID_hashAlgorithm'{algorithm = ?'id-sha1', parameters = {asn1_OPENTYPE, <<5,0>>}},
+        issuerNameHash = IssuerNameHash,
+        issuerKeyHash = IssuerKeyHash,
+        serialNumber = 100
+    },
+
+    #ctx{
+        ca_cert = CACert, ca_key = CAKey,
+        leaf_cert = LeafCert, leaf_key = LeafKey,
+        resp_cert = RespPlainCert, resp_key = RespKey,
+        unauth_resp_cert = UnauthPlainCert, unauth_resp_key = UnauthKey,
+        cert_id = CertID
+    }.
+
+make_resp(Ctx, SignerKey, SignerSubject, Certs, CertStatus, NonceExt, SigTamper) ->
+    RespExts = case NonceExt of
+        undefined -> asn1_NOVALUE;
+        _ -> [#'Extension'{extnID = ?'id-pkix-ocsp-nonce', critical = false, extnValue = NonceExt}]
+    end,
+    RespData = #'ResponseData'{
+        version = v1,
+        responderID = {byName, SignerSubject},
+        producedAt = "20250101000000Z",
+        responses = [
+            #'SingleResponse'{
+                certID = Ctx#ctx.cert_id,
+                certStatus = CertStatus,
+                thisUpdate = "20250101000000Z",
+                nextUpdate = asn1_NOVALUE,
+                singleExtensions = asn1_NOVALUE
+            }
+        ],
+        responseExtensions = RespExts
+    },
+    RespDataDer = public_key:der_encode('ResponseData', RespData),
+    Sig0 = public_key:sign(RespDataDer, sha256, SignerKey),
+    Sig = case SigTamper of
+        true -> << <<(B bxor 16#FF)>> || <<B>> <= Sig0 >>;
+        false -> Sig0
+    end,
+    BasicResp = #'BasicOCSPResponse'{
+        tbsResponseData = RespData,
+        signatureAlgorithm = #'BasicOCSPResponse_signatureAlgorithm'{algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE},
+        signature = Sig,
+        certs = Certs
+    },
+    BasicRespDer = public_key:der_encode('BasicOCSPResponse', BasicResp),
+    OCSPResp = #'OCSPResponse'{
+        responseStatus = successful,
+        responseBytes = #'ResponseBytes'{responseType = ?'id-pkix-ocsp-basic', response = BasicRespDer}
+    },
+    public_key:der_encode('OCSPResponse', OCSPResp).
+
+ca_subject() ->
+    {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"RootCA">>}}]]}.
+
+resp_subject() ->
+    {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"OCSPResponder">>}}]]}.
+
+unauth_subject() ->
+    {rdnSequence, [[#'AttributeTypeAndValue'{type = ?'id-at-commonName', value = {utf8String, <<"UnauthResponder">>}}]]}.
+
+run(_Dir, <<"valid_ca_signed">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {ok, []} -> <<"ok">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"valid_designated_responder">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.resp_key, resp_subject(), [Ctx#ctx.resp_cert], {good, 'NULL'}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {ok, []} -> <<"ok">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"revoked">>) ->
+    Ctx = setup(),
+    RevInfo = #'RevokedInfo'{revocationTime = "20250101000000Z", revocationReason = keyCompromise},
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {revoked, RevInfo}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revoked, _}}} -> <<"revoked">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"unknown">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {unknown, 'NULL'}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, 'NULL'}}} -> <<"unknown">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"nonce_match">>) ->
+    Ctx = setup(),
+    Nonce = <<4, 8, 1, 2, 3, 4, 5, 6, 7, 8>>,
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, Nonce, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, Nonce, []) of
+        {ok, []} -> <<"nonce_match">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"nonce_mismatch">>) ->
+    Ctx = setup(),
+    NonceA = <<4, 8, 1, 2, 3, 4, 5, 6, 7, 8>>,
+    NonceB = <<4, 8, 9, 9, 9, 9, 9, 9, 9, 9>>,
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, NonceA, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, NonceB, []) of
+        {error, {bad_cert, {revocation_status_undetermined, nonce_mismatch}}} -> <<"nonce_mismatch">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"nonce_missing_in_resp">>) ->
+    Ctx = setup(),
+    Nonce = <<4, 8, 1, 2, 3, 4, 5, 6, 7, 8>>,
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, Nonce, []) of
+        {ok, [{missing, ocsp_nonce}]} -> <<"nonce_missing_in_resp">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"tampered_signature">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, undefined, true),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, ocsp_responder_cert_not_found}}} -> <<"tampered_signature">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"unauthorized_responder">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.unauth_resp_key, unauth_subject(), [Ctx#ctx.unauth_resp_cert], {good, 'NULL'}, undefined, false),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, ocsp_responder_cert_not_found}}} -> <<"unauthorized_responder">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"status_try_later">>) ->
+    Ctx = setup(),
+    Der = public_key:der_encode('OCSPResponse', #'OCSPResponse'{responseStatus = tryLater}),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, tryLater}}} -> <<"status_try_later">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"status_malformed_request">>) ->
+    Ctx = setup(),
+    Der = public_key:der_encode('OCSPResponse', #'OCSPResponse'{responseStatus = malformedRequest}),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, malformedRequest}}} -> <<"status_malformed_request">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"status_unauthorized">>) ->
+    Ctx = setup(),
+    Der = public_key:der_encode('OCSPResponse', #'OCSPResponse'{responseStatus = unauthorized}),
+    case public_key:pkix_ocsp_validate(Ctx#ctx.leaf_cert, Ctx#ctx.ca_cert, Der, undefined, []) of
+        {error, {bad_cert, {revocation_status_undetermined, unauthorized}}} -> <<"status_unauthorized">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"staple_handshake_good">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, undefined, false),
+    StapleState = #{configured => true, status => received_staple, ocsp_nonce => undefined},
+    case ssl_verify(Ctx, [{certificate_status, 1, Der}], StapleState) of
+        {valid, _} -> <<"valid">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"staple_handshake_revoked">>) ->
+    Ctx = setup(),
+    RevInfo = #'RevokedInfo'{revocationTime = "20250101000000Z", revocationReason = keyCompromise},
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {revoked, RevInfo}, undefined, false),
+    StapleState = #{configured => true, status => received_staple, ocsp_nonce => undefined},
+    case ssl_verify(Ctx, [{certificate_status, 1, Der}], StapleState) of
+        {fail, {bad_cert, {revoked, _}}} -> <<"fail_revoked">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"staple_missing_hard_fail">>) ->
+    Ctx = setup(),
+    StapleState = #{configured => true, status => not_received},
+    case ssl_verify(Ctx, [], StapleState) of
+        {fail, {bad_cert, missing_ocsp_staple}} -> <<"missing_ocsp_staple">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"staple_received_valid">>) ->
+    Ctx = setup(),
+    Der = make_resp(Ctx, Ctx#ctx.ca_key, ca_subject(), asn1_NOVALUE, {good, 'NULL'}, undefined, false),
+    StapleState = #{configured => true, status => received_staple, ocsp_nonce => undefined},
+    case ssl_verify(Ctx, [{certificate_status, 1, Der}], StapleState) of
+        {valid, _} -> <<"valid">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end;
+
+run(_Dir, <<"staple_not_configured_valid">>) ->
+    Ctx = setup(),
+    StapleState = #{configured => false},
+    case ssl_verify(Ctx, [], StapleState) of
+        {valid, _} -> <<"valid">>;
+        Other -> list_to_binary(io_lib:format("~p", [Other]))
+    end.
+
+ensure_ssl_loaded() ->
+    _ = code:ensure_loaded(public_key),
+    _ = code:ensure_loaded(ssl_handshake),
+    _ = code:ensure_loaded(ssl_certificate),
+    ok.
+
+ssl_verify(Ctx, CertExts, StaplingState) ->
+    ensure_ssl_loaded(),
+    Id = public_key:pkix_subject_id(Ctx#ctx.leaf_cert),
+    VerifyState = #{
+        role => client,
+        server_name => disable,
+        customize_hostname_check => [],
+        path_len => 1,
+        version => {3, 1},
+        crl_check => false,
+        issuer => Ctx#ctx.ca_cert,
+        certdb => undefined,
+        certdb_ref => undefined,
+        cert_ext => #{Id => CertExts},
+        stapling_state => StaplingState
+    },
+    {ValidationFun, State0} = ssl_handshake:validation_fun_and_state(undefined, VerifyState, [], none),
+    ValidationFun(Ctx#ctx.leaf_cert, <<>>, valid_peer, State0).
+"#;
+
+fn expected_ocsp_cases() -> Vec<(&'static str, &'static str)> {
+    vec![
+        // Case 1: valid CA-signed
+        ("valid_ca_signed", "ok"),
+        // Case 2: valid designated responder with id-kp-OCSPSigning
+        ("valid_designated_responder", "ok"),
+        // Case 3: revoked certificate
+        ("revoked", "revoked"),
+        // Case 4: unknown certificate
+        ("unknown", "unknown"),
+        // Case 5: nonce matching, mismatch, and missing in response
+        ("nonce_match", "nonce_match"),
+        ("nonce_mismatch", "nonce_mismatch"),
+        ("nonce_missing_in_resp", "nonce_missing_in_resp"),
+        // Case 6: tampered signature
+        ("tampered_signature", "tampered_signature"),
+        // Case 7: unauthorized responder (lacking id-kp-OCSPSigning)
+        ("unauthorized_responder", "unauthorized_responder"),
+        // Case 8: non-successful statuses
+        ("status_try_later", "status_try_later"),
+        ("status_malformed_request", "status_malformed_request"),
+        ("status_unauthorized", "status_unauthorized"),
+        // Case 9: TLS handshake stapled OCSP extension verification and cert_status_check
+        ("staple_handshake_good", "valid"),
+        ("staple_handshake_revoked", "fail_revoked"),
+        ("staple_missing_hard_fail", "missing_ocsp_staple"),
+        ("staple_received_valid", "valid"),
+        ("staple_not_configured_valid", "valid"),
+    ]
+}
+
+/// Real `.beam` differential test asserting parity between DREAM and C BEAM OTP 29.0.5
+/// across 9 OCSP validation & SSL stapling scenarios:
+/// 1. Valid CA-signed response
+/// 2. Valid responder-signed with `id-kp-OCSPSigning`
+/// 3. Revoked certificate
+/// 4. Unknown certificate status
+/// 5. Nonce mismatch / missing in response
+/// 6. Tampered signature bytes
+/// 7. Unauthorized responder (lacks `id-kp-OCSPSigning`)
+/// 8. Non-successful response statuses (tryLater, malformedRequest, unauthorized)
+/// 9. TLS handshake stapled OCSP extension verification and `cert_status_check`
+#[test]
+fn pubkey_ocsp_and_ssl_stapling_matches_c_beam() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let erlc = support::otp_executable(&otp_root, "erlc");
+    let erl = support::otp_executable(&otp_root, "erl");
+    let ebins = otp_ebin_dirs(&otp_root);
+    assert!(
+        ebins.iter().any(|p| p.to_string_lossy().contains("ssl")),
+        "expected ssl application ebin in OTP ebins"
+    );
+    assert!(
+        ebins
+            .iter()
+            .any(|p| p.to_string_lossy().contains("public_key")),
+        "expected public_key application ebin in OTP ebins"
+    );
+
+    let dir = unique_tmpdir("pubkey-ocsp-diff");
+    let driver_path = dir.join("pubkey_ocsp_probe.erl");
+    std::fs::write(&driver_path, OCSP_DRIVER_SRC).expect("write ocsp driver .erl");
+
+    // Compile driver with erlc including OTP lib path so public_key.hrl is found.
+    let status = std::process::Command::new(&erlc)
+        .arg("-I")
+        .arg(otp_root.join("lib"))
+        .arg("-o")
+        .arg(&dir)
+        .arg(&driver_path)
+        .status()
+        .expect("spawn erlc for ocsp driver");
+    assert!(status.success(), "ocsp driver compilation failed");
+
+    // Run C BEAM oracle on all cases to verify pinned OTP produces the expected verdicts.
+    let cases = expected_ocsp_cases();
+    let c_beam_check = format!(
+        "lists:foreach(fun({{Sel, Want}}) -> \
+             Got = binary_to_list(pubkey_ocsp_probe:run(<<>>, list_to_binary(Sel))), \
+             case Got =:= Want of \
+                 true -> ok; \
+                 false -> io:format(\"FAIL ~s: got ~p want ~p~n\", [Sel, Got, Want]), halt(1) \
+             end \
+         end, [{}]), io:format(\"C_BEAM_OK~n\"), halt().",
+        cases
+            .iter()
+            .map(|(sel, want)| format!("{{\"{sel}\", \"{want}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let c_beam_output = std::process::Command::new(&erl)
+        .arg("-noshell")
+        .arg("-pz")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&c_beam_check)
+        .output()
+        .expect("spawn erl for C BEAM differential");
+    assert!(
+        c_beam_output.status.success(),
+        "C BEAM oracle failed on OCSP probe: {}",
+        String::from_utf8_lossy(&c_beam_output.stderr)
+    );
+
+    // Boot DREAM VM scheduler and activate kernel + driver module.
+    let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
+        .expect("qualified test VM clock");
+    for ebin in &ebins {
+        sched.code_path_mut().add_pathz(ebin.clone());
+    }
+    sched.code_path_mut().add_pathz(dir.clone());
+
+    let atoms = sched.arc_atom_table();
+    let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
+        .expect("kernel.app must be on code path");
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .expect("kernel application descriptor admits its authored atoms");
+    drop(atoms);
+    let script = make_kernel_boot_script(packed_kernel);
+    BootExecutor::new(&mut sched)
+        .run(&script)
+        .expect("kernel boot must succeed");
+
+    let driver_beam =
+        std::fs::read(dir.join("pubkey_ocsp_probe.beam")).expect("read ocsp driver beam");
+    let driver_repr = dreamvm_loader::parse_beam(&driver_beam).expect("parse ocsp driver beam");
+    let driver: DreamModule =
+        lower(&driver_repr, &dreamvm::build_bif_table()).expect("lower ocsp driver");
+    let driver = sched
+        .activate_portable_module(Arc::new(driver))
+        .expect("portable ocsp test driver activates");
+
+    let mut failures = Vec::new();
+    for (selector, want) in &cases {
+        match run_case(&mut sched, &driver, "", selector) {
+            Ok(got) => {
+                if got != *want {
+                    failures.push(format!("  {selector}: DREAM={got:?} OTP={want:?}"));
+                }
+            }
+            Err(e) => failures.push(format!("  {selector}: failed to run on DREAM: {e}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "pubkey OCSP / SSL stapling diverged from C BEAM OTP 29.0.5:\n{}",
         failures.join("\n")
     );
 }

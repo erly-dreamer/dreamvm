@@ -36,8 +36,6 @@
 //!
 //! - The lexical BIF inventory supplies OTP's private `crypto:*` native leaves
 //!   to the VM when it loads `crypto.beam`.
-//! - [`ocsp`]: OCSP staple validation mirroring OTP's
-//!   `public_key:pkix_ocsp_validate/5`.
 //! - `decode_otp_certificate_deep_etf`: render a deep OTP certificate
 //!   value from DER without a resident VM term.
 //!
@@ -106,7 +104,6 @@ mod mldsa;
 mod mlkem;
 
 mod mod_exp_selected;
-pub mod ocsp;
 
 mod pbkdf2;
 

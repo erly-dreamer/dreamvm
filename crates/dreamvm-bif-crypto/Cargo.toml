@@ -111,11 +111,7 @@ sha1 = { workspace = true }
 md4 = { workspace = true }
 # Native public_key:der_decode/2 and certificate DER helpers.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
-# The `verify` feature turns on x509-parser's ring-backed signature verification
-# (RSA PKCS#1/PSS, ECDSA P-256/P-384, Ed25519), reused by the OCSP staple
-# validator (src/ocsp.rs). ring is already a direct dependency, so this pulls in
-# no new backend -- just the feature-gated verify path.
-x509-parser = { workspace = true, features = ["verify"] }
+x509-parser = { workspace = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.
 ml-kem = { workspace = true }

@@ -137,8 +137,10 @@ The source is split by cryptographic contract:
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
   `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
   `mldsa` implements the FIPS 204 family;
-- `pki_selected` supplies a typed deep certificate value, while `ocsp`
-  validates revocation data. OTP's `public_key` and
+- `pki_selected` supplies a typed deep certificate value. OCSP staple
+  validation runs through standard OTP BEAM modules (`public_key`,
+  `pubkey_ocsp`, and `ssl`) on top of `asn1rt_nif` and `crypto` BIFs.
+  OTP's `public_key` and
   `pubkey_pem` BEAM modules own DER and PEM encoding and decoding, including
   password handling and SPKI deep decoding; no native DER or PEM callback is
   registered in the selected runtime;
@@ -546,7 +548,7 @@ Current focused evidence includes:
 - selected hash, PBKDF2, cipher and key owner tests with pinned byte vectors;
 - `selected_streaming_resume_fault` for retained exception-terminal retry;
 - selected `pkey_selected_kat`, `mlkem_kat_vectors` and `mldsa_kat_vectors`;
-- `ocsp_validate` and the selected certificate materializer tests;
+- the selected certificate materializer tests;
 - existing real-BEAM host-runtime `crypto_streaming_diff`, facade
   `pubkey_crypto_diff`, and CLI metadata, random and wrapper differentials.
 
