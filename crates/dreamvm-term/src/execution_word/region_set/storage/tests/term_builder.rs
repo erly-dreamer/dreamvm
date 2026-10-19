@@ -3652,3 +3652,104 @@ fn resource_magic_reference_produces_reference_class_and_recovers_same_vm() {
     // After all strong handles to the resource allocation drop, recovery fails
     assert!(domain.vm.recover_magic_reference(&id1).is_none());
 }
+
+/// A message holding leased binaries copies each window into the receiver with
+/// its own reference on the shared payload, charging OTP's sub-binary window and
+/// carrier reference. Two windows over one carrier keep the detached path.
+#[test]
+fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
+    let domain = Domain::new();
+    let first: Vec<u8> = (0..200u8).collect();
+    let second: Vec<u8> = (0..150u8).rev().collect();
+    let build_receiver = || {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        let receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 16,
+            },
+        )
+        .unwrap();
+        receiver
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([]),
+                B5Growth {
+                    young_capacity: 128,
+                    old_capacity: 0,
+                    cold_capacity: 32,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("growth: {:?}", failure.rejection))
+            .owner
+    };
+    for shared in [false, true] {
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let a = builder.binary(OwnedBinaryBytes::from_vec(first.clone()))?;
+            let b = if shared {
+                a
+            } else {
+                builder.binary(OwnedBinaryBytes::from_vec(second.clone()))?
+            };
+            let value = builder.tuple(&[a, b])?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase::default();
+        let root = sender
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+            .unwrap()
+            .exported_root;
+        let mut receiver = build_receiver();
+        let outcome = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[root],
+                base,
+                None,
+                |loan| loan.map(|loan| loan.commit().unwrap()),
+            )
+            .unwrap();
+        if shared {
+            // One carrier, two windows: the same lease slot is named twice.
+            assert!(
+                outcome.is_none(),
+                "a repeated carrier keeps the detached path"
+            );
+        } else {
+            let mut commit = outcome.expect("distinct carriers copy directly");
+            assert_eq!(commit.allocation_words, 3 + 8 + 8);
+            let output = commit.take_cohort_outputs().unwrap()[0];
+            for (element, expected) in [&first, &second].into_iter().enumerate() {
+                let mut field = ExecutionWord::nil();
+                assert!(
+                    receiver
+                        .project_owner_tuple_element_into(output, element, &mut field)
+                        .unwrap()
+                );
+                let bytes = receiver
+                    .with_term_ref(&domain.lease, field, |term| term.as_binary_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&bytes, expected, "element {element}");
+            }
+        }
+        sender.close();
+        receiver.close();
+    }
+}

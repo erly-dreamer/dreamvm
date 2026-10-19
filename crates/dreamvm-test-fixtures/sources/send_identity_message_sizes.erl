@@ -32,7 +32,11 @@ run() ->
         #{x => #{y => [R, P]}, z => <<"m">>},
         lists:duplicate(20, #{id => R, who => P}),
         maps:from_list([{I, I} || I <- lists:seq(1, 32)]),
-        #{}
+        #{},
+        {binary:copy(<<"a">>, 100), binary:copy(<<"b">>, 300)},
+        begin SharedA = binary:copy(<<"c">>, 200), {SharedA, SharedA} end,
+        begin SharedB = binary:copy(<<"d">>, 400), {binary:part(SharedB, 0, 100), binary:part(SharedB, 100, 200)} end,
+        [binary:copy(<<"e">>, 128), P, #{k => binary:copy(<<"f">>, 90)}]
     ],
     [probe(Index, Mode, Shape)
      || {Index, Shape} <- lists:zip(lists:seq(1, length(Shapes)), Shapes),

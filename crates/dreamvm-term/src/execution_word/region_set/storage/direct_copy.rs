@@ -209,7 +209,9 @@ fn expand_message_graph(
     let mut cold_descriptors = 0usize;
     let mut young_binary_words = 0usize;
     let mut allocation_words = 0usize;
+    let mut carriers: Vec<(usize, DescriptorSlotGeneration)> = Vec::new();
     while let Some((word, slot)) = work.pop() {
+        let mut leased = false;
         let node = match word.decode().map_err(|_| invalid())? {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
@@ -302,37 +304,19 @@ fn expand_message_graph(
                         }
                     }
                     FragmentObjectShape::Binary => {
-                        let Some(window) = plan.binary_window else {
-                            return Err(invalid());
-                        };
-                        if window.lease.is_some() {
-                            return Ok(MessageExpansion::Unsupported);
-                        }
-                        let byte_len = usize::try_from(window.bit_len / 8)
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                        let mut bytes = Vec::new();
-                        bytes
-                            .try_reserve_exact(byte_len)
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        for data in index + 3..end {
-                            let packed = source
-                                .word(space, data)
-                                .map_err(map_term_build_relocation_rejection)?
-                                .raw()
-                                .to_be_bytes();
-                            let take = (byte_len - bytes.len()).min(BEAM_WORD_BYTES);
-                            bytes.extend_from_slice(&packed[..take]);
-                        }
-                        if bytes.len() != byte_len {
-                            return Err(invalid());
-                        }
-                        TermBuildNode::Binary {
-                            kind: ObjectKind::Binary,
-                            bit_start: 0,
-                            bit_len: window.bit_len,
-                            payload: Some(TermBuildBinaryPayload::Inline(
-                                OwnedBinaryBytes::from_vec(bytes),
-                            )),
+                        match super::message_binary::expand_binary(
+                            source,
+                            space,
+                            index,
+                            end,
+                            &plan,
+                            &mut carriers,
+                        )? {
+                            Some((node, was_leased)) => {
+                                leased = was_leased;
+                                node
+                            }
+                            None => return Ok(MessageExpansion::Unsupported),
                         }
                     }
                     _ => return Ok(MessageExpansion::Unsupported),
@@ -411,6 +395,13 @@ fn expand_message_graph(
         allocation_words = allocation_words
             .checked_add(node.allocation_words()?)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if leased {
+            // OTP's five-word sub-binary window and three-word reference to the
+            // carrier, which the detached import charges once per carrier.
+            allocation_words = allocation_words
+                .checked_add(8)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        }
         if let TermBuildNode::Binary {
             bit_len,
             payload: Some(TermBuildBinaryPayload::Inline(_)),

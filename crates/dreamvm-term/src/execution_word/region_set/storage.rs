@@ -29,6 +29,7 @@ pub use binary_match::{RegionSetScalarBinaryMatch, ResidentBinaryMatchSource};
 mod custody;
 use custody::{Detached, PinCustody, Seated, validate_semantic_transfer_identity};
 mod direct_copy;
+mod message_binary;
 mod message_flat_map;
 pub use direct_copy::RegionSetGraphCopyCommitLoan;
 mod flat_copy_size;
