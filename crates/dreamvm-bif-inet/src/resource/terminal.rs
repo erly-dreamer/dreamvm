@@ -302,8 +302,8 @@ impl SocketInner {
     ///
     /// OTP routes `tcp_remain` packet failures through `tcp_recv_error` with
     /// `EMSGSIZE` (`inet_drv.c:13084-13085`, `13141-13142`). That transition
-    /// closes the full descriptor when `exit_on_close` is true and only the
-    /// read side when it is false. Active delivery publishes the error before
+    /// closes the full descriptor when `exit_on_close` is true and only
+    /// deselects reads when it is false. Active delivery publishes the error before
     /// the close notification (`inet_drv.c:12782-12799`).
     pub(super) fn finish_packet_too_large(&self, delivery: IoErrorDelivery) -> std::io::Error {
         let (result, shutdown) = {
@@ -340,15 +340,16 @@ impl SocketInner {
 
             (
                 TerminalReason::PacketTooLarge.into_error(),
-                if exit_on_close {
-                    std::net::Shutdown::Both
-                } else {
-                    std::net::Shutdown::Read
-                },
+                exit_on_close.then_some(std::net::Shutdown::Both),
             )
         };
 
-        let _ = self.socket_fd.shutdown_terminal(shutdown);
+        // `desc_close_read` only deselects read events (inet_drv.c:5083-5098);
+        // the descriptor keeps its read half, so a later passive receive waits
+        // instead of seeing EOF.
+        if let Some(shutdown) = shutdown {
+            let _ = self.socket_fd.shutdown_terminal(shutdown);
+        }
         self.shutdown.notify_waiters();
         result
     }
