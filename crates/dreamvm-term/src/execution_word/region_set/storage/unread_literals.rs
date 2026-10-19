@@ -8,6 +8,7 @@ use super::*;
 enum MessageLiteralSlot {
     Root(usize),
     Direct { space: DirectSpace, index: usize },
+    Descriptor { index: usize, child: usize },
 }
 
 struct MessageLiteralGraft {
@@ -35,6 +36,36 @@ impl RegionSetOwner {
         messages: &[(usize, Option<usize>)],
         release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
+        self.copy_retired_message_literals_inner(
+            lease,
+            roots,
+            messages,
+            release,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn copy_retired_message_literals_with_fault(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        messages: &[(usize, Option<usize>)],
+        release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
+        after: usize,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
+        self.copy_retired_message_literals_inner(lease, roots, messages, release, Some(after))
+    }
+
+    fn copy_retired_message_literals_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        messages: &[(usize, Option<usize>)],
+        release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
+        #[cfg(test)] fail_after: Option<usize>,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
         let mut retirement_incident = false;
         let result = (|| {
             let identity = self
@@ -53,6 +84,8 @@ impl RegionSetOwner {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
             }
             let grafts = self.prepare_unread_literal_grafts(roots, messages, release)?;
+            #[cfg(test)]
+            let mut copied_prefix = 0;
             for graft in grafts {
                 let mut existing = Vec::new();
                 existing
@@ -71,13 +104,42 @@ impl RegionSetOwner {
                         ),
                 };
                 let prepared = crate::OwnedTerm::prepare_same_vm_process_import_batch(
-                    vec![selected],
+                    {
+                        let mut roles = Vec::new();
+                        roles
+                            .try_reserve_exact(1)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        roles.push(selected);
+                        roles
+                    },
                     |_| -> Result<AtomIndex, core::convert::Infallible> {
                         unreachable!("a selected boxed root has no portable atom role")
                     },
                 )
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?
                 .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+                #[cfg(test)]
+                let fault = (fail_after == Some(copied_prefix)).then_some(
+                    OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+                );
+                #[cfg(test)]
+                let commit = match fault {
+                    Some(fault) => self
+                        .install_prepared_same_vm_owned_term_import_batch_with_fault(
+                            lease,
+                            existing.into_boxed_slice(),
+                            prepared,
+                            RegionSetFragmentInstallVHeapBase::default(),
+                            fault,
+                        ),
+                    None => self.install_prepared_same_vm_owned_term_import_batch(
+                        lease,
+                        existing.into_boxed_slice(),
+                        prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    ),
+                };
+                #[cfg(not(test))]
                 let commit = self.install_prepared_same_vm_owned_term_import_batch(
                     lease,
                     existing.into_boxed_slice(),
@@ -89,12 +151,19 @@ impl RegionSetOwner {
                     Err(failure) => return Ok(Err(failure)),
                 };
                 retirement_incident |= commit.retirement_incident;
+                #[cfg(test)]
+                {
+                    copied_prefix += 1;
+                }
                 if let Some(rewritten) = &commit.rewritten_existing_roots {
                     roots.copy_from_slice(rewritten);
                 }
                 let copied = commit.exported_roots[0];
                 match graft.slot {
                     MessageLiteralSlot::Root(index) => roots[index] = copied,
+                    MessageLiteralSlot::Descriptor { index, child } => {
+                        self.graft_unread_descriptor_field(index, child, copied);
+                    }
                     MessageLiteralSlot::Direct { space, index } => {
                         self.graft_unread_literal_field(space, index, copied);
                     }
@@ -133,6 +202,7 @@ impl RegionSetOwner {
             }
             let mut pending = Vec::new();
             let mut visited = Vec::new();
+            let mut visited_cold = Vec::new();
             pending
                 .try_reserve_exact(1 + usize::from(label.is_some()))
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -152,10 +222,53 @@ impl RegionSetOwner {
                     });
                     continue;
                 }
-                let DecodedExecutionWord::Direct(reference) = word
+                let decoded = word
                     .decode()
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                else {
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+                if let DecodedExecutionWord::External(reference) = decoded {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(map_fragment_relocation_rejection)?;
+                    let index = (reference.owner_slot() - 1) as usize;
+                    let (slot, _, _) = source
+                        .record_pointer(index)
+                        .map_err(map_fragment_relocation_rejection)?;
+                    if slot.placement != HeapObjectPlacement::Fragment
+                        || visited_cold.contains(&index)
+                    {
+                        continue;
+                    }
+                    visited_cold
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    visited_cold.push(index);
+                    Self::visit_unread_descriptor_fields(&source, index, |block, children| {
+                        if block != index {
+                            if visited_cold.contains(&block) {
+                                return Ok(());
+                            }
+                            visited_cold
+                                .try_reserve(1)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            visited_cold.push(block);
+                        }
+                        pending
+                            .try_reserve(children.len())
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        for (child, word) in children.iter().copied().enumerate() {
+                            pending.push((
+                                word,
+                                MessageLiteralSlot::Descriptor {
+                                    index: block,
+                                    child,
+                                },
+                            ));
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                let DecodedExecutionWord::Direct(reference) = decoded else {
                     continue;
                 };
                 let (space, index, kind) = source

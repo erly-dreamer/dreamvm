@@ -7256,6 +7256,21 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .into_parts();
     let release = release.unwrap();
     release.retire();
+    let refusal = owner
+        .copy_retired_message_literals_with_fault(
+            &domain.lease,
+            &mut roots,
+            &[(0, None)],
+            &release,
+            1,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::PreparationPanicked
+    );
+    assert_eq!(owner.young_word_len(), before + 2);
     owner
         .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
         .unwrap();
@@ -7434,6 +7449,136 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             assert!(!a.borrowed_immutable && !b.borrowed_immutable);
         } else {
             assert!(windows[0].1.lease.is_none() && windows[1].1.lease.is_none());
+        }
+    }
+}
+
+#[test]
+fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
+    for kind in [0, 1, 2] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (value, _probe) = fragments.tuple_root(&[7]);
+        let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+            .put(
+                OwnedTerm::portable_small(1).unwrap(),
+                value.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let value = version
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![value],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let imported = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let value = imported.exported_roots[0];
+        let copies = if kind == 1 { 33 } else { 2 };
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(roots.get(0).unwrap())?;
+            let result = if kind == 2 {
+                let module = builder.atom(Atom::known("unread_module"))?;
+                let name = builder.atom(Atom::known("unread_record"))?;
+                let first = builder.atom(Atom::known("first"))?;
+                let second = builder.atom(Atom::known("second"))?;
+                builder.native_record(module, name, true, &[(first, value), (second, value)])?
+            } else {
+                let mut pairs = Vec::new();
+                for key in 0..copies {
+                    pairs.push((builder.small(key as i64)?, value));
+                }
+                builder.canonical_map(
+                    &pairs,
+                    CanonicalMapBuildBudget::new(64, 4096, 16384, 1 << 20),
+                )?
+            };
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap()
+        .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+        let built = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([value]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let value = built
+            .rewritten_existing_roots
+            .as_ref()
+            .map_or(value, |roots| roots[0]);
+        let mut roots = [built.exported_root, value, built.exported_root];
+        let (_, release) = version
+            .erase(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .into_parts();
+        let release = release.unwrap();
+        release.retire();
+        let before = owner.young_word_len();
+        owner
+            .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+            .unwrap();
+        assert_eq!(owner.young_word_len(), before + copies * 2);
+        assert_eq!(
+            roots[0], roots[2],
+            "the original container remains one alias"
+        );
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
+            panic!()
+        };
+        let mut children = Vec::new();
+        RegionSetOwner::visit_unread_descriptor_fields(
+            &source,
+            (reference.owner_slot() - 1) as usize,
+            |_, fields| {
+                children.extend_from_slice(fields);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(children.iter().all(|child| *child != roots[1]));
+        let mut copied = Vec::new();
+        for word in children {
+            if matches!(word.decode().unwrap(), DecodedExecutionWord::Direct(_))
+                && !copied.contains(&word)
+            {
+                copied.push(word);
+            }
+        }
+        assert_eq!(copied.len(), copies);
+        for word in copied {
+            owner
+                .with_owner_term_ref(word, |tuple| {
+                    tuple
+                        .with_tuple_element(0, |value| {
+                            assert!(matches!(
+                                value.as_number().unwrap(),
+                                Some(RegionSetNumber::Small(7))
+                            ));
+                        })
+                        .unwrap()
+                })
+                .unwrap();
         }
     }
 }

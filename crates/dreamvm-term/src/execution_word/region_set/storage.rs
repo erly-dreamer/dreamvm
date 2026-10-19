@@ -11897,6 +11897,126 @@ impl RegionSetOwner {
         })
     }
 
+    fn visit_unread_descriptor_fields(
+        source: &LiveB5Source<'_>,
+        index: usize,
+        mut visit: impl FnMut(usize, &[ExecutionWord]) -> Result<(), FragmentHeapCopyRejection>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let (_, plan, record) = source
+            .record_pointer(index)
+            .map_err(map_fragment_relocation_rejection)?;
+        // SAFETY: the original checked record pointer qualifies its complete
+        // concrete kind and extent for this immutable source loan. No pointer
+        // or field reference escapes this lexical visit.
+        unsafe {
+            match plan.kind {
+                DescriptorRecordKind::ResidentFlatMap => {
+                    let value = &*record.cast::<ResidentFlatMapDescriptor>().as_ptr();
+                    value
+                        .validate()
+                        .map_err(|e| map_fragment_relocation_rejection(e.into()))?;
+                    visit(index, &value.children.slots)
+                }
+                DescriptorRecordKind::ResidentNativeRecord => {
+                    let value = &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr();
+                    value
+                        .validate()
+                        .map_err(|e| map_fragment_relocation_rejection(e.into()))?;
+                    visit(index, &value.children.slots)
+                }
+                DescriptorRecordKind::ResidentFun => {
+                    let value = &*record.cast::<ResidentFunDescriptor>().as_ptr();
+                    value
+                        .validate_marker(source.marker())
+                        .map_err(|e| map_fragment_relocation_rejection(e.into()))?;
+                    visit(index, &value.children.slots)
+                }
+                DescriptorRecordKind::ResidentMapOrigin => {
+                    let value = &*record.cast::<ResidentMapOriginDescriptor>().as_ptr();
+                    visit(index, &value.children)
+                }
+                DescriptorRecordKind::ResidentMatchContext => {
+                    let value = &*record.cast::<ResidentMatchContextDescriptor>().as_ptr();
+                    visit(index, core::slice::from_ref(&value.source))
+                }
+                DescriptorRecordKind::HamtMap => {
+                    let value = &*record.cast::<HamtDescriptor>().as_ptr();
+                    value.validate_vm(source.marker()).map_err(|e| {
+                        map_fragment_relocation_rejection(
+                            DescriptorPayloadRejection::HamtMap(e).into(),
+                        )
+                    })?;
+                    let one_based_slot = NonZeroU32::new(
+                        u32::try_from(index + 1)
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                    )
+                    .expect("a checked descriptor has a nonzero ordinal");
+                    for entry in value.origins.entries() {
+                        for (child, token) in [entry.key(), entry.value()].into_iter().enumerate() {
+                            let origin = source
+                                .qualify_resident_map_origin(
+                                    value,
+                                    *token,
+                                    if child == 0 {
+                                        ResidentMapOriginRole::Key
+                                    } else {
+                                        ResidentMapOriginRole::Value
+                                    },
+                                    RelocationWordLocation::DescriptorChild {
+                                        one_based_slot,
+                                        index: child,
+                                    },
+                                )
+                                .map_err(map_fragment_relocation_rejection)?;
+                            visit(origin.source_index, &origin.descriptor.children)?;
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    fn graft_unread_descriptor_field(&mut self, index: usize, child: usize, copied: ExecutionWord) {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .expect("completed Preserve append retains checked records");
+        let (_, plan, record) = source
+            .record_pointer(index)
+            .expect("prevalidated field retains its descriptor ordinal");
+        let kind = plan.kind;
+        drop(source);
+        // SAFETY: the original message scan validates this concrete child slot.
+        // Preserve append retains descriptor ordinals/kinds and duplicates their
+        // original child arrays. The sole stopped mutable owner excludes other
+        // borrows. Only a Copy execution word changes, never an Arc or user owner.
+        unsafe {
+            match kind {
+                DescriptorRecordKind::ResidentFlatMap => {
+                    let value = &mut *record.cast::<ResidentFlatMapDescriptor>().as_ptr();
+                    value.children.slots[child] = copied;
+                }
+                DescriptorRecordKind::ResidentNativeRecord => {
+                    let value = &mut *record.cast::<ResidentNativeRecordDescriptor>().as_ptr();
+                    value.children.slots[child] = copied;
+                }
+                DescriptorRecordKind::ResidentFun => {
+                    let value = &mut *record.cast::<ResidentFunDescriptor>().as_ptr();
+                    value.children.slots[child] = copied;
+                }
+                DescriptorRecordKind::ResidentMapOrigin => {
+                    (*record.cast::<ResidentMapOriginDescriptor>().as_ptr()).children[child] =
+                        copied;
+                }
+                DescriptorRecordKind::ResidentMatchContext => {
+                    assert_eq!(child, 0);
+                    (*record.cast::<ResidentMatchContextDescriptor>().as_ptr()).source = copied;
+                }
+                _ => unreachable!("only original resident execution fields are grafted"),
+            }
+        }
+    }
+
     fn graft_unread_literal_field(
         &mut self,
         space: DirectSpace,
