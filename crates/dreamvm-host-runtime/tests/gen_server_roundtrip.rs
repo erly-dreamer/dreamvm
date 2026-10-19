@@ -219,8 +219,11 @@ impl GenServer for CallbackEffects {
         if message == EtfTerm::Atom(atom("arm")) {
             let self_dest = EtfTerm::Pid(context.self_pid().clone());
             context
-                .send_self(EtfTerm::Atom(atom("sent")))
-                .expect("service VM accepts its own send");
+                .send(
+                    self_dest.clone(),
+                    EtfTerm::Atom(atom("sent")),
+                )
+                .expect("service VM accepts its own pid destination");
             let cancelled = context
                 .start_timer(self_dest.clone(), 0, EtfTerm::Atom(atom("cancelled")))
                 .expect("service VM accepts its own timer");

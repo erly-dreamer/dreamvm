@@ -1808,24 +1808,14 @@ mod context_tests {
             .to_erly()
     }
 
-    fn router_on(
-        node: &str,
+    fn router_in_domain(
+        identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> (
         ReplyRouter,
         mpsc::Receiver<HostOp>,
         dreamvm_process::ProcessTable,
     ) {
         let (tx, rx) = mpsc::channel();
-        let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
-        let identity_domain = dreamvm_term::VmIdentityDomain::new();
-        let incarnation = identity_domain
-            .begin_distribution_incarnation()
-            .expect("begin callback test incarnation");
-        let mut reservation = dreamvm_term::NodeIdentityReservation::select(live_node, 0);
-        identity_domain
-            .activate_distribution(&incarnation, &mut reservation)
-            .expect("activate callback test identity");
-        drop(incarnation);
         let table = dreamvm_process::ProcessTable::new_in_domain(
             Arc::new(AtomTable::new(1_024)),
             identity_domain.clone(),
@@ -1854,6 +1844,36 @@ mod context_tests {
         };
         router.bind_pid(&service_pid.to_erly());
         (router, rx, table)
+    }
+
+    fn router_on(
+        node: &str,
+    ) -> (
+        ReplyRouter,
+        mpsc::Receiver<HostOp>,
+        dreamvm_process::ProcessTable,
+    ) {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("begin callback test incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(live_node, 0);
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("activate callback test identity");
+        drop(incarnation);
+        router_in_domain(identity_domain)
+    }
+
+    fn take_send_destination(rx: &mpsc::Receiver<HostOp>) -> SendDest {
+        match rx.recv().expect("queued send") {
+            HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. },
+                ..
+            } => dest,
+            other => panic!("expected selected send operation, got {other:?}"),
+        }
     }
 
     // Keep distributed test nodes distinct: the nested-payload regression
@@ -1911,6 +1931,83 @@ mod context_tests {
             rx.recv().expect("cancel"),
             HostOp::Resident { op: dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack: None }, .. } if ref_ == timer
         ));
+    }
+
+    #[test]
+    fn send_classifies_against_each_published_node_identity() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let original_node = identity_domain.wire_identity().node().clone();
+        let (router, rx, _table) = router_in_domain(identity_domain.clone());
+        let mut context = Context::new(&router);
+        let name = atom("scoped_send_target");
+        let message = EtfTerm::Nil;
+
+        let local_pid = local_pid(&router, 17);
+        context
+            .send(EtfTerm::Pid(local_pid), message.clone())
+            .expect("local pid destination queues");
+        assert!(matches!(
+            take_send_destination(&rx),
+            SendDest::LocalPid(_)
+        ));
+
+        context
+            .send(EtfTerm::Atom(name.clone()), message.clone())
+            .expect("registered-name destination queues");
+        assert_eq!(
+            take_send_destination(&rx),
+            SendDest::LocalName(name.clone())
+        );
+
+        let tuple_destination = |node: &erly_symbols::NodeName| {
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(name.clone()),
+                EtfTerm::Atom(node.as_atom().clone()),
+            ])
+        };
+        context
+            .send(tuple_destination(&original_node), message.clone())
+            .expect("the initial local-node tuple queues");
+        assert_eq!(
+            take_send_destination(&rx),
+            SendDest::LocalName(name.clone())
+        );
+
+        let incarnation = identity_domain
+            .begin_distribution_incarnation()
+            .expect("reserve the allowed first distribution activation");
+        let next_node = erly_symbols::NodeName::parse("raw-send-next@host")
+            .expect("valid replacement identity");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::select(next_node.clone(), 0);
+        identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .expect("publish the new live identity");
+
+        context
+            .send(tuple_destination(&next_node), message.clone())
+            .expect("the newly published local-node tuple queues");
+        assert_eq!(
+            take_send_destination(&rx),
+            SendDest::LocalName(name.clone())
+        );
+
+        context
+            .send(tuple_destination(&original_node), message)
+            .expect("the previous node is now a remote destination");
+        assert_eq!(
+            take_send_destination(&rx),
+            SendDest::RemoteName {
+                node: original_node,
+                name: name.clone(),
+            }
+        );
+
+        let invalid = EtfTerm::Binary(b"not a destination".to_vec());
+        assert!(matches!(
+            context.send(invalid.clone(), EtfTerm::Nil),
+            Err(EffectError::InvalidDestination(value)) if value == invalid
+        ));
+        assert!(rx.try_recv().is_err(), "invalid destinations queue no send");
     }
 
     #[test]
