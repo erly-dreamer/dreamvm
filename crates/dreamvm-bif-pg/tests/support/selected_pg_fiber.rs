@@ -22,9 +22,7 @@ pub struct Summary {
 }
 
 enum FiberNotice {
-    Subscribed {
-        members: Vec<DreamPid>,
-    },
+    Subscribed { members: Vec<DreamPid> },
     Complete(Summary),
 }
 
@@ -118,11 +116,13 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
         ready_read.is_finished(),
         "the real PG host readiness read completes within the bounded scheduler loop",
     );
-    assert!(runtime
-        .block_on(ready_read)
-        .expect("the PG host readiness task completes")
-        .expect("the PG host accepts its readiness read")
-        .is_empty());
+    assert!(
+        runtime
+            .block_on(ready_read)
+            .expect("the PG host readiness task completes")
+            .expect("the PG host accepts its readiness read")
+            .is_empty()
+    );
 
     let group = Atom::known("tail_cursor_workers");
     let members: Vec<_> = (0..batch_size)
@@ -149,17 +149,11 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
         },
         move |fiber| {
             let (reference, snapshot) = fiber
-                .pg_monitor(
-                    Atom::known("pg"),
-                    fiber_group.clone(),
-                    Timeout::infinity(),
-                )
+                .pg_monitor(Atom::known("pg"), fiber_group.clone(), Timeout::infinity())
                 .expect("Fiber subscribes through the actual local PG scope");
             let initial_members = snapshot.len();
             fiber_tx
-                .send(FiberNotice::Subscribed {
-                    members: snapshot,
-                })
+                .send(FiberNotice::Subscribed { members: snapshot })
                 .expect("consumer observes its PG snapshot");
 
             let mut join_events = 0usize;
@@ -183,9 +177,15 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
                     other => panic!("unexpected selected PG consumer delivery: {other:?}"),
                 };
                 assert_eq!(is_join, expected_join, "real host event order is retained");
-                assert_eq!(event_reference, reference, "the subscription ref is retained");
+                assert_eq!(
+                    event_reference, reference,
+                    "the subscription ref is retained"
+                );
                 assert_eq!(event_group.as_portable_atom(), Some(&fiber_group));
-                assert_eq!(pids, fiber_members, "member order and identity are retained");
+                assert_eq!(
+                    pids, fiber_members,
+                    "member order and identity are retained"
+                );
 
                 if is_join {
                     join_events += 1;
@@ -220,8 +220,13 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
 
     let subscribed = next_notice(&mut scheduler, &runtime, &notice_rx, &mut fiber_lifecycle);
     match subscribed {
-        FiberNotice::Subscribed { members: initial, .. } => {
-            assert!(initial.is_empty(), "the new group has no preexisting members");
+        FiberNotice::Subscribed {
+            members: initial, ..
+        } => {
+            assert!(
+                initial.is_empty(),
+                "the new group has no preexisting members"
+            );
         }
         FiberNotice::Complete(_) => panic!("Fiber completed before subscribing"),
     }
@@ -236,12 +241,7 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
             .join(erly_etf::Term::Atom(empty_join_group), Vec::new())
             .await
     });
-    drive_until_finished(
-        &mut scheduler,
-        &runtime,
-        &empty_join,
-        &mut fiber_lifecycle,
-    );
+    drive_until_finished(&mut scheduler, &runtime, &empty_join, &mut fiber_lifecycle);
     runtime
         .block_on(empty_join)
         .expect("empty join task completes")
@@ -261,12 +261,7 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
             .leave(erly_etf::Term::Atom(empty_leave_group), Vec::new())
             .await
     });
-    drive_until_finished(
-        &mut scheduler,
-        &runtime,
-        &empty_leave,
-        &mut fiber_lifecycle,
-    );
+    drive_until_finished(&mut scheduler, &runtime, &empty_leave, &mut fiber_lifecycle);
     assert!(
         !runtime
             .block_on(empty_leave)
@@ -303,12 +298,7 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
         FiberNotice::Complete(summary) => summary,
         FiberNotice::Subscribed { .. } => panic!("Fiber subscribed more than once"),
     };
-    drive_until_finished(
-        &mut scheduler,
-        &runtime,
-        &producer,
-        &mut fiber_lifecycle,
-    );
+    drive_until_finished(&mut scheduler, &runtime, &producer, &mut fiber_lifecycle);
     runtime
         .block_on(producer)
         .expect("PG producer task completes");
@@ -400,14 +390,16 @@ fn scheduler_step(
 }
 
 fn assert_fiber_waiting(scheduler: &Scheduler, fiber: &DreamPid) {
-    assert!(scheduler
-        .test_with_resident(fiber, |process| {
-            matches!(
-                process.fiber_park(),
-                Some(FiberPark::RecvAny { deadline_ms: None })
-            )
-        })
-        .unwrap_or(false));
+    assert!(
+        scheduler
+            .test_with_resident(fiber, |process| {
+                matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::RecvAny { deadline_ms: None })
+                )
+            })
+            .unwrap_or(false)
+    );
 }
 
 fn assert_no_pg_event(
