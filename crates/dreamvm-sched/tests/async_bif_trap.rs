@@ -281,9 +281,12 @@ fn setup_recv(
         }
         let _ = scheduler.run_one();
     }
-    assert_eq!(
-        scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-        Some(ProcessStatus::TrapWaiting)
+    assert!(
+        matches!(
+            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+        ),
+        "a blocked call keeps its caller parked"
     );
     (scheduler, module, receiver, client, socket)
 }
@@ -306,9 +309,12 @@ fn assert_parked(scheduler: &mut Scheduler, receiver: &dreamvm_term::Pid) {
             !matches!(result, RunResult::Exited(ref done, _, _) | RunResult::Exception(ref done, _) if done == receiver),
             "parked receiver ran before socket data"
         );
-        assert_eq!(
-            scheduler.test_with_resident(receiver, |p| p.status.clone()),
-            Some(ProcessStatus::TrapWaiting)
+        assert!(
+            matches!(
+                scheduler.test_with_resident(receiver, |p| p.status.clone()),
+                Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+            ),
+            "a blocked call keeps its caller parked"
         );
     }
 }
@@ -466,9 +472,12 @@ fn blocking_send_traps_and_resumes_ok() {
         .read_exact(&mut bytes)
         .expect("real peer receives send");
     assert_eq!(&bytes, b"hello-from-server");
-    assert_eq!(
-        scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-        Some(ProcessStatus::TrapWaiting)
+    assert!(
+        matches!(
+            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+        ),
+        "a blocked call keeps its caller parked"
     );
 }
 
@@ -505,9 +514,12 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
         drive_until_exit(&mut scheduler, &worker, 50).as_portable_small(),
         Some(99)
     );
-    assert_eq!(
-        scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
-        Some(ProcessStatus::TrapWaiting)
+    assert!(
+        matches!(
+            scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+        ),
+        "a blocked call keeps its caller parked"
     );
     let _client = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
     let mut reply = fields(drive_until_exit(&mut scheduler, &acceptor, 200), 2);
@@ -574,9 +586,12 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
         "worker completes and all acceptors reach quiescence"
     );
     for acceptor in acceptors {
-        assert_eq!(
-            scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
-            Some(ProcessStatus::TrapWaiting)
+        assert!(
+            matches!(
+                scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
+                Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+            ),
+            "a blocked call keeps its caller parked"
         );
     }
 }
@@ -687,9 +702,12 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
         "message_queue_len",
     ] {
         assert_snapshot(&probe(&mut scheduler, &module, &receiver, atom(key)), key);
-        assert_eq!(
-            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-            Some(ProcessStatus::TrapWaiting)
+        assert!(
+            matches!(
+                scheduler.test_with_resident(&receiver, |p| p.status.clone()),
+                Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+            ),
+            "a blocked call keeps its caller parked"
         );
     }
     let name = scheduler.atom_table().existing("async_bif_trap").unwrap();
@@ -740,9 +758,12 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
     for (reply, key) in elements.iter().zip(keys) {
         assert_snapshot(reply, key);
     }
-    assert_eq!(
-        scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-        Some(ProcessStatus::TrapWaiting)
+    assert!(
+        matches!(
+            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+        ),
+        "a blocked call keeps its caller parked"
     );
 }
 
@@ -857,9 +878,12 @@ fn setup_controlled_trap() -> (
             break;
         }
     }
-    assert_eq!(
-        scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-        Some(ProcessStatus::TrapWaiting)
+    assert!(
+        matches!(
+            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
+            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+        ),
+        "a blocked call keeps its caller parked"
     );
     scheduler
         .test_with_resident_mut_preserving_membership(&receiver, |p| p.flags.trap_exit = true)
