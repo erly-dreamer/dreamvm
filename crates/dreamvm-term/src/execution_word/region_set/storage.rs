@@ -4002,6 +4002,9 @@ pub struct RegionSetTermBuildCommit {
     pub constructed_words: usize,
     /// Newly constructed tuple/cons, identity and boxed-integer BEAM words.
     pub allocation_words: usize,
+    /// The part of `allocation_words` that arrived as an attached message
+    /// fragment rather than on the receiver heap (OTP's `mbuf_sz` share).
+    pub fragment_words: usize,
     /// Replacement young-generation binary payload words.
     pub replacement_young_binary_words: usize,
     /// Replacement old-generation binary payload words.
@@ -10265,6 +10268,18 @@ impl RegionSetOwner {
             .young_survivor_words
     }
 
+    /// Return the direct young words retained as message fragments.
+    ///
+    /// # Panics
+    /// Panics if the published RegionSet header is malformed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn young_fragment_word_len(&self) -> usize {
+        self.current_descriptor()
+            .expect("a published RegionSet retains its descriptor")
+            .young_fragment_words
+    }
+
     /// Read direct words occupying the original contiguous young block.
     /// Physical fragment storage remains owned and rooted by this RegionSet.
     ///
@@ -11802,6 +11817,7 @@ impl RegionSetOwner {
             constructed_objects: 1,
             constructed_words: 2,
             allocation_words: 2,
+            fragment_words: 0,
             replacement_young_binary_words: binary_vheap_base.young_binary_words,
             replacement_old_binary_words: binary_vheap_base.old_binary_words,
             retirement_incident: false,
@@ -18957,14 +18973,27 @@ fn initialize_fragment_copy_objects(
                     }
                     PreparedFragmentDescriptor::FlatMap(mut map) => {
                         let child_count = map.source_children.len();
+                        // A message copy binds each key and value occurrence.
+                        let object = plan.cold_object_index(zero_based_slot);
                         for (index, field) in map.source_children.iter().copied().enumerate() {
-                            map.destination_children.push(fragment_term_word(
-                                fragment,
-                                plan,
-                                field,
-                                draft.base(),
-                                destination,
-                            )?);
+                            map.destination_children.push(match object {
+                                Some(object) => fragment_message_field_word(
+                                    fragment,
+                                    plan,
+                                    object,
+                                    index,
+                                    field,
+                                    draft.base(),
+                                    destination,
+                                )?,
+                                None => fragment_term_word(
+                                    fragment,
+                                    plan,
+                                    field,
+                                    draft.base(),
+                                    destination,
+                                )?,
+                            });
                             copy_faults.check(
                                 FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
                                     map: imported_ordinal,

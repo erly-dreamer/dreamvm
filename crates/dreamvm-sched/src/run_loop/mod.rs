@@ -1115,6 +1115,10 @@ pub(crate) struct RunningGcSnapshot {
     /// boundary decision without re-borrowing the process.
     binary_vheap_full: bool,
     cold_allocation_pressure: bool,
+    /// Fragment words of the messages taken since the last collection (OTP
+    /// `mbuf_sz`). Once they exceed the free block the process is due a
+    /// collection, as OTP decides when a BIF returns.
+    received_fragment_words: usize,
     /// Whether the existing heap policy selects a Full replacement. A
     /// preliminary Minor admission and its trace edges remain separate.
     minor_escalates: bool,
@@ -1328,6 +1332,7 @@ impl Default for RunningGcSnapshot {
             young_limit: usize::MAX,
             binary_vheap_full: false,
             cold_allocation_pressure: false,
+            received_fragment_words: 0,
             minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
@@ -10740,6 +10745,8 @@ impl Scheduler {
                                 cold_allocation_pressure: selected_heap_observation
                                     .cold_allocation_pressure,
 
+                                received_fragment_words: p.inbox.received_fragment_words(),
+
                                 minor_escalates: selected_heap_observation.minor_escalates,
                                 gc_request: p.flags.gc_request,
                                 // Masked by `sensitive` so the `gc_minor/major` trace
@@ -10779,8 +10786,14 @@ impl Scheduler {
                     // start/end pair stays balanced. The sole heap observation
                     // reads physical occupancy without copying inventory roots.
 
-                    let predicted_heap_full =
-                        gc_snapshot.contiguous_young_before_gc > gc_snapshot.young_limit;
+                    let predicted_heap_full = gc_snapshot.contiguous_young_before_gc
+                        > gc_snapshot.young_limit
+                        || gc_snapshot.received_fragment_words
+                            > gc_snapshot.young_limit.saturating_sub(
+                                gc_snapshot
+                                    .contiguous_young_before_gc
+                                    .saturating_add(task.interp.stack_words),
+                            );
 
                     // OTP fullsweep_after selects the kind of a requested GC;
                     // it does not request collection on an allocation-free slot.
@@ -11096,6 +11109,7 @@ impl Scheduler {
                                 }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                                     active_kernel.process_mut().take_gc_request();
+                                    active_kernel.process_mut().inbox.collection_completed();
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")
@@ -14024,6 +14038,7 @@ mod suspended_signal_service_tests {
                         young_limit: before.young_limit,
                         binary_vheap_full: before.bin_vheap > before.bin_vheap_size,
                         cold_allocation_pressure: before.cold_allocation_pressure,
+                        received_fragment_words: process.inbox.received_fragment_words(),
                         minor_escalates: before.minor_escalates,
                         gc_request: process.flags.gc_request,
                         trace_flags: process.flags.effective_trace_flags(),

@@ -662,10 +662,14 @@ impl RegionSetOwner {
                     // A global empty tuple needs its zero-word shell policy.
                     return Ok(callback(None));
                 }
-                stage.placement =
-                    incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
-                        allocation.placement(Some(if words.len() == 1 { 0 } else { words.len() }))
-                    });
+                // An off-heap queue never receives its message on the heap.
+                let without_fit = match purpose {
+                    ResidentGraphCopyPurpose::Ordinary => HeapObjectPlacement::Heap,
+                    ResidentGraphCopyPurpose::Message(_) => HeapObjectPlacement::Fragment,
+                };
+                stage.placement = incoming_message_allocation.map_or(without_fit, |allocation| {
+                    allocation.placement(Some(if words.len() == 1 { 0 } else { words.len() }))
+                });
                 drop(source);
                 return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
                     destination: self,
@@ -1056,7 +1060,8 @@ impl RegionSetOwner {
         // The expansion proved every child nonliteral, so the borrowed copied
         // word observer has the purpose of the original incoming copy.
         let words = flat_words()?;
-        let placement = allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+        // An off-heap queue never receives its message on the heap.
+        let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(words))
         });
         let mut stage = Self::prepare_term_tail_in_source(

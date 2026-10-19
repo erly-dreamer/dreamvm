@@ -8,7 +8,7 @@
 run() ->
     A = binary:copy(<<"x">>, 300),
     B = binary:copy(<<"y">>, 900),
-    [probe({A, B, binary:copy(<<"z">>, 200)}), probe({A, B, A})].
+    {probe({A, B, binary:copy(<<"z">>, 200)}), probe({A, B, A})}.
 
 probe(Message) ->
     Pid = spawn_opt(?MODULE, receiver, [self()], [{min_heap_size, 233}]),

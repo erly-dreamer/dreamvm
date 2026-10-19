@@ -2734,6 +2734,55 @@ impl FragmentCopyPlan {
         }))
     }
 
+    /// Whether `index` hangs only below an already resident (reused) object.
+    ///
+    /// Discovery plans every object it visits, but a reused root already holds
+    /// its whole body, so an identity record found beneath it is never
+    /// referenced by the copy. Containers other than tuples and cons cells are
+    /// not walked: a plan holding one keeps every planned object required.
+    pub(super) fn is_pruned_by_reuse(
+        &self,
+        source: &FragmentHeapCopySource,
+        index: usize,
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        if self.objects.iter().all(|object| object.reused.is_none()) {
+            return Ok(false);
+        }
+        let mut visited = vec![false; self.objects.len()];
+        let mut work: Vec<usize> = self.exported.iter().copied().collect();
+        while let Some(current) = work.pop() {
+            if core::mem::replace(&mut visited[current], true) {
+                continue;
+            }
+            let object = &self.objects[current];
+            if object.reused.is_some() {
+                continue;
+            }
+            match object.root.shape() {
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                    let fields = source
+                        .storage()
+                        .object_fields(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    for field in fields.iter().copied() {
+                        if let Some(child) = self.source_child_index(source, field)? {
+                            work.push(child);
+                        }
+                    }
+                }
+                FragmentObjectShape::BigInt
+                | FragmentObjectShape::Float
+                | FragmentObjectShape::Ref
+                | FragmentObjectShape::Port
+                | FragmentObjectShape::Pid
+                | FragmentObjectShape::Binary
+                | FragmentObjectShape::BitBinary => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(!visited[index])
+    }
+
     fn source_child_index(
         &self,
         source: &FragmentHeapCopySource,
@@ -2808,6 +2857,45 @@ impl FragmentCopyPlan {
                 .and_then(Option::as_ref)
                 .filter(|input| input.identity_copy_words().is_some())
         };
+        // A flat map is a container whose keys and values are
+        // ordinary occurrences, joined to this transaction like tuple fields.
+        let flat_map = |object: &PlannedFragmentObject| -> Option<&PreparedFragmentFlatMap> {
+            if source.module_literal_hamt_states().is_some()
+                || source.borrowed_literal_source_origin().is_some()
+                || !source.detached_module_literal_origins().is_empty()
+                || object.root.shape() != FragmentObjectShape::FlatMap
+            {
+                return None;
+            }
+            let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
+                return None;
+            };
+            match zero_based_slot
+                .checked_sub(first_descriptor)
+                .and_then(|index| self.descriptor_inputs.get(index))
+            {
+                Some(Some(PreparedFragmentDescriptor::FlatMap(map))) => Some(map),
+                _ => None,
+            }
+        };
+        let hamt_shell_words = |object: &PlannedFragmentObject| {
+            let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            };
+            let Some(Some(PreparedFragmentDescriptor::Hamt(descriptor))) = zero_based_slot
+                .checked_sub(first_descriptor)
+                .and_then(|index| self.descriptor_inputs.get(index))
+            else {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            };
+            descriptor
+                .store
+                .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
+                .map_err(FragmentHeapCopyRejection::MapSemantics)
+                .and_then(|words| {
+                    usize::try_from(words).map_err(|_| FragmentHeapCopyRejection::Capacity)
+                })
+        };
         for object in self.objects.iter().filter(|object| object.reused.is_none()) {
             if !matches!(
                 object.root.shape(),
@@ -2821,6 +2909,7 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Binary
                     | FragmentObjectShape::BitBinary
             ) && !copied_map(object)
+                && flat_map(object).is_none()
             {
                 return Ok(false);
             }
@@ -2866,12 +2955,24 @@ impl FragmentCopyPlan {
             } else {
                 LiteralBinding::Ordinary
             };
-            if object.reused.is_some()
-                || !matches!(
-                    object.root.shape(),
-                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons
-                )
-            {
+            if object.reused.is_some() {
+                continue;
+            }
+            if let Some(map) = flat_map(object) {
+                literal_work
+                    .try_reserve(map.source_children.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in map.source_children.iter().copied() {
+                    if let Some(child) = self.source_child_index(source, field)? {
+                        literal_work.push((child, literal));
+                    }
+                }
+                continue;
+            }
+            if !matches!(
+                object.root.shape(),
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+            ) {
                 continue;
             }
             let fields = source
@@ -3007,8 +3108,57 @@ impl FragmentCopyPlan {
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
                         descriptors: 1,
+                        copied_words: hamt_shell_words(object)?,
                         ..Default::default()
                     });
+                    continue;
+                }
+                if let Some(map) = flat_map(object) {
+                    let fields = &map.source_children;
+                    if !exit {
+                        traversal
+                            .try_reserve(
+                                fields
+                                    .len()
+                                    .checked_add(1)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        traversal.push((index, true));
+                        for field in fields.iter().rev().copied() {
+                            if let Some(child) = self.source_child_index(source, field)? {
+                                traversal.push((child, false));
+                            }
+                        }
+                        continue;
+                    }
+                    let mut extent = FragmentMessageExtent {
+                        objects: 1,
+                        fields: fields.len(),
+                        // OTP shares its global empty map instead of copying it.
+                        copied_words: if map.pair_count == 0 {
+                            0
+                        } else {
+                            map.pair_count
+                                .checked_mul(2)
+                                .and_then(|words| words.checked_add(4))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?
+                        },
+                        descriptors: 1,
+                        ..Default::default()
+                    };
+                    for field in fields.iter().copied() {
+                        if let Some(child) = self.source_child_index(source, field)? {
+                            extent = extent.checked_add(
+                                extents
+                                    .get(child)
+                                    .copied()
+                                    .flatten()
+                                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?,
+                            )?;
+                        }
+                    }
+                    extents[index] = Some(extent);
                     continue;
                 }
                 if let Some(identity) = identity_template(object) {
@@ -3286,6 +3436,44 @@ impl FragmentCopyPlan {
                     HamtDescriptor::fresh(Arc::clone(&descriptor.store))
                         .map_err(FragmentHeapCopyRejection::MapSemantics)?,
                 )));
+            } else if let Some(map) = object.reused.is_none().then(|| flat_map(&object)).flatten() {
+                let fields = &map.source_children;
+                let mut destination_children = Vec::new();
+                destination_children
+                    .try_reserve_exact(fields.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if !has_exact_capacity(&destination_children, fields.len()) {
+                    return Err(FragmentHeapCopyRejection::Allocation);
+                }
+                let copy = PreparedFragmentFlatMap {
+                    pair_count: map.pair_count,
+                    source_children: fields.clone(),
+                    destination_children,
+                };
+                object.placement = FragmentCopyPlacement::Cold {
+                    zero_based_slot: first_descriptor
+                        .checked_add(descriptors.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                };
+                descriptors.push(Some(PreparedFragmentDescriptor::FlatMap(copy)));
+                let first = children.len();
+                children.resize(
+                    first
+                        .checked_add(fields.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    None,
+                );
+                for (field, value) in fields.iter().copied().enumerate().rev() {
+                    if let Some(child) = self.source_child_index(source, value)? {
+                        work.push((
+                            child,
+                            false,
+                            first
+                                .checked_add(field)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ));
+                    }
+                }
             } else if object.reused.is_none() && identity_template(&object).is_some() {
                 let descriptor = identity_template(&object)
                     .and_then(PreparedFragmentDescriptor::duplicate_identity)
@@ -3511,6 +3699,16 @@ impl FragmentCopyPlan {
             PlanVec::new_in(AllocBox::allocator(&self.exported).clone()).into_boxed_slice();
     }
 
+    /// Index of the planned object whose cold record sits at this slot.
+    pub(super) fn cold_object_index(&self, zero_based_slot: usize) -> Option<usize> {
+        self.objects.iter().position(|object| {
+            matches!(
+                object.placement,
+                FragmentCopyPlacement::Cold { zero_based_slot: slot } if slot == zero_based_slot
+            )
+        })
+    }
+
     pub(super) fn message_child(
         &self,
         object: usize,
@@ -3560,6 +3758,8 @@ impl FragmentCopyPlan {
                             | FragmentObjectShape::Pid
                             | FragmentObjectShape::Binary
                             | FragmentObjectShape::BitBinary
+                            | FragmentObjectShape::FlatMap
+                            | FragmentObjectShape::HamtMap
                     )
             })
             .then_some(self.imported_allocation_words)

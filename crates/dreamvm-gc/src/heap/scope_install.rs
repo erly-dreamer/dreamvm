@@ -439,6 +439,7 @@ impl ProcessTermScope<'_> {
                 output_slots.copy_from_slice(&commit.exported_roots);
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
+                    fragment_words: 0,
                     retirement_incident: commit.retirement_incident,
                 })))
             }
@@ -480,7 +481,8 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.policy.region_set_binary_vheap_base();
-        match self
+        let fragments_before = self.region.owner().young_fragment_word_len();
+        let installed = self
             .region
             .owner_mut()
             .try_install_same_vm_incoming_message_batch(
@@ -489,13 +491,21 @@ impl ProcessTermScope<'_> {
                 resolve_atom,
                 allocation,
                 base,
-            )? {
+            )?;
+        match installed {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
                 self.policy.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
+                let fragment_words =
+                    if self.region.owner().young_fragment_word_len() > fragments_before {
+                        commit.report.imported_allocation_words
+                    } else {
+                        0
+                    };
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
+                    fragment_words,
                     retirement_incident: commit.retirement_incident,
                 })))
             }
@@ -781,6 +791,8 @@ impl ProcessRegionModuleLiteralBatchInstallCommit {
 pub struct ProcessRegionOwnedTermCohortInstallCommit {
     /// Imported graph and binary virtual-heap accounting.
     pub report: RegionSetFragmentInstallReport,
+    /// Imported words that arrived as an attached message fragment.
+    pub fragment_words: usize,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
 }
@@ -911,6 +923,7 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
             report: commit.report,
+            fragment_words: 0,
             retirement_incident: commit.retirement_incident,
         })
     }
@@ -943,6 +956,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             output_slots,
         } = self;
         let base = inner.heap.policy.region_set_binary_vheap_base();
+        let fragments_before = inner.heap.region.owner().young_fragment_word_len();
         let commit = inner
             .heap
             .region
@@ -953,6 +967,12 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
                 prepared,
                 base,
             )?;
+        let fragment_words =
+            if inner.heap.region.owner().young_fragment_word_len() > fragments_before {
+                commit.report.imported_allocation_words
+            } else {
+                0
+            };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots
@@ -966,6 +986,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
             report: commit.report,
+            fragment_words,
             retirement_incident: commit.retirement_incident,
         })
     }
@@ -1113,6 +1134,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             .settle_region_set_install_report(&commit.report);
         Ok((
             ProcessBuiltTerm {
+                fragment_words: 0,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,

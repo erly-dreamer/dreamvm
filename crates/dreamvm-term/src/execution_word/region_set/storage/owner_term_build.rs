@@ -68,6 +68,7 @@ impl RegionSetOwner {
                 constructed_objects: 0,
                 constructed_words: 0,
                 allocation_words: 0,
+                fragment_words: 0,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: false,
@@ -144,6 +145,7 @@ impl RegionSetOwner {
             constructed_objects: prepared.constructed_objects,
             constructed_words: prepared.constructed_words,
             allocation_words: prepared.allocation_words,
+            fragment_words: 0,
             replacement_young_binary_words: prepared.replacement_young_binary_words,
             replacement_old_binary_words: prepared.replacement_old_binary_words,
             retirement_incident: retirement_incident.is_some(),
@@ -742,6 +744,7 @@ impl RegionSetOwner {
                         constructed_objects,
                         constructed_words,
                         allocation_words: constructed_words,
+                        fragment_words: 0,
                         replacement_young_binary_words: success.replacement_young_binary_words,
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         retirement_incident: success.retirement_incident.is_some(),
@@ -1026,6 +1029,11 @@ impl RegionSetOwner {
             constructed_objects: plan.nodes.len(),
             constructed_words: plan.direct_words,
             allocation_words: plan.allocation_words,
+            fragment_words: if placement == HeapObjectPlacement::Fragment {
+                plan.allocation_words
+            } else {
+                0
+            },
             replacement_young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
@@ -2005,6 +2013,11 @@ impl RegionSetOwner {
             constructed_objects: 1,
             constructed_words: words,
             allocation_words: words,
+            fragment_words: if stage.placement == HeapObjectPlacement::Fragment {
+                words
+            } else {
+                0
+            },
             replacement_young_binary_words: binary_base.young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
@@ -2199,6 +2212,7 @@ impl RegionSetOwner {
                 constructed_objects: 1,
                 constructed_words: 0,
                 allocation_words: plan.allocation_words,
+                fragment_words: 0,
                 replacement_young_binary_words: binary_base.young_binary_words,
                 replacement_old_binary_words: binary_base.old_binary_words,
                 retirement_incident: false,
@@ -2758,6 +2772,7 @@ impl RegionSetOwner {
             constructed_objects: count,
             constructed_words: count * 2,
             allocation_words: count * 2,
+            fragment_words: 0,
             replacement_young_binary_words: base.young_binary_words,
             replacement_old_binary_words: base.old_binary_words,
             retirement_incident: false,

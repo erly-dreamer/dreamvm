@@ -6,12 +6,13 @@
 //! committed probe sends twenty-five shapes to receivers in both queue modes and
 //! reports `{Shape, Mode, FlatSize, HeapSize, TotalHeapSize, CopiesEqual}`.
 //!
-//! The flat size and the equality of copies are compared with C BEAM. DREAM's
-//! `process_info` heap sizes after a receive do not yet follow OTP's message
-//! fragment accounting (a standing gap in the parity register), so those
-//! columns are pinned to the placement DREAM gave these messages before the
-//! single-copy delivery path existed: copying a message directly into the
-//! receiver must place it exactly as the detached delivery did.
+//! Every column is compared with C BEAM: the flat size, the equality of
+//! copies, and the `heap_size` and `total_heap_size` a receiver reports after
+//! taking the message, which record whether the message landed on the heap or
+//! in an attached fragment. The shapes are built at run time because OTP sends
+//! a module literal by reference, and the receiver yields once so that the
+//! collection a message larger than its free heap asks for has run, as it does
+//! when a BIF returns in OTP.
 
 mod support;
 
@@ -94,69 +95,34 @@ fn dream_identity_messages_match_otp_size_and_placement() {
             "shape, mode, flat size and copy equality must match C BEAM"
         );
     }
-    let placement: Vec<(String, String)> = dream_rows
-        .iter()
-        .map(|row| (row[3].clone(), row[4].clone()))
-        .collect();
-    let pinned: Vec<(String, String)> = DREAM_PLACEMENT
-        .iter()
-        .map(|(heap, total)| ((*heap).to_owned(), (*total).to_owned()))
-        .collect();
-    assert_eq!(placement, pinned, "message placement drifted");
+    for (index, (dream_row, oracle_row)) in dream_rows.iter().zip(&oracle_rows).enumerate() {
+        let dream_placement = (dream_row[3].as_str(), dream_row[4].as_str());
+        let oracle_placement = (oracle_row[3].as_str(), oracle_row[4].as_str());
+        if let Some((_, pinned, reason)) = KNOWN_GAPS.iter().find(|(row, ..)| *row == index) {
+            assert_eq!(
+                dream_placement, *pinned,
+                "row {index} moved; {reason} has landed, so the pin retires"
+            );
+            continue;
+        }
+        assert_eq!(
+            dream_placement, oracle_placement,
+            "row {index}: heap_size and total_heap_size after a receive must match C BEAM"
+        );
+    }
 }
 
-/// `(heap_size, total_heap_size)` per row, in probe order.
-const DREAM_PLACEMENT: [(&str, &str); 50] = [
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "836"),
-    ("233", "233"),
-    ("233", "489"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "236"),
-    ("233", "233"),
-    ("233", "239"),
-    ("233", "233"),
-    ("233", "244"),
-    ("233", "233"),
-    ("233", "276"),
-    ("233", "233"),
-    ("233", "236"),
-    ("233", "233"),
-    ("233", "236"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
-    ("233", "233"),
+/// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still
+/// differs from C BEAM, with the placement DREAM gives them and why.
+const KNOWN_GAPS: [(usize, (&str, &str), &str); 3] = [
+    // OTP shares its global empty map and never copies it, so the message fits
+    // the receiver heap. DREAM imports the literal and attaches the message.
+    (40, ("233", "236"), "the literal area"),
+    // Twenty small maps push the receiver past its heap. OTP sizes the
+    // replacement block for the maps' words; the visible block here does not
+    // count a flat map's shell, so it stays at the minimum size.
+    (36, ("233", "233"), "flat map words in the visible block"),
+    (37, ("233", "233"), "flat map words in the visible block"),
 ];
 
 fn rows(term: &str) -> Vec<Vec<String>> {

@@ -5592,15 +5592,11 @@ impl Process {
             trap_exit: self.flags.trap_exit,
             status,
             message_queue_len: self.inbox.message_len(),
-            heap_size: heap.young_limit,
+            heap_size: heap.max_heap_young_limit,
             total_heap_size: heap
-                .young_limit
-                .saturating_add(heap.old_limit)
-                .saturating_add(if self.flags.message_queue_data_off_heap {
-                    0
-                } else {
-                    mbuf_words
-                }),
+                .max_heap_young_limit
+                .saturating_add(heap.max_heap_old_limit)
+                .saturating_add(self.inbox.received_fragment_words()),
             reductions: self.reductions,
             memory_bytes: heap
                 .young_limit

@@ -165,6 +165,11 @@ pub enum InboxEntry {
 
         /// Exact selected publication, stable across heap moves and deque edits.
         publication_epoch: Option<NonZeroU64>,
+
+        /// Words of this message that arrived as an attached fragment
+        /// (OTP's `mbuf_sz` share once received); zero when the copy landed
+        /// on the receiver heap or the collector has since absorbed it.
+        fragment_words: u32,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
@@ -1367,6 +1372,10 @@ pub struct Inbox {
     /// including non-converting signals settled through `discard_signal_slot`.
     /// Reversible signal withdrawals leave this unchanged until settlement.
     removals: u64,
+    /// Fragment words of the messages this process has taken since its last
+    /// collection: OTP's `mbuf_sz`, which `total_heap_size` includes and which
+    /// asks for a collection once it exceeds the free heap.
+    received_fragment_words: u32,
 }
 
 impl Inbox {
@@ -1414,6 +1423,34 @@ impl Inbox {
         self.seq_trace_generation = Some(service);
     }
 
+    /// Fragment words of the messages taken since the last collection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn received_fragment_words(&self) -> usize {
+        self.received_fragment_words as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_received_fragment_words_for_test(&mut self, words: u32) {
+        self.received_fragment_words = words;
+    }
+
+    /// A collection absorbed every fragment into the heap: nothing taken
+    /// earlier, and nothing still queued, counts as an attached fragment now.
+    #[doc(hidden)]
+    pub fn collection_completed(&mut self) {
+        self.received_fragment_words = 0;
+        for entry in self
+            .priority_messages
+            .iter_mut()
+            .chain(self.entries.iter_mut())
+        {
+            if let InboxEntry::Message { fragment_words, .. } = entry {
+                *fragment_words = 0;
+            }
+        }
+    }
+
     /// Construct an empty inbox.
     pub fn new() -> Self {
         Self {
@@ -1432,6 +1469,7 @@ impl Inbox {
             signal_count: 0,
             signal_floor: 0,
             removals: 0,
+            received_fragment_words: 0,
         }
     }
 
@@ -2104,9 +2142,15 @@ impl Inbox {
         };
         self.bump_receive_generation()
             .expect("a prepared mailbox-await generation remains advanceable");
-        let InboxEntry::Message { token, .. } = removed else {
+        let InboxEntry::Message {
+            token,
+            fragment_words,
+            ..
+        } = removed
+        else {
             unreachable!("the committed mailbox-await candidate remains a message")
         };
+        self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
         token
     }
 
@@ -2306,9 +2350,15 @@ impl Inbox {
             .expect("a prevalidated receive generation remains advanceable");
         self.priority_save_ptr = 0;
         self.save_ptr = 0;
-        let InboxEntry::Message { token, .. } = removed else {
+        let InboxEntry::Message {
+            token,
+            fragment_words,
+            ..
+        } = removed
+        else {
             unreachable!("the committed receive candidate remains a message")
         };
+        self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
         token.into_seq_trace_token()
     }
 
@@ -2389,6 +2439,7 @@ impl Inbox {
             signal_count,
             signal_floor,
             removals,
+            received_fragment_words,
         } = self;
         let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
         let _: &mut InboxPublicationIdentity = publication_identity;
@@ -2400,6 +2451,7 @@ impl Inbox {
         let _: &mut usize = signal_count;
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
+        let _: &mut u32 = received_fragment_words;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         let mut pending_roots = 0usize;

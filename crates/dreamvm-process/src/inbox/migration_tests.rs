@@ -1173,6 +1173,7 @@ fn message_postcommit(
                     .expect("fixture small"),
                 token: ResidentInboxMsgToken::Nil,
                 publication_epoch: None,
+                fragment_words: 0,
             },
             priority,
             from: None,
@@ -2508,4 +2509,46 @@ fn owned_authored_send_target_reserves_one_message_root_and_recovers_both_build_
         assert!(target.is_none());
         drop(plan);
     }
+}
+
+#[test]
+fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
+    let mut inbox = Inbox::new();
+    for (value, words) in [(10, 40), (20, 7), (30, 100)] {
+        publish_reserved_message(&mut inbox, value, false);
+        let Some(InboxEntry::Message { fragment_words, .. }) = inbox.entries.back_mut() else {
+            panic!("the fixture queued one message")
+        };
+        *fragment_words = words;
+    }
+    assert_eq!(inbox.received_fragment_words(), 0, "queued fragments wait");
+
+    let mut cursor = inbox
+        .resident_mailbox_await_cursor()
+        .expect("checked cursor generation");
+    let first = inbox
+        .next_resident_mailbox_await_candidate(&mut cursor)
+        .expect("first candidate")
+        .expect("first message exists");
+    inbox
+        .claim_resident_mailbox_await_candidate(&first)
+        .expect("claim the first message");
+    inbox.commit_resident_mailbox_await_candidate(first);
+    assert_eq!(inbox.received_fragment_words(), 40);
+
+    inbox.collection_completed();
+    assert_eq!(inbox.received_fragment_words(), 0);
+    let queued: Vec<u32> = inbox
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            InboxEntry::Message { fragment_words, .. } => *fragment_words,
+            InboxEntry::Signal(_) => unreachable!("only messages were queued"),
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        [0, 0],
+        "the collection absorbed the queued fragments"
+    );
 }

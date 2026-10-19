@@ -619,6 +619,7 @@ impl ProcessTermScope<'_> {
         let mut words = [self.nil(); 2];
         self.unpack_built_tuple_into(built, &mut words)?;
         Ok(words.map(|word| ProcessBuiltTerm {
+            fragment_words: 0,
             cohort_outputs: None,
             word,
             _thread_bound: core::marker::PhantomData,

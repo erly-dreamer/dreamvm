@@ -1,9 +1,8 @@
 //! A message of refc binaries charges the receiver's binary virtual heap as OTP does.
 //!
-//! The first probe sends three distinct binaries; its `bin_vheap_size` matches C
-//! BEAM. The second sends one binary twice. OTP charges each copied reference,
-//! while DREAM charges a carrier once, so that value is pinned to what the
-//! detached delivery gave and recorded as a standing gap.
+//! The first probe sends three distinct binaries and the second sends one
+//! binary twice. OTP charges each copied reference, and the receiver's
+//! `bin_vheap_size` after its collection records that charge.
 
 mod support;
 
@@ -47,14 +46,14 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
 
 fn sizes(output: &str) -> Vec<String> {
     compact_term(output)
-        .trim_matches(|c| c == '[' || c == ']')
+        .trim_matches(|c| c == '{' || c == '}')
         .split(',')
         .map(str::to_owned)
         .collect()
 }
 
 #[test]
-fn dream_binary_message_vheap_matches_otp_for_distinct_carriers() {
+fn dream_binary_message_vheap_matches_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
@@ -74,10 +73,9 @@ fn dream_binary_message_vheap_matches_otp_for_distinct_carriers() {
         dream.stdout,
         dream.stderr
     );
-    let (oracle, dream) = (sizes(&oracle.stdout), sizes(&dream.stdout));
-    assert_eq!(dream[0], oracle[0], "distinct carriers match C BEAM");
     assert_eq!(
-        dream[1], "149",
-        "a repeated carrier is charged once, as the detached delivery did"
+        sizes(&dream.stdout),
+        sizes(&oracle.stdout),
+        "distinct and repeated carriers are charged as C BEAM charges them"
     );
 }

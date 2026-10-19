@@ -871,6 +871,8 @@ pub(super) struct SameOwnerInboxArrivalSlot {
     generation: u64,
     pub(super) payload: Option<ExecutionWord>,
     installed: bool,
+    /// Words of the copied message that arrived as an attached fragment.
+    fragment_words: u32,
 }
 
 pub(super) struct SameOwnerArrivalSlotReservation {
@@ -888,6 +890,7 @@ pub(super) struct SameOwnerArrivalSlotReservation {
 pub struct PreparedSameOwnerInboxArrival<'inbox> {
     payload: &'inbox mut ExecutionWord,
     installed: &'inbox mut bool,
+    fragment_words: &'inbox mut u32,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -907,12 +910,14 @@ impl PreparedSameOwnerInboxArrival<'_> {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
+        let fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
         let cohort = built.into_cohort()?;
         let value = cohort
             .into_values()
             .next()
             .expect("one copied payload has one output");
         value.publish_into(self.payload);
+        *self.fragment_words = fragment_words;
         *self.installed = true;
         Ok(())
     }
@@ -3118,6 +3123,7 @@ impl Inbox {
                 generation: arrival.generation,
                 payload: Some(placeholder),
                 installed: false,
+                fragment_words: 0,
             });
         } else {
             let row = &mut self.same_owner_arrivals[arrival.slot];
@@ -3125,6 +3131,7 @@ impl Inbox {
             row.generation = arrival.generation;
             row.payload = Some(placeholder);
             row.installed = false;
+            row.fragment_words = 0;
         }
         arrival
     }
@@ -3211,6 +3218,7 @@ impl Inbox {
         Some(PreparedSameOwnerInboxArrival {
             payload: slot.payload.as_mut()?,
             installed: &mut slot.installed,
+            fragment_words: &mut slot.fragment_words,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -3254,6 +3262,14 @@ impl Inbox {
             .flatten()
     }
 
+    /// Fragment words recorded by the copy that filled this arrival slot.
+    pub(super) fn same_owner_arrival_fragment_words(&self, arrival: &SameOwnerInboxArrival) -> u32 {
+        self.same_owner_arrivals
+            .get(arrival.slot)
+            .filter(|slot| slot.generation == arrival.generation && slot.installed)
+            .map_or(0, |slot| slot.fragment_words)
+    }
+
     pub(super) fn retire_same_owner_arrival(&mut self, arrival: SameOwnerInboxArrival) {
         assert!(self.owns_same_owner_arrival(&arrival));
         let slot = self
@@ -3264,5 +3280,6 @@ impl Inbox {
         assert!(slot.installed && slot.payload.is_some());
         slot.payload = None;
         slot.installed = false;
+        slot.fragment_words = 0;
     }
 }

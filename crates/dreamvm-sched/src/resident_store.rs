@@ -14713,7 +14713,13 @@ mod tests {
     // which a process-BIF settlement parks on the process instead of carrying
     // in `InterpError` (2026-10-19). That shrank every interpreter error from
     // 728 to 576 bytes.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1280;
+    //
+    // 1288 = 1280 + 8 (one `Inbox` word): `received_fragment_words`, the
+    // fragment words of the messages the process has taken since its last
+    // collection (OTP `mbuf_sz`), which `total_heap_size` reports and the
+    // collection trigger compares with the free block (2026-10-19). The
+    // receive commit adds to it, so it lives beside the entries it counts.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1288;
 
     /// Structural density of one current resident.
     ///

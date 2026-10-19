@@ -291,7 +291,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         (&[root][..], Some(44), 0),
         (&[root, root][..], Some(44), 86),
         (&[root, root][..], Some(87), 0),
-        (&[root][..], None, 0),
+        (&[root][..], None, 43),
     ] {
         let mut receiver = build(128);
         let before = owner_projection_state(&receiver);
@@ -324,6 +324,7 @@ fn lexical_peer_message_copy_uses_repeated_edges_and_strict_fit() {
         let copied_words = 43 * roots.len();
         assert_eq!(commit.constructed_words, copied_words);
         assert_eq!(commit.allocation_words, copied_words);
+        assert_eq!(commit.fragment_words, expected_fragment);
         let outputs = commit.take_cohort_outputs().unwrap();
         if outputs.len() == 2 {
             assert_ne!(outputs[0], outputs[1]);

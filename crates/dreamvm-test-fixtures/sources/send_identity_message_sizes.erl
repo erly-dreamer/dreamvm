@@ -1,5 +1,5 @@
 %% A message holding pids, references, floats, bignums, binaries and maps arrives at the size and placement OTP
-%% gives it. Pids are immediates in OTP and refs are boxed, so the flat size a
+%% gives it. The empty map is the one literal shape: OTP has no run-time empty map. Pids are immediates in OTP and refs are boxed, so the flat size a
 %% sender counts and the heap a receiver ends up with are the observable
 %% record of how each identity occurrence was copied. Each shape is sent to a
 %% receiver in both queue modes. The receiver reports flat_size, heap_size and
@@ -11,32 +11,40 @@
 run() ->
     P = self(),
     R = make_ref(),
+    %% Zero the compiler cannot see. OTP sends a literal by reference, so every
+    %% constant in a shape would drop out of the copied words; building from
+    %% Z keeps each shape a run-time term that a message must copy whole.
+    Z = erlang:phash2(R, 1),
+    Nil = lists:sublist([P], Z),
+    Float = 1.5 + Z,
+    Big = 1 bsl (80 + Z),
+    Map = fun(Pairs) -> maps:from_list(Pairs) end,
     Shapes = [
         P,
         R,
         {P, P},
         {P, R, R},
-        [P, {R, P}, []],
+        [P, {R, P}, Nil],
         lists:duplicate(300, P),
         {R, lists:duplicate(50, {P, R})},
-        {1.5, 1.5},
-        [1 bsl 80, 1 bsl 80],
-        {-0.25, -(1 bsl 90), P},
-        lists:duplicate(100, {2.5, 1 bsl 70}),
-        <<"abc">>,
+        {Float, Float},
+        [Big, Big],
+        {-0.25 + Z, -(1 bsl (90 + Z)), P},
+        lists:duplicate(100, {2.5 + Z, (1 bsl (70 + Z))}),
+        list_to_binary([$a, $b, $c + Z]),
         {binary:copy(<<"x">>, 60), binary:copy(<<"x">>, 60)},
-        [binary:copy(<<"y">>, 33), P, 1.5, <<>>],
+        [binary:copy(<<"y">>, 33), P, Float, binary:copy(<<>>, 1)],
         binary:copy(<<"z">>, 200),
-        #{a => 1, b => P, c => 1.5},
-        {#{k => v}, #{k => v}},
-        #{x => #{y => [R, P]}, z => <<"m">>},
-        lists:duplicate(20, #{id => R, who => P}),
-        maps:from_list([{I, I} || I <- lists:seq(1, 32)]),
+        Map([{a, 1}, {b, P}, {c, Float}]),
+        {Map([{k, v}]), Map([{k, v}])},
+        Map([{x, Map([{y, [R, P]}])}, {z, list_to_binary([$m + Z])}]),
+        lists:duplicate(20, Map([{id, R}, {who, P}])),
+        Map([{I, I} || I <- lists:seq(1, 32)]),
         #{},
         {binary:copy(<<"a">>, 100), binary:copy(<<"b">>, 300)},
         begin SharedA = binary:copy(<<"c">>, 200), {SharedA, SharedA} end,
         begin SharedB = binary:copy(<<"d">>, 400), {binary:part(SharedB, 0, 100), binary:part(SharedB, 100, 200)} end,
-        [binary:copy(<<"e">>, 128), P, #{k => binary:copy(<<"f">>, 90)}]
+        [binary:copy(<<"e">>, 128), P, Map([{k, binary:copy(<<"f">>, 90)}])]
     ],
     [probe(Index, Mode, Shape)
      || {Index, Shape} <- lists:zip(lists:seq(1, length(Shapes)), Shapes),
@@ -62,6 +70,9 @@ probe(Index, Mode, Shape) ->
 receiver(Parent) ->
     receive
         {msg, First} ->
+            %% OTP asks for the collection a large message needs when a BIF
+            %% returns; a yield is the one boundary DREAM shares with it.
+            erlang:yield(),
             {heap_size, Heap} = process_info(self(), heap_size),
             {total_heap_size, Total} = process_info(self(), total_heap_size),
             Parent ! {first, self(), erts_debug:flat_size(First), Heap, Total},

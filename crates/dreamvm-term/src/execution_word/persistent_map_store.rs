@@ -17039,14 +17039,26 @@ const _: () = {
 };
 
 impl PersistentMapStore {
+    /// Count the copied shell of this map plus the pairs of `additional`:
+    /// OTP's flat head and keys tuple up to 32 pairs, trie nodes beyond.
     pub(super) fn flat_copy_hamt_words(
         &self,
         additional: impl Iterator<Item = MapKeyHash64>,
     ) -> Result<u64, PersistentMapRejection> {
-        crate::otp_hamt::flat_copy_container_words(
-            self.map.iter().map(OtpHamtEntry::hash).chain(additional),
-        )
-        .map_err(map_cursor_error)
+        let mut routes = Vec::new();
+        for route in self.map.iter().map(OtpHamtEntry::hash).chain(additional) {
+            routes
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "copied map routes",
+                })?;
+            routes.push(route);
+        }
+        if routes.len() <= 32 {
+            let pairs = u64::try_from(routes.len()).expect("a flat map count fits");
+            return Ok(pairs * 2 + if pairs == 0 { 3 } else { 4 });
+        }
+        crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(map_cursor_error)
     }
 
     pub(super) fn persistent_term_new(vm: VmIdentityDomain) -> Self {

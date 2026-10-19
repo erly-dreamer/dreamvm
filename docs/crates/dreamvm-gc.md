@@ -487,6 +487,19 @@ that placement to Heap before publishing the mature prefix; an owning law
 retains complete message roots across both transitions. Cold/literal semantic
 geometry remains a separate obligation.
 
+A message's fragment words join `total_heap_size` only once its receiver takes
+the message, in either queue mode (`erts_save_message_in_proc`). The copy that
+delivers a message reports its fragment words when it lands outside the heap;
+the Inbox keeps them beside the queued entry, adds them to a received counter
+when the entry is removed, and clears the counter and every queued entry at a
+completed collection. `total_heap_size` is the visible young block, the old
+block and that counter. A process whose received counter exceeds its free block (young
+limit less contiguous heap and stack) is due a collection at its next
+scheduler boundary. `process_info` reports the BEAM-visible young and old
+blocks, which a minor collection sizes from the semantic young usage, attached
+fragments included, as OTP's `minor_collection` does at
+`next_heap_size(stack + max(usage + mbuf, need))`.
+
 A minor collection promotes live survivors from the previous collection to
 old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate

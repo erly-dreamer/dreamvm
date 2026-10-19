@@ -532,6 +532,7 @@ pub struct PreparedOwnerLocalDirectMessage {
     reservation: InboxMessageInsertionReservation,
     payload: ExecutionWord,
     installed: bool,
+    fragment_words: u32,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -558,6 +559,7 @@ impl PreparedOwnerLocalDirectMessage {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
+        self.fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
         let cohort = built.into_cohort().expect("one root is an output cohort");
         let value = cohort
             .into_values()
@@ -1241,6 +1243,7 @@ impl PrevalidatedResidentInboxPublication {
             ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
             _ => None,
         };
+        let mut fragment_words = 0usize;
         let retirement_incident = match source {
             ResidentStagedMessageSource::SameOwner(_) => {
                 if !matches!(token, ResidentInboxMsgToken::Nil)
@@ -1332,6 +1335,7 @@ impl PrevalidatedResidentInboxPublication {
                 if let Some(label) = token.live_label_mut() {
                     *label = outputs[1];
                 }
+                fragment_words = commit.fragment_words;
                 commit.retirement_incident
             }
         };
@@ -1344,6 +1348,7 @@ impl PrevalidatedResidentInboxPublication {
                     term: payload,
                     token,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
                 },
                 priority,
                 from: Some(from),
@@ -1464,6 +1469,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -1587,6 +1593,7 @@ impl PrevalidatedResidentCallTracePublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -1703,6 +1710,7 @@ impl PrevalidatedResidentExitTracePublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -1820,6 +1828,7 @@ impl PrevalidatedResidentSendTracePublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -1941,6 +1950,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -2072,6 +2082,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    fragment_words: 0,
                 },
                 priority,
                 from: None,
@@ -2605,6 +2616,7 @@ impl Inbox {
             term: messages[0],
             token: ResidentInboxMsgToken::Undefined,
             publication_epoch: None,
+            fragment_words: 0,
         };
         for (offset, message) in messages.iter().copied().enumerate().skip(1) {
             self.entries.insert(
@@ -2613,6 +2625,7 @@ impl Inbox {
                     term: message,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: None,
+                    fragment_words: 0,
                 },
             );
         }
@@ -2761,6 +2774,7 @@ impl Inbox {
                 None => token,
             },
             publication_epoch: Some(reservation.reservation.epoch),
+            fragment_words: 0,
         };
         let Some(InboxEntry::Signal(placeholder)) = self.entries.get(reservation.index) else {
             unreachable!("one signal-fold terminal retains its exact marker")
@@ -2873,6 +2887,7 @@ impl Inbox {
             reservation,
             payload: placeholder,
             installed: false,
+            fragment_words: 0,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -3044,7 +3059,7 @@ impl Inbox {
             }
             None => token,
         };
-        self.publish_reserved_message_entry(credit, priority, term, token);
+        self.publish_reserved_message_entry(credit, priority, term, token, 0);
     }
 
     /// Publish one inline owner-local root into its exact preadmitted lane.
@@ -3057,6 +3072,7 @@ impl Inbox {
             reservation,
             payload,
             installed,
+            fragment_words,
             _thread_bound: _,
         } = prepared;
         assert!(installed, "a direct Inbox message retains its copied root");
@@ -3071,7 +3087,13 @@ impl Inbox {
         assert_eq!(root_count, 1);
         assert!(matches!(token, InboxMessageTokenPurpose::Reset));
         assert!(monitor_down.is_none());
-        self.publish_reserved_message_entry(credit, priority, payload, ResidentInboxMsgToken::Nil);
+        self.publish_reserved_message_entry(
+            credit,
+            priority,
+            payload,
+            ResidentInboxMsgToken::Nil,
+            fragment_words,
+        );
         bookmark
     }
 
@@ -3081,6 +3103,7 @@ impl Inbox {
         priority: bool,
         term: ExecutionWord,
         mut token: ResidentInboxMsgToken,
+        fragment_words: u32,
     ) {
         credit
             .reservation
@@ -3101,6 +3124,7 @@ impl Inbox {
             term,
             token,
             publication_epoch: Some(credit.reservation.epoch),
+            fragment_words,
         };
         if priority {
             self.priority_messages.push_back(entry);
@@ -4030,6 +4054,9 @@ impl Inbox {
                 same_owner_arrival,
             } => {
                 if let Some(arrival) = same_owner_arrival {
+                    if let InboxEntry::Message { fragment_words, .. } = &mut entry {
+                        *fragment_words = self.same_owner_arrival_fragment_words(&arrival);
+                    }
                     self.retire_same_owner_arrival(arrival);
                 }
                 if event_generation

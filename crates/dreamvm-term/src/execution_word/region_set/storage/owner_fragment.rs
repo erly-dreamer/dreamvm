@@ -3275,23 +3275,21 @@ impl RegionSetOwner {
             first_charged_descriptor,
         )
         .map_err(map_fragment_import_scan_rejection)?;
-        for plan in &plans {
-            for object in plan.objects() {
+        for (plan_index, plan) in plans.iter().enumerate() {
+            for (object_index, object) in plan.objects().iter().enumerate() {
                 if object.reused.is_some() {
                     continue;
                 }
-                match object.placement {
-                    FragmentCopyPlacement::Direct { index, .. }
-                        if reachability.object_marks(DirectSpace::Young)[index] == 0 =>
-                    {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                let unreferenced = match object.placement {
+                    FragmentCopyPlacement::Direct { index, .. } => {
+                        reachability.object_marks(DirectSpace::Young)[index] == 0
                     }
-                    FragmentCopyPlacement::Cold { zero_based_slot }
-                        if reachability.descriptors[zero_based_slot] == 0 =>
-                    {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    FragmentCopyPlacement::Cold { zero_based_slot } => {
+                        reachability.descriptors[zero_based_slot] == 0
                     }
-                    _ => {}
+                };
+                if unreferenced && !plan.is_pruned_by_reuse(&fragments[plan_index], object_index)? {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
                 if let Some(slot) = object.binary_lease_slot
                     && reachability.descriptors.get(slot).copied() != Some(1)
