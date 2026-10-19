@@ -55,23 +55,30 @@ main(_) ->
             {send_timeout_close,true},{delay_send,true},{packet_size,1024},
             {read_packets,7},{show_econnreset,true},{read_ahead,false},
             {non_block_send,true},{keepcnt,4},{keepidle,42},{keepintvl,11},
-            {user_timeout,3000},{debug,false},{nopush,true}],
+            {user_timeout,3000},{debug,false},{nopush,true},
+            {bind_to_device,<<>>},{reuseport_lb,true},{exclusiveaddruse,false}],
 
     %% A plain listener does not carry SO_REUSEADDR unless asked.
     {ok, L} = gen_tcp:listen(0, [binary]),
     p("listen_reuseaddr_default", fun() -> inet:getopts(L, [reuseaddr]) end),
     [p("lst_" ++ atom_to_list(element(1, O)), fun() -> inet:getopts(L, [element(1, O)]) end)
      || O <- Opts],
+    p("listen_extended_opts", fun() -> inet:getopts(L, [bind_to_device, reuseport_lb, exclusiveaddruse]) end),
+    p("listen_extended_opts_undef", fun() -> inet:getopts(L, [{bind_to_device, undefined}, {reuseport_lb, undefined}, {exclusiveaddruse, undefined}]) end),
 
     {ok, P} = inet:port(L),
     {ok, C} = gen_tcp:connect({127,0,0,1}, P, [binary, {active,false}], 1000),
     {ok, S} = gen_tcp:accept(L, 1000),
     p("accepted_reuseaddr_default", fun() -> inet:getopts(S, [reuseaddr]) end),
     [probe("con", S, O) || O <- Opts],
+    p("connected_extended_opts", fun() -> inet:getopts(S, [bind_to_device, reuseport_lb, exclusiveaddruse]) end),
+    p("connected_extended_opts_undef", fun() -> inet:getopts(S, [{bind_to_device, undefined}, {reuseport_lb, undefined}, {exclusiveaddruse, undefined}]) end),
     gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
 
     {ok, U} = gen_udp:open(0, [binary]),
     [probe("udp", U, O) || O <- Opts],
+    p("udp_extended_opts", fun() -> inet:getopts(U, [bind_to_device, reuseport_lb, exclusiveaddruse]) end),
+    p("udp_extended_opts_undef", fun() -> inet:getopts(U, [{bind_to_device, undefined}, {reuseport_lb, undefined}, {exclusiveaddruse, undefined}]) end),
     gen_udp:close(U),
 
     %% A listener stores what setopts leaves, and every socket it accepts
@@ -163,10 +170,11 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .collect()
 }
 
-/// The 38 option names are swept three times (listener read-only, connected
-/// set+read, UDP set+read), plus the two `reuseaddr` defaults, the three
-/// listener-inheritance probes, and the six `netns` probes.
-const PROBE_LINES: usize = 38 * 3 + 2 + 3 + 6;
+/// The 41 option names are swept three times (listener read-only, connected
+/// set+read, UDP set+read), plus the six extended multi/undefined option probes,
+/// the two `reuseaddr` defaults, the three listener-inheritance probes, and the
+/// six `netns` probes.
+const PROBE_LINES: usize = 41 * 3 + 6 + 2 + 3 + 6;
 
 /// The classic inet option surface -- every `setopts` name read back through
 /// `getopts`, on all three descriptor kinds, plus the `{netns, Path}` open

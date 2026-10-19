@@ -94,6 +94,7 @@ struct GetoptState<'a> {
     exit_on_close: bool,
     soft_opts: &'a crate::resource::SoftOpts,
     datagram: bool,
+    sctp: bool,
 }
 fn opt_bool(_name: &str, value: Option<bool>) -> GetoptOutcome {
     value.map_or(GetoptOutcome::Omit, |v| {
@@ -124,6 +125,7 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
         exit_on_close,
         soft_opts,
         datagram,
+        sctp,
     } = *state;
 
     let value: Value = match name {
@@ -258,6 +260,13 @@ fn getopts_pair(name: &str, state: &GetoptState<'_>) -> GetoptOutcome {
             }
         }
         "reuseport" => return opt_bool(name, kernel.and_then(|k| k.reuseport)),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "reuseport_lb" => return opt_bool(name, kernel.and_then(|k| k.reuseport)),
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        "reuseport_lb" => return GetoptOutcome::Omit,
+        #[cfg(not(windows))]
+        "exclusiveaddruse" if !sctp => Value::boolean(false),
+        "exclusiveaddruse" => return GetoptOutcome::Omit,
         "broadcast" => return opt_bool(name, kernel.and_then(|k| k.broadcast)),
         "dontroute" => return opt_bool(name, kernel.and_then(|k| k.dontroute)),
         "recvtos" => return opt_bool(name, kernel.and_then(|k| k.recvtos)),
@@ -281,6 +290,7 @@ struct Snapshot {
     kernel: crate::resource::KernelOptSnapshot,
     soft: crate::resource::SoftOpts,
     datagram: bool,
+    sctp: bool,
 }
 impl Snapshot {
     fn state(&self) -> GetoptState<'_> {
@@ -292,6 +302,7 @@ impl Snapshot {
             exit_on_close: self.soft.exit_on_close != 0,
             soft_opts: &self.soft,
             datagram: self.datagram,
+            sctp: self.sctp,
         }
     }
     #[cfg(not(feature = "getopts-requested-kernel"))]
@@ -309,6 +320,7 @@ impl Snapshot {
             kernel: inner.socket_fd.kernel_opts(),
             soft,
             datagram: false,
+            sctp: false,
         }
     }
     #[cfg(not(feature = "getopts-requested-kernel"))]
@@ -318,6 +330,7 @@ impl Snapshot {
             kernel: listener.kernel_opts()?,
             soft: listener.soft_opts(),
             datagram: false,
+            sctp: false,
         })
     }
     #[cfg(not(feature = "getopts-requested-kernel"))]
@@ -334,6 +347,10 @@ impl Snapshot {
             kernel: inner.sock_handle.kernel_opts(),
             soft,
             datagram: true,
+            sctp: matches!(
+                inner.sock_handle.as_ref(),
+                crate::resource::DatagramSocket::Sctp(_)
+            ),
         }
     }
     #[cfg(not(feature = "getopts-requested-kernel"))]
@@ -378,6 +395,7 @@ impl Snapshot {
             kernel: inner.socket_fd.requested_kernel_opts(mask),
             soft,
             datagram: false,
+            sctp: false,
         }
     }
     #[cfg(feature = "getopts-requested-kernel")]
@@ -390,6 +408,7 @@ impl Snapshot {
             kernel: listener.requested_kernel_opts(mask)?,
             soft: listener.soft_opts(),
             datagram: false,
+            sctp: false,
         })
     }
     #[cfg(feature = "getopts-requested-kernel")]
@@ -409,6 +428,10 @@ impl Snapshot {
             kernel: inner.sock_handle.requested_kernel_opts(mask),
             soft,
             datagram: true,
+            sctp: matches!(
+                inner.sock_handle.as_ref(),
+                crate::resource::DatagramSocket::Sctp(_)
+            ),
         }
     }
     #[cfg(feature = "getopts-requested-kernel")]
@@ -663,6 +686,42 @@ impl YieldingBifContinuation for Query {
                     .ok_or(YieldingResumeFailure::BackendInvariant)?
                     .state();
                 let outcome = match key {
+                    Key::Name(name) if name.as_str() == "bind_to_device" => {
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        {
+                            let Some(resource) = crate::classic_port::yielding_socket_resource(
+                                context,
+                                self.socket,
+                            )?
+                            else {
+                                return self.error(context, work);
+                            };
+                            let mut bytes = Vec::new();
+                            bytes
+                                .try_reserve_exact(libc::IFNAMSIZ)
+                                .map_err(|_| YieldingResumeFailure::Build)?;
+                            bytes.resize(libc::IFNAMSIZ, 0);
+                            match read_raw(
+                                &resource,
+                                libc::SOL_SOCKET,
+                                libc::SO_BINDTODEVICE,
+                                bytes,
+                            )? {
+                                Some(Some(mut bytes)) => {
+                                    if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
+                                        bytes.truncate(end);
+                                    }
+                                    GetoptOutcome::Value(Value::Binary(bytes))
+                                }
+                                Some(None) => GetoptOutcome::Omit,
+                                None => return self.error(context, work),
+                            }
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        {
+                            GetoptOutcome::Omit
+                        }
+                    }
                     Key::Name(name) => getopts_pair(name.as_str(), &state),
                     Key::Sctp { name, assoc } => {
                         let Some(resource) =
@@ -1102,6 +1161,9 @@ fn parse_named(name: Atom) -> Result<Option<Key>, YieldingResumeFailure> {
         "keepcnt",
         "tclass",
         "pktoptions",
+        "reuseport_lb",
+        "exclusiveaddruse",
+        "bind_to_device",
     ];
     Ok(NAMES.contains(&name.as_str()).then_some(Key::Name(name)))
 }
@@ -1837,5 +1899,80 @@ mod multicast_interface_wire_tests {
         assert!(append_classic_multicast_interface(&mut over, &value).is_err());
         assert_eq!(over.len(), 64 * 1024 - 8);
         assert!(over.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn parse_named_accepts_otp_options() {
+        for name in ["bind_to_device", "reuseport_lb", "exclusiveaddruse"] {
+            let key = parse_named(Atom::known(name)).unwrap();
+            assert!(
+                matches!(key, Some(Key::Name(ref a)) if a.as_str() == name),
+                "expected Key::Name for {name}"
+            );
+        }
+        assert!(parse_named(Atom::known("unknown_foo")).unwrap().is_none());
+    }
+
+    #[test]
+    fn getopts_pair_handles_reuseport_lb_and_exclusiveaddruse() {
+        let soft = crate::resource::SoftOpts::default();
+        let kernel = crate::resource::KernelOptSnapshot {
+            recbuf: None,
+            sndbuf: None,
+            nodelay: None,
+            keepalive: None,
+            reuseaddr: None,
+            linger: None,
+            tos: None,
+            priority: None,
+            reuseport: Some(true),
+            broadcast: None,
+            dontroute: None,
+            ttl: None,
+            recvtos: None,
+            recvttl: None,
+            keepidle: None,
+            keepintvl: None,
+            keepcnt: None,
+            only_v6: None,
+            recvtclass: None,
+            tclass: None,
+            multicast_if: crate::resource::MulticastInterface::Unavailable,
+            multicast_ttl: None,
+            multicast_loop: None,
+        };
+        let state = GetoptState {
+            active: ActiveMode::Passive,
+            kernel: Some(&kernel),
+            send_timeout_ms: None,
+            send_timeout_close: false,
+            exit_on_close: false,
+            soft_opts: &soft,
+            datagram: false,
+            sctp: false,
+        };
+
+        #[cfg(not(windows))]
+        {
+            let outcome = getopts_pair("exclusiveaddruse", &state);
+            assert!(
+                matches!(outcome, GetoptOutcome::Value(Value::Atom(ref a)) if a.as_str() == "false")
+            );
+
+            let sctp_state = GetoptState {
+                sctp: true,
+                ..state
+            };
+            let outcome = getopts_pair("exclusiveaddruse", &sctp_state);
+            assert!(matches!(outcome, GetoptOutcome::Omit));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let outcome = getopts_pair("reuseport_lb", &state);
+            assert!(
+                matches!(outcome, GetoptOutcome::Value(Value::Atom(ref a)) if a.as_str() == "true")
+            );
+        }
     }
 }

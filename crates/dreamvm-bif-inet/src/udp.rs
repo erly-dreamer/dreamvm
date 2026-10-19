@@ -4995,7 +4995,7 @@ pub fn bif_gethostbyname_tm_3_selected<'call>(
         }
     };
     let literal = if want_v6 {
-        name.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        crate::address::parse_ipv6_strict(&name).map(IpAddr::V6)
     } else {
         crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
     };

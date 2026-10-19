@@ -50,7 +50,7 @@ pub(crate) fn errno_name(code: i32) -> Option<&'static str> {
         libc::EPIPE => Some("epipe"),
         libc::EDOM => Some("edom"),
         libc::ERANGE => Some("erange"),
-        libc::EDEADLOCK => Some("edeadlock"),
+        libc::EDEADLK => Some("edeadlk"),
         libc::ENAMETOOLONG => Some("enametoolong"),
         libc::ENOLCK => Some("enolck"),
         libc::ENOSYS => Some("enosys"),

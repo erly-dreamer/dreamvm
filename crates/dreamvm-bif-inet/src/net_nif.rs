@@ -1426,12 +1426,25 @@ fn selected_build_ifaddr_flags<'build>(
 
 fn selected_hatype_name(value: u16) -> Option<&'static str> {
     match value {
-        libc::ARPHRD_ETHER => Some("ether"),
-        libc::ARPHRD_LOOPBACK => Some("loopback"),
         libc::ARPHRD_NETROM => Some("netrom"),
+        libc::ARPHRD_ETHER => Some("ether"),
+        libc::ARPHRD_EETHER => Some("eether"),
+        libc::ARPHRD_AX25 => Some("ax25"),
+        libc::ARPHRD_PRONET => Some("pronet"),
+        libc::ARPHRD_CHAOS => Some("chaos"),
         libc::ARPHRD_IEEE802 => Some("ieee802"),
+        libc::ARPHRD_ARCNET => Some("arcnet"),
+        libc::ARPHRD_APPLETLK => Some("appletlk"),
         libc::ARPHRD_DLCI => Some("dlci"),
+        libc::ARPHRD_ATM => Some("atm"),
+        libc::ARPHRD_METRICOM => Some("metricom"),
         libc::ARPHRD_IEEE1394 => Some("ieee1394"),
+        libc::ARPHRD_EUI64 => Some("eui64"),
+        libc::ARPHRD_INFINIBAND => Some("infiniband"),
+        libc::ARPHRD_TUNNEL => Some("tunnel"),
+        libc::ARPHRD_TUNNEL6 => Some("tunnel6"),
+        libc::ARPHRD_LOOPBACK => Some("loopback"),
+        libc::ARPHRD_LOCALTLK => Some("localtlk"),
         libc::ARPHRD_NONE => Some("none"),
         libc::ARPHRD_VOID => Some("void"),
         _ => None,
@@ -1630,4 +1643,42 @@ pub(crate) fn canonical_hostname(host: &str) -> Option<String> {
     // SAFETY: `res` is the head `getaddrinfo` returned and has not been freed.
     unsafe { libc::freeaddrinfo(res) };
     canonical.filter(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selected_hatype_name;
+
+    #[test]
+    fn selected_hatype_name_matches_all_21_otp_hardware_types() {
+        let cases = [
+            (libc::ARPHRD_NETROM, "netrom"),
+            (libc::ARPHRD_ETHER, "ether"),
+            (libc::ARPHRD_EETHER, "eether"),
+            (libc::ARPHRD_AX25, "ax25"),
+            (libc::ARPHRD_PRONET, "pronet"),
+            (libc::ARPHRD_CHAOS, "chaos"),
+            (libc::ARPHRD_IEEE802, "ieee802"),
+            (libc::ARPHRD_ARCNET, "arcnet"),
+            (libc::ARPHRD_APPLETLK, "appletlk"),
+            (libc::ARPHRD_DLCI, "dlci"),
+            (libc::ARPHRD_ATM, "atm"),
+            (libc::ARPHRD_METRICOM, "metricom"),
+            (libc::ARPHRD_IEEE1394, "ieee1394"),
+            (libc::ARPHRD_EUI64, "eui64"),
+            (libc::ARPHRD_INFINIBAND, "infiniband"),
+            (libc::ARPHRD_TUNNEL, "tunnel"),
+            (libc::ARPHRD_TUNNEL6, "tunnel6"),
+            (libc::ARPHRD_LOOPBACK, "loopback"),
+            (libc::ARPHRD_LOCALTLK, "localtlk"),
+            (libc::ARPHRD_NONE, "none"),
+            (libc::ARPHRD_VOID, "void"),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(selected_hatype_name(code), Some(expected), "{expected}");
+        }
+        // Unmapped values fall through to None (encoded as integer in OTP)
+        assert_eq!(selected_hatype_name(519), None);
+        assert_eq!(selected_hatype_name(0x9999), None);
+    }
 }

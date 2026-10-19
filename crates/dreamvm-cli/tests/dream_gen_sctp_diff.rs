@@ -101,6 +101,10 @@ defaults() ->
     emit("default_getstat", inet:getstat(S)),
     emit("default_generic_opts",
          inet:getopts(S, [reuseaddr, dontroute, linger, priority, tos, ttl])),
+    emit("default_extended_opts",
+         inet:getopts(S, [bind_to_device, reuseport_lb, exclusiveaddruse])),
+    emit("default_extended_opts_undefined",
+         inet:getopts(S, [{bind_to_device, undefined}, {reuseport_lb, undefined}, {exclusiveaddruse, undefined}])),
     %% `type` is not a `prim_inet:dec_opt/1` name, so the whole call fails.
     emit("getopts_unknown_name", inet:getopts(S, [type])),
     ok = gen_sctp:close(S),

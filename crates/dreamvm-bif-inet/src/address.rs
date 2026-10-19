@@ -278,6 +278,39 @@ fn list_to_integer(digits: &[u8], base: u32) -> Option<i64> {
     (value >= 0).then_some(value)
 }
 
+/// Parse strict IPv6 addresses matching OTP's `inet_parse:ipv6_addr` rules,
+/// including link-local (`fe80`) and multicast (`ff02`) zone suffixes (`%zone`).
+pub(crate) fn parse_ipv6_strict(text: &str) -> Option<Ipv6Addr> {
+    let Some((head, scope)) = text.split_once('%') else {
+        return text.parse::<Ipv6Addr>().ok();
+    };
+    if head.contains('.') {
+        return None;
+    }
+    let addr = head.parse::<Ipv6Addr>().ok()?;
+    let mut segments = addr.segments();
+    if !matches!(segments[0], 0xfe80 | 0xff02) || segments[1] != 0 {
+        return None;
+    }
+    let scope_id = if let Some(rest) = scope.strip_prefix('0') {
+        let mut acc: u32 = 0;
+        for b in rest.bytes() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+            if acc > 0xffff {
+                return None;
+            }
+        }
+        acc as u16
+    } else {
+        0_u16
+    };
+    segments[1] = scope_id;
+    Some(Ipv6Addr::from(segments))
+}
+
 /// Return the shape-specific OTP result without constructing a resident term.
 fn parse_address(shape: ArgShape, mode: ParseMode) -> ParseOutcome {
     let text = match shape {
@@ -293,19 +326,19 @@ fn parse_address(shape: ArgShape, mode: ParseMode) -> ParseOutcome {
     };
     let address = match mode {
         ParseMode::V4Strict => text.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
-        ParseMode::V6Strict => text.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        ParseMode::V6Strict => parse_ipv6_strict(&text).map(IpAddr::V6),
         ParseMode::Strict => text
             .parse::<Ipv4Addr>()
+            .ok()
             .map(IpAddr::V4)
-            .or_else(|_| text.parse::<Ipv6Addr>().map(IpAddr::V6))
-            .ok(),
+            .or_else(|| parse_ipv6_strict(&text).map(IpAddr::V6)),
         ParseMode::V4 => parse_ipv4_relaxed(&text).map(IpAddr::V4),
         ParseMode::V6 => parse_ipv4_relaxed(&text)
             .map(|v4| IpAddr::V6(v4.to_ipv6_mapped()))
-            .or_else(|| text.parse::<Ipv6Addr>().ok().map(IpAddr::V6)),
+            .or_else(|| parse_ipv6_strict(&text).map(IpAddr::V6)),
         ParseMode::Address => parse_ipv4_relaxed(&text)
             .map(IpAddr::V4)
-            .or_else(|| text.parse::<Ipv6Addr>().ok().map(IpAddr::V6)),
+            .or_else(|| parse_ipv6_strict(&text).map(IpAddr::V6)),
     };
     address.map_or(ParseOutcome::Einval, ParseOutcome::Address)
 }
@@ -478,6 +511,11 @@ fn ntoa_text(value: TermRef<'_>) -> Result<Option<String>, AddressFailure> {
             fields[3] as u8,
         )
         .to_string()
+    } else if matches!(fields[0], 0xfe80 | 0xff02) && fields[1] != 0 {
+        let base = Ipv6Addr::new(
+            fields[0], 0, fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
+        );
+        format!("{base}%0{}", fields[1])
     } else {
         Ipv6Addr::new(
             fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
@@ -540,5 +578,58 @@ mod tests {
         for input in ["4294967296", "09.0.0.1", "1..2", "0x100000000"] {
             assert_eq!(parse_ipv4_relaxed(input), None, "{input}");
         }
+    }
+
+    #[test]
+    fn scoped_ipv6_parsing_matches_pinned_otp() {
+        use super::parse_ipv6_strict;
+        use std::net::Ipv6Addr;
+
+        // Valid scoped link-local / multicast addresses
+        assert_eq!(
+            parse_ipv6_strict("fe80::1%eth0"),
+            Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("fe80::1%"),
+            Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("fe80::1%0"),
+            Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("fe80::1%09"),
+            Some(Ipv6Addr::new(0xfe80, 9, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("fe80::1%65536"),
+            Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("ff02::1%01"),
+            Some(Ipv6Addr::new(0xff02, 1, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("fe80:0:1:2:3:4:5:6%02"),
+            Some(Ipv6Addr::new(0xfe80, 2, 1, 2, 3, 4, 5, 6))
+        );
+
+        // Rejections per OTP inet_parse rules
+        assert_eq!(parse_ipv6_strict("fe80::1%065536"), None);
+        assert_eq!(parse_ipv6_strict("fe80::1%0x"), None);
+        assert_eq!(parse_ipv6_strict("fe80:1::1%01"), None);
+        assert_eq!(parse_ipv6_strict("2001:db8::1%01"), None);
+        assert_eq!(parse_ipv6_strict("fe80::1.2.3.4%01"), None);
+
+        // Unscoped addresses match standard Ipv6Addr
+        assert_eq!(
+            parse_ipv6_strict("fe80::1"),
+            Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_ipv6_strict("::1"),
+            Some(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1))
+        );
     }
 }

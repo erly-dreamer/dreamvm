@@ -4659,7 +4659,26 @@ fn selected_inet_setopt(
             "nodelay" => kernel(ConnectKernelOpt::NoDelay(boolean()?), None),
             "keepalive" => kernel(ConnectKernelOpt::KeepAlive(boolean()?), None),
             "reuseaddr" => kernel(ConnectKernelOpt::ReuseAddr(boolean()?), None),
-            "reuseport" => kernel(ConnectKernelOpt::ReusePort(boolean()?), None),
+            "reuseport" | "reuseport_lb" => kernel(ConnectKernelOpt::ReusePort(boolean()?), None),
+            "exclusiveaddruse" => {
+                boolean()?;
+                Ok(Opt::Action(SetoptsEntry::Other))
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            "bind_to_device" => {
+                let raw = selected_tcp_projection(value.as_binary_bytes())?
+                    .ok_or(ExceptionSpec::ExitBadarg)?;
+                if raw.len() > libc::IFNAMSIZ {
+                    return Err(ExceptionSpec::ExitBadarg);
+                }
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(libc::IFNAMSIZ)
+                    .map_err(|_| ExceptionSpec::SystemLimit)?;
+                bytes.resize(libc::IFNAMSIZ, 0);
+                bytes[..raw.len()].copy_from_slice(&raw);
+                kernel(ConnectKernelOpt::BindToDevice(bytes), None)
+            }
             "dontroute" => kernel(ConnectKernelOpt::DontRoute(boolean()?), None),
             "broadcast" => kernel(ConnectKernelOpt::Broadcast(boolean()?), None),
             "ipv6_v6only" => kernel(ConnectKernelOpt::Ipv6Only(boolean()?), None),

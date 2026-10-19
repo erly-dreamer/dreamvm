@@ -132,7 +132,7 @@ impl KernelOptMask {
             "linger" => KernelOptField::Linger,
             "tos" => KernelOptField::Tos,
             "priority" => KernelOptField::Priority,
-            "reuseport" => KernelOptField::Reuseport,
+            "reuseport" | "reuseport_lb" => KernelOptField::Reuseport,
             "broadcast" => KernelOptField::Broadcast,
             "dontroute" => KernelOptField::Dontroute,
             "ttl" => KernelOptField::Ttl,

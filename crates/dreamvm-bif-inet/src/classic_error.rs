@@ -58,6 +58,7 @@ mod tests {
         assert_eq!(errno(libc::EMFILE), "emfile");
         assert_eq!(errno(libc::EMSGSIZE), "emsgsize");
         assert_eq!(errno(libc::ENOPROTOOPT), "enoprotoopt");
+        assert_eq!(errno(libc::EDEADLK), "edeadlk");
     }
 
     #[test]
