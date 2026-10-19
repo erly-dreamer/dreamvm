@@ -5002,6 +5002,87 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
 }
 
 #[test]
+fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let prepared = PreparedTermBuildPlan::build(0, |builder, _| {
+        let big = builder.bigint(NumBigInt::from(1_u8) << 80_usize)?;
+        let value = builder.tuple(&[big, big])?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, prepared)
+        .unwrap()
+        .exported_root;
+    assert_eq!(sender.heap_word_observation().young_words, 6);
+    let detached = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap();
+    let owned = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let before = owner_projection_state(&sender);
+    for (message, free, expected_words, fragments) in [
+        (false, None, 6, 0),
+        (true, Some(10), 9, 0),
+        (true, Some(9), 9, 9),
+        (true, None, 9, 0),
+    ] {
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![owned.clone()],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let prepared = if message {
+            prepared
+                .with_incoming_message_allocation(free.map(RegionSetIncomingMessageAllocation::new))
+        } else {
+            prepared
+        };
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        let observation = receiver.heap_word_observation();
+        assert_eq!(observation.young_words, expected_words);
+        assert_eq!(observation.young_fragment_words, fragments);
+        assert_eq!(
+            receiver.generation_word_lens().0,
+            3,
+            "cold objects add no filler words"
+        );
+        receiver
+            .with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
+                let first = term.tuple_element_word(0).unwrap().unwrap();
+                let second = term.tuple_element_word(1).unwrap().unwrap();
+                assert_eq!(first == second, !message);
+                assert_eq!(term.flat_copy_words(), Ok(9));
+            })
+            .unwrap();
+        receiver.close();
+        assert_eq!(owner_projection_state(&sender), before);
+    }
+    sender.close();
+}
+
+#[test]
 fn copied_store_map_reuses_its_original_binary_shell() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
