@@ -218,6 +218,45 @@ state machines:
   that validated structural index into `SelectedTraceMatchCompileWorkspace`
   would avoid indexing and retaining the source tree twice on opt-in test calls.
 
+## Host runtime future boxing, process-home RPIT, and PG member-death query
+
+Three `dreamvm-host-runtime` leads involve future-size or cross-repo trade-offs
+that require measurement before adoption:
+
+- **Inline `AccountedFuture` with `pin-project-lite` (`supervise.rs`):**
+  `AccountedFuture` currently boxes its inner future (`Option<Pin<Box<F>>>`) so
+  `Drop` can enter the accounting scope before dropping `F`, even when
+  `runtime.spawn` already provides stable task storage. Using `pin-project-lite`
+  `PinnedDrop` with `Pin::set(None)` (and boxing only at
+  `ExternalScopeCompletion`) removes the inner box, but can enlarge the outer
+  future past Tokio's `BOX_FUTURE_THRESHOLD`. Compare net allocations, task
+  sizes, and `instructions:u`/`cycles:u`/CPU across immediate and deferred
+  typed-service calls.
+- **Return-position `impl Future` on `ProcessHome::spawn_leased` (`node.rs`):**
+  `ProcessHome` is sealed and dispatched statically through generic `H`, so
+  returning `impl Future<Output = Result<ChildReceipt, SpawnError>> + Send + 'a`
+  instead of `Pin<Box<dyn Future<...>>>` removes one erasure box per child
+  spawn while enlarging the caller future. Measure spawn CPU, enclosing future
+  byte size, and net allocations across async, thread, and fiber spawns.
+- **Scalar local-occurrence query for PG member death (`task.rs`):** explicit
+  `PgHostHandle::member_down` cleanup calls `get_local_members(&group)` (which
+  clones the group's `Vec<Pid>` in `erly-pg-host-core`) only to count matching
+  occurrences before calling `leave` once per occurrence. Adding a borrowed or
+  scalar occurrence-count query to `erly-pg-host-core` removes the per-group
+  member vector clone.
+
+## Classic listener accept queue container (`Vec` vs `VecDeque`)
+
+`close_classic_accept_operations` (`crates/dreamvm-port/src/table/close.rs`)
+removes live `PendingClassicAsyncAccept` entries from the front of
+`ClassicListenerAccepts::operations` (`Vec`) with `remove(index)` while
+advancing past cancelled callers, shifting remaining elements quadratically when
+closing a listener with many queued accepts. Switching `operations` to
+`VecDeque` makes front removal $O(1)$ while preserving FIFO completion and
+cancelled-caller rollback order, at the cost of one extra ring-buffer head/tail
+coordinate per classic listener. Compare listener accept throughput and close
+instructions/moved bytes at 1, 64, and 4,096 queued accepts.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
