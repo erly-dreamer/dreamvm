@@ -1029,6 +1029,10 @@ pub struct PendingSystemCodeCheck {
 /// One accepted rootless system task in original target arrival order.
 #[derive(Debug)]
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the pre-reserved FIFO holder receives its admitted reply or source without allocation after signal withdrawal"
+)]
 pub enum PendingInternalSystemTask {
     /// Code check owed to the selected purge coordinator.
     CodeCheck(PendingInternalSystemCodeCheck),

@@ -355,6 +355,10 @@ impl PreparedResidentInetControlForwardTransfer {
 
 /// One bounded selected controlling-process mailbox step.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the forward terminal retains its preadmitted removal proof and detached message/trace cohort inline"
+)]
 pub enum ResidentInetControlMailboxPreparation {
     /// No message remains at either selected receive cursor.
     Empty,
