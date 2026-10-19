@@ -415,7 +415,7 @@ impl YieldingBifContinuation for Construction {
                             &mut work,
                         )?
                         else {
-                            return Ok(YieldingBifStep::Yielded { reductions: billed });
+                            continue;
                         };
                         // Stable equality preserves source ordinal order, so
                         // adjacent deduplication still selects the last value.
@@ -444,7 +444,7 @@ impl YieldingBifContinuation for Construction {
                     let row = self.rows[self.read];
                     if let Some(&(key, value)) = self.unique.last() {
                         let Some(order) = Self::compare(context, key, row.key, &mut work)? else {
-                            return Ok(YieldingBifStep::Yielded { reductions: billed });
+                            continue;
                         };
                         match order {
                             Ordering::Equal => {

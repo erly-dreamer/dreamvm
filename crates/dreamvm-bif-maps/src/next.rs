@@ -227,13 +227,17 @@ impl YieldingBifContinuation for Next {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let mut reductions = 0;
-        while reductions < 256 {
-            reductions += 1;
+        // `steps` bounds the slice; `billed` is what OTP charges the call. A
+        // single `next` is an ordinary light BIF whose body bills nothing; a
+        // listing bills one reduction a pair.
+        let mut steps: u32 = 0;
+        let mut billed = 0_u32;
+        while steps < 256 {
+            steps += 1;
             match self.phase {
                 Phase::Validate => {
                     let LexicalTermClass::Map { pairs } = context.etf_term_class(self.map)? else {
-                        return self.badarg(context, reductions);
+                        return self.badarg(context, billed);
                     };
                     self.list = self.enumeration.is_some()
                         || match context.etf_term_class(self.mode)? {
@@ -245,7 +249,7 @@ impl YieldingBifContinuation for Next {
                             {
                                 false
                             }
-                            _ => return self.badarg(context, reductions),
+                            _ => return self.badarg(context, billed),
                         };
                     let path_class = context.etf_term_class(self.path)?;
                     self.ordered = !self.list
@@ -259,7 +263,7 @@ impl YieldingBifContinuation for Next {
                         if let Some(path) = context.small_integer(self.path)? {
                             if pairs <= 32 {
                                 if path < 0 || path as u64 > pairs as u64 {
-                                    return self.badarg(context, reductions);
+                                    return self.badarg(context, billed);
                                 }
                             } else {
                                 // OTP unsigned_val drops its immediate tag. DREAM's
@@ -267,7 +271,7 @@ impl YieldingBifContinuation for Next {
                                 let payload_bits = usize::BITS - 4;
                                 let minimum = -(1_i64 << (payload_bits - 1));
                                 if path < 0 && path < minimum {
-                                    return self.badarg(context, reductions);
+                                    return self.badarg(context, billed);
                                 }
                                 self.path_digits = [
                                     if path < 0 {
@@ -295,10 +299,10 @@ impl YieldingBifContinuation for Next {
                                     // have only sixteen routing nibbles.
                                     digits
                                 }
-                                _ => return self.badarg(context, reductions),
+                                _ => return self.badarg(context, billed),
                             };
                         } else {
-                            return self.badarg(context, reductions);
+                            return self.badarg(context, billed);
                         }
                     }
                     if self.large {
@@ -344,7 +348,7 @@ impl YieldingBifContinuation for Next {
                                 continue;
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
-                            YieldingListCell::Improper => return self.badarg(context, reductions),
+                            YieldingListCell::Improper => return self.badarg(context, billed),
                         }
                     }
                     let key = self.wanted.unwrap();
@@ -389,18 +393,20 @@ impl YieldingBifContinuation for Next {
                 }
                 Phase::Snapshot => {
                     match context.advance_map_snapshot(self.snapshot.unwrap(), self.entries)? {
-                        YieldingMapSnapshotStep::Pending { reductions: work } => {
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: reductions
-                                    .saturating_add(u32::try_from(work).unwrap_or(u32::MAX)),
-                            });
+                        YieldingMapSnapshotStep::Pending { .. } => {
+                            return Ok(YieldingBifStep::Yielded { reductions: billed });
                         }
-                        YieldingMapSnapshotStep::Advanced { has_more: true } => reductions += 4,
+                        YieldingMapSnapshotStep::Advanced { has_more: true } => {
+                            steps += 4;
+                            if self.list {
+                                billed = billed.saturating_add(1);
+                            }
+                        }
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {
                             if self.list && !self.large && self.enumeration.is_none() {
                                 context.return_root(self.entries)?;
-                                return Ok(YieldingBifStep::Complete { reductions });
+                                return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
                             self.phase = if self.large {
                                 Phase::Collect
@@ -440,16 +446,14 @@ impl YieldingBifContinuation for Next {
                         YieldingSemanticPurpose::ExactHash,
                         64,
                     )? {
-                        YieldingSemanticStep::Pending { reductions: work } => {
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: reductions.saturating_add(work),
-                            });
-                        }
+                        // The pair reserved capacity or spent its work grant;
+                        // ask again in this slice. Every pass counts a step.
+                        YieldingSemanticStep::Pending { .. } => continue,
                         YieldingSemanticStep::Ready {
                             result: YieldingSemanticResult::Hash(hash),
                             reductions: work,
                         } => {
-                            reductions = reductions.saturating_add(work);
+                            steps = steps.saturating_add(work);
                             if self.rows.len() >= self.pair_count {
                                 return Err(YieldingResumeFailure::BackendInvariant);
                             }
@@ -497,10 +501,9 @@ impl YieldingBifContinuation for Next {
                     let right = left + 1;
                     self.child = left;
                     if right < self.heap_end {
-                        let Some(order) =
-                            self.compare_rows(left, right, context, &mut reductions)?
+                        let Some(order) = self.compare_rows(left, right, context, &mut steps)?
                         else {
-                            return Ok(YieldingBifStep::Yielded { reductions });
+                            continue;
                         };
                         if order == core::cmp::Ordering::Less {
                             self.child = right;
@@ -510,9 +513,9 @@ impl YieldingBifContinuation for Next {
                 }
                 Phase::SiftRoot => {
                     let Some(order) =
-                        self.compare_rows(self.sift, self.child, context, &mut reductions)?
+                        self.compare_rows(self.sift, self.child, context, &mut steps)?
                     else {
-                        return Ok(YieldingBifStep::Yielded { reductions });
+                        continue;
                     };
                     if order == core::cmp::Ordering::Less {
                         self.rows.swap(self.sift, self.child);
@@ -526,7 +529,7 @@ impl YieldingBifContinuation for Next {
                 Phase::Path => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
                     dreamvm_term::SelectedMapIterationPathStep::Pending => {}
                     dreamvm_term::SelectedMapIterationPathStep::Badarg => {
-                        return self.badarg(context, reductions);
+                        return self.badarg(context, billed);
                     }
                     dreamvm_term::SelectedMapIterationPathStep::Ready { ordinal } => {
                         self.emit = if self.list {
@@ -553,10 +556,10 @@ impl YieldingBifContinuation for Next {
                         match context.pop_list_root(self.path)? {
                             YieldingListCell::Nil => {
                                 context.return_root(self.output)?;
-                                return Ok(YieldingBifStep::Complete { reductions });
+                                return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
                             YieldingListCell::Cons { head } => self.wanted = Some(head),
-                            YieldingListCell::Improper => return self.badarg(context, reductions),
+                            YieldingListCell::Improper => return self.badarg(context, billed),
                         }
                     }
                     if self.scan.is_none() {
@@ -568,7 +571,7 @@ impl YieldingBifContinuation for Next {
                     if self.item.is_none() {
                         match context.pop_list_root(self.scan.unwrap())? {
                             YieldingListCell::Cons { head } => self.item = Some(head),
-                            YieldingListCell::Nil => return self.badarg(context, reductions),
+                            YieldingListCell::Nil => return self.badarg(context, billed),
                             YieldingListCell::Improper => {
                                 return Err(YieldingResumeFailure::BackendInvariant);
                             }
@@ -583,23 +586,21 @@ impl YieldingBifContinuation for Next {
                         YieldingSemanticPurpose::ExactEquality,
                         64,
                     )? {
-                        YieldingSemanticStep::Pending { reductions: work } => {
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: reductions.saturating_add(work),
-                            });
-                        }
+                        // The pair reserved capacity or spent its work grant;
+                        // ask again in this slice. Every pass counts a step.
+                        YieldingSemanticStep::Pending { .. } => continue,
                         YieldingSemanticStep::Ready {
                             result: YieldingSemanticResult::Equality(false),
                             reductions: work,
                         } => {
-                            reductions = reductions.saturating_add(work);
+                            steps = steps.saturating_add(work);
                             self.clear_pair(context)?;
                         }
                         YieldingSemanticStep::Ready {
                             result: YieldingSemanticResult::Equality(true),
                             reductions: work,
                         } => {
-                            reductions = reductions.saturating_add(work);
+                            steps = steps.saturating_add(work);
                             self.phase = Phase::Build;
                         }
                         _ => return Err(YieldingResumeFailure::BackendInvariant),
@@ -610,7 +611,7 @@ impl YieldingBifContinuation for Next {
                         match context.pop_list_root(self.entries)? {
                             YieldingListCell::Nil => {
                                 context.return_root(self.output)?;
-                                return Ok(YieldingBifStep::Complete { reductions });
+                                return Ok(YieldingBifStep::Complete { reductions: billed });
                             }
                             YieldingListCell::Cons { head } => self.item = Some(head),
                             YieldingListCell::Improper => {
@@ -660,7 +661,7 @@ impl YieldingBifContinuation for Next {
                     if self.large {
                         if self.emit == self.emit_end {
                             context.return_root(self.output)?;
-                            return Ok(YieldingBifStep::Complete { reductions });
+                            return Ok(YieldingBifStep::Complete { reductions: billed });
                         }
                         self.emit -= 1;
                         self.phase = Phase::Emit;
@@ -680,6 +681,6 @@ impl YieldingBifContinuation for Next {
                 }
             }
         }
-        Ok(YieldingBifStep::Yielded { reductions })
+        Ok(YieldingBifStep::Yielded { reductions: billed })
     }
 }
