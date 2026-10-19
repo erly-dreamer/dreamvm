@@ -131,7 +131,7 @@ impl PreparedTermBuild {
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.incoming_message_allocation = allocation;
+        self.message_purpose = TermBuildMessagePurpose::Incoming(allocation);
         self
     }
 
@@ -162,7 +162,7 @@ impl PreparedTermBuild {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation,
+            message_purpose,
             active_writable_alias,
             _thread_bound: _,
         } = self;
@@ -177,7 +177,7 @@ impl PreparedTermBuild {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation,
+            message_purpose,
             active_writable_alias,
         }
     }
@@ -2027,7 +2027,7 @@ impl PreparedTermBuildPlan {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation: None,
+            message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
             _thread_bound: PhantomData,
         })
@@ -2132,7 +2132,7 @@ impl PreparedOwnedTermTermBuild {
         mut self,
         allocation: Option<RegionSetIncomingMessageAllocation>,
     ) -> Self {
-        self.imported.plan.incoming_message_allocation = allocation;
+        self.imported.plan.message_purpose = TermBuildMessagePurpose::Incoming(allocation);
         self
     }
 

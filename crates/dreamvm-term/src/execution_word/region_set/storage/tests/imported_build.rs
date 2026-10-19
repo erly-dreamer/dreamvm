@@ -5079,6 +5079,48 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         receiver.close();
         assert_eq!(owner_projection_state(&sender), before);
     }
+    for free in [Some(12), Some(11), None] {
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let reason = builder.existing(roots.get(0).unwrap())?;
+            let envelope = builder.tuple(&[reason])?;
+            builder.select_result(envelope)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(
+            vec![owned.clone()],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap()
+        .with_incoming_message_allocation(free.map(RegionSetIncomingMessageAllocation::new));
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        let observation = receiver.heap_word_observation();
+        assert_eq!(observation.young_words, 11);
+        assert_eq!(
+            observation.young_fragment_words,
+            if free == Some(11) { 11 } else { 0 }
+        );
+        receiver
+            .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                term.with_tuple_element(0, |reason| {
+                    let first = reason.tuple_element_word(0).unwrap().unwrap();
+                    let second = reason.tuple_element_word(1).unwrap().unwrap();
+                    assert_ne!(first, second);
+                    assert_eq!(reason.flat_copy_words(), Ok(9));
+                })
+                .unwrap();
+            })
+            .unwrap();
+        receiver.close();
+        assert_eq!(owner_projection_state(&sender), before);
+    }
     sender.close();
 }
 

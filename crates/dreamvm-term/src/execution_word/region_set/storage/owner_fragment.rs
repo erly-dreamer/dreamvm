@@ -2116,6 +2116,14 @@ impl RegionSetOwner {
                 incoming_message_copy,
                 ..
             } => *incoming_message_copy,
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. }
+                if plan.message_purpose.is_message() =>
+            {
+                Some(IncomingOwnedMessageCopy {
+                    allocation: plan.message_purpose.allocation(),
+                    payload: None,
+                })
+            }
             _ => None,
         };
         let mut message_copy_complete = true;
@@ -2279,7 +2287,7 @@ impl RegionSetOwner {
                 ..
             } => incoming_message_copy.and_then(|message| message.allocation),
             MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
-                plan.incoming_message_allocation
+                plan.message_purpose.allocation()
             }
             _ => None,
         };

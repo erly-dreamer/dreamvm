@@ -3697,6 +3697,26 @@ struct TermBuildChargeView<'plan> {
     cold_descriptors: usize,
 }
 
+/// Copy purpose of the same resolved recipe, separate from optional fit.
+#[derive(Clone, Copy)]
+enum TermBuildMessagePurpose {
+    Ordinary,
+    Incoming(Option<RegionSetIncomingMessageAllocation>),
+}
+
+impl TermBuildMessagePurpose {
+    fn allocation(self) -> Option<RegionSetIncomingMessageAllocation> {
+        match self {
+            Self::Ordinary => None,
+            Self::Incoming(allocation) => allocation,
+        }
+    }
+
+    fn is_message(self) -> bool {
+        matches!(self, Self::Incoming(_))
+    }
+}
+
 /// Destination-resolved direct build consumed only by RegionSet installation.
 #[doc(hidden)]
 #[must_use = "a resolved term build must install or retire"]
@@ -3711,7 +3731,7 @@ pub struct PreparedTermBuild {
     allocation_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
-    incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
+    message_purpose: TermBuildMessagePurpose,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -3731,7 +3751,7 @@ pub struct PreparedTermBuildTransfer {
     allocation_words: usize,
     cold_descriptors: usize,
     young_binary_words: usize,
-    incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
+    message_purpose: TermBuildMessagePurpose,
     active_writable_alias: Option<PreparedActiveWritableAlias>,
 }
 
@@ -3750,7 +3770,7 @@ impl PreparedTermBuildTransfer {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation,
+            message_purpose,
             active_writable_alias,
         } = self;
         PreparedTermBuild {
@@ -3764,7 +3784,7 @@ impl PreparedTermBuildTransfer {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation,
+            message_purpose,
             active_writable_alias,
             _thread_bound: PhantomData,
         }
@@ -11416,7 +11436,7 @@ impl RegionSetOwner {
             allocation_words: 0,
             cold_descriptors: 0,
             young_binary_words: 0,
-            incoming_message_allocation: None,
+            message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: Some(PreparedActiveWritableAlias {
                 direct_offset: 0,
                 source_root_ordinal,
@@ -12369,7 +12389,8 @@ impl RegionSetOwner {
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
         let new_placement = plan
-            .incoming_message_allocation
+            .message_purpose
+            .allocation()
             .map_or(HeapObjectPlacement::Heap, |allocation| {
                 allocation.placement(plan.direct_message_copy_words())
             });

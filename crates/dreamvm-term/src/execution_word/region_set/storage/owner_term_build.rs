@@ -74,7 +74,7 @@ impl RegionSetOwner {
             });
         }
 
-        if plan.incoming_message_allocation.is_none() {
+        if !plan.message_purpose.is_message() {
             if let Some(commit) =
                 self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
             {
@@ -94,7 +94,7 @@ impl RegionSetOwner {
         // Ordinary result builders use the selected audited cons writer when
         // its complete plan fits vacant capacity. Capacity misses reuse the
         // existing complete-root growth transaction.
-        if plan.incoming_message_allocation.is_none()
+        if !plan.message_purpose.is_message()
             && plan.cohort_outputs.is_none()
             && plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
