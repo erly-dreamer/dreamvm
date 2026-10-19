@@ -818,3 +818,35 @@ fn live_equality_rejects_scalar_tail_cycles_with_unequal_periods() {
         .unwrap();
     owner.close();
 }
+
+/// A flat map may hold more atom keys than the fixed scratch used to order
+/// them, and every canonical pair still resolves to one physical pair.
+#[test]
+fn a_flat_map_with_many_atom_keys_orders_all_of_them() {
+    const PAIRS: usize = 40;
+    let names: Vec<String> = (0..PAIRS)
+        .map(|index| format!("flat_wide_{index:02}"))
+        .collect();
+    // Physical order is the reverse of name order, so canonical order must
+    // read the pairs back from the end.
+    let children: Vec<ExecutionWord> = names
+        .iter()
+        .rev()
+        .flat_map(|name| {
+            [
+                ExecutionWord::atom(atom_registry::intern(name).index()).unwrap(),
+                ExecutionWord::small(1).unwrap(),
+            ]
+        })
+        .collect();
+    let map = ResidentFlatMapDescriptor::new(
+        PAIRS,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        children.into_boxed_slice(),
+    )
+    .unwrap();
+    for canonical in 0..PAIRS {
+        let physical = LiveRegionSemanticSource::flat_map_physical_pair(&map, canonical).unwrap();
+        assert_eq!(physical, PAIRS - 1 - canonical, "pair {canonical}");
+    }
+}

@@ -763,10 +763,23 @@ impl<'source> LiveRegionSemanticSource<'source> {
         if k <= 1 || canonical_pair < atom_start || canonical_pair >= atom_end {
             return Ok(canonical_pair);
         }
-        let mut entries: [Option<&'static crate::atom_registry::AtomEntry>; 32] = [None; 32];
-        let mut atom_pairs: [u8; 32] = [0; 32];
+        // Maps up to the usual small-map size order their atom keys in
+        // stack scratch; a wider run spills to the heap.
+        const STACK_ATOMS: usize = 32;
+        let mut stack_entries: [Option<&'static crate::atom_registry::AtomEntry>; STACK_ATOMS] =
+            [None; STACK_ATOMS];
+        let mut stack_pairs = [0_usize; STACK_ATOMS];
+        let mut heap_entries;
+        let mut heap_pairs;
+        let (entries, atom_pairs): (&mut [_], &mut [usize]) = if k <= STACK_ATOMS {
+            (&mut stack_entries[..k], &mut stack_pairs[..k])
+        } else {
+            heap_entries = vec![None; k];
+            heap_pairs = vec![0_usize; k];
+            (&mut heap_entries[..], &mut heap_pairs[..])
+        };
         for i in 0..k {
-            atom_pairs[i] = i as u8;
+            atom_pairs[i] = i;
             let physical_pair = atom_start + i;
             let slot = physical_pair
                 .checked_mul(2)
@@ -787,13 +800,13 @@ impl<'source> LiveRegionSemanticSource<'source> {
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
             entries[i] = Some(entry);
         }
-        atom_pairs[..k].sort_by(|&a, &b| {
-            let entry_a = entries[usize::from(a)].expect("populated");
-            let entry_b = entries[usize::from(b)].expect("populated");
+        atom_pairs.sort_by(|&a, &b| {
+            let entry_a = entries[a].expect("populated");
+            let entry_b = entries[b].expect("populated");
             entry_a.name().cmp(entry_b.name())
         });
         let offset = canonical_pair - atom_start;
-        let physical_offset = usize::from(atom_pairs[offset]);
+        let physical_offset = atom_pairs[offset];
         Ok(atom_start + physical_offset)
     }
 
