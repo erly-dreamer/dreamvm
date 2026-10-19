@@ -1425,13 +1425,10 @@ impl FragmentCopyPlan {
                             binary_lease_by_carrier
                                 .try_reserve(1)
                                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            let mut descriptor =
-                                ResidentBinaryLeaseDescriptor::from_validated_owner(
-                                    BinaryLeaseGeneration::Young,
-                                    owner.clone_exact(),
-                                );
-                            descriptor.borrowed_immutable =
-                                source.borrowed_literal_source_origin().is_some();
+                            let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                                BinaryLeaseGeneration::Young,
+                                owner.clone_exact(),
+                            );
                             if binary_lease_by_carrier
                                 .insert(carrier, descriptor)
                                 .is_some()
@@ -1439,6 +1436,15 @@ impl FragmentCopyPlan {
                                 return Err(FragmentHeapCopyRejection::InvalidBinary);
                             }
                         }
+                        // Nested literal windows use the same captured decision
+                        // as their origin metadata. Windows of one original
+                        // carrier share its role within this source plan.
+                        let borrowed =
+                            LiveB5Source::literal_origin_for_fragment(source, frame.root).is_some();
+                        binary_lease_by_carrier
+                            .get_mut(&carrier)
+                            .ok_or(FragmentHeapCopyRejection::InvalidBinary)?
+                            .borrowed_immutable |= borrowed;
                         UnplacedFragmentBinary::Leased {
                             kind,
                             bit_len,
@@ -2676,6 +2682,12 @@ impl FragmentCopyPlan {
         first_descriptor: usize,
         payload_root: Option<usize>,
     ) -> Result<bool, FragmentHeapCopyRejection> {
+        #[derive(Clone, Copy)]
+        enum LiteralBinding {
+            Ordinary,
+            Pending,
+            Bound(usize),
+        }
         let copied_map = |object: &PlannedFragmentObject| {
             if source.module_literal_hamt_states().is_some()
                 || source.borrowed_literal_source_origin().is_some()
@@ -2731,10 +2743,61 @@ impl FragmentCopyPlan {
                 return Ok(false);
             }
         }
+        let allocator = AllocBox::allocator(&self.objects).clone();
+        let mut literal_bindings = PlanVec::new_in(allocator.clone());
+        let mut literal_work = PlanVec::new_in(allocator.clone());
+        if source.borrowed_literal_source_origin().is_some()
+            || !source.detached_module_literal_origins().is_empty()
+        {
+            literal_bindings
+                .try_reserve_exact(self.objects.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            literal_bindings.resize(self.objects.len(), LiteralBinding::Ordinary);
+            literal_work
+                .try_reserve_exact(self.objects.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for (index, object) in self.objects.iter().enumerate() {
+                if LiveB5Source::literal_origin_for_fragment(source, object.root).is_some() {
+                    literal_bindings[index] = LiteralBinding::Pending;
+                    literal_work.push(index);
+                }
+            }
+        }
+        // A first arrival still needs private physical backing, but its
+        // literal graph is shared across payload edges. Include zero-word
+        // identity children even though they carry no origin themselves.
+        while let Some(index) = literal_work.pop() {
+            let object = &self.objects[index];
+            if object.reused.is_some()
+                || !matches!(
+                    object.root.shape(),
+                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+                )
+            {
+                continue;
+            }
+            for field in source
+                .storage()
+                .object_fields(object.root)
+                .map_err(FragmentHeapCopyRejection::Projection)?
+                .iter()
+                .copied()
+            {
+                if let Some(child) = self.source_child_index(source, field)? {
+                    if matches!(literal_bindings[child], LiteralBinding::Ordinary) {
+                        literal_bindings[child] = LiteralBinding::Pending;
+                        literal_work.push(child);
+                    }
+                }
+            }
+        }
+        let has_literal_bindings = literal_bindings
+            .iter()
+            .any(|binding| !matches!(binding, LiteralBinding::Ordinary));
         // A trace label uses ordinary copy_struct rather than the payload's
         // literal-skipping purpose. A pruned literal plan cannot establish
         // that copy yet, so preserve the original source policy here.
-        if self.objects.iter().any(|object| object.reused.is_some())
+        if (has_literal_bindings || self.objects.iter().any(|object| object.reused.is_some()))
             && self
                 .exported
                 .iter()
@@ -2743,7 +2806,71 @@ impl FragmentCopyPlan {
         {
             return Ok(false);
         }
-        let allocator = AllocBox::allocator(&self.objects).clone();
+        let mut shared_descriptor_bindings = PlanVec::new_in(allocator.clone());
+        if has_literal_bindings {
+            shared_descriptor_bindings
+                .try_reserve_exact(self.descriptor_inputs.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            shared_descriptor_bindings.resize(self.descriptor_inputs.len(), None::<usize>);
+        }
+        let mut total = FragmentMessageExtent::default();
+        for (index, object) in self.objects.iter().enumerate() {
+            if matches!(
+                literal_bindings.get(index),
+                None | Some(LiteralBinding::Ordinary)
+            ) {
+                continue;
+            }
+            let mut extent = if object.reused.is_some() {
+                FragmentMessageExtent {
+                    objects: 1,
+                    ..Default::default()
+                }
+            } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
+                binary.message_extent()?
+            } else if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
+                FragmentMessageExtent {
+                    objects: 1,
+                    descriptors: 1,
+                    ..Default::default()
+                }
+            } else {
+                let fields = source
+                    .storage()
+                    .object_fields(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                FragmentMessageExtent {
+                    objects: 1,
+                    fields: fields.len(),
+                    words: fields
+                        .len()
+                        .checked_add(usize::from(
+                            object.root.shape() == FragmentObjectShape::Tuple,
+                        ))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    ..Default::default()
+                }
+            };
+            extent.copied_words = 0;
+            if extent.descriptors != 0 {
+                let slot = object
+                    .binary_lease_slot
+                    .or(match object.placement {
+                        FragmentCopyPlacement::Cold { zero_based_slot } => Some(zero_based_slot),
+                        _ => None,
+                    })
+                    .and_then(|slot| slot.checked_sub(first_descriptor))
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                let binding = shared_descriptor_bindings
+                    .get_mut(slot)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                if binding.replace(usize::MAX).is_some() {
+                    extent.descriptors = 0;
+                }
+            }
+            total = total.checked_add(extent)?;
+        }
+        shared_descriptor_bindings.fill(None);
         let mut extents = PlanVec::new_in(allocator.clone());
         extents
             .try_reserve_exact(self.objects.len())
@@ -2753,7 +2880,6 @@ impl FragmentCopyPlan {
         traversal
             .try_reserve(self.objects.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        let mut total = FragmentMessageExtent::default();
         for selected in self.exported.iter().copied() {
             traversal
                 .try_reserve(1)
@@ -2767,6 +2893,15 @@ impl FragmentCopyPlan {
                     .objects
                     .get(index)
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                if !matches!(
+                    literal_bindings.get(index),
+                    None | Some(LiteralBinding::Ordinary)
+                ) {
+                    // Its exact physical extent is included once above, and
+                    // literal reuse contributes no semantic message fit words.
+                    extents[index] = Some(FragmentMessageExtent::default());
+                    continue;
+                }
                 if object.reused.is_some() {
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
@@ -2922,7 +3057,15 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         exported.resize(self.exported.len(), usize::MAX);
         let mut work = PlanVec::new_in(allocator.clone());
-        work.try_reserve_exact(total.objects)
+        let work_bound = if has_literal_bindings {
+            total
+                .fields
+                .checked_add(self.exported.len())
+                .ok_or(FragmentHeapCopyRejection::Capacity)?
+        } else {
+            total.objects
+        };
+        work.try_reserve_exact(work_bound)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         // The parent is an original selected-root position or one child field
         // of an actual occurrence. Neither denotes a second source graph.
@@ -2938,11 +3081,26 @@ impl FragmentCopyPlan {
             .try_reserve(self.by_locus.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         while let Some((original, root_parent, parent)) = work.pop() {
+            if let Some(LiteralBinding::Bound(index)) = literal_bindings.get(original).copied() {
+                if root_parent {
+                    exported[parent] = index;
+                } else {
+                    children[parent] = Some(index);
+                }
+                continue;
+            }
+            let literal = matches!(
+                literal_bindings.get(original),
+                Some(LiteralBinding::Pending)
+            );
             let mut object = *self
                 .objects
                 .get(original)
                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
             let index = objects.len();
+            if literal {
+                literal_bindings[original] = LiteralBinding::Bound(index);
+            }
             if root_parent {
                 *exported
                     .get_mut(parent)
@@ -2988,19 +3146,33 @@ impl FragmentCopyPlan {
                     else {
                         return Err(FragmentHeapCopyRejection::InvalidBinary);
                     };
-                    let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
-                        BinaryLeaseGeneration::Young,
-                        lease.owner.clone_exact(),
-                    );
-                    object.binary_lease_slot = Some(
-                        first_descriptor
+                    let source_slot = slot
+                        .checked_sub(first_descriptor)
+                        .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                    if let Some(shared) = literal
+                        .then(|| shared_descriptor_bindings[source_slot])
+                        .flatten()
+                    {
+                        object.binary_lease_slot = Some(shared);
+                        object.initializes_binary_lease = false;
+                    } else {
+                        let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            lease.owner.clone_exact(),
+                        );
+                        descriptor.borrowed_immutable = literal && lease.borrowed_immutable;
+                        let slot = first_descriptor
                             .checked_add(descriptors.len())
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                    );
-                    object.initializes_binary_lease = true;
-                    descriptors.push(Some(PreparedFragmentDescriptor::Resident(
-                        ResidentDescriptorInput::BinaryLease(descriptor),
-                    )));
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        object.binary_lease_slot = Some(slot);
+                        object.initializes_binary_lease = true;
+                        if literal {
+                            shared_descriptor_bindings[source_slot] = Some(slot);
+                        }
+                        descriptors.push(Some(PreparedFragmentDescriptor::Resident(
+                            ResidentDescriptorInput::BinaryLease(descriptor),
+                        )));
+                    }
                 }
                 binary_input = Some(binary.duplicate_message_window()?);
             } else if object.reused.is_none() && copied_map(&object) {

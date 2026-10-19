@@ -3156,7 +3156,14 @@ impl ProcessKernel {
                             retirement_incident: commit.retirement_incident,
                         })
                     }
-                    Err(_) => None,
+                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    ) | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    )) => None,
+                    Err(failure) => panic!(
+                        "literal copy preserves the completed Major's mature source and complete roots: {failure:?}"
+                    ),
                 };
                 task.pending_post_dispatch_gc = Some(seat);
                 result
