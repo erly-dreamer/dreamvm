@@ -4434,19 +4434,37 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
 
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let binary = fragments
-        .sealed_leased_binary(
-            BinaryStorage::ordinary(Arc::from(vec![0x71; 1024])),
-            ObjectKind::Binary,
-            8192,
-            0,
-            1,
+    let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let value_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let tag = builder.small(7)?;
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x71; 1024]))?;
+        let value = builder.tuple(&[tag, binary])?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let value = seed
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            value_plan,
         )
+        .unwrap();
+    let binary = seed
+        .detach_fragment_root_batch(&domain.lease, &[value.exported_root])
+        .unwrap()
+        .fragment
         .into_owned_roots()
         .unwrap()
         .into_terms()
         .next()
         .unwrap();
+    seed.close();
     let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
         .put(OwnedTerm::portable_small(1).unwrap(), binary)
         .unwrap()
@@ -4534,32 +4552,39 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
         .unwrap();
     assert!(detached.report.literal_origin_metadata_requested_bytes > 0);
-    let message = detached
+    let message: Vec<OwnedTerm> = detached
         .fragment
         .into_owned_roots()
         .unwrap()
         .into_terms()
         .collect();
-    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
-        message,
-        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-    )
-    .unwrap()
-    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)));
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let copied = receiver
-        .install_prepared_same_vm_owned_term_import_batch(
-            &domain.lease,
-            Box::new([]),
-            prepared,
-            RegionSetFragmentInstallVHeapBase::default(),
+    let mut roots = Vec::new();
+    for arrival in 0..2 {
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            message.clone(),
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
         )
-        .unwrap();
-    assert_eq!(
-        copied.report.imported_young_binary_words, 128,
-        "only the ordinary sibling imports a process-owned BinRef"
-    );
-    let mut roots = copied.exported_roots.into_vec();
+        .unwrap()
+        .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)));
+        let copied = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                prepared,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: arrival * 128,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            copied.report.imported_young_binary_words, 128,
+            "only the ordinary sibling imports a process-owned BinRef at arrival {arrival}"
+        );
+        roots = copied.rewritten_existing_roots.unwrap().into_vec();
+        roots.extend_from_slice(&copied.exported_roots);
+    }
     let (_replacement, release) = version
         .erase(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -4606,23 +4631,38 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         );
     }
     drop(source);
-    receiver
-        .with_owner_term_ref(roots[0], |shell| {
-            for (index, expected) in [(0, 0x71), (4, 0x52)] {
+    for root in &roots {
+        receiver
+            .with_owner_term_ref(*root, |shell| {
                 shell
-                    .with_tuple_element(index, |value| {
+                    .with_tuple_element(0, |value| {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                        value
+                            .with_tuple_element(1, |binary| {
+                                assert_eq!(
+                                    binary.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
+                                    Some(vec![0x71; 1024])
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                shell
+                    .with_tuple_element(4, |value| {
                         assert_eq!(
                             value.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
-                            Some(vec![expected; 1024])
+                            Some(vec![0x52; 1024])
                         );
                     })
                     .unwrap()
                     .unwrap();
-            }
-        })
-        .unwrap();
+            })
+            .unwrap();
+    }
     let physical = receiver.scan_binary_vheap(&roots).unwrap();
-    assert_eq!((physical.young_words, physical.old_words), (128, 128));
+    assert_eq!((physical.young_words, physical.old_words), (256, 128));
     receiver.close();
     sender.close();
 }
