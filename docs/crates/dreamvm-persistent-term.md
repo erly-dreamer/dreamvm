@@ -51,8 +51,13 @@ copy purpose. Source grouping therefore uses both exact backing and value
 qualification; physical key/value sharing cannot make a key globally borrowed.
 The same batch transaction installs prepared cohorts, preserving original
 single-backing validation and source retirement. Resident immutable-origin
-metadata distinguishes module qualification from the table's per-value weak
-identity. The weak identity itself does not change attribution on expiry.
+metadata distinguishes module qualification from the table binding's shared
+publication cell. The source and its origins use that same cell for identity
+and its one-way Published-to-Retired transition. A cell retains no term or user
+destructor, so checking eligibility under a heap or directory loan needs no
+upgrade of a whole-value owner. This costs one additional allocation per
+compound binding and leaves the original value and Fragment custody unchanged.
+Cell lifetime does not change resident attribution or object age.
 
 Mutation input roles remain separate from read capabilities. Equal puts may
 compare a retained lookup and preserve the existing value. A real mutation
@@ -107,6 +112,12 @@ publication advances it before wake handling can fail. Completed fanout returns
 the table's source for retirement outside the lock, while accepted target
 requests retain their own original source custody. Target release execution and
 its late-admission fence remain unfinished.
+
+Taskless and Rust-host targets with no installed reference complete the same
+accepted release under their exclusive resident owner, then retire the original
+key and value after restoring membership. Their original Service observation
+owns progress; no collection or completed-GC debit is invented for this case.
+Native targets with references retain their request for the actual copy owner.
 
 The target request enters the existing accepted internal system-task owner,
 alongside code checks. Before marking it may retain the exact original

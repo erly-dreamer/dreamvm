@@ -1542,6 +1542,46 @@ mod tests {
     }
 
     #[test]
+    fn retired_publication_identity_does_not_retain_the_original_value() {
+        let vm = VmIdentityDomain::new();
+        let fixture = tuple_fixture(vm.clone(), 17);
+        let key = || OwnedTerm::portable_small(1).unwrap();
+        let version = ResidentPersistentTermStoreVersion::new(vm)
+            .put(key(), fixture.owned)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let selected = version.lookup(key()).unwrap().unwrap();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![selected],
+            |_| -> Result<crate::AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let (_, sources) = prepared.into_import_parts();
+        let source = sources
+            .into_vec()
+            .pop()
+            .unwrap()
+            .into_nonmoving_copy_source();
+        let origin = source.immutable_literal_source_origin().unwrap().clone();
+        let publication = origin.persistent_publication().unwrap();
+        assert!(publication.is_published());
+        let (empty, release) = version.erase(key()).unwrap().into_parts();
+        let release = release.unwrap();
+        assert!(origin.matches_persistent_source(release.source()));
+        release.retire();
+        assert!(!publication.is_published());
+        drop((version, empty, release));
+        assert!(fixture.backing.upgrade().is_some());
+        assert!(!source.retire_contained());
+        assert!(fixture.backing.upgrade().is_none());
+        assert!(
+            !publication.is_published(),
+            "the same cell survives without user roots"
+        );
+    }
+
+    #[test]
     fn borrowed_value_refusal_keeps_its_original_binding_after_table_retirement() {
         let vm = VmIdentityDomain::new();
         let fixture = tuple_fixture(vm.clone(), 19);

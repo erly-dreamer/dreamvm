@@ -1940,7 +1940,7 @@ and literal-exclusion contract below.
 
 `erts_debug:size_shared/1` needs a source-owned observation of unique BEAM
 heap objects, excluding literal subgraphs. The current resident object and
-descriptor identities and weak literal-origin metadata provide the starting
+descriptor identities and retained literal-origin metadata provide the starting
 authority. The selected tuple/list walker tracks the active path and revisits
 shared descendants; construction allocation charges intentionally omit cold
 classes. Neither is a complete unique-size observation. Physical C1 allocation

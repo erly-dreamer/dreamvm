@@ -1379,9 +1379,10 @@ fn shared_persistent_value_source_refuses_independent_admission() {
             .observe()
             .unwrap()
             .table_value_source_requested_bytes,
-        u64::try_from(size_of::<
-            super::super::persistent_map::PersistentTermValueSource,
-        >())
+        u64::try_from(
+            size_of::<super::super::persistent_map::PersistentTermValueSource>()
+                + size_of::<super::super::persistent_map::PersistentTermValuePublication>()
+        )
         .unwrap(),
     );
     let retained = mutation.store.persistent_term_clone_version();

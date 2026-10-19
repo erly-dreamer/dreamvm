@@ -255,10 +255,16 @@ enum PersistentRootRepr {
 // This is the per-value binding owner, not a Store or table-version identity.
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
+    pub(super) publication: Arc<PersistentTermValuePublication>,
+}
+
+// The source and installed origins share this one publication authority.
+// Keeping the cell alive retains no term, resource, or user destructor.
+pub(super) struct PersistentTermValuePublication {
     retired: std::sync::atomic::AtomicBool,
 }
 
-impl PersistentTermValueSource {
+impl PersistentTermValuePublication {
     pub(super) fn is_published(&self) -> bool {
         !self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -266,6 +272,16 @@ impl PersistentTermValueSource {
     pub(super) fn retire(&self) {
         let was_retired = self.retired.swap(true, std::sync::atomic::Ordering::AcqRel);
         assert!(!was_retired, "a persistent value binding retires once");
+    }
+}
+
+impl PersistentTermValueSource {
+    pub(super) fn is_published(&self) -> bool {
+        self.publication.is_published()
+    }
+
+    pub(super) fn retire(&self) {
+        self.publication.retire();
     }
 }
 
@@ -457,7 +473,9 @@ impl PersistentRoot {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
-                retired: std::sync::atomic::AtomicBool::new(false),
+                publication: Arc::new(PersistentTermValuePublication {
+                    retired: std::sync::atomic::AtomicBool::new(false),
+                }),
             })),
         }
     }
@@ -799,6 +817,7 @@ impl PersistentRoot {
         match &self.repr {
             PersistentRootRepr::PersistentTermValue(_) => {
                 core::mem::size_of::<PersistentTermValueSource>()
+                    + core::mem::size_of::<PersistentTermValuePublication>()
             }
             _ => 0,
         }

@@ -80,7 +80,9 @@ use super::AtomResolver;
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
-use super::persistent_map::{PersistentRoot, PersistentTermValueSource};
+use super::persistent_map::{
+    PersistentRoot, PersistentTermValuePublication, PersistentTermValueSource,
+};
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
     PersistentMapStore,
@@ -3461,16 +3463,14 @@ pub(in crate::execution_word) struct ImmutableLiteralSourceOrigin {
 #[derive(Clone)]
 enum ImmutableLiteralSourceQualification {
     Module(Arc<()>),
-    PersistentValue(Weak<PersistentTermValueSource>),
+    PersistentValue(Arc<PersistentTermValuePublication>),
 }
 
 impl ImmutableLiteralSourceQualification {
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Module(left), Self::Module(right)) => Arc::ptr_eq(left, right),
-            (Self::PersistentValue(left), Self::PersistentValue(right)) => {
-                Weak::ptr_eq(left, right)
-            }
+            (Self::PersistentValue(left), Self::PersistentValue(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
     }
@@ -3482,7 +3482,7 @@ impl ImmutableLiteralSourceOrigin {
         source: &Arc<PersistentTermValueSource>,
     ) -> bool {
         matches!(&self.qualification, ImmutableLiteralSourceQualification::PersistentValue(original)
-            if Weak::ptr_eq(original, &Arc::downgrade(source)))
+            if Arc::ptr_eq(original, &source.publication))
             && self.vm.same_vm(source.root.vm())
     }
 
@@ -3491,8 +3491,8 @@ impl ImmutableLiteralSourceOrigin {
         fragment: UniqueFragmentIdentity,
     ) -> Self {
         Self {
-            qualification: ImmutableLiteralSourceQualification::PersistentValue(Arc::downgrade(
-                source,
+            qualification: ImmutableLiteralSourceQualification::PersistentValue(Arc::clone(
+                &source.publication,
             )),
             vm: source.root.vm().clone(),
             fragment,
@@ -3539,6 +3539,13 @@ impl ImmutableLiteralSourceOrigin {
 
     pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.vm.same_vm(vm)
+    }
+
+    pub(super) fn persistent_publication(&self) -> Option<&Arc<PersistentTermValuePublication>> {
+        match &self.qualification {
+            ImmutableLiteralSourceQualification::PersistentValue(publication) => Some(publication),
+            ImmutableLiteralSourceQualification::Module(_) => None,
+        }
     }
 }
 
