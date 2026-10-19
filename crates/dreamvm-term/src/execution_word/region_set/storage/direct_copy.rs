@@ -125,22 +125,23 @@ fn graph_value(
     Ok(index)
 }
 
-fn message_copy_value(
-    source_value: usize,
-    values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(usize, usize)>,
-) -> Result<usize, RegionSetTermBuildRejection> {
-    values
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the ready plan is consumed at once; boxing it would add an allocation per message"
+)]
+enum MessageExpansion {
+    /// A family or object this walk does not write directly.
+    Unsupported,
+    /// The expanded message does not fit the receiver's vacant tail.
+    Overflow,
+    Ready(PreparedTermBuild),
+}
+
+// Reserve room for one more element so the following push cannot allocate.
+fn reserve_one<T>(vector: &mut BuildVec<T>) -> Result<(), RegionSetTermBuildRejection> {
+    vector
         .try_reserve(1)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    work.try_reserve(1)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    let destination = values.len();
-    // These unpublished scalar slots are filled by the same finite worklist
-    // before a destination commit loan can exist.
-    values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
-    work.push((source_value, destination));
-    Ok(destination)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)
 }
 
 fn finish_message_array<T: Copy>(
@@ -164,114 +165,237 @@ fn finish_message_array<T: Copy>(
     finish_exact_build_box(exact, count).map_err(|_| RegionSetTermBuildRejection::Allocation)
 }
 
-// The source graph has already passed the canonical trace and nonliteral
-// family admission. Ordinary copies retain that graph's aliases. A message
-// instead materializes every child and root occurrence in these same writer
-// arrays. Destination extents bound expansion before any commit loan exists.
-fn flatten_message_graph(
-    plan: &mut PreparedTermBuild,
+// Expand a message graph into the destination plan in one walk. Each reachable
+// occurrence becomes its own node, in work-stack order, with its placement,
+// packed start shapes and allocation words accumulated as it is created. The
+// walk validates every object it reads with the same coordinate and extent
+// checks the detach trace makes, and refuses before any destination write.
+fn expand_message_graph(
+    source: &LiveB5Source<'_>,
+    reader: &RegionSetTermReadLoan<'_>,
+    roots: &[ExecutionWord],
     direct_capacity: usize,
     cold_capacity: usize,
-) -> Result<bool, RegionSetTermBuildRejection> {
-    let allocator = plan.nodes.allocator().clone();
-    let mut values = BuildVec::new_in(allocator.clone());
-    let mut nodes = BuildVec::new_in(allocator.clone());
+) -> Result<MessageExpansion, RegionSetTermBuildRejection> {
+    let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
+    let allocator = capture_allocator();
+    let mut values: BuildVec<PreparedTermBuildValue> = BuildVec::new_in(allocator.clone());
+    let mut nodes: BuildVec<TermBuildNode> = BuildVec::new_in(allocator.clone());
     let mut placements = BuildVec::new_in(allocator.clone());
     let mut starts = BuildVec::new_in(allocator.clone());
     let mut outputs = BuildVec::new_in(allocator.clone());
-    let mut work = BuildVec::new_in(allocator.clone());
-    let original_outputs = &plan
-        .cohort_outputs
-        .as_ref()
-        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-        .values;
+    let mut work: BuildVec<(ExecutionWord, usize)> = BuildVec::new_in(allocator.clone());
+    // A literal-origin graph keeps its shared literal aliasing on the detached
+    // path. Origins are rare, so the sorted words are built only when present.
+    let mut literal_words: Vec<u64> = source
+        .literal_origins
+        .iter()
+        .map(|origin| origin.word.raw())
+        .collect();
+    literal_words.sort_unstable();
+    let is_literal = |word: ExecutionWord| literal_words.binary_search(&word.raw()).is_ok();
     outputs
-        .try_reserve_exact(original_outputs.len())
+        .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for source_value in original_outputs.iter().copied() {
-        outputs.push(message_copy_value(source_value, &mut values, &mut work)?);
+    for root in roots {
+        reserve_one(&mut values)?;
+        reserve_one(&mut work)?;
+        let slot = values.len();
+        values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
+        work.push((*root, slot));
+        outputs.push(slot);
     }
     let mut direct_words = 0usize;
     let mut cold_descriptors = 0usize;
     let mut young_binary_words = 0usize;
     let mut allocation_words = 0usize;
-    while let Some((source_value, destination)) = work.pop() {
-        let original = plan
-            .values
-            .get(source_value)
-            .copied()
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        let PreparedTermBuildValue::Node(index) = original else {
-            if !matches!(original, PreparedTermBuildValue::Inline(_)) {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    while let Some((word, slot)) = work.pop() {
+        let node = match word.decode().map_err(|_| invalid())? {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => {
+                values[slot] = PreparedTermBuildValue::Inline(word);
+                continue;
             }
-            values[destination] = original;
-            continue;
+            DecodedExecutionWord::NonValue => return Err(invalid()),
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, index, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if is_literal(word) {
+                    return Ok(MessageExpansion::Unsupported);
+                }
+                let live_len = match space {
+                    DirectSpace::Young => source.descriptor.young_len,
+                    DirectSpace::Old => source.descriptor.old_len,
+                };
+                let plan = match detach_direct_plan(source, space, index) {
+                    Ok(plan) => plan,
+                    Err(RegionSetFragmentDetachRejection::UnsupportedFamily(_)) => {
+                        return Ok(MessageExpansion::Unsupported);
+                    }
+                    Err(_) => return Err(invalid()),
+                };
+                let end = index.checked_add(plan.source_span).ok_or(invalid())?;
+                if end > live_len {
+                    return Err(invalid());
+                }
+                for field in index + 1..end {
+                    if source.start(space, field).map_err(|_| invalid())?
+                        != DirectStartShape::Interior
+                    {
+                        return Err(invalid());
+                    }
+                }
+                debug_assert_eq!(
+                    kind == DirectKind::Cons,
+                    plan.shape == FragmentObjectShape::Cons
+                );
+                match plan.shape {
+                    FragmentObjectShape::Cons => {
+                        let child = |offset: usize, values: &mut BuildVec<_>, work: &mut BuildVec<_>| -> Result<usize, RegionSetTermBuildRejection> {
+                            let field = source
+                                .word(space, index + offset)
+                                .map_err(|_| invalid())?
+                                .decode_execution()
+                                .map_err(|_| invalid())?;
+                            reserve_one(values)?;
+                            reserve_one(work)?;
+                            let destination = values.len();
+                            values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
+                            work.push((field, destination));
+                            Ok(destination)
+                        };
+                        let head = child(0, &mut values, &mut work)?;
+                        let tail = child(1, &mut values, &mut work)?;
+                        TermBuildNode::Cons { head, tail }
+                    }
+                    FragmentObjectShape::Tuple => {
+                        let count = plan.source_span - 1;
+                        if count == 0 {
+                            // The global empty tuple needs its semantic shell policy.
+                            return Ok(MessageExpansion::Unsupported);
+                        }
+                        let mut fields = BuildVec::new_in(allocator.clone());
+                        fields
+                            .try_reserve_exact(count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        values
+                            .try_reserve(count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        work.try_reserve(count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        for field_index in index + 1..end {
+                            let field = source
+                                .word(space, field_index)
+                                .map_err(|_| invalid())?
+                                .decode_execution()
+                                .map_err(|_| invalid())?;
+                            let destination = values.len();
+                            values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
+                            work.push((field, destination));
+                            fields.push(destination);
+                        }
+                        TermBuildNode::Tuple {
+                            fields: finish_exact_build_box(fields, count)
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        }
+                    }
+                    FragmentObjectShape::Binary => {
+                        let Some(window) = plan.binary_window else {
+                            return Err(invalid());
+                        };
+                        if window.lease.is_some() {
+                            return Ok(MessageExpansion::Unsupported);
+                        }
+                        let byte_len = usize::try_from(window.bit_len / 8)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                        let mut bytes = Vec::new();
+                        bytes
+                            .try_reserve_exact(byte_len)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        for data in index + 3..end {
+                            let packed = source
+                                .word(space, data)
+                                .map_err(map_term_build_relocation_rejection)?
+                                .raw()
+                                .to_be_bytes();
+                            let take = (byte_len - bytes.len()).min(BEAM_WORD_BYTES);
+                            bytes.extend_from_slice(&packed[..take]);
+                        }
+                        if bytes.len() != byte_len {
+                            return Err(invalid());
+                        }
+                        TermBuildNode::Binary {
+                            kind: ObjectKind::Binary,
+                            bit_start: 0,
+                            bit_len: window.bit_len,
+                            payload: Some(TermBuildBinaryPayload::Inline(
+                                OwnedBinaryBytes::from_vec(bytes),
+                            )),
+                        }
+                    }
+                    _ => return Ok(MessageExpansion::Unsupported),
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                let slot_index =
+                    usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
+                let (_, record, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+                if is_literal(word) {
+                    return Ok(MessageExpansion::Unsupported);
+                }
+                match record.kind {
+                    DescriptorRecordKind::ResidentPid => TermBuildNode::Pid {
+                        identity: reader
+                            .with_term_ref(word, |term| term.with_pid(Clone::clone))
+                            .map_err(|_| invalid())?
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?,
+                    },
+                    DescriptorRecordKind::ResidentRef => TermBuildNode::Ref {
+                        identity: reader
+                            .with_term_ref(word, |term| term.with_ordinary_ref(Clone::clone))
+                            .map_err(|_| invalid())?
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?,
+                    },
+                    DescriptorRecordKind::ResidentFloat => TermBuildNode::Float {
+                        bits: reader
+                            .with_term_ref(word, |term| match term.external_descriptor() {
+                                Ok(Some(ResidentDescriptorView::Float(value))) => Some(value.bits),
+                                _ => None,
+                            })
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?,
+                    },
+                    DescriptorRecordKind::ResidentBigInt => {
+                        let (sign, limbs) = reader
+                            .with_term_ref(word, |term| match term.external_descriptor() {
+                                Ok(Some(ResidentDescriptorView::BigInt(value))) => {
+                                    Some((value.sign, Box::<[u64]>::from(&value.limbs[..])))
+                                }
+                                _ => None,
+                            })
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?;
+                        TermBuildNode::BigInt { sign, limbs }
+                    }
+                    _ => return Ok(MessageExpansion::Unsupported),
+                }
+            }
         };
-        let original = plan
-            .nodes
-            .get(index)
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        let placement = original.selected_seal_placement(
+        let placement = node.selected_seal_placement(
             &mut direct_words,
             &mut cold_descriptors,
             &mut young_binary_words,
         )?;
         if direct_words > direct_capacity || cold_descriptors > cold_capacity {
-            return Ok(false);
+            return Ok(MessageExpansion::Overflow);
         }
-        nodes
-            .try_reserve(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        placements
-            .try_reserve(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let node = match original {
-            TermBuildNode::Cons { head, tail } => TermBuildNode::Cons {
-                head: message_copy_value(*head, &mut values, &mut work)?,
-                tail: message_copy_value(*tail, &mut values, &mut work)?,
-            },
-            TermBuildNode::Tuple { fields } => {
-                let mut copied = BuildVec::new_in(allocator.clone());
-                copied
-                    .try_reserve_exact(fields.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for field in fields.iter().copied() {
-                    copied.push(message_copy_value(field, &mut values, &mut work)?);
-                }
-                TermBuildNode::Tuple {
-                    fields: finish_exact_build_box(copied, fields.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                }
-            }
-            // Each occurrence of an identity record is its own cold descriptor
-            // in the receiver, as the Fragment import path makes it.
-            TermBuildNode::Pid { identity } => TermBuildNode::Pid {
-                identity: identity.clone(),
-            },
-            TermBuildNode::Ref { identity } => TermBuildNode::Ref {
-                identity: identity.clone(),
-            },
-            TermBuildNode::Binary {
-                kind,
-                bit_start,
-                bit_len,
-                payload: Some(TermBuildBinaryPayload::Inline(bytes)),
-            } => TermBuildNode::Binary {
-                kind: *kind,
-                bit_start: *bit_start,
-                bit_len: *bit_len,
-                payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
-                    bytes.bytes.clone(),
-                ))),
-            },
-            TermBuildNode::Float { bits } => TermBuildNode::Float { bits: *bits },
-            TermBuildNode::BigInt { sign, limbs } => TermBuildNode::BigInt {
-                sign: *sign,
-                limbs: limbs.clone(),
-            },
-            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
-        };
         allocation_words = allocation_words
             .checked_add(node.allocation_words()?)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
@@ -282,27 +406,38 @@ fn flatten_message_graph(
             starts.push(shape);
             starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
         }
-        values[destination] = PreparedTermBuildValue::Node(nodes.len());
+        reserve_one(&mut nodes)?;
+        reserve_one(&mut placements)?;
+        values[slot] = PreparedTermBuildValue::Node(nodes.len());
         placements.push(placement);
         nodes.push(node);
     }
     let output_count = outputs.len();
-    let values = finish_message_array(values)?;
-    let placements = finish_message_array(placements)?;
-    let starts = finish_message_array(starts)?;
-    let outputs = finish_exact_build_box(outputs, output_count)
+    let root = outputs[0];
+    let mut output_words = Vec::new();
+    output_words
+        .try_reserve_exact(roots.len())
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    plan.root = outputs[0];
-    plan.values = values;
-    plan.nodes = nodes;
-    plan.node_placements = placements;
-    plan.direct_starts = starts;
-    plan.direct_words = direct_words;
-    plan.cold_descriptors = cold_descriptors;
-    plan.young_binary_words = young_binary_words;
-    plan.allocation_words = allocation_words;
-    plan.cohort_outputs.as_mut().unwrap().values = outputs;
-    Ok(true)
+    output_words.resize(roots.len(), ExecutionWord::non_value());
+    Ok(MessageExpansion::Ready(PreparedTermBuild {
+        cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
+            values: finish_exact_build_box(outputs, output_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            words: Some(output_words.into_boxed_slice()),
+        }),
+        values: finish_message_array(values)?,
+        nodes,
+        root,
+        node_placements: finish_message_array(placements)?,
+        direct_starts: finish_message_array(starts)?,
+        direct_words,
+        allocation_words,
+        cold_descriptors,
+        young_binary_words,
+        message_purpose: TermBuildMessagePurpose::Ordinary,
+        active_writable_alias: None,
+        _thread_bound: PhantomData,
+    }))
 }
 
 impl RegionSetOwner {
@@ -526,6 +661,17 @@ impl RegionSetOwner {
                 })));
             }
         }
+        if let ResidentGraphCopyPurpose::Message(allocation) = purpose {
+            return self.with_prepared_message_copy(
+                source,
+                source_owner,
+                lease,
+                roots,
+                binary_base,
+                allocation,
+                callback,
+            );
+        }
         let traversal = match trace_region_set_detach_cohort(
             &source,
             roots,
@@ -556,7 +702,6 @@ impl RegionSetOwner {
         // discovery and seal are synchronous; advance charges zero, and refresh
         // charges zero without a collection. Extending this set must preserve
         // that cost contract or carry the original charged work protocol.
-        let message = matches!(purpose, ResidentGraphCopyPurpose::Message(_));
         if traversal.nodes.iter().any(|node| {
             !matches!(
                 node.shape,
@@ -564,23 +709,8 @@ impl RegionSetOwner {
                     | FragmentObjectShape::Tuple
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::Ref
-            ) && !(message
-                && (matches!(
-                    node.shape,
-                    FragmentObjectShape::Float | FragmentObjectShape::BigInt
-                ) || (node.shape == FragmentObjectShape::Binary
-                    && matches!(node.binary, Some(RegionSetDetachBinaryMode::Inline)))))
+            )
         }) {
-            return Ok(callback(None));
-        }
-        if matches!(purpose, ResidentGraphCopyPurpose::Message(_))
-            && traversal
-                .nodes
-                .iter()
-                .any(|node| node.shape == FragmentObjectShape::Tuple && node.source_span == 1)
-        {
-            // A zero-word global tuple needs its original semantic shell
-            // policy, not expansion of physical B5 records.
             return Ok(callback(None));
         }
         // Coordinate qualification and hashing cost more than a short word
@@ -625,43 +755,7 @@ impl RegionSetOwner {
         if has_literal {
             return Ok(callback(None));
         }
-        // This admission has proved that every supported child is nonliteral.
-        // The borrowed copied-word observer therefore has the same purpose as
-        // the original incoming copy, including repeated child occurrences.
-        let placement = if let ResidentGraphCopyPurpose::Message(allocation) = purpose {
-            let mut words = 0usize;
-            for root in roots {
-                let copied = source_owner
-                    .with_term_ref(lease, *root, |term| {
-                        let source = SocketMessageSource {
-                            live: term.semantic_source()?,
-                        };
-                        flat_copy_size::count(&source)
-                    })
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                    .map_err(|failure| match failure {
-                        PersistentMapRejection::Storage { .. }
-                        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
-                            RegionSetTermBuildRejection::Allocation
-                        }
-                        PersistentMapRejection::CounterOverflow => {
-                            RegionSetTermBuildRejection::Capacity
-                        }
-                        _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
-                    })?;
-                words = words
-                    .checked_add(
-                        usize::try_from(copied)
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    )
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            }
-            allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
-                allocation.placement(Some(words))
-            })
-        } else {
-            HeapObjectPlacement::Heap
-        };
+        let placement = HeapObjectPlacement::Heap;
         let reader = RegionSetTermReadLoan {
             owner: source_owner,
             geometry: None,
@@ -690,14 +784,6 @@ impl RegionSetOwner {
                         values
                             .checked_add(fields)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
-                        starts
-                            .checked_add(node.source_span)
-                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
-                    ))
-                } else if node.shape == FragmentObjectShape::Binary {
-                    // An inline binary is one object of its source span.
-                    Ok((
-                        values,
                         starts
                             .checked_add(node.source_span)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
@@ -780,78 +866,6 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 },
-                FragmentObjectShape::Float => {
-                    let view = reader
-                        .with_term_ref(node.word, |term| match term.external_descriptor() {
-                            Ok(Some(ResidentDescriptorView::Float(value))) => Some(value.bits),
-                            _ => None,
-                        })
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    TermBuildNode::Float { bits: view }
-                }
-                FragmentObjectShape::BigInt => {
-                    let (sign, limbs) = reader
-                        .with_term_ref(node.word, |term| match term.external_descriptor() {
-                            Ok(Some(ResidentDescriptorView::BigInt(value))) => {
-                                Some((value.sign, Box::<[u64]>::from(&value.limbs[..])))
-                            }
-                            _ => None,
-                        })
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    TermBuildNode::BigInt { sign, limbs }
-                }
-                FragmentObjectShape::Binary => {
-                    let (space, start) = node
-                        .direct_coordinate()
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    let header = match source
-                        .word(space, start)
-                        .map_err(map_term_build_relocation_rejection)?
-                        .decode_control()
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                    {
-                        ObjectStorageControl::Header(header)
-                            if header.kind() == ObjectKind::Binary =>
-                        {
-                            header
-                        }
-                        _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
-                    };
-                    let window = source
-                        .validate_binary_window(space, start, header)
-                        .map_err(map_term_build_relocation_rejection)?;
-                    if window.lease.is_some() {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    let byte_len = usize::try_from(window.bit_len / 8)
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(byte_len)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for index in start + 3..start + node.source_span {
-                        let word = source
-                            .word(space, index)
-                            .map_err(map_term_build_relocation_rejection)?
-                            .raw()
-                            .to_be_bytes();
-                        let take = (byte_len - bytes.len()).min(BEAM_WORD_BYTES);
-                        bytes.extend_from_slice(&word[..take]);
-                    }
-                    if bytes.len() != byte_len {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    TermBuildNode::Binary {
-                        kind: ObjectKind::Binary,
-                        bit_start: 0,
-                        bit_len: window.bit_len,
-                        payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
-                            bytes,
-                        ))),
-                    }
-                }
                 _ => unreachable!("unsupported families miss before staging"),
             };
             allocation_words = allocation_words
@@ -913,17 +927,119 @@ impl RegionSetOwner {
         // the original tail writer mutates the target after all checks pass.
         let target = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
-        if matches!(purpose, ResidentGraphCopyPurpose::Message(_))
-            && !flatten_message_graph(
-                &mut plan,
-                target.descriptor.young_capacity - target.descriptor.young_len,
-                target.descriptor.cold_capacity - target.descriptor.cold_len,
-            )?
-        {
-            drop(target);
-            drop(reader);
-            return Ok(callback(None));
+        let mut stage = Self::prepare_term_tail_in_source(
+            lease,
+            &[],
+            &mut plan,
+            binary_base,
+            &target,
+            None,
+            None,
+        )?;
+        if let Some(stage) = &mut stage {
+            stage.placement = placement;
         }
+        drop(target);
+        drop(reader);
+        Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
+            destination: self,
+            _source: source_owner,
+            lease,
+            prepared: PreparedResidentGraphCopy::Graph { plan, stage },
+            binary_base,
+        })))
+    }
+
+    /// Copy one incoming message in a single walk of its source graph.
+    ///
+    /// A message keeps no sharing: every occurrence of a child becomes its own
+    /// destination object, as in OTP's default copy. The walk therefore needs no
+    /// coordinate index and no intermediate aliasing plan. It expands the graph
+    /// straight into the destination plan, stops at the first family it does not
+    /// write directly, and stops when the vacant tail or the vacant descriptor
+    /// directory cannot take the next object. Unsupported and oversize graphs
+    /// leave both owners unchanged and take the detached delivery path.
+    #[allow(clippy::too_many_arguments)]
+    fn with_prepared_message_copy<R>(
+        &mut self,
+        source: LiveB5Source<'_>,
+        source_owner: &Self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+        callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let target = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let reader = RegionSetTermReadLoan {
+            owner: source_owner,
+            geometry: None,
+            source: std::cell::OnceCell::from(source),
+            _thread_bound: PhantomData,
+        };
+        let source = reader
+            .source
+            .get()
+            .expect("the graph source is already open");
+        // The copied-word observer is exact for any graph, and refuses an
+        // expansion that overflows its counter before any destination write.
+        let flat_words = || -> Result<usize, RegionSetTermBuildRejection> {
+            let mut words = 0usize;
+            for root in roots {
+                let copied = source_owner
+                    .with_term_ref(lease, *root, |term| {
+                        let message = SocketMessageSource {
+                            live: term.semantic_source()?,
+                        };
+                        flat_copy_size::count(&message)
+                    })
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .map_err(|failure| match failure {
+                        PersistentMapRejection::Storage { .. }
+                        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                            RegionSetTermBuildRejection::Allocation
+                        }
+                        PersistentMapRejection::CounterOverflow => {
+                            RegionSetTermBuildRejection::Capacity
+                        }
+                        _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
+                    })?;
+                words = words
+                    .checked_add(
+                        usize::try_from(copied)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    )
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            }
+            Ok(words)
+        };
+        let mut plan = match expand_message_graph(
+            source,
+            &reader,
+            roots,
+            target.descriptor.young_capacity - target.descriptor.young_len,
+            target.descriptor.cold_capacity - target.descriptor.cold_len,
+        )? {
+            MessageExpansion::Ready(plan) => plan,
+            MessageExpansion::Overflow => {
+                flat_words()?;
+                drop(target);
+                drop(reader);
+                return Ok(callback(None));
+            }
+            MessageExpansion::Unsupported => {
+                drop(target);
+                drop(reader);
+                return Ok(callback(None));
+            }
+        };
+        // The expansion proved every child nonliteral, so the borrowed copied
+        // word observer has the purpose of the original incoming copy.
+        let words = flat_words()?;
+        let placement = allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+            allocation.placement(Some(words))
+        });
         let mut stage = Self::prepare_term_tail_in_source(
             lease,
             &[],
