@@ -1088,7 +1088,26 @@ impl ConnectKernelOpt {
             Self::Linger(on, seconds) => {
                 return crate::raw_sockopt::write_linger_ordinal(fd.0, *on, *seconds as i32);
             }
-            Self::Tos(v) => (libc::IPPROTO_IP, libc::IP_TOS, *v as i32),
+            Self::Tos(v) => {
+                // Linux zeroes SO_PRIORITY when IP_TOS changes. OTP saves and
+                // restores it (`setopt_prio_tos_trick`, inet_drv.c:6773-6820).
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let priority = crate::raw_sockopt::raw_getsockopt_buffer_ordinal(
+                    fd.0,
+                    libc::SOL_SOCKET,
+                    libc::SO_PRIORITY,
+                    vec![0; 4],
+                )
+                .ok()
+                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                .map(i32::from_ne_bytes);
+                fd.write_integer_option(libc::IPPROTO_IP, libc::IP_TOS, *v as i32)?;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(priority) = priority {
+                    let _ = fd.write_integer_option(libc::SOL_SOCKET, libc::SO_PRIORITY, priority);
+                }
+                return Ok(());
+            }
             Self::Priority(v) => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
