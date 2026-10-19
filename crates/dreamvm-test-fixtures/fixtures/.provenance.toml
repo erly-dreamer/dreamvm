@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-19T07:34:43Z"
-git_commit       = "1a731c47c55b27f078cd8c59a0457fde04728917"
+generated_at     = "2026-10-19T09:31:24Z"
+git_commit       = "24d097722052c27fc8c88f15362c1208353975cb"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -364,6 +364,7 @@ process_info_cross_stacktrace = "08ea3a16bd97dc9b37af7ef5e95ebfdcb831500d81efd61
 process_info_selected_transport = "348297dab482c2015ec5dd45dce671ed7194adbf057090763a884c7d5244a7fc"
 process_info_self_list_dict = "0a6361c4b1c227570427b40fcd91fa35164ad32511999f31cebf533cfb59b3e9"
 process_info_taskless = "9765e1114cb048fbe55f15b25f2ed40da09e49876247ba6b59036822ce3a0595"
+profile_admission_probe = "202ad2ab3342a196b1ef22b440d8c177468fe37ff6b92c3939c2cda0a9c78ddb"
 purge_live_frame = "ce3225b805135a9d41d6115b45c35bacf6cde95a3ec1174626febd66bc2aceca"
 put_record_test = "1d2b21fc431805fe07bef1b809de5a90c3074ecd84bab65438a37813e2ac88b1"
 r2_sys_chain_driver = "bfe131b059a124898f97ba765e09b8cd617f1ab70924d1afaea635c69e6a1be6"
