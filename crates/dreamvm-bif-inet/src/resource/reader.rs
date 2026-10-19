@@ -300,10 +300,6 @@ pub(super) async fn publish_active_input(
             return false;
         }
         Ok(n) => {
-            // Count the wire bytes read for `inet:getstat` (OTP counts
-            // at the driver read level, before framing). One read event
-            // == one `recv_cnt` increment, matching the driver.
-            inner.stats.record_recv(n);
             // Frame the freshly-read bytes the same way passive `recv`
             // does, so the active-mode message payload is byte-identical
             // to the passive result. The current packet mode is read
@@ -547,6 +543,7 @@ pub(super) fn drain_active_frames(
                 packet_error: false,
             };
         }
+        inner.stats.record_recv(data.len());
         let msg = if !deliver_term {
             port_data_message(data, binary_mode, header)
         } else if binary_mode {
@@ -587,7 +584,8 @@ pub(super) fn drain_active_frames(
                 let line = match dreamvm_alloc::with_current_category(
                     dreamvm_alloc::AllocationCategory::Binary,
                     || {
-                        try_extract_frame_limited(
+                        extract_received_frame(
+                            inner,
                             leftover,
                             &FrameMode::Http { binary },
                             b'\n',
@@ -663,7 +661,7 @@ pub(super) fn drain_active_frames(
                 }
                 let frame = match dreamvm_alloc::with_current_category(
                     dreamvm_alloc::AllocationCategory::Binary,
-                    || try_extract_frame_limited(leftover, &other, line_delim, packet_size),
+                    || extract_received_frame(inner, leftover, &other, line_delim, packet_size),
                 ) {
                     Ok(Some(frame)) => frame,
                     Ok(None) => break,

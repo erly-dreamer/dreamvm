@@ -1114,3 +1114,17 @@ fn classic_tcp_timeout_buffer_counts_completed_frames_after_fdopen() {
         stock
     );
 }
+
+#[test]
+fn classic_tcp_receive_statistics_follow_frames_across_mode_changes() {
+    let stock = verdict(&run_descriptor_fixture("frame_stats", false));
+    assert_eq!(
+        stock,
+        concat!(
+            r#"FRAME_STATS={{ok,[{recv_oct,5},{recv_cnt,1}]},{ok,[{recv_oct,10},{recv_cnt,2}]},"#,
+            r#"{ok,[{recv_oct,10},{recv_cnt,2}]},<<"held">>,{ok,[{recv_oct,14},{recv_cnt,3}]},"#,
+            r#"{ok,[{recv_oct,14},{recv_cnt,3}]},{ok,[{recv_oct,32},{recv_cnt,5}]}}"#,
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("frame_stats", true)), stock);
+}

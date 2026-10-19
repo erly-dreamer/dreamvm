@@ -182,6 +182,18 @@ retain OTP's floating average and receive-deviation recurrences. Ordinary TCP se
 tracks the exact buffer remainder through FIFO writes and cancellation; native
 sendfile does not enter that ordinary output backlog or packet accounting.
 
+TCP receive accounting follows `inet_drv.c::tcp_deliver`: only complete
+packets call the existing Stats recurrence. The shared framing consumer records
+the actual buffer length consumed, including stripped transport headers;
+physical reads merely append input. Canonical passive input, shared active
+publication, and native framed/HTTP receives use that consumer. Raw receives
+count their completed result. Timeout, FDOPEN and active/passive transitions
+retain uncounted partial input in the original buffer, without a separate
+accounting ledger. Canonical framing releases its role guard before the
+Stats history update, preserving output admission lock order. The real controls cover the retained line across FDOPEN,
+length headers across Once/passive delivery, buffered raw SETOPTS and HTTP
+lines; other post-timeout selected-event combinations remain unqualified.
+
 An invalid classic socket or non-list Stats argument raises `function_clause`
 at the real `prim_inet:getstat/2` guard boundary. A closed canonical Port still
 satisfies that term guard; its validated request returns driver `einval`.

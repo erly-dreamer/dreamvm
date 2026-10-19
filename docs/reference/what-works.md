@@ -217,6 +217,13 @@ begins. Changing that option preserves an ongoing incomplete frame; the next
 allocation uses the new size. A positive passive receive length instead limits
 how much input that receive reads ahead.
 
+TCP receive statistics count completed packets. An incomplete line stays
+uncounted through a receive timeout and descriptor replacement; completing it
+counts the whole line once. Packet-length headers contribute to `recv_oct`
+even when they are stripped from the returned payload. Active/passive changes
+and buffered SETOPTS delivery preserve the same accounting; HTTP counts each
+complete parsed line.
+
 A TCP send into an empty driver queue can acknowledge accepted bytes while
 physical output is still blocked. Later output waits at the configured busy
 watermarks. A busy append with zero send timeout reports `{error, timeout}`;

@@ -3652,7 +3652,6 @@ pub(crate) fn classic_tcp_passive_input(
 ) -> Option<ClassicTcpRecvResult> {
     use std::sync::atomic::Ordering;
     if !bytes.is_empty() {
-        inner.stats.record_recv(bytes.len());
         buffered.extend_from_slice(bytes);
     }
     let _callback = inner
@@ -3672,6 +3671,7 @@ pub(crate) fn classic_tcp_passive_input(
     let mode = FrameMode::from_packet_mode(&packet);
     let binary_mode = inner.binary_mode.load(Ordering::Relaxed) != 0;
     let header = inner.header.load(Ordering::Relaxed);
+    let before = buffered.len();
     let frame: std::io::Result<Vec<u8>> = match &mode {
         None if buffered.is_empty() || (length != 0 && buffered.len() < length) => return None,
         None => {
@@ -3699,6 +3699,12 @@ pub(crate) fn classic_tcp_passive_input(
             }
         }
     };
+    // Output admission takes history before role. The frame is fixed under
+    // the current role, but its Stats update must follow that guard's release.
+    drop(role);
+    if frame.is_ok() {
+        inner.stats.record_recv(before - buffered.len());
+    }
     let io = match (mode, frame) {
         (Some(FrameMode::Http { binary }), Ok(line)) => {
             use crate::http_parser::{HttpState, parse_line};

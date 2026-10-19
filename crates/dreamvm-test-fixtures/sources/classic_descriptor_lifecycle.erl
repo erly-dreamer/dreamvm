@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([timeout_input/0,closing_flush/0,kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([frame_stats/0,timeout_input/0,closing_flush/0,kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -1087,3 +1087,31 @@ timeout_input() ->
     io:format("TIMEOUT_INPUT=~0p~n",[{Before,Read,After,
         prim_inet:getfd(C1)=:={ok,F1},prim_inet:getfd(C2)=:={ok,F2}}]),
     clean(L1,C1,A1),clean(L2,C2,A2).
+
+
+frame_stats() ->
+    {L,C,A,_F}=pair(),
+    ok=prim_inet:setopts(C,[{mode,binary},{packet,2},{active,once}]),
+    ok=gen_tcp:send(A,<<0,3,"one",0,3,"two">>),
+    <<"one">>=receive {tcp,C,One}->One after 3000->missing end,
+    First=inet:getstat(C,[recv_oct,recv_cnt]),
+    {ok,<<"two">>}=prim_inet:recv(C,0,3000),
+    Second=inet:getstat(C,[recv_oct,recv_cnt]),
+    ok=prim_inet:setopts(C,[{packet,line}]),
+    ok=gen_tcp:send(A,<<"held">>),
+    {error,timeout}=prim_inet:recv(C,0,100),
+    Partial=inet:getstat(C,[recv_oct,recv_cnt]),
+    ok=prim_inet:setopts(C,[{packet,0},{active,once}]),
+    Held=receive {tcp,C,H}->H after 0->missing end,
+    Buffered=inet:getstat(C,[recv_oct,recv_cnt]),
+    {ok,[{active,false}]}=prim_inet:getopts(C,[active]),
+    ok=prim_inet:setopts(C,[{packet,http_bin}]),
+    ok=gen_tcp:send(A,<<"GET /">>),
+    {error,timeout}=prim_inet:recv(C,0,100),
+    HttpPartial=inet:getstat(C,[recv_oct,recv_cnt]),
+    ok=gen_tcp:send(A,<<" HTTP/1.1\r\n\r\n">>),
+    {ok,{http_request,'GET',{abs_path,<<"/">>},{1,1}}}=prim_inet:recv(C,0,3000),
+    {ok,http_eoh}=prim_inet:recv(C,0,3000),
+    Http=inet:getstat(C,[recv_oct,recv_cnt]),
+    io:format("FRAME_STATS=~0p~n",[{First,Second,Partial,Held,Buffered,HttpPartial,Http}]),
+    clean(L,C,A).

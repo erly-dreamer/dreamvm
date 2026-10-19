@@ -3189,3 +3189,89 @@ async fn poisoned_closing_resource_releases_blocked_output_with_runtime_alive() 
     // Both Resource aliases and the external Tokio runtime still exist here.
     tokio::task::yield_now().await;
 }
+
+#[tokio::test]
+async fn receive_accounting_follows_active_frames_and_passive_remainders() {
+    use dreamvm_resources::socket_delivery::{ActiveMode, SocketDeliveryRegistry};
+
+    let (inner, _peer) = loopback_pair_inner().await;
+    *inner.packet_mode.lock().unwrap() = PacketMode::Size(2);
+    inner.arm_budget(ActiveMode::Once);
+    let registry = SocketDeliveryRegistry::new(dreamvm_term::VmIdentityDomain::new());
+    let (tx, _rx) = std::sync::mpsc::channel();
+    assert!(
+        reader::publish_active_input(
+            &inner,
+            Ok(10),
+            b"\0\x03one\0\x03two",
+            &tx,
+            &registry.waker(),
+        )
+        .await
+    );
+    assert_eq!(&inner.stats.snapshot()[..2], &[5, 1]);
+    assert_eq!(
+        socket_recv_framed(&inner, FrameMode::LenPrefix(2))
+            .await
+            .unwrap(),
+        b"two"
+    );
+    assert_eq!(&inner.stats.snapshot()[..2], &[10, 2]);
+
+    *inner.packet_mode.lock().unwrap() = PacketMode::Named("line".into());
+    assert!(reader::publish_active_input(&inner, Ok(4), b"held", &tx, &registry.waker(),).await);
+    assert_eq!(&inner.stats.snapshot()[..2], &[10, 2]);
+    *inner.packet_mode.lock().unwrap() = PacketMode::Size(0);
+    inner.arm_budget(ActiveMode::Once);
+    assert!(reader::publish_buffered_input(&inner, &tx, &registry.waker()).await);
+    assert_eq!(&inner.stats.snapshot()[..2], &[14, 3]);
+    socket_close(&inner);
+}
+
+#[tokio::test]
+async fn receive_accounting_keeps_partial_native_http_and_framed_input_uncounted() {
+    use tokio::io::AsyncWriteExt;
+    let (inner, mut peer) = loopback_pair_inner().await;
+    peer.write_all(b"held").await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            socket_recv_framed(&inner, FrameMode::Line),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(&inner.stats.snapshot()[..2], &[0, 0]);
+    peer.write_all(b"\n").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            socket_recv_framed(&inner, FrameMode::Line),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        b"held\n"
+    );
+    assert_eq!(&inner.stats.snapshot()[..2], &[5, 1]);
+
+    peer.write_all(b"GET /").await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            socket_recv_http(&inner),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(&inner.stats.snapshot()[..2], &[5, 1]);
+    peer.write_all(b" HTTP/1.1\r\n\r\n").await.unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(3), socket_recv_http(&inner))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(&inner.stats.snapshot()[..2], &[23, 3]);
+    socket_close(&inner);
+}

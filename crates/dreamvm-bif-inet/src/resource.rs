@@ -1298,6 +1298,24 @@ pub(crate) fn finish_classic_input_eof(inner: &SocketInner) -> std::io::Error {
     inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent)
 }
 
+/// Count the wire bytes consumed by a completed driver packet.
+/// Incomplete input remains uncounted in the shared buffer across timeouts and
+/// active/passive changes, as in `inet_drv.c::tcp_deliver`.
+pub(crate) fn extract_received_frame(
+    inner: &SocketInner,
+    buffered: &mut Vec<u8>,
+    mode: &FrameMode,
+    delimiter: u8,
+    packet_size: u32,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let before = buffered.len();
+    let frame = try_extract_frame_limited(buffered, mode, delimiter, packet_size)?;
+    if frame.is_some() {
+        inner.stats.record_recv(before - buffered.len());
+    }
+    Ok(frame)
+}
+
 /// Receive bytes via a cloned `SocketInner` arc.
 ///
 /// - `length == 0`: block until at least one byte (or EOF) arrives, then drain
@@ -1501,7 +1519,7 @@ pub async fn socket_recv_framed(
         let mut leftover = inner.recv_buf.lock().await;
         inner.preflight_io(IoDirection::Read)?;
         let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
-        match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
+        match extract_received_frame(inner, &mut leftover, &mode, delim, packet_size) {
             Ok(Some(frame)) => {
                 record_passive_port_body(inner, frame.len());
                 return Ok(frame);
@@ -1527,7 +1545,7 @@ pub async fn socket_recv_framed(
     let mut chunk = vec![0u8; 4096];
     loop {
         let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
-        match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
+        match extract_received_frame(inner, &mut leftover, &mode, delim, packet_size) {
             Ok(Some(frame)) => {
                 record_passive_port_body(inner, frame.len());
                 return Ok(frame);
@@ -1561,7 +1579,6 @@ pub async fn socket_recv_framed(
             leftover.clear();
             return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
         }
-        inner.stats.record_recv(n);
         leftover.extend_from_slice(&chunk[..n]);
     }
 }
@@ -1622,7 +1639,7 @@ pub(crate) async fn socket_recv_http(
         let mut leftover = inner.recv_buf.lock().await;
         inner.preflight_io(IoDirection::Read)?;
         let packet_size = inner.packet_size.load(Ordering::Relaxed);
-        match try_extract_frame_limited(&mut leftover, &http, b'\n', packet_size) {
+        match extract_received_frame(inner, &mut leftover, &http, b'\n', packet_size) {
             Ok(line) => line,
             Err(FrameError::PacketTooLarge) => {
                 leftover.clear();
@@ -1642,7 +1659,7 @@ pub(crate) async fn socket_recv_http(
             let mut chunk = vec![0u8; 4096];
             loop {
                 let packet_size = inner.packet_size.load(Ordering::Relaxed);
-                match try_extract_frame_limited(&mut leftover, &http, b'\n', packet_size) {
+                match extract_received_frame(inner, &mut leftover, &http, b'\n', packet_size) {
                     Ok(Some(line)) => break line,
                     Ok(None) => {}
                     Err(FrameError::PacketTooLarge) => {
@@ -1672,7 +1689,6 @@ pub(crate) async fn socket_recv_http(
                     leftover.clear();
                     return Err(inner.finish_peer_eof(PeerEofDelivery::PassiveCurrent));
                 }
-                inner.stats.record_recv(n);
                 leftover.extend_from_slice(&chunk[..n]);
             }
         }
