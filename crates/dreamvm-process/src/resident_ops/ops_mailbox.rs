@@ -440,6 +440,17 @@ impl<'a> ResidentOps<'a> {
                 return false;
             };
             process.inbox.reset_save();
+            true
+        })
+    }
+
+    /// Finish the original receive timeout and reset its selective cursor.
+    pub fn finish_receive_timeout(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.inbox.reset_save();
             process.flags.receive_timeout_started = false;
             true
         })

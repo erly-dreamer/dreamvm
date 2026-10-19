@@ -20644,7 +20644,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = &self.process.pid;
-            ctx.resident_ops.reset_receive_save(caller_erl_pid);
+            ctx.resident_ops.finish_receive_timeout(caller_erl_pid);
             ctx.resident_ops
                 .record_saved_call(caller_erl_pid, dreamvm_process::SavedCallEvent::Timeout);
         }

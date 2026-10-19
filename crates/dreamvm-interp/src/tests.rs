@@ -6318,7 +6318,8 @@ fn link_exit_for_unlinking_link_is_dropped() {
 
 #[test]
 fn accepted_wait_releases_x_and_retains_the_original_timeout() {
-    use dreamvm_process::{ProcessBifTable, ProcessTable, SpawnOpts};
+    use dreamvm_bif_erlang::ProcessBifTable;
+    use dreamvm_process::{ProcessTable, SpawnOpts};
 
     for finite in [false, true] {
         let atoms = Arc::new(make_atom_table());
@@ -6404,8 +6405,11 @@ fn accepted_wait_releases_x_and_retains_the_original_timeout() {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
+            assert!(context.resident_ops.reset_receive_save(&pid));
+            assert!(context.resident_ops.receive_timeout_started(&pid));
             if let Some(timer) = &timer {
                 assert!(context.resident_ops.fire_receive_timeout(&pid, timer));
+                assert!(context.resident_ops.receive_timeout_started(&pid));
             }
             let mut dispatcher =
                 test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
