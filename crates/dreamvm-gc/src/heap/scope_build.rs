@@ -238,13 +238,13 @@ impl ProcessTermScope<'_> {
     ) -> Result<(DetachedTerm, bool), ProcessDetachedReplyBuildFailure<ResolveError>> {
         use ProcessDetachedReplyBuildFailure as Failure;
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(Failure::TermDomain)?;
         let roots = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
             .map_err(Failure::Pins)?;
         let sources = if roots.is_empty() {
