@@ -193,6 +193,12 @@ impl SelectedCommittedPortExit {
         self.closed.retain_classic_flush(table)
     }
 
+    /// Cancel output retained by an abandoned committed close.
+    #[doc(hidden)]
+    pub fn stop_classic_flush(&self) {
+        self.closed.stop_classic_flush();
+    }
+
     /// Whether this committed driver callback captured a runnable-port edge.
     #[must_use]
     pub fn profile_captured(&self) -> bool {

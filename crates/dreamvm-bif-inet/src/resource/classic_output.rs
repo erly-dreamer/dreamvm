@@ -834,6 +834,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_home_releases_blocked_output_with_runtime_alive() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        let total = 1 << 20;
+        let mut first = PreparedClassicSocketSend::prepare(inner.clone(), vec![7; total], false);
+        first.admit();
+        let queued = inner.stats.pending_output_bytes();
+        assert!(queued > 0 && queued < total);
+        let physical = total - queued;
+        let mut second =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"stale".to_vec(), false);
+        second.admit();
+        let mut first = Box::pin(first.finish());
+        let mut second = Box::pin(second.finish());
+        assert!(std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending())).await);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await
+        );
+        socket_close_classic(&inner, false);
+        assert_eq!(inner.stats.pending_output_bytes(), queued + 5);
+        stop_output_flush(&inner);
+        tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        drop(state);
+        drop(inner);
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, vec![7; physical]);
+        // The borrowed runtime still services work after both old holders retire.
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
     async fn blocked_admissions_keep_byte_order_and_busy_reply_keeps_loan() {
         let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
         let state = socket(sender);

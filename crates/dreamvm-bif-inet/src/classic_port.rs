@@ -686,6 +686,19 @@ impl ClassicPortResource {
         crate::resource::retain_output_flush_notify(&inner, notify)
     }
 
+    /// Cancel accepted output when its closed Home is torn down.
+    /// This does not replay close callbacks or alter borrowed donor ownership.
+    #[doc(hidden)]
+    pub fn stop_output_flush(&self) {
+        let ClassicResource::Connected(resource) = &self.resource else {
+            return;
+        };
+        let Ok(inner) = resource.with_value(SocketState::clone_inner) else {
+            return;
+        };
+        crate::resource::stop_output_flush(&inner);
+    }
+
     /// Whether the original ordinary output still owns accepted bytes.
     #[doc(hidden)]
     #[must_use]

@@ -943,6 +943,15 @@ impl PreparedSelectedPortCloseTrace {
 
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         let cleanup_incident = self.finish_name_unregister().err();
+        self.finish_close_callbacks();
+        let stop_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.storage[0].close_sources.as_ref() {
+                Some(SelectedPortCloseSources::Exit(committed)) => committed.stop_classic_flush(),
+                Some(SelectedPortCloseSources::Bang(closed, _)) => closed.stop_classic_flush(),
+                Some(SelectedPortCloseSources::Natural(..)) | None => {}
+            }
+        }))
+        .err();
         let close_incident = self.finish_close_sources().err();
         let mut first;
         let mut source = self.storage.pop().expect("one original close trace header");
@@ -962,6 +971,9 @@ impl PreparedSelectedPortCloseTrace {
             retain_first_panic(Err(incident), &mut first);
         }
         if let Some(incident) = cleanup_incident {
+            retain_first_panic(Err(incident), &mut first);
+        }
+        if let Some(incident) = stop_incident {
             retain_first_panic(Err(incident), &mut first);
         }
         if let Some(schedule) = source.control_schedule.take() {

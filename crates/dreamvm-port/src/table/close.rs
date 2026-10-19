@@ -454,6 +454,15 @@ impl SelectedClosedPort {
         self.live_close_observer.take()
     }
 
+    /// Cancel accepted output when this committed close is abandoned.
+    /// Normal completion hands the same source back to its original table.
+    #[doc(hidden)]
+    pub fn stop_classic_flush(&self) {
+        if let Some(resource) = &self.classic_resource {
+            resource.stop_output_flush();
+        }
+    }
+
     /// Return a still-flushing original classic driver to its same table.
     /// The graph is already withdrawn; this seat serves only queries until
     /// the actual accepted output becomes empty. No command authority returns.

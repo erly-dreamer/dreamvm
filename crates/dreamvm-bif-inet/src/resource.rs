@@ -1914,6 +1914,14 @@ pub(crate) fn socket_close_classic(inner: &SocketInner, force_discard: bool) {
     });
 }
 
+// Runtime teardown cancels accepted output without replaying the close callback.
+// Ordinary graceful close instead retains its original cohort until it drains.
+pub(crate) fn stop_output_flush(inner: &SocketInner) {
+    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+        PreparedSocketOutputClear::prepare(inner).clear();
+    }
+}
+
 // Register the existing Home under the same loan as the last output debit.
 // The source is already closed; this is completion custody, not new admission.
 pub(crate) fn retain_output_flush_notify(

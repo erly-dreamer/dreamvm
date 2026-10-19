@@ -355,6 +355,9 @@ impl Drop for PortTable {
                     retirement,
                     ..
                 } => {
+                    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        resource.stop_output_flush();
+                    }));
                     let retired = SelectedPortRetirement {
                         driver_retirement: None,
                         closing_name_route: Some(retirement),
@@ -365,10 +368,14 @@ impl Drop for PortTable {
                         observer_activity: None,
                     }
                     .retire();
-                    if let Err(incident) = retired {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            drop(incident)
-                        }));
+                    for incident in [stopped.err(), retired.err()].into_iter().flatten() {
+                        if let Err(secondary) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(incident)
+                            }))
+                        {
+                            std::mem::forget(secondary);
+                        }
                     }
                     continue;
                 }
@@ -377,8 +384,14 @@ impl Drop for PortTable {
             self.id_gen.retire_selected_port(id);
             let normal = normal_owned_down_reason();
             let close = resource.close_with_reason(&normal, &normal);
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resource.stop_output_flush();
+            }));
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resource)));
-            for incident in [close.err(), retired.err()].into_iter().flatten() {
+            for incident in [close.err(), stopped.err(), retired.err()]
+                .into_iter()
+                .flatten()
+            {
                 if let Err(secondary) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
                 {

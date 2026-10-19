@@ -4624,6 +4624,7 @@ impl Scheduler {
             return Ok((terminal(), None, trace));
         }
         committed.finish_close_callbacks();
+        committed.retain_classic_flush(&mut self.io.port_table);
         let (closed, reason, replaced_reason) = committed.into_parts();
 
         let mut first = None;
@@ -6279,6 +6280,7 @@ impl Scheduler {
                     return Ok((terminal(), incident, trace));
                 }
                 let _profiled = closed.finish_close_callbacks(&normal, &normal);
+                closed.retain_classic_flush(&mut self.io.port_table);
 
                 let mut incident = None;
 
