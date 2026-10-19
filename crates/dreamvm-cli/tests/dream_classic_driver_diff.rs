@@ -1068,3 +1068,20 @@ fn classic_tcp_fdopen_preserves_driver_linger_flush_policy() {
         stock
     );
 }
+
+/// Original kill discards the tail; a literal killed reason flushes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_original_kill_discards_output_without_conflating_killed() {
+    let stock = verdict(&run_descriptor_fixture("kill_flush", false));
+    assert_eq!(
+        stock,
+        concat!(
+            "KILL_EVENTS_kill={killed,killed}\n",
+            "KILL_BYTES_kill=true\n",
+            "KILL_EVENTS_killed={killed,killed}\n",
+            "KILL_BYTES_killed=true",
+        )
+    );
+    assert_eq!(verdict(&run_descriptor_fixture("kill_flush", true)), stock);
+}

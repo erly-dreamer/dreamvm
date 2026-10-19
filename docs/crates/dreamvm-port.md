@@ -1229,3 +1229,11 @@ history fence, independently of the replacement donor's kernel SO_LINGER.
 The original real linger control requires the full accepted output after
 wrapper close and verifies both overwritten and current donor survival.
 Native Resource abortive closure keeps its existing kernel-based disposition.
+
+The owned queued-output `kill` versus literal `killed` control exposes a
+separate Closing visibility obligation. After the original monitor DOWN and
+before its peer drains, OTP still returns `port_info` for the literal `killed`
+Port while it flushes accepted output; DREAM currently returns `undefined`.
+An actual `kill` already returns `undefined` on both. This remains current
+lifecycle work, independently of preserving the original cause for queue
+retirement. Monitor DOWN does not prove that flushing has completed.
