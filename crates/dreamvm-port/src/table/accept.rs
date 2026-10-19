@@ -745,9 +745,16 @@ impl PreparedClassicOperationWork {
                 }
             }
         }
+        let idle_passive = passive_length.is_none()
+            && !buffered_callback
+            && !input.active_publication_pending()
+            && input.current_role() == TcpRole::Connected
+            && input.is_passive();
         if !framing_pending && self.operations.tcp_input_event.is_none() {
             let polled = if buffered_callback {
                 input.poll_buffered_input(&mut context)
+            } else if idle_passive {
+                input.poll_idle_input(&mut context)
             } else {
                 input.poll_input(&mut context, passive_length)
             };

@@ -560,6 +560,15 @@ impl ClassicTcpInput {
         self.poll_input_event(cx, None, request_length)
     }
 
+    /// Watch the terminal state and selection wakes without reading.
+    ///
+    /// A passive connected socket reads only for an outstanding RECV, as in
+    /// OTP. A read selection left on a replaced descriptor must not consume
+    /// bytes the next receive, or a restored descriptor, still owns.
+    pub fn poll_idle_input(&mut self, cx: &mut Context<'_>) -> Poll<ClassicTcpInputEvent> {
+        self.poll_descriptor_input(cx, None, true)
+    }
+
     /// Whether the original active publication still owns the input buffer.
     pub fn active_publication_pending(&self) -> bool {
         self.active_publication.is_some()
@@ -585,7 +594,7 @@ impl ClassicTcpInput {
         if self.active_publication.is_none() {
             let event = match completed {
                 Some(event) => event,
-                None => std::task::ready!(self.poll_descriptor_input(cx, request_length)),
+                None => std::task::ready!(self.poll_descriptor_input(cx, request_length, false)),
             };
             if self.current_role() != crate::TcpRole::Connected
                 || self.inner.active_budget.load(Ordering::SeqCst) == 0
@@ -669,6 +678,7 @@ impl ClassicTcpInput {
         &mut self,
         cx: &mut Context<'_>,
         request_length: Option<usize>,
+        observe_only: bool,
     ) -> Poll<ClassicTcpInputEvent> {
         loop {
             // Register before checking durable terminal state. A close between
@@ -694,7 +704,7 @@ impl ClassicTcpInput {
             // same durable selection. No idle/Open poll selects a descriptor.
             let _ = self.rearmed.as_mut().poll(cx);
         }
-        if !self.inner.socket_fd.has_selected_read() {
+        if observe_only || !self.inner.socket_fd.has_selected_read() {
             return Poll::Pending;
         }
         loop {
