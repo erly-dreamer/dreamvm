@@ -699,7 +699,17 @@ mod active_callback_tests {
                 Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
                 TcpRole::Listening,
             )
-            .unwrap();
+            .unwrap()
+            // A classic port carries its canonical activity source; active input
+            // publishes through the delivery route registered for that port.
+            .with_classic_activity(
+                dreamvm_resources::port_profile::PortActivitySource::new(
+                    port.clone(),
+                    dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                        tokio::sync::Notify::new(),
+                    )),
+                ),
+            );
             if !rejected {
                 state.set_unregistered_active(ActiveMode::True);
             }
@@ -763,10 +773,19 @@ mod active_callback_tests {
             )
             .await
             .unwrap();
-            let crate::ClassicTcpInputEvent::Bytes(length) = event else {
-                panic!("the original selected event must still read the current descriptor");
-            };
-            assert_eq!(input.bytes(length), b"retained");
+            // The socket is active, with a route even when a later option rejected
+            // the callback, so the same poll frames and publishes what it read from
+            // the current (donor) descriptor instead of dropping it.
+            assert!(
+                matches!(event, crate::ClassicTcpInputEvent::Active { alive: true }),
+                "the original selected event must still read the current descriptor"
+            );
+            donor.set_nonblocking(true).unwrap();
+            let unread = std::io::Read::read(&mut &donor, &mut [0u8; 8]);
+            assert!(
+                matches!(&unread, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "the current descriptor's bytes were consumed: {unread:?}"
+            );
             crate::resource::socket_close(&inner);
         }
     }

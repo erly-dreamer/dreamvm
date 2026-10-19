@@ -4969,28 +4969,90 @@ pub(crate) fn original_tcp_setopt_active_with_passive(
     };
     // inet_set_opts changes fields and numeric passive notices in wire order.
     // Selection and its input trigger occur only after the full loop succeeds.
-    let notify = socket
+    //
+    // A later option can still reject the callback. inet_drv has by then stored
+    // `active` and returns without selecting, and the event that wakes the
+    // descriptor next delivers `{tcp, S, Data}` to the owner. The input budget
+    // is therefore armed only together with the delivery route that publishes
+    // it: a classic connected port registers its route here, selection stays
+    // with the final step.
+    // Read the port identity outside the socket's own lock: it takes that lock.
+    let classic_port = matches!(
+        crate::classic_port::socket_identity(resource),
+        socket_delivery::SocketIdentity::Port(_)
+    );
+    let (needs_route, owner) = socket
         .with_value(|state| {
-            let current = state.active_mode_with(|id| deliveries.active_mode(id));
-            let (mode, notify) =
-                transition_active_mode(current, update).map_err(|_| atom_einval())?;
-            if let Some(id) = state.delivery_id() {
-                if let Some(owner) = state.owner()
-                    && !deliveries.arm(id, mode, owner, None)
-                {
-                    return Err(atom_einval());
-                }
-            } else {
-                state.set_unregistered_active(mode);
-            }
-            state.inner().arm_budget(mode);
-            Ok(notify)
+            let connected = *state.inner().role.lock().expect("TCP role mutex poisoned")
+                == crate::resource::TcpRole::Connected;
+            (
+                connected && classic_port && state.delivery_id().is_none(),
+                state.owner(),
+            )
         })
-        .map_err(|_| atom_einval())??;
+        .map_err(|_| atom_einval())?;
+    let current = socket
+        .with_value(|state| state.active_mode_with(|id| deliveries.active_mode(id)))
+        .map_err(|_| atom_einval())?;
+    let (mode, notify) = transition_active_mode(current, update).map_err(|_| atom_einval())?;
+    if let (true, true, Some(owner)) = (needs_route, mode.is_active(), owner.clone()) {
+        register_classic_active_delivery(socket, resource, deliveries, owner, mode)?;
+    } else {
+        socket
+            .with_value(|state| {
+                if let Some(id) = state.delivery_id() {
+                    if let Some(owner) = state.owner()
+                        && !deliveries.arm(id, mode, owner, None)
+                    {
+                        return Err(atom_einval());
+                    }
+                } else {
+                    state.set_unregistered_active(mode);
+                }
+                state.inner().arm_budget(mode);
+                Ok(())
+            })
+            .map_err(|_| atom_einval())??;
+    }
     if notify && let Some(notice) = passive.and_then(Option::take) {
         notice.commit();
     }
     Ok(())
+}
+
+/// Register the classic delivery route for an active mode and arm the input
+/// budget with it, as one step. Selection of the descriptor is not touched.
+fn register_classic_active_delivery(
+    socket: &Resource<SocketState>,
+    resource: &dreamvm_term::ResourceRef,
+    deliveries: &socket_delivery::SocketDeliveryRegistry,
+    owner: dreamvm_term::Pid,
+    mode: ActiveMode,
+) -> Result<(), erly_symbols::Atom> {
+    let identity = crate::classic_port::socket_identity(resource);
+    let delivery = deliveries
+        .register(owner.clone(), identity, SocketKind::Tcp)
+        .ok_or(atom_einval())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    if !deliveries.arm(delivery, mode, owner, Some(rx)) {
+        deliveries.deregister(delivery);
+        return Err(atom_einval());
+    }
+    socket
+        .with_value(|state| {
+            state.set_classic_delivery(
+                delivery,
+                crate::resource::ClassicActiveDelivery {
+                    sender: tx,
+                    waker: deliveries.waker(),
+                },
+            );
+            state.inner().arm_budget(mode);
+        })
+        .map_err(|_| {
+            deliveries.deregister(delivery);
+            atom_einval()
+        })
 }
 
 pub(crate) fn original_tcp_setopt_apply(
