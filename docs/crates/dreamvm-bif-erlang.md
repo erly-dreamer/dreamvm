@@ -146,6 +146,18 @@ restoring the previous installed cursor on return or caught unwind without
 incrementing it again. Paused installed classes retain allocation accounting
 for existing frames; disabled or restarted cursors reject stale return marks.
 
+The private `selected-call-profile-demand-marks` selector compares return-mark
+reservation against actual profile-class matches. The harness-free
+`selected_call_profile_admission` consumer drives the same allocating
+`work/2` fixture through off, count-only, unassociated time/memory, associated
+time, associated memory, and mixed-session rows. Its threaded row drives four
+workers on one `SchedulerSet` VM; every call-count session observes all four
+workers, while each time/memory session is associated with its own worker. The
+consumer checks exact call totals, positive allocated words, session
+destruction, and normal worker exit. Command costs include VM/module setup,
+session setup/readback/destruction, worker shutdown, and scheduler drain; the
+rows do not isolate allocator activity or claim application throughput.
+
 On-demand distribution request queues join an already-admitted native child
 to the CLI transport owner. Loaded OTP wrappers and supervisors own option and
 live application environment validation. Start retains the original resident

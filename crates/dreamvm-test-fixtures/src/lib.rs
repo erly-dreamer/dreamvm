@@ -119,6 +119,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // empty call_memory summary. Source:
     // sources/tprof_driver.erl.
     "tprof_driver",
+    // Fixed-work selected call-profile admission consumer. It installs real
+    // session-scoped call_count/call_time/call_memory patterns, gates only the
+    // latter two on process association, and returns exact count receipts after
+    // normal worker/session teardown. Source: sources/profile_admission_probe.erl.
+    "profile_admission_probe",
     // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
     // conversion BIFs end-to-end and asserts the dense local channel number (0)
     // and round-trip identity against OTP 29.0.5.

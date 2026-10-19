@@ -99,3 +99,46 @@ is not a normal zero-copy source path.
 Compare matched frozen binaries with seven A/A and seven interleaved A/B pairs,
 reporting instructions, cycles, total child CPU and peak RSS. Retain populated
 and multiworker controls, all digests, source/fixture hashes and build metadata.
+
+# Selected call-profile admission
+
+`selected_call_profile_admission` runs the committed `profile_admission_probe`
+fixture through the ordinary BIF scheduler. Build the baseline and candidate
+with the same command and ordinary release profile; enable only the owning
+crate's `selected-call-profile-demand-marks` feature for the candidate:
+
+```sh
+cargo build --release -p dreamvm-bif-erlang \
+  --bench selected_call_profile_admission --message-format=json-render-diagnostics
+cargo build --release -p dreamvm-bif-erlang \
+  --bench selected_call_profile_admission \
+  --features selected-call-profile-demand-marks \
+  --message-format=json-render-diagnostics
+```
+
+Run one fixed row per invocation, with one CPU per scheduler driver in
+`DREAM_PROFILE_CPUS`:
+
+| Row | Work and profile setup |
+| --- | --- |
+| `off` | One worker, no profile session. |
+| `count` | One worker, one unassociated `call_count` session. |
+| `unassociated` | One worker, active `call_time` and `call_memory` patterns without process association. |
+| `time` | One worker, one associated `call_time` session. |
+| `memory` | One worker, one associated `call_memory` session. |
+| `mixed` | One worker, associated time and memory plus an unassociated call-count session. |
+| `threaded-mixed` | Four Erlang workers in one four-home `SchedulerSet` VM, each with its own mixed sessions and scheduler thread. |
+
+Every row makes exactly 4,097 calls to the same allocating `work/2` recursion
+per worker. The fixture checks the complete worker results, exact profile call
+counts, positive memory words for associated memory sessions, session
+destruction, and normal worker exits. In the threaded row, each call-count
+session observes all four workers, while each time/memory session observes its
+associated worker. The command prints exact stable profile-count arrays and a
+count-only `work_digest`; it omits volatile PIDs, elapsed time, and allocated
+word totals. Setup, profile readback/destruction, stop/reap, VM construction,
+fixture activation, and scheduler drain remain included in child CPU and RSS.
+
+Compare the baseline against the feature-enabled candidate on the same CPU
+set. Retain all seven rows, exact stdout, 7 A/A and 7 interleaved A/B pairs,
+instructions, cycles, child CPU, peak RSS, and full ordinary build bindings.

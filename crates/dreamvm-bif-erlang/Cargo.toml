@@ -137,6 +137,10 @@ name = "unicode_borrowed_window_consumer"
 harness = false
 required-features = ["unicode-borrowed-window-consumer"]
 
+[[bench]]
+name = "selected_call_profile_admission"
+harness = false
+
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
 # necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc
 # parity (ADR 0021). `forbid` cannot be overridden by a module `#[allow]`, so
