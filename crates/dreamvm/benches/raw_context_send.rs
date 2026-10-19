@@ -241,11 +241,7 @@ impl Row {
     }
 
     fn service_count(self) -> u64 {
-        if self.threaded {
-            2
-        } else {
-            1
-        }
+        if self.threaded { 2 } else { 1 }
     }
 
     fn total_attempts(self) -> u64 {
@@ -303,8 +299,11 @@ impl GenServer for RawProbe {
         let EtfTerm::Tuple(fields) = &args else {
             return Err(EtfTerm::Atom(atom("badarg")));
         };
-        let [EtfTerm::Atom(destination), EtfTerm::Atom(local_node), EtfTerm::Atom(service_name)] =
-            fields.as_slice()
+        let [
+            EtfTerm::Atom(destination),
+            EtfTerm::Atom(local_node),
+            EtfTerm::Atom(service_name),
+        ] = fields.as_slice()
         else {
             return Err(EtfTerm::Atom(atom("badarg")));
         };
@@ -326,21 +325,17 @@ impl GenServer for RawProbe {
     }
 
     fn handle_call(
-        state: Self::State,
+        mut state: Self::State,
         call: Call,
         _context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
         match request_command(&call.request) {
-            Some("wait_complete") if state.is_complete() => {
-                call.reply(report_term(&state), state)
-            }
+            Some("wait_complete") if state.is_complete() => call.reply(report_term(&state), state),
             Some("wait_complete") if state.pending_completion.is_none() => {
                 state.pending_completion = Some(call.reply_to);
                 CallReply::Defer { state }
             }
-            Some("finish") => {
-                call.stop(report_term(&state), EtfTerm::Atom(atom("normal")), state)
-            }
+            Some("finish") => call.stop(report_term(&state), EtfTerm::Atom(atom("normal")), state),
             _ => call.reply(EtfTerm::Atom(atom("bad_request")), state),
         }
     }
@@ -416,7 +411,9 @@ impl GenServer for RawProbe {
             }
             _ => state.unexpected += 1,
         }
-        if state.is_complete() && let Some(reply_to) = state.pending_completion.take() {
+        if state.is_complete()
+            && let Some(reply_to) = state.pending_completion.take()
+        {
             reply_to
                 .reply(report_term(&state))
                 .expect("deferred completion reply queues");
