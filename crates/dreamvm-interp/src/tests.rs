@@ -5435,11 +5435,15 @@ fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
     dreamvm_gc::clear_alloc_pressure_cap();
 
     assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
-    assert_eq!(requested, Some(5), "3 Y + CP + guard words");
+    assert_eq!(
+        requested,
+        Some(8),
+        "3 Y + CP + the pinned reference's four guard words"
+    );
     assert_eq!(process.y_top, 0);
     assert_eq!(process.stack_words, 0);
 
-    dreamvm_gc::arm_alloc_pressure_cap(5, 0);
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
     let second = test_dispatcher(&mut process, &module, &bif_table, None).run();
     dreamvm_gc::clear_alloc_pressure_cap();
 
@@ -8625,7 +8629,8 @@ fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
     dreamvm_gc::clear_alloc_pressure_cap();
 
     assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
-    assert_eq!(requested, Some(7));
+    // 1 Y + CP + 4 heap + the pinned reference's four guard words.
+    assert_eq!(requested, Some(10));
     assert_eq!(process.ip, 0, "the reservation instruction must retry");
     assert_eq!(process.y_top, 0, "the Y frame must remain closed");
     assert_eq!(
@@ -8636,7 +8641,7 @@ fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
 
     // Model the scheduler's post-collection cap: the retried reservation
     // now fits, so the instruction opens exactly one frame and completes.
-    dreamvm_gc::arm_alloc_pressure_cap(7, 0);
+    dreamvm_gc::arm_alloc_pressure_cap(10, 0);
     let second = test_dispatcher(&mut process, &module, &bif_table, None).run();
     dreamvm_gc::clear_alloc_pressure_cap();
 

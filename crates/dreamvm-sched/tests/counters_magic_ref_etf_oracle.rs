@@ -42,7 +42,11 @@ const FIXTURE: &str = "counters_magic_ref_etf";
 
 const DRIVE_BUDGET: usize = 500_000;
 
-const LARGE_TERM_COUNT: usize = 16_384;
+/// Large enough that the codec outlasts a scheduler slot at OTP's own rates:
+/// `binary_to_term` spends 128 work units a reduction, so a slot (4,000
+/// reductions) decodes about 100,000 list cells before it yields. The
+/// continuation is billed for the term it walks, not the memory it builds.
+const LARGE_TERM_COUNT: usize = 262_144;
 
 const CALLER_HOME: usize = 0;
 
