@@ -7399,13 +7399,16 @@ impl<'owner> LiveB5Source<'owner> {
         fragment: &FragmentHeapCopySource,
         root: ResolvedFragmentRoot,
     ) -> Option<(&ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)> {
-        if let Some(origin) = fragment.immutable_literal_source_origin() {
+        if let Some(origin) = fragment.borrowed_literal_source_origin() {
             return Some((origin, root));
         }
         fragment
             .detached_module_literal_origins()
             .iter()
-            .find(|entry| entry.detached_root == root.root_location())
+            .find(|entry| {
+                entry.detached_root == root.root_location()
+                    && fragment.can_borrow_literal_origin(&entry.origin)
+            })
             .map(|entry| (&entry.origin, entry.source_root))
     }
 

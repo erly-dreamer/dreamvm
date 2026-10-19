@@ -4428,6 +4428,106 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
 }
 
 #[test]
+fn prepared_persistent_message_rechecks_retirement_before_install() {
+    use crate::ResidentPersistentTermStoreVersion;
+    use core::convert::Infallible;
+
+    for incoming in [
+        None,
+        Some(None),
+        Some(Some(RegionSetIncomingMessageAllocation::new(4096))),
+    ] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let value = fragments
+            .sealed_tuple(&[7])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let lookup = || {
+            version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let prepare = |values| {
+            OwnedTerm::prepare_same_vm_process_import_batch(
+                values,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!("the tuple has no atoms") },
+            )
+            .unwrap()
+        };
+        let mut pending = prepare(vec![lookup(), lookup()]);
+        if let Some(allocation) = incoming {
+            pending = pending.with_incoming_message_allocation(allocation);
+        }
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare(vec![lookup()]),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let mut roots = installed.exported_roots.into_vec();
+        let (_, release) = version
+            .erase(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .into_parts();
+        let release = release.unwrap();
+        release.retire();
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        owner
+            .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+            .unwrap();
+        // The same receiver has already completed this source's release.
+        // A prepared sender carrier cannot restore borrowing after that cut.
+        let late = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                pending,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let previous = late.rewritten_existing_roots.unwrap();
+        assert_ne!(late.exported_roots[0], previous[0]);
+        assert_eq!(
+            late.exported_roots[0] == late.exported_roots[1],
+            incoming.is_none(),
+            "Message occurrences copy while the ordinary import preserves aliases"
+        );
+        assert_eq!(
+            owner.contains_retired_persistent_literals(&domain.lease, &release),
+            Ok(false)
+        );
+        for word in late.exported_roots {
+            owner
+                .with_owner_term_ref(word, |value| {
+                    assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                    assert_eq!(
+                        value.with_tuple_element(0, |item| item.as_small()).unwrap(),
+                        Some(Some(7))
+                    );
+                })
+                .unwrap();
+        }
+        owner.close();
+    }
+}
+
+#[test]
 fn persistent_value_import_reuses_binary_origin_through_full_collection() {
     use crate::ResidentPersistentTermStoreVersion;
     use core::convert::Infallible;

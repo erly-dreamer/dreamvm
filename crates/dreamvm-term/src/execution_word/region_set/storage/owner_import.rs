@@ -1111,6 +1111,9 @@ impl RegionSetOwner {
             // immutable source loan. Earlier plans still need their own lookup.
             let mut first_resident_miss = None;
             for (index, fragment) in sources.iter().enumerate() {
+                fragment
+                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -1223,6 +1226,9 @@ impl RegionSetOwner {
             let mut next_descriptor = source.descriptor.cold_len;
             let mut root_count = 0usize;
             for (index, fragment) in sources.iter().enumerate() {
+                fragment
+                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -1643,6 +1649,9 @@ impl RegionSetOwner {
             let mut root_count = 0usize;
             let mut imported_allocation_words = 0usize;
             for (index, fragment) in sources.iter().enumerate() {
+                fragment
+                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -1652,7 +1661,7 @@ impl RegionSetOwner {
                     ));
                 }
                 if incoming_message_copy.is_some()
-                    && (fragment.immutable_literal_source_origin().is_some()
+                    && (fragment.borrowed_literal_source_origin().is_some()
                         || !fragment.detached_module_literal_origins().is_empty())
                 {
                     return Ok(None);
@@ -2680,6 +2689,9 @@ impl RegionSetOwner {
             let mut root_count = 0usize;
             let mut constructed_objects = 1usize;
             for (index, fragment) in sources.iter().enumerate() {
+                fragment
+                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;

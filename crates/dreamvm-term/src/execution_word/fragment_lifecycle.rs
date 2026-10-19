@@ -57,7 +57,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use erly_symbols::Atom;
 
@@ -4268,6 +4268,7 @@ impl PreparedSharedOwnedTermImport {
     pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
         let (backing, roots) = self.into_copy_source_parts();
         FragmentHeapCopySource {
+            persistent_borrows: OnceLock::new(),
             backing: Some(backing),
             roots,
         }
@@ -4451,6 +4452,7 @@ impl PreparedSharedModuleLiteralImport {
         self,
     ) -> FragmentHeapCopySource {
         FragmentHeapCopySource {
+            persistent_borrows: OnceLock::new(),
             backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
             roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 roots: self.roots,
@@ -4580,6 +4582,7 @@ impl PreparedSharedModuleLiteralImport {
 
     pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
         FragmentHeapCopySource {
+            persistent_borrows: OnceLock::new(),
             backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
             roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 roots: self.roots,
@@ -4614,6 +4617,7 @@ impl PreparedSharedModuleLiteralImport {
 
     pub(super) fn retire_contained(self) -> bool {
         FragmentHeapCopySource {
+            persistent_borrows: OnceLock::new(),
             backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
             roots: FragmentHeapCopyRootSelection::ModuleLiteralCohort {
                 roots: self.roots,
@@ -5785,6 +5789,15 @@ const _: () = {
 pub(super) struct FragmentHeapCopySource {
     backing: Option<FragmentHeapCopyBacking>,
     roots: FragmentHeapCopyRootSelection,
+    persistent_borrows: OnceLock<Vec<PreparedPersistentLiteralBorrow>>,
+}
+
+// One final destination attempt chooses borrowing once per binding. Reading
+// retirement again while authoring its children could split lease and origin
+// metadata. These cells retain no source values or user destructors.
+struct PreparedPersistentLiteralBorrow {
+    publication: Arc<PersistentTermValuePublication>,
+    eligible: bool,
 }
 
 pub(super) struct FragmentHeapCopyAdmissionFailure {
@@ -5918,6 +5931,73 @@ impl FragmentHeapCopySource {
             } => Some(origin),
             _ => self.backing().activated_module_literal_origin.as_ref(),
         }
+    }
+
+    pub(super) fn prepare_persistent_literal_borrowing(
+        &self,
+        previous: Option<&[Self]>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.persistent_borrows.get().is_some() {
+            return Ok(());
+        }
+        let direct = self.immutable_literal_source_origin();
+        let detached = self.detached_module_literal_origins();
+        let mut borrows = Vec::<PreparedPersistentLiteralBorrow>::new();
+        let count = detached.len().saturating_add(usize::from(direct.is_some()));
+        if direct
+            .into_iter()
+            .chain(detached.iter().map(|entry| &entry.origin))
+            .any(|origin| origin.persistent_publication().is_some())
+        {
+            borrows.try_reserve_exact(count)?;
+        }
+        for origin in direct
+            .into_iter()
+            .chain(detached.iter().map(|entry| &entry.origin))
+        {
+            let Some(publication) = origin.persistent_publication() else {
+                continue;
+            };
+            if borrows
+                .iter()
+                .any(|borrow| Arc::ptr_eq(&borrow.publication, publication))
+            {
+                continue;
+            }
+            let eligible = previous
+                .into_iter()
+                .flatten()
+                .filter_map(|source| source.persistent_borrows.get())
+                .flatten()
+                .find(|borrow| Arc::ptr_eq(&borrow.publication, publication))
+                .map_or_else(|| publication.is_published(), |borrow| borrow.eligible);
+            borrows.push(PreparedPersistentLiteralBorrow {
+                publication: Arc::clone(publication),
+                eligible,
+            });
+        }
+        // Heap-copy planning holds the original source loan. It never races
+        // another destination preparation on this invocation-local carrier.
+        assert!(self.persistent_borrows.set(borrows).is_ok());
+        Ok(())
+    }
+
+    pub(super) fn can_borrow_literal_origin(&self, origin: &ImmutableLiteralSourceOrigin) -> bool {
+        let Some(publication) = origin.persistent_publication() else {
+            return true;
+        };
+        self.persistent_borrows
+            .get()
+            .expect("persistent literal borrowing is prepared before planning")
+            .iter()
+            .find(|borrow| Arc::ptr_eq(&borrow.publication, publication))
+            .expect("every source origin has an admission decision")
+            .eligible
+    }
+
+    pub(super) fn borrowed_literal_source_origin(&self) -> Option<&ImmutableLiteralSourceOrigin> {
+        self.immutable_literal_source_origin()
+            .filter(|origin| self.can_borrow_literal_origin(origin))
     }
 
     pub(super) fn persistent_value_source(&self) -> Option<&Arc<PersistentTermValueSource>> {
@@ -6123,6 +6203,7 @@ impl FragmentHeapCopyTransit {
             .expect("an admitted heap-copy transit owns one backing");
         let roots = core::mem::replace(&mut self.roots, FragmentHeapCopyRootSelection::All);
         Ok(FragmentHeapCopySource {
+            persistent_borrows: OnceLock::new(),
             backing: Some(backing),
             roots,
         })
