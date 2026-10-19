@@ -4,11 +4,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, Timeout};
 use dreamvm_messaging::Delivery;
-use dreamvm_process::{FiberPark, SpawnOpts};
+use dreamvm_process::{FiberPark, RegName, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{RootRustHostConfig, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::{NodeIdentityReservation, OwnedTerm, Pid as DreamPid};
 use erly_symbols::{Atom, NodeName};
+use std::time::{Duration, Instant};
 
 const MAX_SCHEDULER_SLOTS: usize = 200_000;
 
@@ -45,17 +46,20 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     assert!(batch_size > 0 && batch_size <= 4096);
     assert!(cycles > 0 && cycles <= 1024);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("PG consumer runtime builds");
-
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs)
         .expect("PG consumer scheduler clock is available");
+
+    // Keep the VM identity owner alive until Tokio has finished dropping its
+    // detached PG host task. ScopeState's destructor queues its final exit
+    // through this scheduler-owned identity domain.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("PG consumer runtime builds");
 
     let identity_domain = scheduler.vm_identity_domain().clone();
     let token = identity_domain
@@ -232,6 +236,19 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     }
     assert_fiber_waiting(&scheduler, &fiber_pid);
 
+    // The successful real Fiber subscription proves the host-created scope is
+    // ready. Retain its exact resident identity for the shutdown fence below.
+    let scope_name = Atom::known("pg");
+    let scope_pid = match scheduler.process_services().whereis_name(&scope_name) {
+        Some(RegName::Pid(pid)) => pid,
+        Some(RegName::Port(_)) => panic!("the PG scope name resolves to a process"),
+        None => panic!("the subscribed PG scope remains registered"),
+    };
+    assert!(
+        scheduler.test_contains_resident(&scope_pid),
+        "the subscribed PG scope PID is physically resident",
+    );
+
     // The host accepts empty join/leave operations but emits no membership
     // event for either. The Fiber remains parked on its ordinary mailbox.
     let empty_join_host = pg_host.clone();
@@ -323,9 +340,45 @@ pub fn run(batch_size: usize, cycles: usize) -> Summary {
     );
 
     pg_host.shutdown();
-    for _ in 0..64 {
+    let shutdown_fence = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pg_host.get_members(erly_etf::Term::Atom(Atom::known("shutdown_fence"))),
+        )
+        .await
+    });
+    assert!(
+        matches!(
+            shutdown_fence,
+            Ok(Err(dreamvm_host_runtime::HostRuntimeError::HostGone))
+        ),
+        "the host task completes shutdown before the bounded fence: {shutdown_fence:?}",
+    );
+
+    let shutdown_deadline = Instant::now() + Duration::from_secs(5);
+    let mut scope_retired = false;
+    for _ in 0..MAX_SCHEDULER_SLOTS {
+        if !scheduler.test_contains_resident(&scope_pid) {
+            scope_retired = true;
+            break;
+        }
+        assert!(
+            Instant::now() < shutdown_deadline,
+            "the PG scope physically retires within five seconds after host shutdown",
+        );
         scheduler_step(&mut scheduler, &runtime, &mut fiber_lifecycle);
     }
+    assert!(
+        scope_retired,
+        "the exact registered PG scope PID is physically absent after shutdown",
+    );
+    assert!(
+        scheduler
+            .process_services()
+            .whereis_name(&scope_name)
+            .is_none(),
+        "the PG scope name is withdrawn after its resident exits",
+    );
     summary
 }
 
