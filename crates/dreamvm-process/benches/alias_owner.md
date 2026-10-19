@@ -25,11 +25,15 @@ one-worker peer. Environment inputs are:
 | `TARGET_ALIASES` | Zero, one or 64 aliases for each halting target; one for reply |
 | `RETAINED_OWNERS` | One (fixed matrix) or 64 (separate memory diagnostics) |
 
-For example, a reduced semantic run can set `WORK=halt`, `CPUS=2`, `TOTAL=8`,
-`RETAINED=4096`, `PREFILL=65536`, and `TARGET_ALIASES=0`, with the variable prefix
-above. Build the normal-library bench with `cargo build -p dreamvm-process
---release --bench alias_owner --features alias-owner-bench`; add the direct Process feature
-`process-owner-alias-index` only to the candidate. There is no facade forwarding.
+The production alias registry keeps an exact reverse process-owner cohort, so
+exit and halt visit only aliases belonging to that owner. A reduced semantic
+run can set `WORK=halt`, `CPUS=2`, `TOTAL=8`, `RETAINED=4096`,
+`PREFILL=65536`, and `TARGET_ALIASES=0`, with the variable prefix above. Build
+the normal-library bench with:
+
+```sh
+cargo build -p dreamvm-process --release --bench alias_owner --features alias-owner-bench
+```
 The owning entry rejects library `cfg(test)` and `test-observability`; Cargo artifact receipts must independently
 prove the owning libraries are normal, optimized release libraries. The bench
 driver's own Cargo test classification is not a library-profile proof.

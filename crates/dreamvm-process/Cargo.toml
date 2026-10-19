@@ -7,14 +7,8 @@ license.workspace = true
 description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
-# Private matched owner-exit indexing experiment; no facade forwarding.
-process-owner-alias-index = []
 # Normal-library owning standalone alias workload, identical in both peers.
 alias-owner-bench = ["dep:core_affinity"]
-# Private exact inbound name-monitor target-cohort experiment.
-inbound-name-monitor-index = []
-# Private exact 0/1/2 selected owner-exit root reservation experiment.
-exact-owner-exit-root-reserve = []
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]

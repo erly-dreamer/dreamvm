@@ -295,7 +295,6 @@ pub struct AliasRegistry {
     alias_to_target: HashMap<AliasRefKey, (Ref, AliasTarget)>,
     /// Exact live and reserved process-alias cohorts. Scalar keys retain no
     /// additional PID, reference or execution-root owner.
-    #[cfg(feature = "process-owner-alias-index")]
     process_aliases_by_owner: HashMap<AliasPidKey, HashSet<AliasRefKey>>,
     /// Monitored off-VM channel routes indexed by target, so process exit can
     /// complete every operation watching that process without scanning
@@ -330,7 +329,6 @@ impl AliasRegistry {
         let Self {
             domain,
             alias_to_target,
-            #[cfg(feature = "process-owner-alias-index")]
             process_aliases_by_owner,
             channel_monitors_by_target,
             priority_aliases,
@@ -343,7 +341,6 @@ impl AliasRegistry {
         } = self;
         let _: &VmIdentityDomain = domain;
         let _: &HashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
-        #[cfg(feature = "process-owner-alias-index")]
         let _: &HashMap<AliasPidKey, HashSet<AliasRefKey>> = process_aliases_by_owner;
         let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
         let _: &HashSet<AliasRefKey> = priority_aliases;
@@ -371,7 +368,6 @@ impl AliasRegistry {
         Self {
             domain,
             alias_to_target: HashMap::new(),
-            #[cfg(feature = "process-owner-alias-index")]
             process_aliases_by_owner: HashMap::new(),
             channel_monitors_by_target: HashMap::new(),
             priority_aliases: HashSet::new(),
@@ -394,7 +390,6 @@ impl AliasRegistry {
 
     // Prepare a new owner bucket locally: failed admission may increase
     // capacity, but cannot publish an empty reverse edge or consume an alias.
-    #[cfg(feature = "process-owner-alias-index")]
     fn try_prepare_process_owner(
         &mut self,
         owner: AliasPidKey,
@@ -410,7 +405,6 @@ impl AliasRegistry {
         }
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     fn prepare_process_owner(&mut self, owner: AliasPidKey) -> Option<HashSet<AliasRefKey>> {
         if let Some(aliases) = self.process_aliases_by_owner.get_mut(&owner) {
             aliases.reserve(1);
@@ -421,7 +415,6 @@ impl AliasRegistry {
         }
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     fn remove_process_owner_edge(&mut self, alias: &AliasRefKey, replacement: Option<AliasPidKey>) {
         let owner = match self.alias_to_target.get(alias) {
             Some((_, AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. })) => self
@@ -446,7 +439,6 @@ impl AliasRegistry {
         }
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     fn insert_process_owner_edge(
         &mut self,
         alias: AliasRefKey,
@@ -593,17 +585,12 @@ impl AliasRegistry {
     /// `self/0`), so a foreign-domain value here indicates a caller bug
     /// upstream, not a reachable runtime condition.
     pub fn insert(&mut self, alias: Ref, owner: Pid) {
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        self.remove_channel_monitor(&alias);
         let key = self
             .alias_key(&alias)
             .expect("an alias registry only accepts its VM's local refs");
         let owner_key = self
             .pid_key(&owner)
             .expect("a process alias owner must belong to the registry VM");
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        let _ = owner_key;
-        #[cfg(feature = "process-owner-alias-index")]
         {
             self.alias_to_target.reserve(1);
             let prepared = self.prepare_process_owner(owner_key);
@@ -628,17 +615,12 @@ impl AliasRegistry {
     /// [`insert`](Self::insert) for why that cannot happen through the
     /// normal `erlang:alias([priority])` path.
     pub fn insert_priority(&mut self, alias: Ref, owner: Pid) {
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        self.remove_channel_monitor(&alias);
         let key = self
             .alias_key(&alias)
             .expect("an alias registry only accepts its VM's local refs");
         let owner_key = self
             .pid_key(&owner)
             .expect("a process alias owner must belong to the registry VM");
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        let _ = owner_key;
-        #[cfg(feature = "process-owner-alias-index")]
         {
             self.alias_to_target.reserve(1);
             self.priority_aliases.reserve(1);
@@ -671,7 +653,6 @@ impl AliasRegistry {
             .alias_key(&alias)
             .expect("a channel alias must belong to the registry VM");
         self.retire_priority_owner(&key);
-        #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&key, None);
         self.priority_aliases.remove(&key);
         self.reply_aliases.remove(&key);
@@ -720,7 +701,6 @@ impl AliasRegistry {
         let target_key = self
             .pid_key(&target)
             .expect("a monitored channel target must belong to the registry VM");
-        #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&alias_key, None);
         self.retire_priority_owner(&alias_key);
         self.priority_aliases.remove(&alias_key);
@@ -960,8 +940,6 @@ impl AliasRegistry {
         let owner_key = self
             .pid_key(&owner)
             .ok_or(SelectedProcessAliasReservationRejection::Domain)?;
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        let _ = owner_key;
         if self.alias_to_target.contains_key(&key) {
             return Err(SelectedProcessAliasReservationRejection::Occupied);
         }
@@ -984,7 +962,6 @@ impl AliasRegistry {
                 .try_reserve(1)
                 .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
         }
-        #[cfg(feature = "process-owner-alias-index")]
         let prepared_owner = self
             .try_prepare_process_owner(owner_key)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
@@ -999,7 +976,6 @@ impl AliasRegistry {
         if reply {
             self.reply_aliases.insert(key.clone());
         }
-        #[cfg(feature = "process-owner-alias-index")]
         self.insert_process_owner_edge(key.clone(), owner_key, prepared_owner);
         self.alias_to_target.insert(
             key,
@@ -1024,7 +1000,6 @@ impl AliasRegistry {
     /// one) drops with no pid to report.
     pub fn remove(&mut self, alias: &Ref) -> Option<Pid> {
         let key = self.alias_key(alias)?;
-        #[cfg(feature = "process-owner-alias-index")]
         self.remove_process_owner_edge(&key, None);
         self.retire_priority_owner(&key);
         self.priority_aliases.remove(&key);
@@ -1049,43 +1024,12 @@ impl AliasRegistry {
         let Some(owner_key) = self.pid_key(owner) else {
             return;
         };
-        #[cfg(feature = "process-owner-alias-index")]
-        {
-            if let Some(aliases) = self.process_aliases_by_owner.remove(&owner_key) {
-                for alias in aliases {
-                    self.priority_aliases.remove(&alias);
-                    self.reply_aliases.remove(&alias);
-                    self.alias_to_target.remove(&alias);
-                }
+        if let Some(aliases) = self.process_aliases_by_owner.remove(&owner_key) {
+            for alias in aliases {
+                self.priority_aliases.remove(&alias);
+                self.reply_aliases.remove(&alias);
+                self.alias_to_target.remove(&alias);
             }
-        }
-        #[cfg(not(feature = "process-owner-alias-index"))]
-        {
-            self.priority_aliases
-                .retain(|alias| match self.alias_to_target.get(alias) {
-                    Some((_, AliasTarget::Pid(pid))) => pid != owner,
-
-                    Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
-                    _ => false,
-                });
-            self.reply_aliases
-                .retain(|alias| match self.alias_to_target.get(alias) {
-                    Some((_, AliasTarget::Pid(pid))) => pid != owner,
-
-                    Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
-                    _ => false,
-                });
-            self.alias_to_target
-                .retain(|_alias, (_, target)| match target {
-                    AliasTarget::Pid(o) => o != owner,
-
-                    AliasTarget::PidReserved {
-                        owner: reserved, ..
-                    } => reserved != owner,
-                    AliasTarget::Channel(_) => true,
-
-                    AliasTarget::ChannelReserved { .. } => true,
-                });
         }
         self.priority_owners.remove(&owner_key);
     }
@@ -1453,7 +1397,6 @@ mod tests {
         domain.mint_ref([n, 0, 0]).expect("valid local test ref")
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     fn assert_process_owner_index(registry: &AliasRegistry) {
         let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::new();
         for (alias, (_, target)) in &registry.alias_to_target {
@@ -1477,7 +1420,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     #[test]
     fn process_owner_cohorts_follow_overwrite_reply_exit_and_stale_reservations() {
         let domain = VmIdentityDomain::new();
@@ -1564,7 +1506,6 @@ mod tests {
         assert_process_owner_index(&registry.read().unwrap());
     }
 
-    #[cfg(feature = "process-owner-alias-index")]
     #[test]
     fn process_owner_cohorts_do_not_publish_rejected_admissions() {
         let domain = VmIdentityDomain::new();

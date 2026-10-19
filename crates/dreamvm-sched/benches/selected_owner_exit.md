@@ -11,10 +11,9 @@ The direct `selected-owner-exit-bench` feature supplies the same normal-library
 consumer in both peers. It requires ordinary library `test=false` and no
 `test-observability`; the thin benchmark driver may itself have Cargo's bench
 test classification. All runtime libraries must be matched normal release
-artifacts. Select exactly one direct Process policy per comparison:
-`inbound-name-monitor-index` with `exact-owner-exit-root-reserve` absent in both,
-or `exact-owner-exit-root-reserve` with `inbound-name-monitor-index` absent in
-both. The original feature-off implementation is the baseline.
+artifacts. Production owner-exit preparation reserves only the roots it will
+publish, and inbound registered-name cleanup uses exact target buckets while
+retaining the original peer/reference keys.
 
 The fixed 18 rows are in `selected_owner_exit_inputs.json`. Each full row has
 1024 aggregate natural exits, divided exactly across one or four homes. Reduced

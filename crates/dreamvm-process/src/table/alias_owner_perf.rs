@@ -170,7 +170,7 @@ enum Phase {
 pub(crate) fn run() {
     let input = input();
     println!(
-        "alias_owner work={:?} owners={} retained={} prefill={} retained_owners={} target_aliases={} total={} candidate={} topology=one-vm-shared-directory-and-alias-registry library_profiles=verify-from-cargo-artifacts",
+        "alias_owner work={:?} owners={} retained={} prefill={} retained_owners={} target_aliases={} total={} algorithm=reverse-owner-cohort topology=one-vm-shared-directory-and-alias-registry library_profiles=verify-from-cargo-artifacts",
         input.work,
         input.cpus.len(),
         input.retained,
@@ -178,7 +178,6 @@ pub(crate) fn run() {
         input.retained_owners,
         input.target_aliases,
         input.total,
-        cfg!(feature = "process-owner-alias-index")
     );
     let atoms = Arc::new(AtomTable::default());
     let mut anchor = ProcessTable::new(atoms.clone());

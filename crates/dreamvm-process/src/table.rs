@@ -114,7 +114,6 @@ use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
     not(feature = "test-observability")
 ))]
 pub(crate) mod alias_owner_perf;
-#[cfg(feature = "inbound-name-monitor-index")]
 mod inbound_name_monitors;
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::{DirectoryGeneration, PublicationPhase, RouteEpoch, SharedLiveSet};
@@ -132,7 +131,6 @@ use crate::process::{
     PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore, SpawnOpts,
     TrapFuture, process_status_atom_name,
 };
-#[cfg(feature = "inbound-name-monitor-index")]
 use inbound_name_monitors::InboundDistNameMonitors;
 
 #[cfg(feature = "test-observability")]
@@ -1005,8 +1003,6 @@ impl PendingDistNameMonitorBind {
     }
 }
 
-#[cfg(not(feature = "inbound-name-monitor-index"))]
-type InboundDistNameMonitors = HashMap<(NodeName, DreamRef), Pid>;
 type SharedInboundDistNameMonitors = Arc<RwLock<InboundDistNameMonitors>>;
 
 /// One pending outbound `DOP_LINK` to a remote pid.
@@ -6166,11 +6162,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
             }
 
             let mut roots = Vec::new();
-            #[cfg(feature = "exact-owner-exit-root-reserve")]
             let root_count =
                 usize::from(abnormal_reason.is_some()) + usize::from(trace_parts.is_some());
-            #[cfg(not(feature = "exact-owner-exit-root-reserve"))]
-            let root_count = 2;
             roots
                 .try_reserve_exact(root_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
@@ -7219,14 +7212,6 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         );
     }
     owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel);
-    #[cfg(not(feature = "inbound-name-monitor-index"))]
-    owner
-        .state()
-        .inbound_dist_name_monitors
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|_, target| target != pid);
-    #[cfg(feature = "inbound-name-monitor-index")]
     owner
         .state()
         .inbound_dist_name_monitors
@@ -7592,17 +7577,6 @@ impl ProcessState {
                 .inbound_dist_name_monitors
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(not(feature = "inbound-name-monitor-index"))]
-            {
-                registry
-                    .try_reserve(1)
-                    .map_err(|_| PreparedDistNameMonitorBindFailure::Storage)?;
-                if registry.contains_key(&key) {
-                    return Err(PreparedDistNameMonitorBindFailure::Occupied);
-                }
-                registry.insert(key.clone(), target.clone());
-            }
-            #[cfg(feature = "inbound-name-monitor-index")]
             registry.try_insert_fresh(key.clone(), target.clone())?;
         }
         Ok(PreparedDistNameMonitorBind {
@@ -18585,7 +18559,6 @@ mod selected_tests {
             Some(second)
         );
         assert!(table.take_pending_dist_name_monitor_binds().is_empty());
-        #[cfg(feature = "inbound-name-monitor-index")]
         table
             .inbound_dist_name_monitors
             .read()
@@ -18596,7 +18569,6 @@ mod selected_tests {
             table.inbound_dist_name_monitor_target(&peer_b, &reference),
             None
         );
-        #[cfg(feature = "inbound-name-monitor-index")]
         table
             .inbound_dist_name_monitors
             .read()
@@ -18635,7 +18607,6 @@ mod selected_tests {
             );
             let pending = state.take_pending_dist_name_monitor_binds();
             assert_eq!(pending.len(), usize::from(!same_target));
-            #[cfg(feature = "inbound-name-monitor-index")]
             state
                 .inbound_dist_name_monitors
                 .read()
