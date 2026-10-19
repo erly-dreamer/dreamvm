@@ -35,6 +35,7 @@ fn compare_entry(entry: &str, expected: &str) {
             | "message_fit_strict_boundaries"
             | "introspection_reply_limit"
             | "message_fit_boundaries"
+            | "cold_message_edges"
     ) {
         // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
         // the selected native-stack JIT without frame pointers, not all builds.
@@ -247,4 +248,19 @@ fn equal_free_space_keeps_the_message_fragmented() {
 #[test]
 fn remote_introspection_reply_does_not_pressure_the_target_heap() {
     compare_entry("introspection_reply_limit", "complete");
+}
+
+#[test]
+#[ignore = "ordinary cold Message edges retain source aliases and miss proven on-heap fit"]
+fn ordinary_cold_message_edges_match_otp() {
+    compare_entry(
+        "cold_message_edges",
+        "[{108,true,false,9,false},{109,true,false,9,true},{110,true,false,9,true}]",
+    );
+}
+
+#[test]
+#[ignore = "generated port DOWN Message imports retain repeated cold reason aliases"]
+fn generated_port_down_copies_cold_reason_edges() {
+    compare_entry("cold_port_monitor_reason", "{true,false,9}");
 }
