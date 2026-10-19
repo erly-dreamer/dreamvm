@@ -786,10 +786,7 @@ fn selected_parse_identity<'call>(
             .strip_prefix(prefix)
             .and_then(|bytes| bytes.strip_suffix(b">"))
             .ok_or(ExceptionSpec::Badarg)?;
-        let mut numbers = Vec::new();
-        numbers
-            .try_reserve_exact(6)
-            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        let mut numbers: smallvec::SmallVec<[u64; 6]> = smallvec::SmallVec::new();
         for part in inner.split(|byte| *byte == b'.') {
             if numbers.len() == 6 {
                 return Err(ExceptionSpec::Badarg);
@@ -4996,11 +4993,14 @@ impl SelectedDistSpawnContinuation {
             }
         }
         let args = self.args.ok_or(YieldingResumeFailure::BackendInvariant)?;
-        let mut root_ids = vec![args, self.wire_options, self.reply_tag];
-        if let Some(monitor_tag) = self.monitor_tag {
-            root_ids.push(monitor_tag);
-        }
-        let mut owned = context.take_owned_roots(&root_ids)?.into_iter();
+        let mut root_ids = [args, self.wire_options, self.reply_tag, args];
+        let count = if let Some(monitor_tag) = self.monitor_tag {
+            root_ids[3] = monitor_tag;
+            4
+        } else {
+            3
+        };
+        let mut owned = context.take_owned_roots(&root_ids[..count])?.into_iter();
         let args = owned
             .next()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;

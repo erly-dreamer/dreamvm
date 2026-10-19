@@ -74,7 +74,7 @@ impl SelectedPreparedCodeHandle {
 impl Drop for SelectedPreparedCodeHandle {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            registry
+            let removed = registry
                 .entries
                 .lock()
                 .expect("prepared-code registry is not poisoned")
@@ -85,6 +85,7 @@ impl Drop for SelectedPreparedCodeHandle {
                 .lock()
                 .expect("prepared-code recovery is not poisoned")
                 .remove(&self.reference);
+            drop(removed);
         }
     }
 }

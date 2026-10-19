@@ -199,6 +199,7 @@
 //! created via other means would not carry the convention in the resource, so
 //! these only fire on new compilations.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -371,8 +372,8 @@ impl CompiledRegex {
     }
 }
 
-struct Subject {
-    text: String,
+struct Subject<'a> {
+    text: Cow<'a, str>,
     /// `None` => identity (UTF-8 path). `Some(map)` => `map[str_off]`
     /// gives the original-binary byte offset; indexed by str byte offset,
     /// length `text.len() + 1` so the end-of-string offset maps too.
@@ -384,7 +385,7 @@ struct Subject {
     base: usize,
 }
 
-impl Subject {
+impl<'a> Subject<'a> {
     /// Map a byte offset in `self.text` back to a byte offset in the
     /// full original subject (folding in any `{offset, N}` base).
     fn orig_offset(&self, str_off: usize) -> usize {
@@ -572,7 +573,10 @@ fn escape_regex_meta(c: char, out: &mut String) {
 /// class unterminated), so the walk does not track class state -- every `\Q`
 /// is a quote start. Each quoted char is emitted via `escape_regex_meta`,
 /// which keeps `]`/`[`/`(` literal in both class and non-class contexts.
-fn translate_quote_blocks(pat: &str) -> String {
+fn translate_quote_blocks<'a>(pat: &'a str) -> Cow<'a, str> {
+    if !pat.contains(r"\Q") {
+        return Cow::Borrowed(pat);
+    }
     let mut out = String::with_capacity(pat.len());
     let mut chars = pat.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -600,7 +604,7 @@ fn translate_quote_blocks(pat: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn rewrite_no_auto_capture(pattern: &str) -> String {
@@ -684,7 +688,10 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
 /// not handled here -- they still surface as compile errors. Patterns
 /// already in the Rust `regex` syntax (e.g. with `\[` / `\]` already escaped)
 /// pass through unchanged.
-fn translate_pcre_quirks(pat: &str) -> String {
+fn translate_pcre_quirks<'a>(pat: &'a str) -> Cow<'a, str> {
+    if !pat.contains('[') {
+        return Cow::Borrowed(pat);
+    }
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len() + 8);
     let mut i = 0;
@@ -763,7 +770,7 @@ fn translate_pcre_quirks(pat: &str) -> String {
             i += copy_char(i, &mut out);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// If a POSIX character class `[:name:]` (optionally negated `[:^name:]`)
@@ -909,7 +916,10 @@ fn translate_extended(pat: &str) -> String {
 /// Only the brace-delimited `\g{...}` / `\k{...}` forms are rewritten; the
 /// walk skips character classes (a backref is never inside `[...]`) and
 /// honours `\\` escapes so a literal `\\g{` is untouched.
-fn translate_backrefs(pat: &str) -> String {
+fn translate_backrefs<'a>(pat: &'a str) -> Cow<'a, str> {
+    if !pat.contains(r"\g{") && !pat.contains(r"\k{") {
+        return Cow::Borrowed(pat);
+    }
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -960,7 +970,7 @@ fn translate_backrefs(pat: &str) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Rewrite the inside of a `\g{...}` / `\k{...}` backref to a `fancy-regex`
@@ -1011,7 +1021,14 @@ fn rewrite_brace_backref(body: &str, allow_numeric: bool) -> Option<String> {
 /// uses the standalone `\W`/`\D`/`\S` and the positive in-class forms, both of
 /// which are handled. Leaving it engine-default keeps the pattern compiling
 /// rather than silently mis-translating.
-fn translate_ascii_classes(pat: &str) -> String {
+fn translate_ascii_classes<'a>(pat: &'a str) -> Cow<'a, str> {
+    if !pat
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'\\' && matches!(w[1], b'w' | b'd' | b's' | b'W' | b'D' | b'S'))
+    {
+        return Cow::Borrowed(pat);
+    }
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len() + 8);
     let mut i = 0;
@@ -1052,7 +1069,7 @@ fn translate_ascii_classes(pat: &str) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The static ASCII expansion of a `\w`/`\d`/`\s` (or negation) escape.
@@ -1175,7 +1192,10 @@ fn reject_unsupported_pcre(pat: &str) -> Result<(), RegexError> {
 ///
 /// `\R` outside a character class is the only valid PCRE placement; an interior
 /// `\R` (invalid in PCRE) is passed through untouched.
-fn translate_bsr_anycrlf(pat: &str) -> String {
+fn translate_bsr_anycrlf<'a>(pat: &'a str) -> Cow<'a, str> {
+    if !pat.contains(r"\R") {
+        return Cow::Borrowed(pat);
+    }
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
@@ -1205,7 +1225,7 @@ fn translate_bsr_anycrlf(pat: &str) -> String {
         }
         i += copy_char(i, &mut out);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Does the pattern contain an inline flag group that toggles multiline (`m`)?
@@ -1263,7 +1283,14 @@ fn has_inline_multiline_toggle(pat: &str) -> bool {
 ///
 /// `$`/`\Z` inside a character class or backslash-escaped (`\$`) are literal and
 /// left untouched.
-fn translate_dollar_anchors(pat: &str, rewrite_dollar: bool, rewrite_bigz: bool) -> String {
+fn translate_dollar_anchors<'a>(
+    pat: &'a str,
+    rewrite_dollar: bool,
+    rewrite_bigz: bool,
+) -> Cow<'a, str> {
+    if (!rewrite_dollar || !pat.contains('$')) && (!rewrite_bigz || !pat.contains(r"\Z")) {
+        return Cow::Borrowed(pat);
+    }
     const END: &str = "(?=\\n?\\z)";
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(bytes.len() + 8);
@@ -1298,7 +1325,7 @@ fn translate_dollar_anchors(pat: &str, rewrite_dollar: bool, rewrite_bigz: bool)
         }
         i += copy_char(i, &mut out);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Rewrite `^` / `$` for the match-time `notbol` / `noteol` options.
@@ -1367,21 +1394,20 @@ fn translate_bol_eol(pat: &str, notbol: bool, noteol: bool, multiline: bool) -> 
 /// Whether two capturing groups in `pattern` carry the SAME name -- the
 /// condition PCRE2 rejects unless `dupnames` is set.
 fn has_duplicate_group_name(pattern: &str) -> bool {
-    let mut seen: Vec<String> = Vec::new();
-    for name in pattern_group_names(pattern).into_iter().flatten() {
-        if seen.contains(&name) {
-            return true;
-        }
-        seen.push(name);
+    let mut names: Vec<String> = pattern_group_names(pattern).into_iter().flatten().collect();
+    if names.len() < 2 {
+        return false;
     }
-    false
+    names.sort_unstable();
+    names.windows(2).any(|w| w[0] == w[1])
 }
 
 fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Regex, RegexError> {
     // `\Q...\E` quotation blocks are expanded first so later passes never
     // misread the quoted literal text as metaconstructs. OTP/PCRE support
     // `\Q...\E`; fancy-regex parse-errors on `\Q`.
-    let pattern_str = &translate_quote_blocks(pattern_str);
+    let pattern_cow = translate_quote_blocks(pattern_str);
+    let pattern_str = pattern_cow.as_ref();
     // `extended` (PCRE2 `PCRE2_EXTENDED`): strip unescaped whitespace and
     // `#`-to-EOL comments OUTSIDE character classes, and turn `\ ` into a
     // literal space. DREAM does this itself rather than via the engine's
@@ -1420,24 +1446,24 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // original source), then anchoring prefixes, then ungreedy, then
     // PCRE-quirks translation last -- matching `the selected compiler`'s ordering so
     // inline and pre-compiled patterns are byte-for-byte equivalent.
-    let mut pat = if flags.no_auto_capture {
-        rewrite_no_auto_capture(pattern_str)
+    let mut pat: Cow<'_, str> = if flags.no_auto_capture {
+        Cow::Owned(rewrite_no_auto_capture(pattern_str))
     } else {
-        pattern_str.to_string()
+        Cow::Borrowed(pattern_str)
     };
     // Match-time `notbol` / `noteol` (PCRE2 applies these per match; DREAM
     // expresses them in the pattern). Before the anchoring prefixes so the
     // `\A` / firstline lookbehind they add is never rewritten.
     if flags.notbol || flags.noteol {
-        pat = translate_bol_eol(
+        pat = Cow::Owned(translate_bol_eol(
             &pat,
             flags.notbol,
             flags.noteol,
             flags.multi_line || has_inline_multiline_toggle(&pat),
-        );
+        ));
     }
     if flags.anchored {
-        pat = format!("\\A{pat}");
+        pat = Cow::Owned(format!("\\A{pat}"));
     } else if flags.firstline {
         // PCRE2 `firstline` (OTP re.erl:197): "an unanchored pattern is
         // required to match before or at the first newline in the subject
@@ -1455,24 +1481,36 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         // newline precedes the match start. fancy-regex's backtracking VM
         // supports variable-length lookbehind, and being zero-width it leaves
         // capture-group numbering untouched.
-        pat = format!(r"(?<![\s\S]*\n){pat}");
+        pat = Cow::Owned(format!(r"(?<![\s\S]*\n){pat}"));
     }
     if flags.swap_greed {
-        pat = format!("(?U){pat}");
+        pat = Cow::Owned(format!("(?U){pat}"));
     }
     // PCRE backref spellings fancy-regex does not read as backrefs
     // (`\g{name}`, `\k{name}`, `\g{N}`, `\g{-N}`) -> `\k<...>` / `\N`.
-    pat = translate_backrefs(&pat);
+    match translate_backrefs(&pat) {
+        Cow::Borrowed(_) => {}
+        Cow::Owned(s) => pat = Cow::Owned(s),
+    }
     // `\w`/`\d`/`\s` are ASCII-only in OTP unless `ucp`; the regex crate
     // defaults to Unicode-aware, so ASCII-fy them when `ucp` is absent.
     if !flags.ucp {
-        pat = translate_ascii_classes(&pat);
+        match translate_ascii_classes(&pat) {
+            Cow::Borrowed(_) => {}
+            Cow::Owned(s) => pat = Cow::Owned(s),
+        }
     }
-    let mut pat = translate_pcre_quirks(&pat);
+    match translate_pcre_quirks(&pat) {
+        Cow::Borrowed(_) => {}
+        Cow::Owned(s) => pat = Cow::Owned(s),
+    }
     // `\R` (any-newline): `fancy-regex`'s native `\R` is PCRE2's default
     // `bsr_unicode` set exactly, so only `bsr_anycrlf` needs a rewrite.
     if flags.bsr == BsrMode::AnyCrLf {
-        pat = translate_bsr_anycrlf(&pat);
+        match translate_bsr_anycrlf(&pat) {
+            Cow::Borrowed(_) => {}
+            Cow::Owned(s) => pat = Cow::Owned(s),
+        }
     }
     // End-anchors `$` / `\Z`: give bare `$` PCRE2's default "end or before a
     // final newline" meaning (the engine's non-multiline `$` is `\z`), and add
@@ -1486,7 +1524,10 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         && !flags.dollar_endonly
         && !has_inline_multiline_toggle(&pat);
     if newline_is_lf {
-        pat = translate_dollar_anchors(&pat, rewrite_dollar, newline_is_lf);
+        match translate_dollar_anchors(&pat, rewrite_dollar, newline_is_lf) {
+            Cow::Borrowed(_) => {}
+            Cow::Owned(s) => pat = Cow::Owned(s),
+        }
     }
     // Honest-error for unsupported newline conventions. `cr` and `any` have
     // no engine equivalent; using the `lf` default would silently diverge,
@@ -1544,17 +1585,19 @@ fn sorted_group_names(regex: &Regex) -> Vec<String> {
 /// spec for `regex`. A pattern with no named groups keeps no captures (the
 /// caller emits the bare `match` atom, matching OTP's `{capture, all_names}`
 /// on a name-free pattern). Other specs pass through unchanged.
-fn resolve_capture_spec(spec: &CaptureSpec, regex: &Regex) -> CaptureSpec {
+fn resolve_capture_spec<'a>(spec: &'a CaptureSpec, regex: &Regex) -> Cow<'a, CaptureSpec> {
     match spec {
         CaptureSpec::AllNames => {
             let names = sorted_group_names(regex);
             if names.is_empty() {
-                CaptureSpec::None
+                Cow::Owned(CaptureSpec::None)
             } else {
-                CaptureSpec::Named(names.into_iter().map(CaptureKey::Name).collect())
+                Cow::Owned(CaptureSpec::Named(
+                    names.into_iter().map(CaptureKey::Name).collect(),
+                ))
             }
         }
-        other => other.clone(),
+        other => Cow::Borrowed(other),
     }
 }
 

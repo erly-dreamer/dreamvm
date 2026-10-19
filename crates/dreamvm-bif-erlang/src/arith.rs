@@ -1281,19 +1281,7 @@ pub fn bif_ceil_selected<'call>(
                     );
                 }
             };
-            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.ceil())
-            else {
-                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
-            };
-            match call.return_built(args, &[], move |builder| {
-                let value = builder.bigint(result)?;
-                builder.select(value)
-            }) {
-                Ok(outcome) => outcome,
-                Err(rejection) => {
-                    selected_float_integer_exception(call, selected_install_exception(rejection))
-                }
-            }
+            selected_float_integer_return_f64(call, args, number.ceil())
         }
         _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
@@ -1357,19 +1345,7 @@ pub fn bif_floor_selected<'call>(
                     );
                 }
             };
-            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.floor())
-            else {
-                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
-            };
-            match call.return_built(args, &[], move |builder| {
-                let value = builder.bigint(result)?;
-                builder.select(value)
-            }) {
-                Ok(outcome) => outcome,
-                Err(rejection) => {
-                    selected_float_integer_exception(call, selected_install_exception(rejection))
-                }
-            }
+            selected_float_integer_return_f64(call, args, number.floor())
         }
         _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
@@ -1514,19 +1490,7 @@ pub fn bif_trunc_selected<'call>(
                     );
                 }
             };
-            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.trunc())
-            else {
-                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
-            };
-            match call.return_built(args, &[], move |builder| {
-                let value = builder.bigint(result)?;
-                builder.select(value)
-            }) {
-                Ok(outcome) => outcome,
-                Err(rejection) => {
-                    selected_float_integer_exception(call, selected_install_exception(rejection))
-                }
-            }
+            selected_float_integer_return_f64(call, args, number.trunc())
         }
         _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
@@ -1602,19 +1566,7 @@ pub fn bif_round_selected<'call>(
                     );
                 }
             };
-            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.round())
-            else {
-                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
-            };
-            match call.return_built(args, &[], move |builder| {
-                let value = builder.bigint(result)?;
-                builder.select(value)
-            }) {
-                Ok(outcome) => outcome,
-                Err(rejection) => {
-                    selected_float_integer_exception(call, selected_install_exception(rejection))
-                }
-            }
+            selected_float_integer_return_f64(call, args, number.round())
         }
         _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
@@ -1626,4 +1578,38 @@ fn selected_float_integer_exception<'call>(
 ) -> NativeOutcome<'call> {
     call.raise(exception)
         .expect("a rejected float-to-integer projection leaves the exception terminal available")
+}
+
+fn selected_float_integer_return_f64<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    rounded: f64,
+) -> NativeOutcome<'call> {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+    if (I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&rounded) {
+        let int_val = rounded as i64;
+        match call.return_built(args, &[], move |builder| {
+            let value = builder.signed_integer(int_val)?;
+            builder.select(value)
+        }) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
+        }
+    } else {
+        let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(rounded) else {
+            return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+        };
+        match call.return_built(args, &[], move |builder| {
+            let value = builder.bigint(result)?;
+            builder.select(value)
+        }) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
+        }
+    }
 }

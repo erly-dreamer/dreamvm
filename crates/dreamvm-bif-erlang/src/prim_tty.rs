@@ -1555,6 +1555,7 @@ fn tty_write_effect(state: &ShellState, pieces: &[Vec<u8>], end: TtyWriteEnd) ->
         }
         let mut index = 0;
         let mut offset = 0;
+        let mut iov = Vec::new();
         while index < group.len() {
             while index < group.len() && offset == group[index].len() {
                 index += 1;
@@ -1563,7 +1564,7 @@ fn tty_write_effect(state: &ShellState, pieces: &[Vec<u8>], end: TtyWriteEnd) ->
             if index == group.len() {
                 break;
             }
-            let mut iov = Vec::new();
+            iov.clear();
             if iov.try_reserve_exact(group.len() - index).is_err() {
                 return TtyWriteReply::Limit;
             }

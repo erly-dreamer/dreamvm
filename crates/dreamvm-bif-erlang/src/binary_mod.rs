@@ -3752,15 +3752,15 @@ impl DecodeUnsignedContinuation {
             let start = self.cursor.saturating_sub(Self::BYTES_PER_SLICE);
             (start, self.cursor - start)
         };
-        let mut bytes = [0_u8; Self::BYTES_PER_SLICE];
-        if !context.copy_binary_window(self.binary, start, &mut bytes[..width])? {
-            return Err(YieldingResumeFailure::Projection);
-        }
-        let significant = if self.big_endian {
-            bytes[..width].iter().position(|byte| *byte != 0)
-        } else {
-            bytes[..width].iter().rposition(|byte| *byte != 0)
-        };
+        let significant = context
+            .with_binary_window(self.binary, start, width, |bytes| {
+                if self.big_endian {
+                    bytes.iter().position(|byte| *byte != 0)
+                } else {
+                    bytes.iter().rposition(|byte| *byte != 0)
+                }
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
         if let Some(offset) = significant {
             self.bound = if self.big_endian {
                 start + offset
@@ -3816,19 +3816,22 @@ impl DecodeUnsignedContinuation {
                 (self.bound - self.cursor).min(Self::BYTES_PER_SLICE),
             )
         };
-        let mut bytes = [0_u8; Self::BYTES_PER_SLICE];
-        if !context.copy_binary_window(self.binary, start, &mut bytes[..width])? {
-            return Err(YieldingResumeFailure::Projection);
-        }
+        context
+            .with_binary_window(self.binary, start, width, |bytes| {
+                if self.big_endian {
+                    for byte in bytes.iter().rev() {
+                        self.push_byte(*byte);
+                    }
+                } else {
+                    for byte in bytes {
+                        self.push_byte(*byte);
+                    }
+                }
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
         if self.big_endian {
-            for byte in bytes[..width].iter().rev() {
-                self.push_byte(*byte);
-            }
             self.cursor = start;
         } else {
-            for byte in &bytes[..width] {
-                self.push_byte(*byte);
-            }
             self.cursor += width;
         }
         if self.cursor == self.bound {

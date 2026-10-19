@@ -2442,10 +2442,7 @@ impl YieldingBifContinuation for NodesContinuation {
             }
         }
         let snapshot = self.snapshot.as_ref().expect("nodes snapshot initialized");
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(16)
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let mut entries: smallvec::SmallVec<[_; 16]> = smallvec::SmallVec::new();
         let mut category = self.category;
         let mut cursor = self.cursor;
         let mut scanned = 0;
@@ -2508,10 +2505,7 @@ impl YieldingBifContinuation for NodesContinuation {
                 for (node, kind, cid) in entries {
                     let mut head = builder.atom(node)?;
                     if let Some(info) = info {
-                        let mut pairs = Vec::new();
-                        pairs
-                            .try_reserve_exact(2)
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        let mut pairs: smallvec::SmallVec<[_; 2]> = smallvec::SmallVec::new();
                         if info.connection_id {
                             let value = match cid {
                                 Some(cid) => builder.unsigned_integer(u64::from(cid))?,
@@ -3180,9 +3174,11 @@ fn selected_fun_append_atom(bytes: &mut Vec<u8>, atom: &str) {
                 && !selected_fun_latin1_upper(ch)
                 && ch != '_'
         });
-    if quote {
-        bytes.push(b'\'');
+    if !quote {
+        bytes.extend_from_slice(atom.as_bytes());
+        return;
     }
+    bytes.push(b'\'');
     for ch in atom.chars() {
         let escape = match ch {
             '\'' => Some(b'\''),
@@ -6082,18 +6078,15 @@ fn format_fixed_round_away(f: f64, decimals: usize) -> String {
     // Build the fractional digits, zero-padded to `decimals` width (the C loop
     // emits a digit per iteration, so a short frac_part is left-padded with
     // '0's up to `decimals`).
+    use std::fmt::Write as _;
     let mut out = String::new();
+    out.reserve(24 + decimals);
     if neg {
         out.push('-');
     }
-    out.push_str(&int_part.to_string());
+    let _ = write!(out, "{int_part}");
     if decimals > 0 {
-        out.push('.');
-        let frac_str = frac_part.to_string();
-        for _ in 0..decimals.saturating_sub(frac_str.len()) {
-            out.push('0');
-        }
-        out.push_str(&frac_str);
+        let _ = write!(out, ".{frac_part:0width$}", width = decimals);
     }
     out
 }
@@ -8537,19 +8530,36 @@ impl DisplayStringContinuation {
                     self.validated = true;
                     break;
                 }
-                let width =
-                    u8::try_from((length - self.offset).min(64)).expect("bounded binary chunk");
-                let byte_count = usize::from(width / 8);
+                let total_bytes = usize::try_from(length / 8).expect("binary length fits usize");
+                let byte_offset = usize::try_from(self.offset / 8).expect("offset fits usize");
+                let remaining = total_bytes - byte_offset;
+                let take = remaining.min((4096u32.saturating_sub(*work) as usize).max(1));
                 self.bytes
-                    .try_reserve(byte_count)
+                    .try_reserve(take)
                     .map_err(|_| YieldingResumeFailure::Allocation)?;
-                let bits = context
-                    .etf_bitstring_chunk(self.arguments[1], self.offset, width)?
-                    .ok_or(YieldingResumeFailure::Projection)?;
-                self.bytes
-                    .extend_from_slice(&bits.to_be_bytes()[8 - byte_count..]);
-                self.offset += u64::from(width);
-                *work += u32::from(width / 8);
+                let visited =
+                    context.with_binary_window(self.arguments[1], byte_offset, take, |window| {
+                        self.bytes.extend_from_slice(window);
+                    })?;
+                if visited.is_some() {
+                    self.offset += (take as u64) * 8;
+                    *work += take as u32;
+                } else {
+                    let width =
+                        u8::try_from((length - self.offset).min(64)).expect("bounded binary chunk");
+                    let byte_count = usize::from(width / 8);
+                    let bits = context
+                        .etf_bitstring_chunk(self.arguments[1], self.offset, width)?
+                        .ok_or(YieldingResumeFailure::Projection)?;
+                    self.bytes
+                        .extend_from_slice(&bits.to_be_bytes()[8 - byte_count..]);
+                    self.offset += u64::from(width);
+                    *work += u32::from(width / 8);
+                }
+                if self.offset == length {
+                    self.validated = true;
+                    break;
+                }
                 continue;
             }
             // Reserve before cursor advancement. A retained head survives any

@@ -461,6 +461,23 @@ The index has since gained per-thread counter stripes and backend resizes, so
 re-measure against the current code with the crate's fixed-work bench and an
 integrated workload before deciding.
 
+## Wake-driven process trace_info wait
+
+`trace.rs::SelectedTraceInfoSeed::resume` polls the target process's introspection
+reply future with `std::task::Waker::noop()` and yields reductions whenever the
+answer is pending (`YieldingBifStep::Yielded { reductions: 1 }`). Because `Yielded`
+keeps the querying process runnable on the scheduler queue, a pending process trace-info
+query repeatedly consumes scheduler slots and re-acquires reply-cell mutex locks until the
+target process handles the request.
+
+In contrast, `erlang:process_info/2` in `process.rs` awaits the same underlying introspection
+reply future asynchronously via `NativeOutcome::TrapFuture`, parking the querying process until
+woken by the target's completion signal. Moving `trace_info` to a wake-driven trap requires
+cross-crate resume recipe support (or scheduler yielding continuation waker integration) capable
+of handling fallible introspection terminal publishing (`ResidentTraceInfoFailure::Badarg` and
+`ResidentTraceInfoFailure::SystemLimit`), which current `ResumeRecipe` primitives in
+`dreamvm-error` do not express.
+
 ## Work owned elsewhere
 
 - Boxed-term allocation and build arenas are owned by

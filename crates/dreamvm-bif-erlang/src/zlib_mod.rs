@@ -239,10 +239,12 @@ impl ErasedResource for ZlibStreamResource {
         if let Ok(mut g) = self.state.lock() {
             *g = StreamState::Closed;
 
-            self.selected_input
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clear();
+            drop(std::mem::take(
+                &mut *self
+                    .selected_input
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            ));
 
             self.selected_stash
                 .lock()
@@ -357,11 +359,12 @@ pub fn bif_zlib_close_nif_selected<'call>(
         }
     };
     *state = StreamState::Closed;
-    stream
-        .selected_input
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clear();
+    drop(std::mem::take(
+        &mut *stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    ));
     stream
         .selected_stash
         .lock()
@@ -1279,7 +1282,6 @@ impl SelectedZlibDictionary {
             }
             _ => SelectedZlibDictionaryTerminal::Error("not_initialized"),
         });
-        self.bytes.clear();
     }
 
     fn publish(
@@ -1336,6 +1338,7 @@ impl YieldingBifContinuation for SelectedZlibDictionary {
                     self.compute();
                 }
             }
+            drop(std::mem::take(&mut self.bytes));
             self.publish(context)
         })();
         match result {

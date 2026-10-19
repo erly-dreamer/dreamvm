@@ -404,13 +404,11 @@ pub fn settle_live_home_prefixes(
     let mut counters = vm.msacc_counters.lock().expect("msacc_counters poisoned");
     let now = std::time::Instant::now();
     let enabled = vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let wall_enabled = vm
+        .wall_time_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
     for home in counters.values_mut() {
-        home.settle_live_span(
-            now,
-            enabled,
-            vm.wall_time_enabled
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        home.settle_live_span(now, enabled, wall_enabled);
     }
     counters
 }

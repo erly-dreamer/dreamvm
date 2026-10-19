@@ -24,8 +24,13 @@
 //!
 //! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+
+fn ok_atom_ref() -> &'static erly_symbols::Atom {
+    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
+    OK.get_or_init(|| erly_symbols::Atom::known("ok"))
+}
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
@@ -545,7 +550,7 @@ impl PrimBufferWriteContinuation {
         if final_chunk {
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
                 debug_assert!(roots.is_empty());
-                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let ok = builder.atom(ok_atom_ref().clone())?;
                 builder.select_result(ok)
             })
             .map_err(|_| YieldingResumeFailure::Build)?;
@@ -804,7 +809,7 @@ impl PrimBufferSkipContinuation {
         };
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let ok = builder.atom(ok_atom_ref().clone())?;
             builder.select_result(ok)
         })
         .map_err(|_| YieldingResumeFailure::Build)?;
@@ -993,7 +998,7 @@ impl PrimBufferFindContinuation {
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
             debug_assert!(roots.is_empty());
             let result = if let Some(index) = found {
-                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let ok = builder.atom(ok_atom_ref().clone())?;
                 let index = builder.unsigned_integer(index as u64)?;
                 builder.tuple(&[ok, index])?
             } else {
@@ -1289,7 +1294,7 @@ pub fn bif_prim_buffer_unlock_selected<'call>(
                     return Err(ExceptionSpec::ErrorName("lock_order_violation"));
                 }
                 let outcome = call
-                    .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
+                    .return_prepared_atom_ref(args, ok_atom_ref())
                     .map_err(selected_install_error)?;
                 resource.external_lock.store(false, Ordering::Relaxed);
                 Ok(outcome)

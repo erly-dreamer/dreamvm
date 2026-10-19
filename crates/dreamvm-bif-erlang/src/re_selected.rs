@@ -1,5 +1,6 @@
 //! Selected regex projections and worker completions.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome, TermRef};
@@ -1116,7 +1117,8 @@ enum WorkerResult {
     },
     Run {
         result: RunResult,
-        subject: Arc<[u8]>,
+        subject: Option<Arc<[u8]>>,
+        subject_len: usize,
         unicode: bool,
     },
     Names(Vec<Arc<[u8]>>),
@@ -1187,21 +1189,38 @@ impl RegexJob {
             _ => unicode,
         };
         let execute = |engine: &Engine, engine_unicode: bool, captures: Option<i64>| {
-            if engine_unicode && std::str::from_utf8(&subject).is_err() {
-                return Err(WorkerFailure::Badarg);
-            }
+            let subject_str = if engine_unicode {
+                Some(std::str::from_utf8(&subject).map_err(|_| WorkerFailure::Badarg)?)
+            } else {
+                None
+            };
             run_engine(
                 engine,
                 &subject,
+                subject_str,
                 engine_unicode,
                 &self.options.run,
                 captures,
             )
             .map(|mut result| {
                 annotate_list_conversion(&mut result, &subject, output_unicode);
+                let subject_len = subject.len();
+                let needs_subj = match &result {
+                    RunResult::Captures { matches, .. } => matches.iter().flatten().any(|c| {
+                        matches!(c.ty, CaptureType::Binary | CaptureType::List)
+                            || c.list_failure.is_some()
+                    }),
+                    _ => false,
+                };
+                let subject = if needs_subj {
+                    Some(subject.clone())
+                } else {
+                    None
+                };
                 WorkerResult::Run {
                     result,
-                    subject: subject.clone(),
+                    subject,
+                    subject_len,
                     unicode: output_unicode,
                 }
             })
@@ -1351,29 +1370,42 @@ pub(super) fn capture_capacity(count: Option<i64>) -> Option<usize> {
 fn run_engine(
     engine: &Engine,
     subject: &Arc<[u8]>,
+    subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
     match engine {
-        Engine::Fancy(regex) => run_fancy(regex, subject, unicode, options, count),
+        Engine::Fancy(regex) => run_fancy(regex, subject, subject_str, unicode, options, count),
         #[cfg(feature = "c-pcre2")]
-        Engine::Pcre2(program) => super::re_pcre2::run_selected(program, subject, options, count),
+        Engine::Pcre2(program) => {
+            super::re_pcre2::run_selected(program, subject, subject_str, options, count)
+        }
     }
 }
 
 fn run_fancy(
     regex: &fancy_regex::Regex,
     bytes: &Arc<[u8]>,
+    subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
     let raw = &bytes[options.offset..];
-    let text = decode_pattern(raw, unicode)?;
-    let remap = if unicode {
-        None
+    let (text, remap) = if unicode {
+        let text = if let Some(s) = subject_str {
+            let slice = s.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
+            Cow::Borrowed(slice)
+        } else {
+            Cow::Borrowed(std::str::from_utf8(raw).map_err(|_| WorkerFailure::Badarg)?)
+        };
+        (text, None)
+    } else if raw.is_ascii() {
+        let text = Cow::Borrowed(std::str::from_utf8(raw).expect("ascii is valid utf-8"));
+        (text, None)
     } else {
+        let text = decode_pattern(raw, false)?;
         let mut remap = Vec::new();
         remap
             .try_reserve_exact(
@@ -1388,7 +1420,7 @@ fn run_fancy(
             }
         }
         remap.push(raw.len());
-        Some(remap)
+        (Cow::Owned(text), Some(remap))
     };
     let subject = super::Subject {
         text,
@@ -1396,7 +1428,15 @@ fn run_fancy(
         base: options.offset,
     };
     let spec = super::resolve_capture_spec(&options.capture_spec, regex);
-    let names = super::pattern_group_names(regex.as_str());
+    let has_named_keys = match spec.as_ref() {
+        CaptureSpec::Named(keys) => keys.iter().any(|k| matches!(k, CaptureKey::Name(_))),
+        _ => false,
+    };
+    let names = if has_named_keys {
+        super::pattern_group_names(regex.as_str())
+    } else {
+        Vec::new()
+    };
     let mut output = Vec::new();
     let mut matched = false;
     let mut position = 0;
@@ -1422,7 +1462,7 @@ fn run_fancy(
         if !(empty && options.notempty) {
             matched = true;
             if !super::captures_nothing(&spec) {
-                let size = match &spec {
+                let size = match spec.as_ref() {
                     CaptureSpec::All | CaptureSpec::AllNames => participating,
                     CaptureSpec::AllButFirst => participating.saturating_sub(1),
                     CaptureSpec::First => 1,
@@ -1443,7 +1483,7 @@ fn run_fancy(
                     ty: options.capture_type,
                     list_failure: None,
                 };
-                match &spec {
+                match spec.as_ref() {
                     CaptureSpec::All | CaptureSpec::AllNames => {
                         for index in 0..participating {
                             captures.push(capture(caps.get(index)))
@@ -1554,7 +1594,7 @@ impl ResultContinuation {
             self.scan_billed = true;
             if let WorkerResult::Run {
                 result: run,
-                subject,
+                subject_len,
                 ..
             } = result
             {
@@ -1562,7 +1602,7 @@ impl ResultContinuation {
                 // scans: all of the subject on no match, up to the end of the
                 // last match otherwise.
                 let scanned = match run {
-                    RunResult::Nomatch => subject.len(),
+                    RunResult::Nomatch => *subject_len,
                     RunResult::Match => 0,
                     RunResult::Captures { matches, .. } => matches
                         .iter()
@@ -1732,6 +1772,7 @@ impl ResultContinuation {
                 result: RunResult::Captures { global, matches },
                 subject,
                 unicode,
+                ..
             } => {
                 if !self.initialized {
                     self.match_index = matches.len();
@@ -1755,32 +1796,62 @@ impl ResultContinuation {
                                 clear_list(context, self.roots[0])?;
                                 self.list_position = Some(end)
                             }
+                            let subject_bytes = subject
+                                .as_deref()
+                                .expect("subject present for list captures");
                             while self.list_position.expect("capture cursor initialized") > start
                                 && *work < SLICE_WORK
                             {
-                                let position =
+                                let mut batch_scalars = [0i64; 64];
+                                let mut batch_len = 0;
+                                let mut curr_pos =
                                     self.list_position.expect("capture cursor initialized");
-                                let (scalar, width) = if *unicode {
-                                    let mut scalar_start = position - 1;
-                                    while scalar_start > start
-                                        && subject[scalar_start] & 0xc0 == 0x80
-                                    {
-                                        scalar_start -= 1;
-                                    }
-                                    let text =
-                                        std::str::from_utf8(&subject[scalar_start..position])
-                                            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                                    let scalar = text
-                                        .chars()
-                                        .next_back()
-                                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                                    (scalar as i64, scalar.len_utf8())
-                                } else {
-                                    (i64::from(subject[position - 1]), 1)
-                                };
-                                prepend_scalar(context, self.roots[0], scalar)?;
-                                self.list_position = Some(position - width);
-                                *work += 8;
+                                while curr_pos > start
+                                    && batch_len < 64
+                                    && *work + (batch_len as u32 + 1) * 8 <= SLICE_WORK
+                                {
+                                    let (scalar, width) = if *unicode {
+                                        let mut scalar_start = curr_pos - 1;
+                                        while scalar_start > start
+                                            && subject_bytes[scalar_start] & 0xc0 == 0x80
+                                        {
+                                            scalar_start -= 1;
+                                        }
+                                        let text = std::str::from_utf8(
+                                            &subject_bytes[scalar_start..curr_pos],
+                                        )
+                                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                                        let scalar = text
+                                            .chars()
+                                            .next_back()
+                                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                                        (scalar as i64, scalar.len_utf8())
+                                    } else {
+                                        (i64::from(subject_bytes[curr_pos - 1]), 1)
+                                    };
+                                    batch_scalars[batch_len] = scalar;
+                                    batch_len += 1;
+                                    curr_pos -= width;
+                                }
+                                if batch_len == 0 {
+                                    break;
+                                }
+                                context.replace_root(
+                                    self.roots[0],
+                                    &[self.roots[0]],
+                                    |builder, roots| {
+                                        let mut tail = builder.existing(roots.get(0).ok_or(
+                                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                        )?)?;
+                                        for &scalar in &batch_scalars[..batch_len] {
+                                            let head = builder.small(scalar)?;
+                                            tail = builder.cons(head, tail)?;
+                                        }
+                                        builder.select_result(tail)
+                                    },
+                                )?;
+                                self.list_position = Some(curr_pos);
+                                *work += (batch_len as u32) * 8;
                             }
                             if self.list_position != Some(start) {
                                 return Ok(YieldingBifStep::Yielded {
@@ -1803,7 +1874,9 @@ impl ResultContinuation {
                                             },
                                         ))?;
                                         let rest = builder.shared_binary_window(
-                                            subject.clone(),
+                                            subject
+                                                .clone()
+                                                .expect("subject present for list captures"),
                                             end,
                                             captured_end - end,
                                         )?;
@@ -1840,7 +1913,9 @@ impl ResultContinuation {
                                         CaptureType::Binary => {
                                             let (start, end) = capture.span.unwrap_or((0, 0));
                                             builder.shared_binary_window(
-                                                subject.clone(),
+                                                subject
+                                                    .clone()
+                                                    .expect("subject present for binary captures"),
                                                 start,
                                                 end - start,
                                             )?
@@ -2076,7 +2151,7 @@ mod oracle_tests {
             let engine = super::super::compile_engine(&pattern, &flags)
                 .unwrap_or_else(|_| panic!("{} failed to compile", entry.name));
             let subject: Arc<[u8]> = entry.subject.into_bytes().into();
-            let result = run_engine(&engine, &subject, false, &options, None)
+            let result = run_engine(&engine, &subject, None, false, &options, None)
                 .expect("oracle matching completes");
             match (entry.expected, result) {
                 (Expected::Nomatch, RunResult::Nomatch) => {}

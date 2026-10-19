@@ -435,61 +435,83 @@ impl YieldingBifContinuation for BinaryToIntegerContinuation {
             return self.publish(context, 0);
         }
         let take = (self.len - self.cursor).min(BINARY_INTEGER_WINDOW);
-        let mut bytes = [0u8; BINARY_INTEGER_WINDOW];
-        match context.copy_binary_window(self.source, self.cursor, &mut bytes[..take]) {
-            Ok(true) => {}
-            Ok(false) => return Err(YieldingResumeFailure::BackendInvariant),
-            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::RootInventory) => {
-                return Ok(YieldingBifStep::Yielded { reductions: 0 });
-            }
-            Err(error) => return Err(error),
+        enum ParseWindowOutcome {
+            Continue,
+            Finish(BinaryIntegerTerminal, u32),
+            Error(YieldingResumeFailure),
         }
-        for (index, byte) in bytes[..take].iter().copied().enumerate() {
-            let position = self.cursor + index;
-            let reductions = (index + 1).div_ceil(64) as u32;
-            if matches!(self.phase, BinaryIntegerPhase::Sign) {
-                self.phase = BinaryIntegerPhase::LeadingZeros;
-                if byte == b'-' || byte == b'+' {
-                    self.negative = byte == b'-';
-                    if position + 1 == self.len {
-                        return self.finish(
-                            context,
+        let outcome = match context.with_binary_window(self.source, self.cursor, take, |bytes| {
+            for (index, &byte) in bytes.iter().enumerate() {
+                let position = self.cursor + index;
+                let reductions = (index + 1).div_ceil(64) as u32;
+                if matches!(self.phase, BinaryIntegerPhase::Sign) {
+                    self.phase = BinaryIntegerPhase::LeadingZeros;
+                    if byte == b'-' || byte == b'+' {
+                        self.negative = byte == b'-';
+                        if position + 1 == self.len {
+                            return ParseWindowOutcome::Finish(
+                                BinaryIntegerTerminal::Atom("badarg"),
+                                reductions,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                if matches!(self.phase, BinaryIntegerPhase::LeadingZeros) {
+                    if byte == b'0' {
+                        continue;
+                    }
+                    if self.len - position
+                        > usize::from(BINARY_DIGITS_PER_SMALL[(self.base - 2) as usize])
+                    {
+                        return ParseWindowOutcome::Finish(
+                            BinaryIntegerTerminal::Atom("big"),
+                            reductions,
+                        );
+                    }
+                    self.phase = BinaryIntegerPhase::Digits;
+                }
+                let digit = match byte {
+                    b'0'..=b'9' => u32::from(byte - b'0'),
+                    b'A'..=b'Z' => u32::from(byte - b'A') + 10,
+                    b'a'..=b'z' => u32::from(byte - b'a') + 10,
+                    _ => {
+                        return ParseWindowOutcome::Finish(
                             BinaryIntegerTerminal::Atom("badarg"),
                             reductions,
                         );
                     }
-                    continue;
+                };
+                if digit >= self.base {
+                    return ParseWindowOutcome::Finish(
+                        BinaryIntegerTerminal::Atom("badarg"),
+                        reductions,
+                    );
                 }
+                let Some(next_mag) = self
+                    .magnitude
+                    .checked_mul(i64::from(self.base))
+                    .and_then(|value| value.checked_add(i64::from(digit)))
+                else {
+                    return ParseWindowOutcome::Error(YieldingResumeFailure::BackendInvariant);
+                };
+                self.magnitude = next_mag;
             }
-            if matches!(self.phase, BinaryIntegerPhase::LeadingZeros) {
-                if byte == b'0' {
-                    continue;
-                }
-                // big.c checks the significant length before the first
-                // nonzero byte's digit, including when that byte is invalid.
-                if self.len - position
-                    > usize::from(BINARY_DIGITS_PER_SMALL[(self.base - 2) as usize])
-                {
-                    return self.finish(context, BinaryIntegerTerminal::Atom("big"), reductions);
-                }
-                self.phase = BinaryIntegerPhase::Digits;
+            ParseWindowOutcome::Continue
+        }) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Err(YieldingResumeFailure::BackendInvariant),
+            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::RootInventory) => {
+                return Ok(YieldingBifStep::Yielded { reductions: 0 });
             }
-            let digit = match byte {
-                b'0'..=b'9' => u32::from(byte - b'0'),
-                b'A'..=b'Z' => u32::from(byte - b'A') + 10,
-                b'a'..=b'z' => u32::from(byte - b'a') + 10,
-                _ => {
-                    return self.finish(context, BinaryIntegerTerminal::Atom("badarg"), reductions);
-                }
-            };
-            if digit >= self.base {
-                return self.finish(context, BinaryIntegerTerminal::Atom("badarg"), reductions);
+            Err(error) => return Err(error),
+        };
+        match outcome {
+            ParseWindowOutcome::Finish(terminal, reductions) => {
+                return self.finish(context, terminal, reductions);
             }
-            self.magnitude = self
-                .magnitude
-                .checked_mul(i64::from(self.base))
-                .and_then(|value| value.checked_add(i64::from(digit)))
-                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            ParseWindowOutcome::Error(error) => return Err(error),
+            ParseWindowOutcome::Continue => {}
         }
         self.cursor += take;
         let reductions = take.div_ceil(64) as u32;
@@ -998,8 +1020,39 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
         }
     };
 
-    let bytes = match args.with_term_ref(0, |term| term.as_binary_bytes()) {
-        Ok(Ok(Some(bytes))) => bytes,
+    enum ChunkResult {
+        Found(u64, u64),
+        Undefined,
+        Error(ExceptionSpec),
+    }
+
+    let chunk_range = match args.with_term_ref(0, |term| {
+        term.with_binary_bytes(|bytes| {
+            let Ok(beam) = ParsedBeam::parse(bytes) else {
+                return ChunkResult::Undefined;
+            };
+            match beam.chunk(&chunk_id) {
+                Some(raw) if !raw.data.is_empty() => {
+                    let Some(start) =
+                        (raw.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+                    else {
+                        return ChunkResult::Error(ExceptionSpec::RustPanic);
+                    };
+                    if bytes.get(start..start.saturating_add(raw.data.len())) != Some(raw.data) {
+                        return ChunkResult::Error(ExceptionSpec::RustPanic);
+                    }
+                    let (Ok(start), Ok(len)) =
+                        (u64::try_from(start), u64::try_from(raw.data.len()))
+                    else {
+                        return ChunkResult::Error(ExceptionSpec::SystemLimit);
+                    };
+                    ChunkResult::Found(start, len)
+                }
+                _ => ChunkResult::Undefined,
+            }
+        })
+    }) {
+        Ok(Ok(Some(result))) => result,
         Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
         Ok(Err(failure)) => {
             return call
@@ -1013,33 +1066,8 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
         }
     };
 
-    let beam = match ParsedBeam::parse(&bytes) {
-        Ok(b) => b,
-        Err(_) => {
-            return call
-                .return_atom(args, Atom::known("undefined"))
-                .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));
-        }
-    };
-
-    match beam.chunk(&chunk_id) {
-        Some(raw) if !raw.data.is_empty() => {
-            let Some(start) = (raw.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
-            else {
-                return call
-                    .raise(ExceptionSpec::RustPanic)
-                    .expect("beamfile chunk offset terminal");
-            };
-            if bytes.get(start..start.saturating_add(raw.data.len())) != Some(raw.data) {
-                return call
-                    .raise(ExceptionSpec::RustPanic)
-                    .expect("beamfile chunk slice terminal");
-            }
-            let (Ok(start), Ok(len)) = (u64::try_from(start), u64::try_from(raw.data.len())) else {
-                return call
-                    .raise(ExceptionSpec::SystemLimit)
-                    .expect("beamfile chunk range terminal");
-            };
+    match chunk_range {
+        ChunkResult::Found(start, len) => {
             match args.with_term_ref(0, |source| {
                 let range = source.prepare_binary_part_range(start, len)?;
                 Ok(match range {
@@ -1065,9 +1093,12 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
                     .expect("beamfile chunk range access terminal"),
             }
         }
-        _ => call
+        ChunkResult::Undefined => call
             .return_atom(args, Atom::known("undefined"))
             .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection)),
+        ChunkResult::Error(exception) => call
+            .raise(exception)
+            .expect("beamfile chunk error terminal"),
     }
 }
 
@@ -1090,8 +1121,15 @@ pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let bytes = match args.with_term_ref(0, |term| term.as_binary_bytes()) {
-        Ok(Ok(Some(bytes))) => bytes,
+    let md5 = match args.with_term_ref(0, |term| {
+        term.with_binary_bytes(|bytes| dreamvm_loader::beamfile_module_md5(bytes).ok())
+    }) {
+        Ok(Ok(Some(Some(md5)))) => md5,
+        Ok(Ok(Some(None))) => {
+            return call
+                .return_atom(args, Atom::known("undefined"))
+                .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));
+        }
         Ok(Ok(None)) => {
             return call
                 .raise(ExceptionSpec::Badarg)
@@ -1107,12 +1145,6 @@ pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
                 .raise(crate::arith::selected_access_exception(failure))
                 .expect("beamfile md5 access terminal");
         }
-    };
-
-    let Some(md5) = dreamvm_loader::beamfile_module_md5(&bytes).ok() else {
-        return call
-            .return_atom(args, Atom::known("undefined"))
-            .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));
     };
     let mut result = Vec::new();
     if result.try_reserve_exact(md5.len()).is_err() {

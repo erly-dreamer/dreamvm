@@ -7,7 +7,13 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_term::RegionSetTermProjectionRejection;
 use erly_symbols::Atom;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+
+fn ok_atom_ref() -> &'static Atom {
+    static OK: OnceLock<Atom> = OnceLock::new();
+    OK.get_or_init(|| Atom::known("ok"))
+}
 
 fn raise<'call>(call: &mut NativeCall<'call>, exception: ExceptionSpec) -> NativeOutcome<'call> {
     call.raise(exception)
@@ -215,7 +221,7 @@ pub fn bif_atomics_put_selected<'call>(
         let index = cell_index(index, resource.cells.len())?;
         let bits = value_bits(resource.mode, value)?;
         let outcome = call
-            .return_prepared_atom(args, Atom::known("ok"))
+            .return_prepared_atom_ref(args, ok_atom_ref())
             .map_err(install_exception)?;
         resource.cells[index].store(bits, Ordering::SeqCst);
         Ok(outcome)
@@ -242,7 +248,7 @@ pub fn bif_atomics_add_selected<'call>(
     match with_atomics(args, |resource| {
         let index = cell_index(index, resource.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, Atom::known("ok"))
+            .return_prepared_atom_ref(args, ok_atom_ref())
             .map_err(install_exception)?;
         resource.cells[index].fetch_add(delta, Ordering::SeqCst);
         Ok(outcome)
@@ -332,7 +338,7 @@ pub fn bif_atomics_compare_exchange_selected<'call>(
         Ok((resource.mode, result))
     });
     match result {
-        Ok((_, Ok(_))) => match call.return_prepared_atom(args, Atom::known("ok")) {
+        Ok((_, Ok(_))) => match call.return_prepared_atom_ref(args, ok_atom_ref()) {
             Ok(outcome) => outcome,
             Err(rejection) => raise(call, install_exception(rejection)),
         },

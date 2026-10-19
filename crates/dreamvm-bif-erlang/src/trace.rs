@@ -3976,16 +3976,27 @@ fn selected_trace_info_surface<'a>(
 fn selected_function_trace_info(
     registry: &TraceRegistry,
     key: &MfaKey,
+    item: &str,
 ) -> Result<SelectedFunctionTraceInfo, ExceptionSpec> {
+    let need_source = matches!(item, "match_spec" | "all");
+    let need_meta_source = matches!(item, "meta_match_spec" | "all");
+    let need_meta = matches!(item, "meta" | "all");
+    let need_times = matches!(item, "call_time" | "all");
+    let need_memories = matches!(item, "call_memory" | "all");
+
     let pattern = selected_trace_info_pattern(registry, key);
     let meta_pattern = registry
         .meta_patterns
         .get(key)
         .filter(|pattern| !matches!(pattern.match_spec, MatchSpecValue::Disable));
-    let meta = meta_pattern.and_then(|pattern| selected_meta_trace_info_tracer(&pattern.tracer));
+    let meta = if need_meta {
+        meta_pattern.and_then(|pattern| selected_meta_trace_info_tracer(&pattern.tracer))
+    } else {
+        None
+    };
     let count = profile_pattern_is_installed(&registry.call_count_patterns, key)
         .then(|| registry.call_counts.get(key).copied().unwrap_or(0));
-    let times = if profile_pattern_is_installed(&registry.call_time_patterns, key) {
+    let times = if need_times && profile_pattern_is_installed(&registry.call_time_patterns, key) {
         let mut rows = Vec::new();
         if let Some(values) = registry.call_times.get(key) {
             rows.try_reserve_exact(values.len())
@@ -4000,33 +4011,41 @@ fn selected_function_trace_info(
     } else {
         None
     };
-    let memories = if profile_pattern_is_installed(&registry.call_memory_patterns, key) {
-        let mut rows = Vec::new();
-        if let Some(values) = registry.call_memories.get(key) {
-            rows.try_reserve_exact(values.len())
-                .map_err(|_| ExceptionSpec::SystemLimit)?;
-            rows.extend(
-                values
-                    .iter()
-                    .map(|(pid, value)| (pid.clone(), value.count, value.words)),
-            );
-        }
-        Some(rows)
-    } else {
-        None
-    };
+    let memories =
+        if need_memories && profile_pattern_is_installed(&registry.call_memory_patterns, key) {
+            let mut rows = Vec::new();
+            if let Some(values) = registry.call_memories.get(key) {
+                rows.try_reserve_exact(values.len())
+                    .map_err(|_| ExceptionSpec::SystemLimit)?;
+                rows.extend(
+                    values
+                        .iter()
+                        .map(|(pid, value)| (pid.clone(), value.count, value.words)),
+                );
+            }
+            Some(rows)
+        } else {
+            None
+        };
     Ok(SelectedFunctionTraceInfo {
         traced: match pattern {
             Some((_, true)) => "local",
             Some((_, false)) => "global",
             None => "false",
         },
-        source: pattern.and_then(|(value, _)| selected_trace_info_source(value)),
+        source: if need_source {
+            pattern.and_then(|(value, _)| selected_trace_info_source(value))
+        } else {
+            None
+        },
         meta,
         meta_removed: meta_pattern
             .is_some_and(|pattern| matches!(pattern.tracer, MetaTracer::Removed)),
-        meta_source: meta_pattern
-            .and_then(|pattern| selected_trace_info_source(&pattern.match_spec)),
+        meta_source: if need_meta_source {
+            meta_pattern.and_then(|pattern| selected_trace_info_source(&pattern.match_spec))
+        } else {
+            None
+        },
         count,
         times,
         memories,
@@ -4055,12 +4074,20 @@ fn selected_meta_trace_info_tracer(
     }
 }
 
-fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTraceInfo {
-    let meta = on_load
-        .meta
-        .then_some(on_load.meta_tracer.as_ref())
-        .flatten()
-        .and_then(selected_meta_trace_info_tracer);
+fn selected_on_load_trace_info(on_load: &OnLoadPattern, item: &str) -> SelectedFunctionTraceInfo {
+    let need_source = matches!(item, "match_spec" | "all");
+    let need_meta_source = matches!(item, "meta_match_spec" | "all");
+    let need_meta = matches!(item, "meta" | "all");
+
+    let meta = if need_meta {
+        on_load
+            .meta
+            .then_some(on_load.meta_tracer.as_ref())
+            .flatten()
+            .and_then(selected_meta_trace_info_tracer)
+    } else {
+        None
+    };
     SelectedFunctionTraceInfo {
         traced: if !on_load.breakpoint {
             "global"
@@ -4069,20 +4096,28 @@ fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTrace
         } else {
             "false"
         },
-        source: (!on_load.breakpoint || on_load.local).then(|| {
-            on_load
-                .match_spec
-                .as_ref()
-                .map(|program| program.source_for_trace_info())
-        }),
+        source: if need_source {
+            (!on_load.breakpoint || on_load.local).then(|| {
+                on_load
+                    .match_spec
+                    .as_ref()
+                    .map(|program| program.source_for_trace_info())
+            })
+        } else {
+            None
+        },
         meta,
         meta_removed: on_load.meta && matches!(on_load.meta_tracer, Some(MetaTracer::Removed)),
-        meta_source: on_load.meta.then(|| {
-            on_load
-                .meta_match_spec
-                .as_ref()
-                .map(|program| program.source_for_trace_info())
-        }),
+        meta_source: if need_meta_source {
+            on_load.meta.then(|| {
+                on_load
+                    .meta_match_spec
+                    .as_ref()
+                    .map(|program| program.source_for_trace_info())
+            })
+        } else {
+            None
+        },
         count: None,
         times: None,
         memories: None,
@@ -4096,32 +4131,48 @@ fn selected_trace_info_sources(
     answer: &SelectedTraceInfoAnswer,
 ) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
     let mut sources = Vec::new();
-    sources
-        .try_reserve_exact(3)
-        .map_err(|_| YieldingResumeFailure::Allocation)?;
     match answer {
         SelectedTraceInfoAnswer::Process { snapshot, .. } => {
             if let Some(dreamvm_resources::ResidentTraceInfoTracer::Module { state, .. }) =
                 &snapshot.tracer
             {
+                sources
+                    .try_reserve_exact(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
                 sources.push(state.clone());
             }
         }
         SelectedTraceInfoAnswer::Event {
             source: Some(source),
             ..
-        } => sources.push(source.clone()),
+        } => {
+            sources
+                .try_reserve_exact(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            sources.push(source.clone());
+        }
         SelectedTraceInfoAnswer::Function { snapshot, .. } => {
-            if let Some(Some(source)) = &snapshot.source {
-                sources.push(source.clone());
-            }
-            if let Some(Some(source)) = &snapshot.meta_source {
-                sources.push(source.clone());
-            }
-            if let Some(dreamvm_resources::ResidentTraceInfoTracer::Module { state, .. }) =
-                &snapshot.meta
-            {
-                sources.push(state.clone());
+            let count = usize::from(matches!(&snapshot.source, Some(Some(_))))
+                + usize::from(matches!(&snapshot.meta_source, Some(Some(_))))
+                + usize::from(matches!(
+                    &snapshot.meta,
+                    Some(dreamvm_resources::ResidentTraceInfoTracer::Module { .. })
+                ));
+            if count > 0 {
+                sources
+                    .try_reserve_exact(count)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                if let Some(Some(source)) = &snapshot.source {
+                    sources.push(source.clone());
+                }
+                if let Some(Some(source)) = &snapshot.meta_source {
+                    sources.push(source.clone());
+                }
+                if let Some(dreamvm_resources::ResidentTraceInfoTracer::Module { state, .. }) =
+                    &snapshot.meta
+                {
+                    sources.push(state.clone());
+                }
             }
         }
         _ => {}
@@ -4734,7 +4785,7 @@ fn selected_trace_info_query<'call>(
                         }
                         Ok(SelectedTraceInfoAnswer::Function {
                             item: item.clone(),
-                            snapshot: selected_function_trace_info(registry, &key)?,
+                            snapshot: selected_function_trace_info(registry, &key, item.as_str())?,
                         })
                     } else {
                         if item.as_str() != "session" {
@@ -4875,7 +4926,10 @@ fn selected_trace_info_query<'call>(
                             }
                             Ok(SelectedTraceInfoAnswer::Function {
                                 item: item.clone(),
-                                snapshot: selected_on_load_trace_info(&registry.on_load),
+                                snapshot: selected_on_load_trace_info(
+                                    &registry.on_load,
+                                    item.as_str(),
+                                ),
                             })
                         }
                         _ => Err(ExceptionSpec::Badarg),

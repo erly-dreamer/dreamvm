@@ -1092,6 +1092,8 @@ pub fn bif_adler32_combine_3_selected<'call>(
 
 /// Adler-32 base value.
 const ADLER32_BASE: u64 = 65521;
+/// Maximum bytes accumulated before modulo reduction is required.
+const ADLER32_NMAX: usize = 5552;
 
 /// Update an Adler-32 accumulator with new data.
 ///
@@ -1101,9 +1103,13 @@ fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     let mut s1 = (adler & 0xffff) as u64;
     let mut s2 = ((adler >> 16) & 0xffff) as u64;
 
-    for &b in data {
-        s1 = (s1 + b as u64) % ADLER32_BASE;
-        s2 = (s2 + s1) % ADLER32_BASE;
+    for chunk in data.chunks(ADLER32_NMAX) {
+        for &b in chunk {
+            s1 += b as u64;
+            s2 += s1;
+        }
+        s1 %= ADLER32_BASE;
+        s2 %= ADLER32_BASE;
     }
 
     ((s2 << 16) | s1) as u32

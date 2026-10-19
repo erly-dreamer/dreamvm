@@ -35,6 +35,7 @@
 //! `(?U)` for `ungreedy`, `\A` for `anchored`, and the `no_auto_capture` group
 //! demotion. This minimal transform keeps the engine identical to OTP.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use std::sync::Arc;
@@ -355,26 +356,41 @@ fn from_pcre2(e: pcre2::Error) -> RegexError {
 /// Byte offsets into the raw subject.
 type Spans = Vec<Option<(usize, usize)>>;
 
-/// Read the group spans of the match at `pos` (fills a fresh ovector).
-fn spans_at(prog: &Pcre2Program, subject: &[u8], pos: usize) -> Option<Spans> {
-    let mut locs = prog.regex.capture_locations();
-    match prog.regex.captures_read_at(&mut locs, subject, pos) {
+/// Read the group spans of the match at `pos` (fills the provided ovector).
+fn spans_at(
+    prog: &Pcre2Program,
+    subject: &[u8],
+    locs: &mut pcre2::bytes::CaptureLocations,
+    pos: usize,
+) -> Option<Spans> {
+    match prog.regex.captures_read_at(locs, subject, pos) {
         Ok(Some(_)) => Some((0..locs.len()).map(|i| locs.get(i)).collect()),
         _ => None,
     }
 }
 
 /// Step one character past byte offset `at`: one UTF-8 char under `unicode`
-/// (the subject is validated UTF-8 upstream), else one byte. `None` at EOS.
-fn next_char_pos(subject: &[u8], at: usize, unicode: bool) -> Option<usize> {
+/// (using the validated `subject_str` if available), else one byte. `None` at EOS.
+fn next_char_pos(
+    subject: &[u8],
+    subject_str: Option<&str>,
+    at: usize,
+    unicode: bool,
+) -> Option<usize> {
     if at >= subject.len() {
         return None;
     }
     if unicode {
-        std::str::from_utf8(&subject[at..])
-            .ok()
-            .and_then(|s| s.chars().next())
-            .map(|c| at + c.len_utf8())
+        if let Some(s) = subject_str {
+            s.get(at..)
+                .and_then(|suffix| suffix.chars().next())
+                .map(|c| at + c.len_utf8())
+        } else {
+            std::str::from_utf8(&subject[at..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .map(|c| at + c.len_utf8())
+        }
     } else {
         Some(at + 1)
     }
@@ -383,18 +399,25 @@ fn next_char_pos(subject: &[u8], at: usize, unicode: bool) -> Option<usize> {
 /// The `notempty`-aware first match at/after `start` (mirrors the fancy
 /// `find_match`): a zero-width whole-match is skipped and the scan resumes one
 /// char later until a non-empty match is found or the subject is exhausted.
-fn first_match(prog: &Pcre2Program, subject: &[u8], start: usize, notempty: bool) -> Option<Spans> {
+fn first_match(
+    prog: &Pcre2Program,
+    subject: &[u8],
+    subject_str: Option<&str>,
+    locs: &mut pcre2::bytes::CaptureLocations,
+    start: usize,
+    notempty: bool,
+) -> Option<Spans> {
     if !notempty {
-        return spans_at(prog, subject, start);
+        return spans_at(prog, subject, locs, start);
     }
     let mut pos = start;
     loop {
-        let spans = spans_at(prog, subject, pos)?;
+        let spans = spans_at(prog, subject, locs, pos)?;
         let (s, e) = spans[0]?;
         if s != e {
             return Some(spans);
         }
-        pos = next_char_pos(subject, e, prog.unicode)?;
+        pos = next_char_pos(subject, subject_str, e, prog.unicode)?;
         if pos > subject.len() {
             return None;
         }
@@ -410,18 +433,20 @@ fn first_match(prog: &Pcre2Program, subject: &[u8], start: usize, notempty: bool
 pub(super) fn run_selected(
     prog: &Pcre2Program,
     subject: &Arc<[u8]>,
+    subject_str: Option<&str>,
     opts: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
     let spec = resolve_spec(&opts.capture_spec, prog);
+    let mut locs = prog.regex.capture_locations();
     let mut output = Vec::new();
     let mut matched = false;
     let mut pos = opts.offset;
     while pos <= subject.len() {
         let spans = if opts.global {
-            spans_at(prog, subject, pos)
+            spans_at(prog, subject, &mut locs, pos)
         } else {
-            first_match(prog, subject, pos, opts.notempty)
+            first_match(prog, subject, subject_str, &mut locs, pos, opts.notempty)
         };
         let Some(spans) = spans else { break };
         let Some((start, end)) = spans[0] else { break };
@@ -445,7 +470,7 @@ pub(super) fn run_selected(
             break;
         }
         if empty {
-            match next_char_pos(subject, end, prog.unicode) {
+            match next_char_pos(subject, subject_str, end, prog.unicode) {
                 Some(next) => pos = next,
                 None => break,
             }
@@ -472,22 +497,22 @@ pub(super) fn run_selected(
 /// Resolve `{capture, all_names}` to the concrete sorted-name `Named` spec (or
 /// `None` for a pattern with no named groups), mirroring
 /// `super::resolve_capture_spec`. Other specs pass through.
-fn resolve_spec(spec: &CaptureSpec, prog: &Pcre2Program) -> CaptureSpec {
+fn resolve_spec<'a>(spec: &'a CaptureSpec, prog: &Pcre2Program) -> Cow<'a, CaptureSpec> {
     match spec {
         CaptureSpec::AllNames => {
             if prog.sorted_names.is_empty() {
-                CaptureSpec::None
+                Cow::Owned(CaptureSpec::None)
             } else {
-                CaptureSpec::Named(
+                Cow::Owned(CaptureSpec::Named(
                     prog.sorted_names
                         .iter()
                         .cloned()
                         .map(CaptureKey::Name)
                         .collect(),
-                )
+                ))
             }
         }
-        other => other.clone(),
+        other => Cow::Borrowed(other),
     }
 }
 

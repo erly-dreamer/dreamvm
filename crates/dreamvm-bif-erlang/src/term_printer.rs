@@ -3,6 +3,8 @@
 //! Precision is the shared signed counter in OTP's `erl_printf_term.c`, not
 //! a character cap or a nesting depth. Control punctuation consumes no units.
 
+use std::borrow::Cow;
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingEtfAdmission, YieldingEtfIdentity, YieldingListCell, YieldingMapSnapshotDirection,
@@ -1233,15 +1235,16 @@ fn latin_upper(c: char) -> bool {
     c.is_ascii_uppercase() || ('\u{c0}'..='\u{de}').contains(&c) && c != '\u{d7}'
 }
 
-fn atom_bytes(atom: &Atom) -> Vec<u8> {
+fn atom_bytes(atom: &Atom) -> Cow<'_, [u8]> {
     let name = atom.as_str();
     let mut chars = name.chars();
     let quoted = chars.next().is_none_or(|first| !latin_lower(first))
         || chars.any(|c| !(latin_lower(c) || latin_upper(c) || c.is_ascii_digit() || c == '_'));
-    let mut bytes = Vec::new();
-    if quoted {
-        bytes.push(b'\'');
+    if !quoted {
+        return Cow::Borrowed(name.as_bytes());
     }
+    let mut bytes = Vec::new();
+    bytes.push(b'\'');
     for c in name.chars() {
         let escape: Option<&[u8]> = match c {
             '\'' => Some(b"\\'"),
@@ -1263,10 +1266,8 @@ fn atom_bytes(atom: &Atom) -> Vec<u8> {
             bytes.extend_from_slice(c.encode_utf8(&mut encoded).as_bytes());
         }
     }
-    if quoted {
-        bytes.push(b'\'');
-    }
-    bytes
+    bytes.push(b'\'');
+    Cow::Owned(bytes)
 }
 
 /// Canonical OTP reference spelling, with words in reverse wire order.

@@ -244,6 +244,7 @@ enum SelectedEtfEncodeFrame {
     },
     Fun {
         root: YieldingRootId,
+        env_len: usize,
         next: usize,
         release: bool,
         begun: bool,
@@ -334,6 +335,7 @@ impl SelectedEtfContinuation {
         stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
         frames: &mut Vec<SelectedEtfEncodeFrame>,
         iovec_sources: &mut Vec<SelectedEtfIovecSource>,
+        size_only: bool,
     ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
         use dreamvm_etf::SelectedEtfEncodeEvent as Event;
         use dreamvm_term::{LexicalTermClass as Class, RegionSetNumber};
@@ -434,11 +436,13 @@ impl SelectedEtfContinuation {
                         return Ok(SelectedEtfEncodeAdvance::Advanced(1));
                     }
                     Class::Function => {
-                        if context.etf_fun_header(root)?.is_none() {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        }
+                        let header = match context.etf_fun_header(root)? {
+                            Some(header) => header,
+                            None => return Ok(SelectedEtfEncodeAdvance::Badarg),
+                        };
                         frames.push(SelectedEtfEncodeFrame::Fun {
                             root,
+                            env_len: header.env_len,
                             next: 0,
                             release,
                             begun: false,
@@ -652,12 +656,17 @@ impl SelectedEtfContinuation {
                 if bit_offset < bit_len {
                     let width = u8::try_from((bit_len - bit_offset).min(64))
                         .expect("bounded ETF chunk fits u8");
-                    let Some(bits) = context.etf_bitstring_chunk(root, bit_offset, width)? else {
-                        return Ok(SelectedEtfEncodeAdvance::Badarg);
+                    let bits = if size_only {
+                        0
+                    } else {
+                        let Some(bits) = context.etf_bitstring_chunk(root, bit_offset, width)?
+                        else {
+                            return Ok(SelectedEtfEncodeAdvance::Badarg);
+                        };
+                        // Integer extraction is right-aligned; ETF chunks carry
+                        // their significant bits at the high end of the word.
+                        bits << (64 - u32::from(width))
                     };
-                    // Integer extraction is right-aligned; ETF chunks carry
-                    // their significant bits at the high end of the word.
-                    let bits = bits << (64 - u32::from(width));
                     let result =
                         Self::push_encode_event(stream, Event::BinaryChunk { bits, width });
                     frames.push(SelectedEtfEncodeFrame::Binary {
@@ -738,6 +747,7 @@ impl SelectedEtfContinuation {
             }
             SelectedEtfEncodeFrame::Fun {
                 root,
+                env_len,
                 next,
                 release,
                 begun,
@@ -752,6 +762,7 @@ impl SelectedEtfContinuation {
                     if matches!(result, SelectedEtfEncodeAdvance::Retry) {
                         frames.push(SelectedEtfEncodeFrame::Fun {
                             root,
+                            env_len,
                             next,
                             release,
                             begun,
@@ -760,22 +771,20 @@ impl SelectedEtfContinuation {
                     }
                     frames.push(SelectedEtfEncodeFrame::Fun {
                         root,
+                        env_len,
                         next,
                         release,
                         begun: true,
                     });
                     return Ok(result);
                 }
-                let env_len = context
-                    .etf_fun_header(root)?
-                    .ok_or(YieldingResumeFailure::Projection)?
-                    .env_len;
                 if next < env_len {
                     let child = match context.retain_etf_fun_environment(root, next) {
                         Ok(child) => child,
                         Err(YieldingResumeFailure::Allocation) => {
                             frames.push(SelectedEtfEncodeFrame::Fun {
                                 root,
+                                env_len,
                                 next,
                                 release,
                                 begun,
@@ -786,6 +795,7 @@ impl SelectedEtfContinuation {
                     };
                     frames.push(SelectedEtfEncodeFrame::Fun {
                         root,
+                        env_len,
                         next: next + 1,
                         release,
                         begun,
@@ -800,6 +810,7 @@ impl SelectedEtfContinuation {
                 if matches!(result, SelectedEtfEncodeAdvance::Retry) {
                     frames.push(SelectedEtfEncodeFrame::Fun {
                         root,
+                        env_len,
                         next,
                         release,
                         begun,
@@ -1656,6 +1667,7 @@ impl SelectedEtfContinuation {
                         &mut stream,
                         &mut frames,
                         &mut self.iovec_sources,
+                        matches!(self.purpose, SelectedEtfPurpose::ExternalSize),
                     );
                     match advance? {
                         SelectedEtfEncodeAdvance::Advanced(charged) => {
@@ -2035,7 +2047,7 @@ impl SelectedEtfContinuation {
                         let take =
                             (len - segment_offset).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
                         if with_current_category(AllocationCategory::Binary, || {
-                            copied.try_reserve_exact(take)
+                            copied.try_reserve(take)
                         })
                         .is_err()
                         {
@@ -2866,7 +2878,7 @@ fn append_nif_call_document_node(
 
 fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option<NifLoadTermRange> {
     let start = storage.len();
-    storage.try_reserve_exact(bytes.len()).ok()?;
+    storage.try_reserve(bytes.len()).ok()?;
     storage.extend_from_slice(bytes);
     Some(NifLoadTermRange::new(start, storage.len()))
 }
@@ -2901,7 +2913,7 @@ fn build_nif_call_document(
                 } else {
                     let (sign, limbs) = value.to_u64_digits();
                     let start = parts.limbs.len();
-                    parts.limbs.try_reserve_exact(limbs.len()).ok()?;
+                    parts.limbs.try_reserve(limbs.len()).ok()?;
                     parts.limbs.extend(limbs);
                     NifLoadTermNodeKind::BigInt {
                         sign: if sign == num_bigint::Sign::Minus {
@@ -2960,7 +2972,7 @@ fn build_nif_call_document(
             } => {
                 children = field_names.len();
                 let start = parts.native_field_names.len();
-                parts.native_field_names.try_reserve_exact(children).ok()?;
+                parts.native_field_names.try_reserve(children).ok()?;
                 parts.native_field_names.extend(field_names.iter().cloned());
                 let mut indices = Vec::new();
                 indices.try_reserve_exact(children).ok()?;
