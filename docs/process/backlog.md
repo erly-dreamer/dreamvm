@@ -828,26 +828,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   lower them through `runtime_system_info.rs` / `system.rs`, and route in `dreamvm-bif-erlang` matching
   OTP `erts/emulator/beam/erl_bif_info.c`.
 
-- **Rust-host link, unlink and monitor aimed at an owner-migrating process panic
-  the source scheduler.** While a BEAM process moves between schedulers its
-  source slot keeps `Membership::Migrating` with no body until the destination
-  acknowledges. In production `ResidentStore::observe` on that pid reaches
-  `current_address`, finds no body and returns `StaleDirectory`; only the
-  `#[cfg(test)]` branch in `observe` answers `Ok(None)`, so unit tests cannot see
-  it. A `HostOp::Link`/`Unlink`/`Monitor` for a `Moving` local pid declines
-  `try_route_cross_sched`, falls back to the co-resident `ResidentOps`, and the
-  `.expect("... retain coherent resident addresses")` in the kernel `link`,
-  `unlink` and `monitor` backends panics the scheduler thread. Trigger:
-  `process_flag(scheduler, N)` (or a `schedulers_online` evacuation) racing a
-  Rust-host relationship operation on the source scheduler. Shape: resolve the
-  route in `apply_process_link`, `apply_process_unlink` and `apply_process_monitor`
-  and keep the `HostOp` at the FIFO head as a retry while the route is `Moving`
-  (link and unlink need a retained-head queue like
-  `retain_pending_host_monitor`), turn those `expect`s into a typed refusal,
-  delete the `#[cfg(test)]` branch in `observe` so tests see the production
-  answer, and audit the other `ResidentOps` read/write sites that `expect` on the
-  same `Err` (`visit_any_process*` and about 115 callers).
-
 - **jiffy `copy_strings` and sub-binary decoding.** jiffy returns decoded
   strings as sub-binaries of the input unless `copy_strings` is set, so a small
   string keeps the whole input alive. DREAM always builds an owned copy and

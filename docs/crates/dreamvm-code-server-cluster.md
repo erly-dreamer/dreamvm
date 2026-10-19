@@ -64,14 +64,21 @@ the v0.5 critical path).
    slot hostage. A node that learns its specific coordinator went down
    (`on_nodedown`) fast-paths the self-abort rather than waiting out the timer;
    the timer is the catch-all for losses it cannot attribute.
+   Because a participant that reported `prepared` is in doubt (the coordinator
+   may already have decided commit and broadcast it to other peers), the
+   participant records its self-aborted update in a bounded history. If a
+   delayed commit subsequently arrives for that update, the machine emits
+   `ClusterReloadAction::Divergence { update_id }` rather than silently
+   ignoring it, alerting the driver to the version split. If an abort arrives,
+   the in-doubt history entry is cleared.
 
 ### Sans-io: a pure state machine + an action list
 
 `ClusterReload` is a *pure* (sans-io, non-async) state machine. Feeding it
 events (`submit`, `on_message`, `on_nodedown`, `tick`) returns a `Vec` of
 `ClusterReloadAction`s describing *what the node should do*: `Broadcast`,
-`ReplyToCoordinator`, `Commit`, `DriveCodeChange`, `Rollback`. It performs no
-I/O.
+`ReplyToCoordinator`, `Commit`, `DriveCodeChange`, `Rollback`, `Divergence`. It
+performs no I/O.
 
 The *driver*, the scheduler that owns the `DreamNode` (L9, gossip transport +
 nodedown) and the `CodeServer` (L7, the registry), executes those actions:

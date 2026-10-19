@@ -10058,3 +10058,27 @@ fn parse_resident_ets_create_options_respects_otp_decentralized_counters_rules()
     assert_eq!(opts7.table_type, dreamvm_ets::TableType::OrderedSet);
     assert!(!opts7.decentralized_counters);
 }
+
+#[test]
+fn module_is_sticky_recovers_from_poisoned_code_server_mutex() {
+    use dreamvm_process::ProcessTable;
+    let atoms = Arc::new(make_atom_table());
+    let mut table = ProcessTable::new(Arc::clone(&atoms));
+    let providers = ProcessBifTable::new();
+    let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+
+    let code_server = Arc::new(Mutex::new(dreamvm_code_server::CodeServer::new(
+        dreamvm_term::VmIdentityDomain::new(),
+        Arc::clone(&atoms),
+    )));
+    let cs_clone = Arc::clone(&code_server);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = cs_clone.lock().unwrap();
+        panic!("simulated panic holding CodeServer lock to poison the mutex");
+    }));
+    assert!(code_server.is_poisoned());
+
+    context.code_server = Some(code_server);
+    let mod_atom = erly_symbols::Atom::known("lists");
+    assert!(!module_is_sticky(&context, &mod_atom));
+}

@@ -211,6 +211,18 @@ pub enum ClusterReloadAction {
         /// Why the reverse migration is impossible (atom-friendly).
         reason: String,
     },
+    /// A commit arrived for an update that the participant already self-aborted
+    /// (via deadline expiration in `tick` or `on_nodedown` of its coordinator).
+    ///
+    /// In 2PC, a participant that voted yes is in doubt; if it unilaterally
+    /// released its staging to prevent a slot-hostage condition, a later matching
+    /// commit means other participants may have installed the update while this
+    /// node rolled back. The machine reports this as a loud divergence action
+    /// rather than silently dropping the commit.
+    Divergence {
+        /// The update that was committed elsewhere but rolled back locally.
+        update_id: UpdateId,
+    },
 }
 
 /// Which direction a `code_change/3` drive runs: a forward upgrade or a reverse
@@ -363,6 +375,10 @@ pub struct ClusterReload {
     local_node: String,
     config: ClusterReloadConfig,
     phase: Phase,
+    /// Bounded history of participant-side self-aborted updates and their
+    /// coordinators. If a commit arrives late for an update in this list,
+    /// the node emits `Divergence` rather than silently ignoring it.
+    aborted_locally: Vec<(UpdateId, String)>,
 }
 
 impl ClusterReload {
@@ -372,6 +388,7 @@ impl ClusterReload {
             local_node: local_node.into(),
             config,
             phase: Phase::Idle,
+            aborted_locally: Vec::new(),
         }
     }
 
@@ -772,7 +789,17 @@ impl ClusterReload {
         let staged =
             match self.take_prepared_for(update_id, StagedKindTag::Forward, coordinator_node) {
                 Some(s) => s,
-                None => return Vec::new(),
+                None => {
+                    if let Some(pos) = self
+                        .aborted_locally
+                        .iter()
+                        .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+                    {
+                        self.aborted_locally.remove(pos);
+                        return vec![ClusterReloadAction::Divergence { update_id }];
+                    }
+                    return Vec::new();
+                }
             };
         let (repr, bytecode) = match staged.kind {
             StagedKind::Forward { repr, bytecode } => (repr, bytecode),
@@ -805,7 +832,17 @@ impl ClusterReload {
         let staged =
             match self.take_prepared_for(update_id, StagedKindTag::Rollback, coordinator_node) {
                 Some(s) => s,
-                None => return Vec::new(),
+                None => {
+                    if let Some(pos) = self
+                        .aborted_locally
+                        .iter()
+                        .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+                    {
+                        self.aborted_locally.remove(pos);
+                        return vec![ClusterReloadAction::Divergence { update_id }];
+                    }
+                    return Vec::new();
+                }
             };
         vec![
             ClusterReloadAction::RollbackCommit {
@@ -853,6 +890,13 @@ impl ClusterReload {
         update_id: UpdateId,
         coordinator_node: &str,
     ) -> Vec<ClusterReloadAction> {
+        if let Some(pos) = self
+            .aborted_locally
+            .iter()
+            .position(|(id, coord)| *id == update_id && coord == coordinator_node)
+        {
+            self.aborted_locally.remove(pos);
+        }
         match &self.phase {
             Phase::Prepared {
                 update_id: id,
@@ -934,6 +978,8 @@ impl ClusterReload {
                 // avoid over-aborting, retain the coordinator node and compare.
                 if staged.coordinator == down_node {
                     let update_id = *update_id;
+                    let coordinator = staged.coordinator.clone();
+                    self.record_aborted_locally(update_id, coordinator);
                     self.phase = Phase::Idle;
                     vec![ClusterReloadAction::Rollback { update_id }]
                 } else {
@@ -953,16 +999,26 @@ impl ClusterReload {
     pub fn tick(&mut self, now: Instant) -> Vec<ClusterReloadAction> {
         if let Phase::Prepared {
             update_id,
+            staged,
             deadline,
-            ..
         } = &self.phase
             && deadline.is_some_and(|deadline| now >= deadline)
         {
             let update_id = *update_id;
+            let coordinator = staged.coordinator.clone();
+            self.record_aborted_locally(update_id, coordinator);
             self.phase = Phase::Idle;
             return vec![ClusterReloadAction::Rollback { update_id }];
         }
         Vec::new()
+    }
+
+    fn record_aborted_locally(&mut self, update_id: UpdateId, coordinator: String) {
+        const MAX_ABORTED_HISTORY: usize = 32;
+        if self.aborted_locally.len() >= MAX_ABORTED_HISTORY {
+            self.aborted_locally.remove(0);
+        }
+        self.aborted_locally.push((update_id, coordinator));
     }
 
     // -----------------------------------------------------------------------
@@ -2108,5 +2164,92 @@ mod tests {
             "forward commit on rollback staging is a no-op"
         );
         assert!(!part.is_idle(), "the rollback staging is left intact");
+    }
+
+    #[test]
+    fn late_commit_after_timeout_self_abort_emits_divergence() {
+        let t0 = Instant::now();
+        let config = ClusterReloadConfig {
+            prepare_timeout: Duration::from_millis(50),
+        };
+        let mut part = ClusterReload::new("b@h", config);
+        part.on_message(forward_prepare(10, None), "a@h", t0, SlotStatus::Ready);
+        let rollbacks = part.tick(t0 + Duration::from_millis(100));
+        assert!(matches!(
+            rollbacks.as_slice(),
+            [ClusterReloadAction::Rollback { update_id: 10 }]
+        ));
+        assert!(part.is_idle());
+
+        let late_commit = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 10 },
+            "a@h",
+            t0 + Duration::from_millis(200),
+            SlotStatus::Ready,
+        );
+        assert!(
+            matches!(
+                late_commit.as_slice(),
+                [ClusterReloadAction::Divergence { update_id: 10 }]
+            ),
+            "late commit after timeout self-abort must emit Divergence; got {late_commit:?}"
+        );
+    }
+
+    #[test]
+    fn late_commit_after_nodedown_self_abort_emits_divergence() {
+        let t0 = Instant::now();
+        let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
+        part.on_message(forward_prepare(11, None), "a@h", t0, SlotStatus::Ready);
+        let nodedown_actions = part.on_nodedown("a@h");
+        assert!(matches!(
+            nodedown_actions.as_slice(),
+            [ClusterReloadAction::Rollback { update_id: 11 }]
+        ));
+        assert!(part.is_idle());
+
+        let late_commit = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 11 },
+            "a@h",
+            t0,
+            SlotStatus::Ready,
+        );
+        assert!(
+            matches!(
+                late_commit.as_slice(),
+                [ClusterReloadAction::Divergence { update_id: 11 }]
+            ),
+            "late commit after coordinator nodedown self-abort must emit Divergence; got {late_commit:?}"
+        );
+    }
+
+    #[test]
+    fn abort_after_self_abort_clears_in_doubt_state_without_divergence() {
+        let t0 = Instant::now();
+        let config = ClusterReloadConfig {
+            prepare_timeout: Duration::from_millis(50),
+        };
+        let mut part = ClusterReload::new("b@h", config);
+        part.on_message(forward_prepare(12, None), "a@h", t0, SlotStatus::Ready);
+        let _ = part.tick(t0 + Duration::from_millis(100));
+        assert!(part.is_idle());
+
+        // Coordinator sends Abort -> clears in-doubt record
+        let abort_actions = part.on_message(
+            ClusterReloadMsg::Abort { update_id: 12 },
+            "a@h",
+            t0,
+            SlotStatus::Ready,
+        );
+        assert!(abort_actions.is_empty());
+
+        // Subsequent Commit finds no record -> empty actions, no divergence
+        let late_commit = part.on_message(
+            ClusterReloadMsg::Commit { update_id: 12 },
+            "a@h",
+            t0,
+            SlotStatus::Ready,
+        );
+        assert!(late_commit.is_empty());
     }
 }

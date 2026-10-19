@@ -302,11 +302,11 @@ fn bounded_prepare_self_aborts_after_timeout() {
 }
 
 // ---------------------------------------------------------------------------
-// A late commit after self-abort is a no-op (the slot is already released).
+// A late commit after self-abort raises a loud divergence action.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn commit_after_self_abort_is_ignored() {
+fn commit_after_self_abort_raises_divergence() {
     let start = Instant::now();
     let config = ClusterReloadConfig {
         prepare_timeout: Duration::from_millis(10),
@@ -329,17 +329,23 @@ fn commit_after_self_abort_is_ignored() {
     let _ = part.tick(start + Duration::from_secs(1));
     assert!(part.is_idle());
 
-    // A commit arriving late finds no staging -> no actions, nothing installed.
+    // A commit arriving late finds the self-aborted record -> emits Divergence.
     let late = part.on_message(
         ClusterReloadMsg::Commit { update_id: 4 },
         "a@h",
         start,
         SlotStatus::Ready,
     );
-    assert!(late.is_empty(), "late commit after self-abort is a no-op");
+    assert!(
+        matches!(
+            late.as_slice(),
+            [ClusterReloadAction::Divergence { update_id: 4 }]
+        ),
+        "late commit after self-abort must emit Divergence; got {late:?}"
+    );
     assert!(
         cs.entry(&module_atom()).is_none(),
-        "nothing installed by a no-op commit"
+        "nothing installed by a diverged commit"
     );
 }
 

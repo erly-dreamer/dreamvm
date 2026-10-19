@@ -81,6 +81,7 @@ pub(super) enum SelectedSystemMonitorEvent {
         process: DreamPid,
         elapsed_ms: u64,
         in_mfa: Option<SelectedSystemMonitorMfa>,
+        out_mfa: Option<SelectedSystemMonitorMfa>,
     },
     LongMessageQueue {
         process: DreamPid,
@@ -164,9 +165,10 @@ impl Encode for SelectedSystemMonitorEvent {
                 process,
                 elapsed_ms,
                 in_mfa,
+                out_mfa,
             } => {
                 let properties = context.nil()?;
-                let out = context.atom(erly_symbols::Atom::known("undefined"))?;
+                let out = Self::encode_mfa(context, out_mfa)?;
                 let properties = Self::encode_property(context, "out", out, properties)?;
                 let input = Self::encode_mfa(context, in_mfa)?;
                 let properties = Self::encode_property(context, "in", input, properties)?;
@@ -477,5 +479,84 @@ mod selected_ets_owner_transfer_tests {
         let (tx, _rx) = std::sync::mpsc::channel();
         let sender = dreamvm_node_substrate::HostOpSender::without_wake_in_domain(tx, vm);
         assert!(!queue_selected_ets_owner_transfer(&sender, transfer));
+    }
+
+    #[test]
+    fn long_schedule_encodes_in_and_out_mfa_properties() {
+        let scheduler =
+            crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                .unwrap();
+        let pid = scheduler
+            .kernel
+            .state()
+            .identity_domain()
+            .mint_pid(1, 0)
+            .unwrap();
+        let event = SelectedSystemMonitorEvent::LongSchedule {
+            process: pid,
+            elapsed_ms: 42,
+            in_mfa: Some(SelectedSystemMonitorMfa {
+                module: erly_symbols::Atom::known("mod_in"),
+                function: erly_symbols::Atom::known("fn_in"),
+                arity: 1,
+            }),
+            out_mfa: Some(SelectedSystemMonitorMfa {
+                module: erly_symbols::Atom::known("mod_out"),
+                function: erly_symbols::Atom::known("fn_out"),
+                arity: 2,
+            }),
+        };
+        let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_owned(event)
+            .unwrap_or_else(|_| panic!("long_schedule event must encode"));
+        let (roles, plan) = recipe.into_parts();
+        let (owned, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            scheduler.kernel.state().term_domain_lease(),
+            roles,
+            plan,
+            |atom: erly_symbols::Atom| scheduler.atom_table().intern(atom.as_str()),
+        )
+        .unwrap_or_else(|_| panic!("long_schedule plan must build"));
+        assert!(!incident);
+        let etf = dreamvm_etf::owned_to_etf(owned).expect("convert to ETF");
+        let erly_etf::Term::Tuple(elems) = &etf else {
+            panic!("expected 4-tuple monitor event, got {etf:?}");
+        };
+        assert_eq!(elems.len(), 4);
+        assert_eq!(
+            elems[0],
+            erly_etf::Term::Atom(erly_symbols::Atom::known("monitor"))
+        );
+        assert_eq!(
+            elems[2],
+            erly_etf::Term::Atom(erly_symbols::Atom::known("long_schedule"))
+        );
+        let erly_etf::Term::List { elements, .. } = &elems[3] else {
+            panic!("expected property list, got {:?}", elems[3]);
+        };
+        assert_eq!(
+            elements.as_slice(),
+            &[
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("timeout")),
+                    erly_etf::Term::SmallInteger(42),
+                ]),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("in")),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("mod_in")),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("fn_in")),
+                        erly_etf::Term::SmallInteger(1),
+                    ]),
+                ]),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("out")),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("mod_out")),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("fn_out")),
+                        erly_etf::Term::SmallInteger(2),
+                    ]),
+                ]),
+            ]
+        );
     }
 }

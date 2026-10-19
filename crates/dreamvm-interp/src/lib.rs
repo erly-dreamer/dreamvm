@@ -8472,7 +8472,7 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
     let flagged = ctx
         .code_server
         .as_deref()
-        .map(|mu| mu.lock().unwrap())
+        .map(|mu| mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         .as_deref()
         .is_some_and(|server| server.is_flagged_sticky(m));
     if !flagged {
@@ -8487,7 +8487,7 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
     let in_code_server = ctx
         .code_server
         .as_deref()
-        .map(|mu| mu.lock().unwrap())
+        .map(|mu| mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         .as_deref()
         .is_some_and(|server| server.is_loaded(m));
     in_module_table || in_code_server

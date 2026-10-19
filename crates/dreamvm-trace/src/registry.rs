@@ -662,23 +662,19 @@ pub struct TraceRegistry {
     /// Per-pid call-time cursor: the instrumented MFA currently executing in
     /// that pid plus when it was entered (microseconds, monotonic).
     ///
-    /// Mirrors the enter-side of OTP's per-process `process_breakpoint_trace_t`
-    /// (`pbt`, the `ERTS_PROC_GET_CALL_TIME` slot): on each call-enter the
-    /// previously active instrumented MFA's elapsed time (`now - entered`) is
-    /// flushed into its accumulator, then the cursor advances to the new callee
-    /// at `now`. A single slot per pid (not a stack), so this charges each
-    /// instrumented MFA the wall time from its entry until the *next*
-    /// instrumented call in the same pid: bounded, leak-free, and requiring no
-    /// return-pairing (which would entangle the interpreter's tail-call
-    /// machinery). The per-pid CALL COUNT is exact regardless; the microseconds
-    /// are wall-volatile (asserted present, never by value, per the eprof
-    /// differential discipline).
+    /// Mirrors OTP's per-process `process_breakpoint_trace_t` (`pbt`, the
+    /// `ERTS_PROC_GET_CALL_TIME` slot) with mark-and-restore exclusive accounting:
+    /// - On instrumented call-enter, the active caller's elapsed time
+    ///   (`now - entered`) is flushed into its accumulator, the previous
+    ///   `(mfa, incarnation)` is saved in the call frame's `SelectedCallProfileMark`,
+    ///   and the cursor switches to the callee at `now`.
+    /// - On return (`restore_selected_call_profiles`), the callee's elapsed delta is
+    ///   flushed, and the saved caller `(mfa, incarnation)` is restored into the
+    ///   cursor with a fresh `now` timestamp baseline (or removed if there was no
+    ///   prior instrumented caller), charging self/exclusive time to each MFA.
     ///
-    /// OTP keeps the slot in process-local PSD and additionally restores the
-    /// caller on `return_to` for *exclusive* (self) time; DREAM keeps the slot
-    /// in the registry keyed by pid and drops the return-restore refinement.
-    ///
-    /// OTP analog: `erts_trace_call_acc`.
+    /// OTP analog: `erts_trace_call_acc` + `erts_call_trace_return` in
+    /// `erts/emulator/beam/beam_bp.c`.
     pub call_time_cursors: HashMap<ErlPid, CallTimeFrame>,
     /// MFAs for which call-memory tracking is enabled (`tprof` `call_memory`
     /// type, OTP 27+).
@@ -716,17 +712,21 @@ pub struct TraceRegistry {
     /// that pid plus the process's cumulative allocated-word count when it was
     /// entered.
     ///
-    /// The `call_memory` analogue of [`Self::call_time_cursors`]: a single slot
-    /// per pid (not a stack). On each instrumented call-enter the previously
-    /// active MFA's allocated-word delta (`now_words - entered_words`) is flushed
-    /// into its accumulator, then the cursor advances to the new callee at the
-    /// current word count. This charges each instrumented MFA the words
-    /// allocated from its entry until the *next* instrumented call in the same
-    /// pid: bounded, leak-free, no return-pairing required, mirroring the
-    /// `call_time` model exactly.
+    /// The `call_memory` analogue of [`Self::call_time_cursors`], implementing the
+    /// mark-and-restore exclusive accounting model:
+    /// - On instrumented call-enter, the active caller's allocated-word delta
+    ///   (`now_words - entered_words`) is flushed into its accumulator, the
+    ///   previous `(mfa, incarnation)` is saved in the call frame's
+    ///   `SelectedCallProfileMark`, and the cursor switches to the callee at the
+    ///   current allocated words.
+    /// - On return (`restore_selected_call_profiles`), the callee's allocated
+    ///   delta is flushed, and the saved caller `(mfa, incarnation)` is restored
+    ///   into the cursor with the current allocated-word baseline (or removed if
+    ///   there was no prior instrumented caller), charging exclusive memory
+    ///   allocations to each MFA.
     ///
-    /// OTP analog: `erts_trace_call_acc` with the `ERTS_PSD_CALL_MEMORY_BP`
-    /// slot; `accum` is `get_allocated_words(c_p, pbt->allocated)`.
+    /// OTP analog: `erts_trace_call_acc` with `ERTS_PSD_CALL_MEMORY_BP` and
+    /// `erts_call_trace_return` in `erts/emulator/beam/beam_bp.c`.
     pub call_memory_cursors: HashMap<ErlPid, CallMemoryFrame>,
     /// Sole per-session tracee membership, effective flags, and exact tracer association.
     /// The last tuple field records when this tracee joined the session;

@@ -56,8 +56,9 @@ use crate::{DirectSpawnError, EntryPoint, RunResult, Scheduler, Task};
 use helpers::max_heap_size_do_kill;
 
 use helpers::{
-    SelectedSystemMonitorEvent, check_long_msgq_edges, queue_selected_system_monitor_event,
-    selected_profile_mfa_at_ip, selected_schedule_mfa, selected_system_monitor_mfa_at_ip,
+    SelectedSystemMonitorEvent, SelectedSystemMonitorMfa, check_long_msgq_edges,
+    queue_selected_system_monitor_event, selected_profile_mfa_at_ip, selected_schedule_mfa,
+    selected_system_monitor_mfa_at_ip,
 };
 
 use module_load::{AutoloadFailure, AutoloadRequest};
@@ -5792,7 +5793,7 @@ impl Scheduler {
         let mut selected_trap_retry_exclusions = Vec::new();
         // No resident word, Task borrow or resource owner crosses retirement.
         // This records only the original slot's exact identity and accounting.
-        let mut same_slot: Option<(
+        type SameSlotContinuation = (
             dreamvm_term::Pid,
             crate::resident_store::ResidentAddress,
             i32,
@@ -5800,7 +5801,9 @@ impl Scheduler {
             std::time::Duration,
             u32,
             usize,
-        )> = None;
+            Option<Option<SelectedSystemMonitorMfa>>,
+        );
+        let mut same_slot: Option<SameSlotContinuation> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
         let mut same_slot_native_settlement = None;
 
@@ -6254,6 +6257,22 @@ impl Scheduler {
                     std::sync::Arc::clone(&slot.env.vm_registries),
                     erl_pid.clone(),
                 );
+                let long_schedule_timing_on =
+                    dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+                        &slot.env.vm_registries,
+                    );
+                let pre_long_schedule_mfa = resuming_slot
+                    .as_ref()
+                    .and_then(|state| state.7.clone())
+                    .or_else(|| {
+                        long_schedule_timing_on.then(|| {
+                            let module = task
+                                .interp
+                                .current_dispatch_activated_module()
+                                .unwrap_or(task.module.as_ref());
+                            selected_system_monitor_mfa_at_ip(module, task.interp.ip)
+                        })
+                    });
                 if resuming_slot.is_none() {
                     slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
                 }
@@ -6402,7 +6421,7 @@ impl Scheduler {
                 }
 
                 macro_rules! emit_slot_long_schedule {
-                    ($elapsed:expr, $mfa:expr) => {{
+                    ($elapsed:expr, $in_mfa:expr, $out_mfa:expr) => {{
             if let Some(slot_elapsed) = $elapsed {
                 // Check long_schedule threshold.
                 // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
@@ -6429,10 +6448,8 @@ impl Scheduler {
                             let event = SelectedSystemMonitorEvent::LongSchedule {
                                 process: erl_pid.clone(),
                                 elapsed_ms: slot_elapsed.as_millis() as u64,
-                                in_mfa: ($mfa)
-                                    .as_ref()
-                                    .expect("an armed long-schedule hook retains its MFA snapshot")
-                                    .clone(),
+                                in_mfa: ($in_mfa).as_ref().cloned().flatten(),
+                                out_mfa: ($out_mfa).as_ref().cloned().flatten(),
                             };
                             let _ = queue_selected_system_monitor_event(
                                 active_kernel.system_monitor_sender(),
@@ -6478,21 +6495,19 @@ impl Scheduler {
                             slot.pending_profile_events.push(event);
                         }
                     }
-                    let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
-                        &slot.env.vm_registries,
-                    );
-                    let mfa = timing_on.then(|| {
-                        task.interp
+                    let mfa = long_schedule_timing_on.then(|| {
+                        let module = task
+                            .interp
                             .current_dispatch_activated_module()
-                            .and_then(|module| {
-                                selected_system_monitor_mfa_at_ip(module, task.interp.ip)
-                            })
+                            .unwrap_or(task.module.as_ref());
+                        selected_system_monitor_mfa_at_ip(module, task.interp.ip)
                     });
                     emit_slot_long_schedule!(
-                        timing_on.then(|| resuming_slot
+                        long_schedule_timing_on.then(|| resuming_slot
                             .as_ref()
                             .expect("cleanup epilogue retains its slot")
                             .4),
+                        pre_long_schedule_mfa,
                         mfa
                     );
                     finish_slot!(if resuming_incident {
@@ -7080,10 +7095,6 @@ impl Scheduler {
                 };
                 dreamvm_gc::set_stack_words(task.interp.stack_words);
 
-                let long_schedule_timing_on =
-                    dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
-                        &slot.env.vm_registries,
-                    );
                 let mut slot_timing_on;
 
                 // Drive the process for one slot via the dispatcher.
@@ -10180,6 +10191,7 @@ impl Scheduler {
                             + slot_elapsed.unwrap_or_default(),
                         slot_steps,
                         zero_charge_lexical_root_admissions,
+                        pre_long_schedule_mfa.clone(),
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -10218,6 +10230,7 @@ impl Scheduler {
                         prior_elapsed + slot_elapsed.unwrap_or_default(),
                         resuming_slot.as_ref().map_or(0, |state| state.5),
                         zero_charge_lexical_root_admissions,
+                        pre_long_schedule_mfa.clone(),
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -10240,11 +10253,11 @@ impl Scheduler {
                     let post_slot_ip = task.interp.ip;
 
                     let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
-                        task.interp
+                        let module = task
+                            .interp
                             .current_dispatch_activated_module()
-                            .and_then(|module| {
-                                selected_system_monitor_mfa_at_ip(module, post_slot_ip)
-                            })
+                            .unwrap_or(task.module.as_ref());
+                        selected_system_monitor_mfa_at_ip(module, post_slot_ip)
                     });
                     // Module loads publish their exact activated owner through the
                     // composite registry immediately. The interpreter removes a
@@ -10324,15 +10337,16 @@ impl Scheduler {
 
                     // system_monitor({long_schedule, N}) hook.
                     //
-                    // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,undefined}]}`
+                    // Emit `{monitor, Pid, long_schedule, [{timeout,T},{in,{M,F,A}},{out,{M2,F2,A2}}]}`
                     // when the wall-clock slot time exceeds the configured threshold.
                     //
                     // OTP: `check_monitor_long_schedule` in `beam_common.c:347` checks
                     // `erts_system_monitor_long_schedule` after each process context-out.
                     // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
-                    // DREAM approximates with the module/function at the current IP.
+                    // DREAM captures `in` at schedule-in and `out` at schedule-out.
                     emit_slot_long_schedule!(
                         long_schedule_timing_on.then_some(slot_elapsed).flatten(),
+                        pre_long_schedule_mfa,
                         post_long_schedule_mfa
                     );
 

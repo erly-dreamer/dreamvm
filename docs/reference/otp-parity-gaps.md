@@ -12,13 +12,17 @@ compatibility matrix and the relevant crate's current-capability documentation.
 
 OTP pin: **29.0.5**.
 
-> **Two crash-avoidance deviations**, both where OTP crashes rather than answering.
+> **Three crash-avoidance deviations**, each where OTP crashes rather than answering.
 > `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
 > segfaults OTP 29.0.5; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
 > that OTP's own encoder built and stays up. A hand-assembled `bs_init_writable`
 > with a valid OTP-small hint above DREAM's binary limit
 > enters OTP's fatal binary allocator; DREAM raises catchable
-> `error:system_limit` before allocating. These choices favour
+> `error:system_limit` before allocating. When dynamic atom creation reaches
+> the configured `+t` atom-table cap, OTP 29.0.5 aborts the entire emulator via
+> `erts_exit(ERTS_DUMP_EXIT, "no more index entries in atom_tab ...")` whereas
+> DREAM raises catchable `error:system_limit` in the creating process (or drops
+> the peer connection on inbound distribution decode) and stays up. These choices favour
 > resilience over bug-for-bug replication of an upstream crash. The strongest
 > safe evidence for each deviation is named below; the fatal huge-allocation
 > case is source-locked rather than executed against OTP. All remain
@@ -264,6 +268,36 @@ actually returns.
   for a frame no released VM emits. A conforming peer is unaffected; an
   argument-count versus MFA-arity mismatch is not a deviation, because OTP
   ignores the arity field and DREAM does too.
+
+- Atom-table cap exhaustion raises catchable `error:system_limit` rather than
+  aborting the emulator. When dynamic atom creation (`list_to_atom/1`,
+  `binary_to_atom/1,2`, `binary_to_term/1,2`) would push the table past the `+t`
+  limit, pinned OTP 29.0.5 terminates the entire emulator via `erts_exit`
+  (`erts/emulator/beam/index.c::index_put_entry`), writing a crash dump and killing
+  every process on the node. DREAM checks the atom-table cap first and returns
+  `AtomTableError::CapExceeded` (`crates/dreamvm-atom-table/src/lib.rs:216-223`),
+  which runtime callers translate into a catchable `error:system_limit`
+  in the creating process (or `DistError::AtomCapExceeded` connection drop on
+  inbound distribution decode) while the VM and all sibling processes keep
+  running. This choice reflects DREAM's resilience posture
+  (`docs/stewardship/resilience.md`, `docs/crates/dreamvm-atom-table.md:60-64`) and
+  the multi-VM model where aborting the OS process would tear down unrelated
+  in-process VMs and host services. Pinned by unit tests in
+  `crates/dreamvm-atom-table/src/lib.rs` (`cap_exceeded_returns_error`) and
+  distribution tests in `crates/dreamvm-distribution/src/router.rs`.
+
+- `dreamvm_net_kernel` answers unhandled `gen_server` calls with `{error, unsupported}`
+  immediately instead of timing out. OTP's `net_kernel` handles its known request
+  tuples and answers everything else with `{noreply, State}`
+  (`lib/kernel/src/net_kernel.erl:1341-1342`), so a caller using
+  `gen_server:call(net_kernel, UnknownReq)` blocks until its call timeout
+  (default 5000 ms) and exits `{timeout, {gen_server, call, ...}}`. DREAM's
+  `dreamvm_net_kernel` surrogate answers unhandled calls with
+  `{reply, {error, unsupported}, State}` (`dreamvm_net_kernel.erl:135-136`)
+  immediately, failing fast on unsupported distribution control requests rather
+  than freezing the caller for 5 seconds. Documented in
+  `crates/dreamvm-sched/sources/dreamvm_net_kernel.erl:35` and exercised in
+  `crates/dreamvm-cli/tests/dream_remsh_target_pty.rs:250`.
 
 ### Open work and follow-ons
 

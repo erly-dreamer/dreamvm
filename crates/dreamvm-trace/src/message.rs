@@ -175,19 +175,22 @@ pub struct SystemMonitorSnapshot {
 
     /// `busy_port` boolean flag.
     ///
-    /// When set, a process suspended trying to send to a busy port fires
-    /// `{monitor, SusPid, busy_port, Port}`. DREAM has no port output-queue
-    /// back-pressure (no busy-queue watermark, no send-suspension), so the
-    /// trigger condition does not arise; the flag is parsed and round-tripped
-    /// for BEAM-compat of the option surface.
+    /// When set, a process suspended while sending to or commanding a local port
+    /// whose output queue has crossed its high watermark fires
+    /// `{monitor, SusPid, busy_port, Port}` (constructed via
+    /// `dreamvm_port::prepare_selected_busy_port_plan` and drained by
+    /// `dreamvm-sched`).
     ///
     /// OTP: `system_monitor.flags.busy_port`.
     pub busy_port: bool,
 
     /// `busy_dist_port` boolean flag.
     ///
-    /// The distribution-port equivalent of [`Self::busy_port`]; same DREAM
-    /// no-trigger rationale.
+    /// When set, a process suspended on a distribution channel whose outbound
+    /// queue has crossed `+zdbbl` fires
+    /// `{monitor, SusPid, busy_dist_port, DistPort}` (constructed via
+    /// `dreamvm_port::prepare_selected_busy_dist_port_plan` and drained by
+    /// `dreamvm-sched`).
     ///
     /// OTP: `system_monitor.flags.busy_dist_port`.
     pub busy_dist_port: bool,
