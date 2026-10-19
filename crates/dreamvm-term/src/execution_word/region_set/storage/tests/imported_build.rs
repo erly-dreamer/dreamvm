@@ -5590,11 +5590,16 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             let observation = receiver.heap_word_observation();
             assert_eq!((observation.young_words, observation.young_fragment_words), (words, fragments));
             assert_eq!(receiver.generation_word_lens().0, 3, "no physical filler words");
-            receiver.with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
+            let (first, second) = receiver.with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
                 assert_eq!(term.flat_copy_words(), Ok(copied as u64));
                 let first = term.tuple_element_word(0).unwrap().unwrap();
                 let second = term.tuple_element_word(1).unwrap().unwrap();
+                // These are private descriptor coordinates, not BEAM immediates.
                 assert_eq!(first == second, !message);
+                (first, second)
+            }).unwrap();
+            receiver.with_owner_term_ref_pair(first, second, |left, right| {
+                assert_eq!(left.same_tagged_word(&right).unwrap(), !message || leaf_words == 0);
             }).unwrap();
             receiver.close();
             assert_eq!(owner_projection_state(&sender), before);

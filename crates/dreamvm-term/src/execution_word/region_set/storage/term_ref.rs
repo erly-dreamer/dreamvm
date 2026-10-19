@@ -685,11 +685,13 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
     }
 
-    /// Compare two owner-joined values by their exact BEAM execution word.
+    /// Compare two owner-joined values by their exact BEAM identity.
     ///
-    /// This is the physical identity predicate used by
-    /// `erts_debug:same/2`, not semantic term equality. The words remain
-    /// private and both views must belong to the same resident owner.
+    /// This is the predicate used by `erts_debug:same/2`, not semantic term
+    /// equality. Internal PID and Port values are BEAM immediates, so their
+    /// canonical local identities compare independently of the private B5
+    /// descriptor coordinate. Boxed values require the same execution word.
+    /// Both views must belong to the same resident owner.
     ///
     /// # Errors
     ///
@@ -702,7 +704,22 @@ impl<'owner> RegionSetTermRef<'owner> {
         if !core::ptr::eq(self.owner, other.owner) {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
-        Ok(self.word == other.word)
+        if self.word == other.word {
+            return Ok(true);
+        }
+        Ok(match (self.external_descriptor()?, other.external_descriptor()?) {
+            (Some(ResidentDescriptorView::Pid(left)), Some(ResidentDescriptorView::Pid(right))) => {
+                left.identity.exact_local_identity_key().is_some_and(|identity| {
+                    right.identity.exact_local_identity_key().as_ref() == Some(&identity)
+                })
+            }
+            (Some(ResidentDescriptorView::Port(left)), Some(ResidentDescriptorView::Port(right))) => {
+                left.identity.exact_local_identity_key().is_some_and(|identity| {
+                    right.identity.exact_local_identity_key().as_ref() == Some(&identity)
+                })
+            }
+            _ => false,
+        })
     }
 
     /// Capture this value for one later terminal build in the same call.

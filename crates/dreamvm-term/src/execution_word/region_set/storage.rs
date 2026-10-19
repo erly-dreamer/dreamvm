@@ -10192,12 +10192,12 @@ impl RegionSetOwner {
 
     /// Observe qualified semantic occupancy and the original mature prefix.
     ///
-    /// The directory walk borrows each boxed numeric record once. Its slot age
+    /// The directory walk borrows each qualified numeric or identity record once. Its slot age
     /// selects the generation; reference aliases and cumulative construction
     /// reports do not select occupancy. No graph, workspace or owner is retained.
     ///
     /// # Panics
-    /// Panics if the published owner or its checked numeric records are invalid.
+    /// Panics if the published owner or its checked qualified records are invalid.
     #[doc(hidden)]
     #[must_use]
     pub fn heap_word_observation(&self) -> RegionSetHeapWordObservation {
@@ -10234,10 +10234,10 @@ impl RegionSetOwner {
                 generation: slot.generation,
                 kind: plan.kind,
             };
-            let numeric = self
+            let projected = self
                 .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
-                .expect("a published numeric record retains its validated payload");
-            let count = match numeric {
+                .expect("a published qualified record retains its validated payload");
+            let count = match projected {
                 ResidentDescriptorView::BigInt(integer) => {
                     normalized_bigint_heap_words(integer.limbs.len())
                         .expect("an allocated integer fits the semantic word quantity")
