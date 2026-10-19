@@ -38,6 +38,7 @@ fn compare_entry(entry: &str, expected: &str) {
             | "cold_message_edges"
             | "cold_message_edges_raw"
             | "float_message_edges_raw"
+            | "identity_message_edges_raw"
     ) {
         // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
         // the selected native-stack JIT without frame pointers, not all builds.
@@ -284,4 +285,62 @@ fn ordinary_float_message_numeric_rows_match_otp() {
 #[test]
 fn generated_port_down_copies_float_reason_edges() {
     compare_entry("float_port_monitor_reason", "{true,false,7}");
+}
+
+#[test]
+#[ignore = "ordinary identity Message copies and quantities differ from OTP"]
+fn ordinary_identity_message_numeric_rows_match_otp() {
+    // Complete pinned rows, including the zero-word internal identity cases.
+    // Keep copied words separate from the three original heap/mbuf placements.
+    let cases = [
+        ("local_pid", 110, true, 3, [223, 225, 224], [0, 0, 3]),
+        ("local_port", 110, true, 3, [223, 225, 224], [0, 0, 3]),
+        ("reference", 108, false, 9, [225, 218, 220], [0, 9, 9]),
+        ("external_pid", 107, false, 11, [225, 216, 218], [0, 11, 11]),
+        (
+            "external_port",
+            107,
+            false,
+            11,
+            [225, 216, 218],
+            [0, 11, 11],
+        ),
+        (
+            "external_reference",
+            106,
+            false,
+            13,
+            [225, 214, 216],
+            [0, 13, 13],
+        ),
+        (
+            "mixed_reference_float",
+            103,
+            false,
+            19,
+            [225, 208, 210],
+            [0, 19, 19],
+        ),
+    ];
+    let rows = cases.map(|(kind, first, same, copied, heaps, fragments)| {
+        let rows = (0..3).map(|index| {
+            let count = first + index;
+            let heap = heaps[index];
+            let fragment = fragments[index];
+            let off_heap = fragment != 0;
+            format!(
+                "{{{count},true,{same},{copied},{off_heap},[{{old_heap_block_size,0}},{{heap_block_size,233}},{{mbuf_size,{fragment}}},{{recent_size,0}},{{stack_size,4}},{{old_heap_size,0}},{{heap_size,{heap}}},{{bin_vheap_size,0}},{{bin_vheap_block_size,46422}},{{bin_old_vheap_size,0}},{{bin_old_vheap_block_size,46422}}]}}"
+            )
+        }).collect::<Vec<_>>().join(",");
+        format!("{{{kind},[{rows}]}}")
+    }).join(",");
+    compare_entry("identity_message_edges_raw", &format!("[{rows}]"));
+}
+
+#[test]
+fn internal_identity_roundtrips_remain_immediate() {
+    compare_entry(
+        "identity_immediate_roundtrips",
+        "[{pid,{true,true,0}},{port,{true,true,0}}]",
+    );
 }
