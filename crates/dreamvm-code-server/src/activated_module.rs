@@ -1,7 +1,7 @@
 //! VM-qualified executable module generation.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
@@ -99,6 +99,12 @@ pub struct ActivatedExecutionModule {
     /// Whether this module generation has line breakpoint instrumentation
     /// (matching OTP's `hdr->debugger_flags`).
     line_breakpoint_instrumented: AtomicBool,
+    /// Active coverage mode for this generation (CoverageMode as u8).
+    coverage_mode: AtomicU8,
+    /// Function-level coverage hit flags or invocation counters.
+    function_coverage: OnceLock<Box<[AtomicU64]>>,
+    /// Line-level coverage hit flags or execution counters.
+    line_coverage: OnceLock<Box<[AtomicU64]>>,
 }
 
 /// What a call site resolved to, valid while the callable epoch it was
@@ -284,6 +290,20 @@ impl ActivatedExecutionModule {
                 arity: function.arity,
             });
         }
+        let initial_coverage_mode = if module.coverage_table.force_line_counters {
+            dreamvm_term::CoverageMode::LineCounters
+        } else {
+            dreamvm_term::CoverageMode::None
+        };
+        let line_coverage = OnceLock::new();
+        if initial_coverage_mode.is_line_level() {
+            let _ = line_coverage.set(
+                (0..module.coverage_table.slots.len())
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+        }
         Ok(Arc::new(Self {
             module,
             atoms: activated_atoms.into_boxed_slice(),
@@ -296,6 +316,9 @@ impl ActivatedExecutionModule {
             plain_user_sites: OnceLock::new(),
             site_facts: OnceLock::new(),
             line_breakpoint_instrumented: AtomicBool::new(true),
+            coverage_mode: AtomicU8::new(initial_coverage_mode as u8),
+            function_coverage: OnceLock::new(),
+            line_coverage,
         }))
     }
 
@@ -309,6 +332,285 @@ impl ActivatedExecutionModule {
     pub fn set_line_breakpoint_instrumented(&self, instrumented: bool) {
         self.line_breakpoint_instrumented
             .store(instrumented, Ordering::Release);
+    }
+
+    /// Report whether this module generation has coverage instrumentation active.
+    #[inline]
+    #[must_use]
+    pub fn is_coverage_instrumented(&self) -> bool {
+        self.coverage_mode.load(Ordering::Relaxed) != 0
+    }
+
+    /// Report this module generation's coverage mode.
+    #[inline]
+    #[must_use]
+    pub fn coverage_mode(&self) -> dreamvm_term::CoverageMode {
+        dreamvm_term::CoverageMode::from_u8(self.coverage_mode.load(Ordering::Acquire))
+            .unwrap_or(dreamvm_term::CoverageMode::None)
+    }
+
+    /// Configure the module's coverage mode at load/activation time.
+    pub fn configure_coverage_mode(&self, requested_mode: dreamvm_term::CoverageMode) {
+        use dreamvm_term::CoverageMode;
+        let mode = if self.module.coverage_table.force_line_counters {
+            CoverageMode::LineCounters
+        } else if !self.module.coverage_table.has_executable_lines
+            && matches!(
+                requested_mode,
+                CoverageMode::Line | CoverageMode::LineCounters
+            )
+        {
+            CoverageMode::None
+        } else {
+            requested_mode
+        };
+
+        if mode.is_function_level() {
+            self.function_coverage.get_or_init(|| {
+                (0..self.module.functions.len())
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+        }
+        if mode.is_line_level() {
+            self.line_coverage.get_or_init(|| {
+                (0..self.module.coverage_table.slots.len())
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            });
+        }
+
+        self.coverage_mode.store(mode as u8, Ordering::Release);
+    }
+
+    /// Increment or set function coverage if function-level coverage is enabled.
+    #[inline]
+    pub fn record_function_coverage_at_entry_ip(&self, ip: usize) {
+        let mode = self.coverage_mode();
+        if !mode.is_function_level() {
+            return;
+        }
+        let Some(idx) = self.module.function_index_at_entry_ip(ip) else {
+            return;
+        };
+        let Some(counters) = self.function_coverage.get() else {
+            return;
+        };
+        let Some(counter) = counters.get(idx) else {
+            return;
+        };
+        match mode {
+            dreamvm_term::CoverageMode::Function => {
+                counter.store(1, Ordering::Relaxed);
+            }
+            dreamvm_term::CoverageMode::FunctionCounters => {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Increment or set line coverage if line-level coverage is enabled.
+    #[inline]
+    pub fn record_line_coverage_at_ip(&self, ip: usize) {
+        let mode = self.coverage_mode();
+        if !mode.is_line_level() {
+            return;
+        }
+        let Some(slot_idx) = self.module.coverage_table.slot_for_ip(ip) else {
+            return;
+        };
+        let Some(counters) = self.line_coverage.get() else {
+            return;
+        };
+        let Some(counter) = counters.get(slot_idx) else {
+            return;
+        };
+        match mode {
+            dreamvm_term::CoverageMode::Line => {
+                counter.store(1, Ordering::Relaxed);
+            }
+            dreamvm_term::CoverageMode::LineCounters => {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Inspect collected coverage data at the requested inspection level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExceptionSpec::Badarg`](dreamvm_bif_traits::ExceptionSpec::Badarg)
+    /// when the module's coverage mode is incompatible with `level`.
+    pub fn get_coverage(
+        &self,
+        level: dreamvm_term::CoverageLevel,
+    ) -> Result<
+        Vec<(dreamvm_term::CoverageKey, dreamvm_term::CoverageValue)>,
+        dreamvm_bif_traits::ExceptionSpec,
+    > {
+        use dreamvm_term::{CoverageKey, CoverageLevel, CoverageMode, CoverageValue};
+        let mode = self.coverage_mode();
+        match level {
+            CoverageLevel::Function => {
+                let mut res = Vec::new();
+                match mode {
+                    CoverageMode::Function => {
+                        let counters = self.function_coverage.get();
+                        for (i, func) in self.module.functions.iter().enumerate() {
+                            let Some(func_name) = self.atom(func.name) else {
+                                continue;
+                            };
+                            if func_name.atom().as_str() == "module_info" && func.arity <= 1 {
+                                continue;
+                            }
+                            let covered = counters
+                                .and_then(|c| c.get(i))
+                                .map(|cnt| cnt.load(Ordering::Relaxed) != 0)
+                                .unwrap_or(false);
+                            res.push((
+                                CoverageKey::Function(func_name.atom().clone(), func.arity),
+                                CoverageValue::Bool(covered),
+                            ));
+                        }
+                    }
+                    CoverageMode::FunctionCounters => {
+                        let counters = self.function_coverage.get();
+                        for (i, func) in self.module.functions.iter().enumerate() {
+                            let Some(func_name) = self.atom(func.name) else {
+                                continue;
+                            };
+                            if func_name.atom().as_str() == "module_info" && func.arity <= 1 {
+                                continue;
+                            }
+                            let count = counters
+                                .and_then(|c| c.get(i))
+                                .map(|cnt| cnt.load(Ordering::Relaxed))
+                                .unwrap_or(0);
+                            res.push((
+                                CoverageKey::Function(func_name.atom().clone(), func.arity),
+                                CoverageValue::Count(count),
+                            ));
+                        }
+                    }
+                    CoverageMode::Line | CoverageMode::LineCounters => {
+                        let counters = self.line_coverage.get();
+                        for (f_idx, func) in self.module.functions.iter().enumerate() {
+                            let Some(func_name) = self.atom(func.name) else {
+                                continue;
+                            };
+                            if func_name.atom().as_str() == "module_info" && func.arity <= 1 {
+                                continue;
+                            }
+                            let mut covered = false;
+                            if let Some(counters) = counters {
+                                for (slot_idx, slot) in
+                                    self.module.coverage_table.slots.iter().enumerate()
+                                {
+                                    if slot.function as usize == f_idx
+                                        && counters
+                                            .get(slot_idx)
+                                            .is_some_and(|c| c.load(Ordering::Relaxed) > 0)
+                                    {
+                                        covered = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            res.push((
+                                CoverageKey::Function(func_name.atom().clone(), func.arity),
+                                CoverageValue::Bool(covered),
+                            ));
+                        }
+                    }
+                    CoverageMode::None => {
+                        return Err(dreamvm_bif_traits::ExceptionSpec::Badarg);
+                    }
+                }
+                Ok(res)
+            }
+            CoverageLevel::Line => match mode {
+                CoverageMode::Line => {
+                    let counters = self.line_coverage.get();
+                    let mut res = Vec::new();
+                    for (slot_idx, slot) in self.module.coverage_table.slots.iter().enumerate() {
+                        if slot.line == 0 {
+                            continue;
+                        }
+                        let covered = counters
+                            .and_then(|c| c.get(slot_idx))
+                            .map(|cnt| cnt.load(Ordering::Relaxed) != 0)
+                            .unwrap_or(false);
+                        res.push((CoverageKey::Line(slot.line), CoverageValue::Bool(covered)));
+                    }
+                    Ok(res)
+                }
+                CoverageMode::LineCounters => {
+                    let counters = self.line_coverage.get();
+                    let mut res = Vec::new();
+                    for (slot_idx, slot) in self.module.coverage_table.slots.iter().enumerate() {
+                        if slot.line == 0 {
+                            continue;
+                        }
+                        let count = counters
+                            .and_then(|c| c.get(slot_idx))
+                            .map(|cnt| cnt.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        res.push((CoverageKey::Line(slot.line), CoverageValue::Count(count)));
+                    }
+                    Ok(res)
+                }
+                _ => Err(dreamvm_bif_traits::ExceptionSpec::Badarg),
+            },
+            CoverageLevel::CoverIdLine => {
+                if mode != CoverageMode::LineCounters {
+                    return Err(dreamvm_bif_traits::ExceptionSpec::Badarg);
+                }
+                let counters = self.line_coverage.get();
+                let mut res = Vec::new();
+                for (slot_idx, slot) in self.module.coverage_table.slots.iter().enumerate() {
+                    if slot.line == 0 {
+                        continue;
+                    }
+                    let count = counters
+                        .and_then(|c| c.get(slot_idx))
+                        .map(|cnt| cnt.load(Ordering::Relaxed))
+                        .unwrap_or(0);
+                    res.push((
+                        CoverageKey::CoverId(slot.cover_id),
+                        CoverageValue::Count(count),
+                    ));
+                }
+                Ok(res)
+            }
+        }
+    }
+
+    /// Reset all active coverage counters to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExceptionSpec::Badarg`](dreamvm_bif_traits::ExceptionSpec::Badarg)
+    /// when coverage tracking is disabled for this module.
+    pub fn reset_coverage(&self) -> Result<(), dreamvm_bif_traits::ExceptionSpec> {
+        let mode = self.coverage_mode();
+        if mode == dreamvm_term::CoverageMode::None {
+            return Err(dreamvm_bif_traits::ExceptionSpec::Badarg);
+        }
+        if let Some(counters) = self.function_coverage.get() {
+            for c in counters.iter() {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+        if let Some(counters) = self.line_coverage.get() {
+            for c in counters.iter() {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 
     /// The fact word the interpreter recorded for instruction `ip`, if any.

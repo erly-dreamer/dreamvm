@@ -22,9 +22,7 @@
 //! `crates/dreamvm-test-fixtures/fixtures/cover_gen/gen_cover_fixtures.escript`.
 //!
 //! Coverage COLLECTION (the per-line counter bump + `code:get_coverage/2`
-//! retrieval) is a separate substrate DREAM does not have, so coverage numbers
-//! are not gathered. That is invisible to the module's own behaviour -- the
-//! instrumented code computes identical results.
+//! retrieval and `code:reset_coverage/1`) is covered by `code_coverage`.
 //!
 //! The line-breakpoint side of `debug_line` retention (`erl_debugger`'s
 //! enumeration and verdict taxonomy) is covered by `erl_debugger_breakpoints`.

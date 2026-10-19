@@ -3935,11 +3935,13 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let instrumented = self.env.vm_registries.debugger_line_breakpoints_enabled();
+        let coverage_mode = self.env.vm_registries.coverage_mode();
         for token in &tokens {
             let pending_owner = server
                 .acquire_pending_for_on_load(token)
                 .expect("the exact staged portable token retains its pending owner");
             pending_owner.set_line_breakpoint_instrumented(instrumented);
+            pending_owner.configure_coverage_mode(coverage_mode);
             pending.push(pending_owner);
         }
 
@@ -4286,6 +4288,26 @@ impl Scheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refresh_activated_debugger_instrumentation(instrumented);
+    }
+
+    /// Refresh coverage mode across activated modules to match
+    /// the current VM registry state.
+    pub fn refresh_activated_coverage_mode(&self) {
+        let mode = self.env.vm_registries.coverage_mode();
+        for module in self
+            .env
+            .modules
+            .acquire_current_dispatch_snapshot()
+            .dispatch
+            .values()
+        {
+            module.configure_coverage_mode(mode);
+        }
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refresh_activated_coverage_mode(mode);
     }
 
     /// Report whether `module:function/arity` is currently callable.

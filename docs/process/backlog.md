@@ -778,22 +778,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
-- **Native code coverage substrate (`code:coverage_support/0` and `code:set_coverage_mode/1` etc.).**
-  OTP 27+ introduced the native code coverage API in the `code` module (`code:coverage_support/0`,
-  `code:set_coverage_mode/1`, `code:get_coverage_mode/0,1`, `code:get_coverage/2`, `code:reset_coverage/1`).
-  DREAM currently returns `false` from `code:coverage_support/0`, its `code:set_coverage_mode/1` and
-  `code:get_coverage_mode/0,1` providers in `dreamvm-bif-erlang` (`src/stdlib.rs`) validate the mode and
-  return `none` without persisting coverage state, and `code:get_coverage/2` and `code:reset_coverage/1`
-  always raise `badarg`.
-  Implementation plan:
-  1. Add coverage state/mode tracking (`none`, `function`, `function_counters`, `line`, `line_counters`)
-     to the VM runtime configuration/registry.
-  2. Update `code:coverage_support/0` BIF to return `true` (or gate on an engine feature).
-  3. Wire persistent mode state in `code:set_coverage_mode/1` and `code:get_coverage_mode/0,1` in `dreamvm-bif-erlang`.
-  4. Introduce per-module coverage counters/bitmaps in loaded module representation across `dreamvm-ir`,
-     `dreamvm-code-server`, and `dreamvm-interp` (dispatching coverage increments on function entry or line instructions).
-  5. Implement `code:get_coverage/2` and `code:reset_coverage/1` in `dreamvm-bif-erlang` to read/clear coverage counters.
-
 - **Selective receive marker optimization (`recv_marker_reserve/bind/use/clear`).**
   The BEAM compiler generates selective receive optimization instructions (`recv_marker_reserve`,
   `recv_marker_bind`, `recv_marker_use`, `recv_marker_clear`) when creating references for calls such
@@ -1624,9 +1608,6 @@ trigger.
   and integer keys already match.
 - **Native maps fast paths.** Restore native higher-order map iterators only if
   a measurement shows a need; `maps.beam` works today.
-- **Native coverage counters.** Add per-line `code:get_coverage` counters if
-  real tooling observes the native path. The form-patch fallback currently
-  serves Mix and rebar3 cover.
 - **Native pg acceptor oracle.** Revive the formal wire oracle only if the
   deliberately unwired native `PgHostBifDispatch` returns. Working `pg.beam`
   behavior already has cross-node coverage.

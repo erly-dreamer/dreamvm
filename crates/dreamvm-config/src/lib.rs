@@ -113,7 +113,7 @@ pub use vm_config::{
     DistTable, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding,
     FilenameWarningMode, HealthConfig, HealthTable, LoggingConfig, LoggingTable, NodeNameMode,
     NodeTableGcDelay, PrintableRange, SchedulerBindType, SchedulerConfig, SchedulerTable,
-    SecurityConfig, SecurityTable, TimeWarpMode, VmConfig, VmFlags, WarningMap,
+    SecurityConfig, SecurityTable, TimeWarpMode, VmConfig, VmCoverageMode, VmFlags, WarningMap,
     bare_name_host_part, node_name_contradicts_domain, resolve, substitute_env_vars,
 };
 

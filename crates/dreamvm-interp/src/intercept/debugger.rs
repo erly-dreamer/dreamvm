@@ -189,7 +189,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
-        let _ = module;
+        module.activated_module().record_line_coverage_at_ip(*ip);
 
         *ip += 1;
         Ok(())

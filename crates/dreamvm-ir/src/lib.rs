@@ -125,7 +125,9 @@ pub use semantic::{
     ReceiveMarkerEffect, ResumeKind, RuntimeCallKind, SemanticEffect, SemanticEffectKind,
     StatepointReason, StatepointRoots, UnresolvedOutcomeProof, XRegisterClobber,
 };
-pub use source_map::{BreakpointLineTable, LineMap, ResolvedLocation};
+pub use source_map::{
+    BreakpointLineTable, CoverageLineSlot, LineMap, ModuleCoverageTable, ResolvedLocation,
+};
 pub use type_facts::{
     FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
     project_fact,

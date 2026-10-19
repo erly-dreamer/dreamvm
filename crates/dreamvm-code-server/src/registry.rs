@@ -1385,6 +1385,21 @@ impl CodeServer {
         }
     }
 
+    /// Refresh coverage mode on all activated modules.
+    pub fn refresh_activated_coverage_mode(&self, mode: dreamvm_term::CoverageMode) {
+        for entry in self.modules.values() {
+            if let Some(curr) = &entry.curr {
+                curr.configure_coverage_mode(mode);
+            }
+            if let Some(old) = &entry.old {
+                old.module().configure_coverage_mode(mode);
+            }
+            if let Some(pending) = &entry.pending {
+                pending.module.configure_coverage_mode(mode);
+            }
+        }
+    }
+
     /// Iterator over all registered module entries.
     pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleEntry)> {
         self.modules

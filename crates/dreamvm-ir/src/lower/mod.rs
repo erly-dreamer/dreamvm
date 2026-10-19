@@ -19,9 +19,10 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::{
-    BreakpointLineTable, DreamModule, FunctionIr, Instruction, IrError, Label, LabelOffsets,
-    LineMap, LoweringProvenance, ModuleAtomIndex, ModuleMetadata, OperandTypeFacts,
-    PortableLocalFun, PortableModuleTerm, RecordDef, RecordFieldDef,
+    BreakpointLineTable, CoverageLineSlot, DreamModule, FunctionIr, Instruction, IrError, Label,
+    LabelOffsets, LineMap, LoweringProvenance, ModuleAtomIndex, ModuleCoverageTable,
+    ModuleMetadata, OperandTypeFacts, PortableLocalFun, PortableModuleTerm, RecordDef,
+    RecordFieldDef,
 };
 
 use context::{LocalFunLoweringContext, ModuleLoweringContext, ValidatedLocalFunPlan};
@@ -121,7 +122,26 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         .unwrap_or_default();
     let mut debug_line_items = std::collections::HashMap::<usize, u32>::new();
 
+    let has_line_entries = module
+        .line_table
+        .as_ref()
+        .is_some_and(|lt| !lt.entries.is_empty());
+    let (has_executable_lines, force_line_counters) = match module.line_table.as_ref() {
+        Some(lt) if has_line_entries => ((lt.flags & 1) != 0, (lt.flags & 2) != 0),
+        _ => (false, false),
+    };
+    let mut coverage_table = ModuleCoverageTable {
+        has_executable_lines,
+        force_line_counters,
+        slots: Vec::new(),
+        executable_line_ips: Vec::new(),
+    };
+
     for func in &module.functions {
+        let func_idx = (functions.len()) as u32;
+        let mut last_line_loc: Option<u64> = None;
+        let mut last_exec_slot: Option<usize> = None;
+
         // Record per-function metadata. The entry label matches the
         // `erly_beam_disasm::Function::entry` field (the label immediately
         // following `func_info`).
@@ -230,6 +250,65 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
                 }
                 if let Some(item_index) = marker.debug_item_index {
                     debug_line_items.insert(item_index, line);
+                }
+            }
+
+            if has_line_entries {
+                match instr.op.name {
+                    "line" => {
+                        if let Some(DisasmOperand::U(loc)) = instr.args.first()
+                            && *loc > 0
+                            && last_line_loc != Some(*loc)
+                        {
+                            last_line_loc = Some(*loc);
+                            last_exec_slot = None;
+                        }
+                    }
+                    "debug_line" => {
+                        if let (Some(DisasmOperand::Atom(Some(kind))), Some(DisasmOperand::U(loc))) =
+                            (instr.args.first(), instr.args.get(1))
+                            && kind.as_str() != "entry"
+                        {
+                            last_line_loc = Some(*loc);
+                            last_exec_slot = None;
+                        }
+                    }
+                    "executable_line" => {
+                        if let (Some(DisasmOperand::U(loc)), Some(DisasmOperand::U(cover_id))) =
+                            (instr.args.first(), instr.args.get(1))
+                        {
+                            let line = resolve_marker_location(
+                                *loc,
+                                module.line_table.as_ref(),
+                                &named_files,
+                                &module_source_default,
+                            )
+                            .map(|(_, l)| l)
+                            .unwrap_or(0);
+
+                            if last_line_loc == Some(*loc)
+                                && let Some(slot_idx) = last_exec_slot
+                            {
+                                coverage_table.slots[slot_idx].cover_id = *cover_id as u32;
+                                coverage_table
+                                    .executable_line_ips
+                                    .push((before as u32, slot_idx as u32));
+                            } else {
+                                let slot_idx = coverage_table.slots.len();
+                                coverage_table.slots.push(CoverageLineSlot {
+                                    function: func_idx,
+                                    line,
+                                    cover_id: *cover_id as u32,
+                                });
+                                coverage_table
+                                    .executable_line_ips
+                                    .push((before as u32, slot_idx as u32));
+                                last_line_loc = Some(*loc);
+                                last_exec_slot = Some(slot_idx);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -404,6 +483,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         entry_ip_index: std::sync::OnceLock::new(),
         jit_skip: std::sync::OnceLock::new(),
         records,
+        coverage_table,
     })
 }
 

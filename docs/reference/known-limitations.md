@@ -51,14 +51,6 @@ contributors validating a source-development toolchain.
 
 ## BEAM compatibility gaps
 
-### Native coverage counters
-
-DREAM loads and executes coverage-related line opcodes, but it does not collect
-OTP's native per-line coverage counters. The standard `cover` module can use
-its form-patching fallback, so application coverage tools may still work. Code
-that directly depends on the native `code:get_coverage` path does not receive
-native counter data.
-
 ### Deep debugger inspection
 
 Debugger attachment, breakpoints, suspension, resume, breakpoint enumeration

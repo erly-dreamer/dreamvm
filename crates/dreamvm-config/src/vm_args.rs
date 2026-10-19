@@ -21,8 +21,8 @@ use erly_config::{VmArgs, VmFlag};
 
 use crate::{
     BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode,
-    NodeTableGcDelay, PrintableRange, SchedulerBindType, TimeWarpMode, VmFlags, WarningMap,
-    substitute_env_vars,
+    NodeTableGcDelay, PrintableRange, SchedulerBindType, TimeWarpMode, VmCoverageMode, VmFlags,
+    WarningMap, substitute_env_vars,
 };
 
 const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
@@ -195,6 +195,7 @@ impl CliOverrides {
 /// | `+W` / `+WVALUE` | `warning_map` | `w`, `e`, or `i` |
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
 /// | `+Dibpl` | `debugger_line_breakpoints` | `true` or `false` |
+/// | `+JPcover` / `+JPcoverVALUE` | `coverage_mode` | `true`, `false`, `function`, `function_counters`, `line`, `line_counters` |
 /// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
 /// | `+sbt` / `+sbtX`   | `scheduler_bind_type`  | bind-type string         |
 /// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
@@ -358,12 +359,32 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             continue;
         }
 
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+JPcover")
+            .filter(|value| !value.is_empty())
+        {
+            match parse_coverage_mode(value) {
+                Some(mode) => flags.coverage_mode = Some(mode),
+                None => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
         match flag.name.as_str() {
             "+D" => flags.debugger_enabled = true,
             "+Dibpl" => match flag.args.first().map(String::as_str) {
                 Some("true") => flags.debugger_line_breakpoints = Some(true),
                 Some("false") => flags.debugger_line_breakpoints = Some(false),
                 _ => unknown.push(flag.name.clone()),
+            },
+            "+JPcover" => match flag
+                .args
+                .first()
+                .and_then(|val| parse_coverage_mode(val.as_str()))
+            {
+                Some(mode) => flags.coverage_mode = Some(mode),
+                None => unknown.push(flag.name.clone()),
             },
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
             "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
@@ -440,6 +461,18 @@ fn parse_time_warp_mode(value: &str) -> Option<TimeWarpMode> {
         "no_time_warp" => Some(TimeWarpMode::NoTimeWarp),
         "single_time_warp" => Some(TimeWarpMode::SingleTimeWarp),
         "multi_time_warp" => Some(TimeWarpMode::MultiTimeWarp),
+        _ => None,
+    }
+}
+
+fn parse_coverage_mode(value: &str) -> Option<VmCoverageMode> {
+    match value {
+        "true" => Some(VmCoverageMode::LineCounters),
+        "false" => Some(VmCoverageMode::None),
+        "function" => Some(VmCoverageMode::Function),
+        "function_counters" => Some(VmCoverageMode::FunctionCounters),
+        "line" => Some(VmCoverageMode::Line),
+        "line_counters" => Some(VmCoverageMode::LineCounters),
         _ => None,
     }
 }
@@ -1416,6 +1449,55 @@ mod tests {
         let (invalid, unknown) = parse_vm_flags(&parse("+Dibpl maybe\n"));
         assert_eq!(invalid.debugger_line_breakpoints, None);
         assert!(unknown.contains(&"+Dibpl".to_string()));
+    }
+
+    #[test]
+    fn coverage_mode_flag_parsing() {
+        let (default, unknown) = parse_vm_flags(&parse(""));
+        assert_eq!(default.coverage_mode, None);
+        assert!(unknown.is_empty());
+
+        let (enabled, unknown) = parse_vm_flags(&parse("+JPcover true\n"));
+        assert_eq!(enabled.coverage_mode, Some(VmCoverageMode::LineCounters));
+        assert!(unknown.is_empty());
+
+        let (disabled, unknown) = parse_vm_flags(&parse("+JPcover false\n"));
+        assert_eq!(disabled.coverage_mode, Some(VmCoverageMode::None));
+        assert!(unknown.is_empty());
+
+        let (func, unknown) = parse_vm_flags(&parse("+JPcover function\n"));
+        assert_eq!(func.coverage_mode, Some(VmCoverageMode::Function));
+        assert!(unknown.is_empty());
+
+        let (func_counters, unknown) = parse_vm_flags(&parse("+JPcover function_counters\n"));
+        assert_eq!(
+            func_counters.coverage_mode,
+            Some(VmCoverageMode::FunctionCounters)
+        );
+        assert!(unknown.is_empty());
+
+        let (line, unknown) = parse_vm_flags(&parse("+JPcover line\n"));
+        assert_eq!(line.coverage_mode, Some(VmCoverageMode::Line));
+        assert!(unknown.is_empty());
+
+        let (line_counters, unknown) = parse_vm_flags(&parse("+JPcover line_counters\n"));
+        assert_eq!(
+            line_counters.coverage_mode,
+            Some(VmCoverageMode::LineCounters)
+        );
+        assert!(unknown.is_empty());
+
+        let (glued, unknown) = parse_vm_flags(&parse("+JPcoverline\n"));
+        assert_eq!(glued.coverage_mode, Some(VmCoverageMode::Line));
+        assert!(unknown.is_empty());
+
+        let (glued_true, unknown) = parse_vm_flags(&parse("+JPcovertrue\n"));
+        assert_eq!(glued_true.coverage_mode, Some(VmCoverageMode::LineCounters));
+        assert!(unknown.is_empty());
+
+        let (invalid, unknown) = parse_vm_flags(&parse("+JPcover maybe\n"));
+        assert_eq!(invalid.coverage_mode, None);
+        assert!(unknown.contains(&"+JPcover".to_string()));
     }
 
     #[test]

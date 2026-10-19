@@ -803,7 +803,7 @@ pub(super) fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
 pub(super) fn plus_erlexec_fixed_arity(tok: &str) -> Option<usize> {
     match tok {
         "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs" | "+J" | "+S" | "+SP" | "+SDcpu"
-        | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" | "+pc" => Some(1),
+        | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" | "+pc" | "+JPcover" => Some(1),
         _ if tok.len() == 2
             && matches!(
                 tok.as_bytes()[1],
@@ -1050,8 +1050,9 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
     let support = match tok {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B" | "+D"
-        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" => Supported,
+        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" | "+JPcover" => Supported,
         t if t.starts_with("+zdntgc") => Supported,
+        t if t.starts_with("+JPcover") => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_glued_enum_vm_flag(t) => Supported,

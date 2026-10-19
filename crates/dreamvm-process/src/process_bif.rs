@@ -1721,7 +1721,24 @@ pub struct ProcessBifContext<'resident> {
     local_fun_name_lookup: Option<
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
     >,
-    coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
+    coverage_module_mode: Option<
+        &'resident dyn Fn(
+            &erly_symbols::Atom,
+        )
+            -> Result<dreamvm_term::CoverageMode, dreamvm_bif_traits::ExceptionSpec>,
+    >,
+    coverage_module_get: Option<
+        &'resident dyn Fn(
+            &erly_symbols::Atom,
+            dreamvm_term::CoverageLevel,
+        ) -> Result<
+            Vec<(dreamvm_term::CoverageKey, dreamvm_term::CoverageValue)>,
+            dreamvm_bif_traits::ExceptionSpec,
+        >,
+    >,
+    coverage_module_reset: Option<
+        &'resident dyn Fn(&erly_symbols::Atom) -> Result<(), dreamvm_bif_traits::ExceptionSpec>,
+    >,
     code_visibility: Option<
         &'resident dyn Fn(
             SelectedCodeVisibilityQuery,
@@ -1884,7 +1901,9 @@ impl<'resident> ProcessBifContext<'resident> {
         Self {
             residents,
             local_fun_name_lookup: None,
-            coverage_module_loaded: None,
+            coverage_module_mode: None,
+            coverage_module_get: None,
+            coverage_module_reset: None,
             code_visibility: None,
             ets_system_info: None,
             text_ref_scheduler_count: None,
@@ -1908,14 +1927,53 @@ impl<'resident> ProcessBifContext<'resident> {
         self.loader_file_source.take()
     }
 
-    /// Bind a call-scoped coverage query to the current code registry.
+    /// Bind a call-scoped module coverage mode query.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_coverage_module_loaded(
+    pub fn with_coverage_module_mode(
         mut self,
-        observe: &'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>,
+        observe: &'resident dyn Fn(
+            &erly_symbols::Atom,
+        ) -> Result<
+            dreamvm_term::CoverageMode,
+            dreamvm_bif_traits::ExceptionSpec,
+        >,
     ) -> Self {
-        self.coverage_module_loaded = Some(observe);
+        self.coverage_module_mode = Some(observe);
+        self
+    }
+
+    /// Bind a call-scoped module coverage data query.
+    #[doc(hidden)]
+    #[must_use]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the borrowed callback retains the exact selected provider signature and resident lifetime"
+    )]
+    pub fn with_coverage_module_get(
+        mut self,
+        observe: &'resident dyn Fn(
+            &erly_symbols::Atom,
+            dreamvm_term::CoverageLevel,
+        ) -> Result<
+            Vec<(dreamvm_term::CoverageKey, dreamvm_term::CoverageValue)>,
+            dreamvm_bif_traits::ExceptionSpec,
+        >,
+    ) -> Self {
+        self.coverage_module_get = Some(observe);
+        self
+    }
+
+    /// Bind a call-scoped module coverage reset command.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_coverage_module_reset(
+        mut self,
+        observe: &'resident dyn Fn(
+            &erly_symbols::Atom,
+        ) -> Result<(), dreamvm_bif_traits::ExceptionSpec>,
+    ) -> Self {
+        self.coverage_module_reset = Some(observe);
         self
     }
 
@@ -1944,15 +2002,50 @@ impl<'resident> ProcessBifContext<'resident> {
             .ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
     }
 
-    /// Observe current code without loading a module or exposing its owner.
+    /// Read coverage mode for a loaded module.
     ///
-    /// `None` means that the code registry is unavailable, including a context
-    /// without this capability. It must not be treated as an unloaded module.
+    /// # Errors
+    ///
+    /// Returns `ExceptionSpec::Badarg` if module is not loaded or code registry unavailable.
     #[doc(hidden)]
-    #[must_use]
-    pub fn coverage_module_loaded(&self, module: &erly_symbols::Atom) -> Option<bool> {
-        self.coverage_module_loaded
-            .and_then(|observe| observe(module))
+    pub fn coverage_module_mode(
+        &self,
+        module: &erly_symbols::Atom,
+    ) -> Result<dreamvm_term::CoverageMode, dreamvm_bif_traits::ExceptionSpec> {
+        self.coverage_module_mode
+            .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?(module)
+    }
+
+    /// Read coverage data for a loaded module at the specified level.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ExceptionSpec::Badarg` if module is not loaded or coverage mode/level mismatch.
+    #[doc(hidden)]
+    pub fn coverage_module_get(
+        &self,
+        module: &erly_symbols::Atom,
+        level: dreamvm_term::CoverageLevel,
+    ) -> Result<
+        Vec<(dreamvm_term::CoverageKey, dreamvm_term::CoverageValue)>,
+        dreamvm_bif_traits::ExceptionSpec,
+    > {
+        self.coverage_module_get
+            .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?(module, level)
+    }
+
+    /// Reset coverage counters for a loaded module.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ExceptionSpec::Badarg` if module is not loaded or coverage mode is none.
+    #[doc(hidden)]
+    pub fn coverage_module_reset(
+        &self,
+        module: &erly_symbols::Atom,
+    ) -> Result<(), dreamvm_bif_traits::ExceptionSpec> {
+        self.coverage_module_reset
+            .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?(module)
     }
 
     /// Snapshot canonical atoms for the selected `registered/0` list builder.
@@ -3524,7 +3617,9 @@ mod selected_atom_intern_tests {
         let mut process = ProcessBifContext {
             residents: &mut residents,
             local_fun_name_lookup: None,
-            coverage_module_loaded: None,
+            coverage_module_mode: None,
+            coverage_module_get: None,
+            coverage_module_reset: None,
             code_visibility: None,
             ets_system_info: None,
             text_ref_scheduler_count: None,

@@ -981,6 +981,9 @@ pub struct VmFlags {
     /// `+Dibpl true|false` toggles debugger line breakpoints (defaults to true).
     pub debugger_line_breakpoints: Option<bool>,
 
+    /// `+JPcover true|false|function|function_counters|line|line_counters` sets the VM-wide coverage mode.
+    pub coverage_mode: Option<VmCoverageMode>,
+
     /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
     /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 to 134 217 727
@@ -1116,6 +1119,21 @@ pub struct VmFlags {
     /// `time_offset` / `tolerant_timeofday` reads follow. See
     /// [`TimeWarpMode`].
     pub time_warp_mode: Option<TimeWarpMode>,
+}
+
+/// Initial coverage mode configured via `+JPcover`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmCoverageMode {
+    /// Coverage tracking disabled.
+    None,
+    /// Boolean per-function coverage tracking (`+JPcover function`).
+    Function,
+    /// Execution counter per-function coverage tracking (`+JPcover function_counters`).
+    FunctionCounters,
+    /// Boolean per-line coverage tracking (`+JPcover line`).
+    Line,
+    /// Execution counter per-line coverage tracking (`+JPcover line_counters`).
+    LineCounters,
 }
 
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).

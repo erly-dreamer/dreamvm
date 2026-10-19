@@ -37,7 +37,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dreamvm_process::SpawnDefaultsStore;
@@ -589,6 +589,9 @@ pub struct VmRegistries {
     /// Whether debugger line breakpoints are enabled (defaults to true,
     /// matching OTP's ERTS_DEBUGGER_LINE_BREAKPOINTS flag `+Dibpl true|false`).
     debugger_line_breakpoints: AtomicBool,
+    /// Current VM-wide code coverage mode (`none | function | function_counters | line | line_counters`).
+    /// Defaults to `CoverageMode::None` (0).
+    coverage_mode: AtomicU8,
     /// This VM's virtual clock (testing-experience pillar 3). Disabled by
     /// default, so time reads fall through to the real OS clock. A
     /// test-capability VM freezes/advances it; the scheduler installs it into
@@ -1507,6 +1510,22 @@ impl VmRegistries {
         self.debugger_enabled() && self.debugger_line_breakpoints()
     }
 
+    /// Report current VM-wide code coverage mode.
+    #[must_use]
+    pub fn coverage_mode(&self) -> dreamvm_term::CoverageMode {
+        dreamvm_term::CoverageMode::from_u8(self.coverage_mode.load(Ordering::Acquire))
+            .unwrap_or(dreamvm_term::CoverageMode::None)
+    }
+
+    /// Set current VM-wide code coverage mode, returning the previous mode.
+    pub fn set_coverage_mode(
+        &self,
+        mode: dreamvm_term::CoverageMode,
+    ) -> dreamvm_term::CoverageMode {
+        let old = self.coverage_mode.swap(mode as u8, Ordering::AcqRel);
+        dreamvm_term::CoverageMode::from_u8(old).unwrap_or(dreamvm_term::CoverageMode::None)
+    }
+
     /// Create registries around an explicitly owned spawn-default store.
     ///
     /// # Errors
@@ -1630,6 +1649,7 @@ impl VmRegistries {
                     is_alive: std::sync::atomic::AtomicBool::new(false),
                     debugger_enabled: AtomicBool::new(false),
                     debugger_line_breakpoints: AtomicBool::new(true),
+                    coverage_mode: AtomicU8::new(dreamvm_term::CoverageMode::None as u8),
                     virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(
                         &clock,
                     ))),

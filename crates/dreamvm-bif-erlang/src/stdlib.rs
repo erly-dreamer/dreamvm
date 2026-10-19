@@ -11261,7 +11261,7 @@ fn selected_coverage_argument_atom(
 
 /// Report whether native coverage instrumentation is available.
 ///
-/// DREAM returns `false`, so OTP's `cover` module uses its form-patch path.
+/// DREAM returns `true`.
 /// OTP source: `erl_bif_coverage.c::code_coverage_support_0`.
 
 #[dreamvm_bif_macro::bif(module = "code", name = "coverage_support", arity = 0, cost = 1)]
@@ -11269,26 +11269,26 @@ pub fn bif_code_coverage_support_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_coverage_atom(call, args, erly_symbols::Atom::known("false"))
+    selected_coverage_atom(call, args, erly_symbols::Atom::known("true"))
 }
 
-/// Return `none`, the only coverage mode provided by DREAM.
+/// Return current VM-wide coverage mode.
 ///
-/// Native instrumentation is unavailable. Setting an accepted mode does not
-/// change this value. OTP source: `erl_bif_coverage.c::code_get_coverage_mode_0`.
+/// OTP source: `erl_bif_coverage.c::code_get_coverage_mode_0`.
 
 #[dreamvm_bif_macro::bif(module = "code", name = "get_coverage_mode", arity = 0, cost = 1)]
 pub fn bif_code_get_coverage_mode_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_coverage_atom(call, args, erly_symbols::Atom::known("none"))
+    let mode = crate::vm_registries::with_current_or_fallback(|vm| vm.coverage_mode());
+    selected_coverage_atom(call, args, erly_symbols::Atom::known(mode.as_str()))
 }
 
-/// Return `none` for a currently loaded module.
+/// Return coverage mode for a currently loaded module.
 ///
-/// A non-atom or unloaded module raises `badarg`. This query does not load
-/// code. OTP source: `erl_bif_coverage.c::code_get_coverage_mode_1`.
+/// A non-atom or unloaded module raises `badarg`.
+/// OTP source: `erl_bif_coverage.c::code_get_coverage_mode_1`.
 
 #[dreamvm_bif_macro::bif(
     module = "code",
@@ -11307,59 +11307,126 @@ pub fn bif_code_get_coverage_mode_1_selected<'call>(
         Ok(module) => module,
         Err(error) => return selected_coverage_raise(call, error),
     };
-    match process.coverage_module_loaded(&module) {
-        Some(true) => selected_coverage_atom(call, args, erly_symbols::Atom::known("none")),
-        Some(false) => selected_coverage_raise(call, ExceptionSpec::Badarg),
-        None => selected_coverage_raise(call, ExceptionSpec::SystemLimit),
+    match process.coverage_module_mode(&module) {
+        Ok(mode) => selected_coverage_atom(call, args, erly_symbols::Atom::known(mode.as_str())),
+        Err(error) => selected_coverage_raise(call, error),
     }
 }
 
-/// Raise `badarg`: DREAM has no natively instrumented module to query.
+/// Return coverage data for a loaded module at the specified level.
 ///
-/// OTP source: `erl_bif_coverage.c::code_get_coverage_2`, mode `NONE`.
+/// Level is `function | line | cover_id_line`.
+/// OTP source: `erl_bif_coverage.c::code_get_coverage_2`.
 
-#[dreamvm_bif_macro::bif(module = "code", name = "get_coverage", arity = 2, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "code",
+    name = "get_coverage",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_code_get_coverage_selected<'call>(
+    _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_coverage_raise(call, ExceptionSpec::Badarg)
+    let level_atom = match selected_coverage_argument_atom(args, 0) {
+        Ok(level) => level,
+        Err(error) => return selected_coverage_raise(call, error),
+    };
+    let level = match dreamvm_term::CoverageLevel::parse(level_atom.as_str()) {
+        Some(level) => level,
+        None => return selected_coverage_raise(call, ExceptionSpec::Badarg),
+    };
+    let module = match selected_coverage_argument_atom(args, 1) {
+        Ok(module) => module,
+        Err(error) => return selected_coverage_raise(call, error),
+    };
+    let entries = match process.coverage_module_get(&module, level) {
+        Ok(entries) => entries,
+        Err(error) => return selected_coverage_raise(call, error),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for (key, val) in entries.into_iter().rev() {
+            let key_term = match key {
+                dreamvm_term::CoverageKey::Function(name, arity) => {
+                    let n = builder.atom(name)?;
+                    let a = builder.small(i64::from(arity))?;
+                    builder.tuple(&[n, a])?
+                }
+                dreamvm_term::CoverageKey::Line(line) => {
+                    builder.unsigned_integer(u64::from(line))?
+                }
+                dreamvm_term::CoverageKey::CoverId(cover_id) => {
+                    builder.unsigned_integer(u64::from(cover_id))?
+                }
+            };
+            let val_term = match val {
+                dreamvm_term::CoverageValue::Bool(b) => {
+                    builder.atom(erly_symbols::Atom::known(if b { "true" } else { "false" }))?
+                }
+                dreamvm_term::CoverageValue::Count(count) => builder.unsigned_integer(count)?,
+            };
+            let entry = builder.tuple(&[key_term, val_term])?;
+            list = builder.cons(entry, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_coverage_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
 }
 
-/// Raise `badarg`: DREAM has no native coverage counters to reset.
+/// Reset coverage counters for a loaded module.
 ///
-/// OTP source: `erl_bif_coverage.c::code_reset_coverage_1`, mode `NONE`.
+/// OTP source: `erl_bif_coverage.c::code_reset_coverage_1`.
 
-#[dreamvm_bif_macro::bif(module = "code", name = "reset_coverage", arity = 1, cost = 1)]
+#[dreamvm_bif_macro::bif(
+    module = "code",
+    name = "reset_coverage",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_code_reset_coverage_selected<'call>(
+    _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_coverage_raise(call, ExceptionSpec::Badarg)
+    let module = match selected_coverage_argument_atom(args, 0) {
+        Ok(module) => module,
+        Err(error) => return selected_coverage_raise(call, error),
+    };
+    match process.coverage_module_reset(&module) {
+        Ok(()) => selected_coverage_atom(call, args, erly_symbols::Atom::known("ok")),
+        Err(error) => selected_coverage_raise(call, error),
+    }
 }
 
-/// Accept a coverage mode and return `none` without enabling instrumentation.
+/// Set VM-wide coverage mode and return previous mode atom.
 ///
 /// Accepted atoms are `none`, `function`, `function_counters`, `line`, and
-/// `line_counters`. Other inputs raise `badarg`. The reported mode remains
-/// `none`. OTP source for mode admission:
-/// `erl_bif_coverage.c::code_set_coverage_mode_1`.
+/// `line_counters`. Other inputs raise `badarg`.
+/// OTP source: `erl_bif_coverage.c::code_set_coverage_mode_1`.
 
 #[dreamvm_bif_macro::bif(module = "code", name = "set_coverage_mode", arity = 1, cost = 1)]
 pub fn bif_code_set_coverage_mode_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let mode = match selected_coverage_argument_atom(args, 0) {
+    let mode_atom = match selected_coverage_argument_atom(args, 0) {
         Ok(mode) => mode,
         Err(error) => return selected_coverage_raise(call, error),
     };
-    if matches!(
-        mode.as_str(),
-        "none" | "function" | "function_counters" | "line" | "line_counters"
-    ) {
-        selected_coverage_atom(call, args, erly_symbols::Atom::known("none"))
-    } else {
-        selected_coverage_raise(call, ExceptionSpec::Badarg)
-    }
+    let mode = match dreamvm_term::CoverageMode::parse(mode_atom.as_str()) {
+        Some(mode) => mode,
+        None => return selected_coverage_raise(call, ExceptionSpec::Badarg),
+    };
+    let old = crate::vm_registries::with_current_or_fallback(|vm| vm.set_coverage_mode(mode));
+    selected_coverage_atom(call, args, erly_symbols::Atom::known(old.as_str()))
 }

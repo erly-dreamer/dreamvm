@@ -485,6 +485,7 @@ pub(crate) struct PreparedCandidate {
     info: LoadedModuleInfo,
     source: LoadedFilename,
     line_breakpoint_instrumented: Option<bool>,
+    coverage_mode: Option<dreamvm_term::CoverageMode>,
 }
 
 struct StagedCodeCandidate {
@@ -1352,6 +1353,7 @@ fn prepare_candidate(
             info,
             source,
             line_breakpoint_instrumented: None,
+            coverage_mode: None,
         })
     })
 }
@@ -1376,6 +1378,7 @@ fn resolved_candidate(
             info: prepared.info,
             source,
             line_breakpoint_instrumented: None,
+            coverage_mode: None,
         })
     })
 }
@@ -2110,7 +2113,7 @@ fn prepare_finish_loading_handles(
         }
     };
     let mut reductions = 0u32;
-    for (module, bytes, instrumented) in claim.prepared() {
+    for (module, bytes, instrumented, coverage_mode) in claim.prepared() {
         reductions = reductions.saturating_add(1);
         match prepare_candidate(
             module.clone(),
@@ -2121,6 +2124,7 @@ fn prepare_finish_loading_handles(
         ) {
             Ok(mut candidate) => {
                 candidate.line_breakpoint_instrumented = Some(*instrumented);
+                candidate.coverage_mode = Some(*coverage_mode);
                 candidates.push(candidate);
             }
             Err(reason) => errors.push((module.clone(), reason)),
@@ -2343,6 +2347,10 @@ impl Scheduler {
                     .line_breakpoint_instrumented
                     .unwrap_or_else(|| self.env.vm_registries.debugger_line_breakpoints_enabled());
                 activated.set_line_breakpoint_instrumented(instrumented);
+                let coverage_mode = candidate
+                    .coverage_mode
+                    .unwrap_or_else(|| self.env.vm_registries.coverage_mode());
+                activated.configure_coverage_mode(coverage_mode);
                 let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                 let retirement = trace.map(|trace| trace.commit(|| {}));
                 drop(server);
@@ -2443,6 +2451,10 @@ impl Scheduler {
                                 self.env.vm_registries.debugger_line_breakpoints_enabled()
                             });
                         activated.set_line_breakpoint_instrumented(instrumented);
+                        let coverage_mode = candidate
+                            .coverage_mode
+                            .unwrap_or_else(|| self.env.vm_registries.coverage_mode());
+                        activated.configure_coverage_mode(coverage_mode);
                         let on_load =
                             on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                         let retirement = trace.map(|trace| trace.commit(|| {}));
@@ -2484,6 +2496,7 @@ impl Scheduler {
             info,
             source: source.unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned())),
             line_breakpoint_instrumented: None,
+            coverage_mode: None,
         };
         match self.activate_code_candidate(&prepared) {
             ModuleActivationAttempt::Staged(staged) => {
@@ -2588,6 +2601,10 @@ impl Scheduler {
                                 self.env.vm_registries.debugger_line_breakpoints_enabled()
                             });
                         activated.set_line_breakpoint_instrumented(instrumented);
+                        let coverage_mode = candidate
+                            .coverage_mode
+                            .unwrap_or_else(|| self.env.vm_registries.coverage_mode());
+                        activated.configure_coverage_mode(coverage_mode);
                         let on_load =
                             on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                         StagedCodeCandidate {
@@ -2752,6 +2769,10 @@ impl Scheduler {
                                     self.env.vm_registries.debugger_line_breakpoints_enabled()
                                 });
                             activated.set_line_breakpoint_instrumented(instrumented);
+                            let coverage_mode = candidate
+                                .coverage_mode
+                                .unwrap_or_else(|| self.env.vm_registries.coverage_mode());
+                            activated.configure_coverage_mode(coverage_mode);
                             let on_load =
                                 on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                             staged.push(StagedCodeCandidate {

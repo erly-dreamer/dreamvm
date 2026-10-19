@@ -9,8 +9,8 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::{
     BreakpointLineTable, ExtFunc, Instruction, IrError, Label, LabelOffsets, LineMap,
-    ModuleAtomIndex, ModuleTermIndex, ModuleValue, OperandTypeFacts, PortableAtomImageBuilder,
-    PortableModuleAtomImage, PortableModuleTermImage, ResolvedLocation,
+    ModuleAtomIndex, ModuleCoverageTable, ModuleTermIndex, ModuleValue, OperandTypeFacts,
+    PortableAtomImageBuilder, PortableModuleAtomImage, PortableModuleTermImage, ResolvedLocation,
 };
 
 // ---------------------------------------------------------------------------
@@ -471,6 +471,8 @@ pub struct DreamModule {
     /// field set + defaults + export flag); field reads / updates / matches are
     /// answered from the self-describing record instance. See [`RecordDef`].
     pub records: Vec<RecordDef>,
+    /// Native code coverage instrumentation points and executable line map.
+    pub coverage_table: ModuleCoverageTable,
 }
 
 /// A native-record definition (OTP 29 typed records), lowered from the
@@ -737,6 +739,7 @@ impl DreamModule {
             entry_ip_index: OnceLock::new(),
             jit_skip: OnceLock::new(),
             records: Vec::new(),
+            coverage_table: ModuleCoverageTable::default(),
         }
     }
 
@@ -1138,6 +1141,18 @@ impl DreamModule {
             entries.dedup_by_key(|&mut (off, _)| off);
             entries
         })
+    }
+
+    /// Return the index of the `FunctionIr` whose entry label offset matches `ip` exactly.
+    ///
+    /// Uses the sorted [`Self::entry_ip_index`] binary search.
+    #[must_use]
+    pub fn function_index_at_entry_ip(&self, ip: usize) -> Option<usize> {
+        let index = self.entry_ip_index();
+        index
+            .binary_search_by_key(&ip, |&(off, _)| off)
+            .ok()
+            .map(|found| index[found].1)
     }
 }
 

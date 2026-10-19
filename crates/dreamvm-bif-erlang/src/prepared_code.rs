@@ -19,7 +19,8 @@ use erly_symbols::Atom;
 
 /// A prepared, validated module image awaiting `finish_loading/1`.
 /// The boolean snapshots whether line breakpoints are enabled at preparation time.
-pub type Prepared = (Atom, Vec<u8>, bool);
+/// The coverage mode snapshots the VM's coverage mode at preparation time.
+pub type Prepared = (Atom, Vec<u8>, bool, dreamvm_term::CoverageMode);
 
 /// Prepared loader state owned by one VM and shared by its schedulers.
 #[derive(Debug, Default)]
@@ -204,9 +205,10 @@ impl PreparedCodeRegistry {
         on_load: bool,
     ) -> Result<dreamvm_term::MagicPayload, std::collections::TryReserveError> {
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
-            let line_breakpoints =
-                crate::vm_registries::try_with_current(|vm| vm.debugger_line_breakpoints_enabled())
-                    .unwrap_or(false);
+            let (line_breakpoints, coverage_mode) = crate::vm_registries::try_with_current(|vm| {
+                (vm.debugger_line_breakpoints_enabled(), vm.coverage_mode())
+            })
+            .unwrap_or((false, dreamvm_term::CoverageMode::None));
             let mut entries = self
                 .entries
                 .lock()
@@ -230,7 +232,7 @@ impl PreparedCodeRegistry {
             handles.insert(reference.clone(), Arc::downgrade(&handle));
             entries
                 .images
-                .insert(reference, (module, beam, line_breakpoints));
+                .insert(reference, (module, beam, line_breakpoints, coverage_mode));
             Ok(dreamvm_term::MagicPayload::new(handle))
         })
     }
@@ -274,9 +276,10 @@ impl PreparedCodeRegistry {
     /// lock panicked while holding it.
     pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
-            let line_breakpoints =
-                crate::vm_registries::try_with_current(|vm| vm.debugger_line_breakpoints_enabled())
-                    .unwrap_or(false);
+            let (line_breakpoints, coverage_mode) = crate::vm_registries::try_with_current(|vm| {
+                (vm.debugger_line_breakpoints_enabled(), vm.coverage_mode())
+            })
+            .unwrap_or((false, dreamvm_term::CoverageMode::None));
             let mut entries = self
                 .entries
                 .lock()
@@ -285,7 +288,7 @@ impl PreparedCodeRegistry {
             entries.images.reserve(additional);
             entries
                 .images
-                .insert(handle, (module, beam, line_breakpoints));
+                .insert(handle, (module, beam, line_breakpoints, coverage_mode));
         })
     }
 

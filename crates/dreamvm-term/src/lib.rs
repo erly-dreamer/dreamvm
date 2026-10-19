@@ -32,6 +32,7 @@ pub mod atom_registry;
 mod bif_ref;
 pub mod binary_builder;
 mod binary_storage;
+pub mod coverage;
 mod execution_word;
 #[doc(hidden)]
 pub mod external_manifest;
@@ -87,6 +88,7 @@ pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use binary_storage::BinaryRefcInfo;
 #[doc(hidden)]
 pub use binary_storage::resident_binary_bit_extent_supported;
+pub use coverage::{CoverageEntry, CoverageKey, CoverageLevel, CoverageMode, CoverageValue};
 #[doc(hidden)]
 pub use execution_word::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection,

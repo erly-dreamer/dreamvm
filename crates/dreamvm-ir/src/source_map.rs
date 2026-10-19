@@ -186,3 +186,45 @@ impl BreakpointLineTable {
             .map(|&(_, l)| l)
     }
 }
+
+// ---------------------------------------------------------------------------
+// ModuleCoverageTable -- native code coverage instrumentation table
+// ---------------------------------------------------------------------------
+
+/// One instrumented executable line slot in a module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CoverageLineSlot {
+    /// 0-based index of the function containing this line marker.
+    pub function: u32,
+    /// 1-based source line number (0 is invalid/sentinel line).
+    pub line: u32,
+    /// Cover ID assigned by compiler (`cover_id_line`).
+    pub cover_id: u32,
+}
+
+/// Coverage side table recording line instrumentation points for a module.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ModuleCoverageTable {
+    /// Whether the module was compiled with executable line markers (`BEAMFILE_EXECUTABLE_LINE`).
+    pub has_executable_lines: bool,
+    /// Whether the module forces line counters (`BEAMFILE_FORCE_LINE_COUNTERS`).
+    pub force_line_counters: bool,
+    /// Ordered list of distinct line coverage slots.
+    pub slots: Vec<CoverageLineSlot>,
+    /// Mapping from lowered instruction IP to slot index: `(instruction_ip, slot_idx)`.
+    /// Kept strictly sorted ascending by instruction IP.
+    pub executable_line_ips: Vec<(u32, u32)>,
+}
+
+impl ModuleCoverageTable {
+    /// Binary search the slot index corresponding to an instruction IP.
+    #[inline]
+    #[must_use]
+    pub fn slot_for_ip(&self, ip: usize) -> Option<usize> {
+        let ip_u32 = u32::try_from(ip).ok()?;
+        self.executable_line_ips
+            .binary_search_by_key(&ip_u32, |&(i, _)| i)
+            .ok()
+            .map(|idx| self.executable_line_ips[idx].1 as usize)
+    }
+}

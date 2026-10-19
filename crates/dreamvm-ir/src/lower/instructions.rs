@@ -111,9 +111,8 @@ pub(super) fn lower_instruction_into(
         // Which of these are *breakpoint sites* is recorded separately, by the
         // caller in [`lower`], into the module's [`crate::BreakpointLineTable`]:
         // only a `line`-kind `debug_line` is one. `executable_line` is a
-        // coverage point, and DREAM has no coverage-collection substrate (the
-        // per-line counter bump + `code:get_coverage/2` retrieval), so it
-        // contributes a location and nothing else.
+        // coverage point recorded into the module's [`crate::ModuleCoverageTable`]
+        // for native code coverage collection (`code:get_coverage/2`).
         //
         // OTP source: `lib/compiler/src/genop.tab` opcodes 183/184;
         // `erts/emulator/beam/emu/ops.tab`, `erts/emulator/beam/jit/asm_load.c`.

@@ -3205,6 +3205,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             entry_ip_index: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
             records,
+            coverage_table: crate::ModuleCoverageTable::default(),
         };
         validate_portable_term_image(&module)?;
         Ok(module)
@@ -4162,6 +4163,7 @@ mod tests {
             entry_ip_index: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
             records: Vec::new(),
+            coverage_table: crate::ModuleCoverageTable::default(),
         }
     }
 

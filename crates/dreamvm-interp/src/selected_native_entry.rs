@@ -2452,6 +2452,13 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 resume_ip: target_ip,
             });
         }
+        if self
+            .cur_module
+            .activated_module()
+            .is_coverage_instrumented()
+        {
+            return Ok(DispatchStep::Continue);
+        }
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(DispatchStep::Continue);
         };

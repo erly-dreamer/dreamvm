@@ -353,6 +353,7 @@ pub(super) fn invalid_atom_table_size(requested: u64) -> DaemonError {
 /// | `+A`       | Yes. Wired at runtime construction in `run_inner`.         |
 /// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
 /// | `+D`       | Yes. Enables this VM's selected debugger capability.       |
+/// | `+JPcover` | Yes. Sets the VM-wide coverage mode.                       |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | Yes. Sets the legacy `error_logger` warning map.           |
 pub(super) fn configure_vm_flags(
@@ -400,6 +401,21 @@ pub(super) fn configure_vm_flags(
             .set_debugger_line_breakpoints(line_breakpoints);
     }
     scheduler.refresh_activated_debugger_instrumentation();
+    if let Some(mode) = vm_flags.coverage_mode {
+        let term_mode = match mode {
+            dreamvm_config::VmCoverageMode::None => dreamvm_term::CoverageMode::None,
+            dreamvm_config::VmCoverageMode::Function => dreamvm_term::CoverageMode::Function,
+            dreamvm_config::VmCoverageMode::FunctionCounters => {
+                dreamvm_term::CoverageMode::FunctionCounters
+            }
+            dreamvm_config::VmCoverageMode::Line => dreamvm_term::CoverageMode::Line,
+            dreamvm_config::VmCoverageMode::LineCounters => {
+                dreamvm_term::CoverageMode::LineCounters
+            }
+        };
+        scheduler.vm_registries().set_coverage_mode(term_mode);
+        scheduler.refresh_activated_coverage_mode();
+    }
 
     // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
     // supplied on the command line (the highest-precedence source). It flows into

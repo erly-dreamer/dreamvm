@@ -26,6 +26,12 @@ init() -> ok.
 ping() -> on_load_ok.
 "#;
 
+const COV_SRC: &str = r#"-module(dream_code_ensure_many_cov).
+-export([call/0]).
+
+call() -> ok.
+"#;
+
 const PROBE_SRC: &str = r#"-module(dream_code_ensure_many_probe).
 -export([main/0]).
 
@@ -90,6 +96,17 @@ main() ->
     line("coverage_get", loader_check(fun() -> code:get_coverage(function, Target) end)),
     line("coverage_reset", loader_check(fun() -> code:reset_coverage(Target) end)),
     line("coverage_invalid_mode", loader_check(fun() -> code:set_coverage_mode(invalid) end)),
+    line("coverage_support", code:coverage_support()),
+    OldMode = code:set_coverage_mode(function_counters),
+    line("coverage_set_mode", OldMode),
+    line("cov_load", code:ensure_modules_loaded([dream_code_ensure_many_cov])),
+    line("cov_mode", code:get_coverage_mode(dream_code_ensure_many_cov)),
+    line("cov_initial", code:get_coverage(function, dream_code_ensure_many_cov)),
+    ok = dream_code_ensure_many_cov:call(),
+    line("cov_called", code:get_coverage(function, dream_code_ensure_many_cov)),
+    line("cov_reset", code:reset_coverage(dream_code_ensure_many_cov)),
+    line("cov_after_reset", code:get_coverage(function, dream_code_ensure_many_cov)),
+    code:set_coverage_mode(OldMode),
     line("duplicate", code:ensure_modules_loaded([Target, Target])),
     line("missing_mix", code:ensure_modules_loaded([Target, dream_code_ensure_many_absent])),
     line("on_load", code:ensure_modules_loaded([OnLoad])),
@@ -143,6 +160,7 @@ fn selected_code_ensure_modules_loaded_matches_pinned_otp() {
         &[
             ("dream_code_ensure_many_target", TARGET_SRC),
             ("dream_code_ensure_many_on_load", ON_LOAD_SRC),
+            ("dream_code_ensure_many_cov", COV_SRC),
             ("dream_code_ensure_many_probe", PROBE_SRC),
         ],
     );
@@ -168,6 +186,14 @@ fn selected_code_ensure_modules_loaded_matches_pinned_otp() {
         "coverage_get -> {error,badarg}",
         "coverage_reset -> {error,badarg}",
         "coverage_invalid_mode -> {error,badarg}",
+        "coverage_support -> true",
+        "coverage_set_mode -> none",
+        "cov_load -> ok",
+        "cov_mode -> function_counters",
+        "cov_initial -> [{{call,0},0}]",
+        "cov_called -> [{{call,0},1}]",
+        "cov_reset -> ok",
+        "cov_after_reset -> [{{call,0},0}]",
         "duplicate -> ok",
         "missing_mix -> {error,[{dream_code_ensure_many_absent,nofile}]}",
         "on_load -> ok",

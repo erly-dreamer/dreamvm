@@ -11680,6 +11680,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     self.with_canonical_dispatch(ip, fcalls, |s| s.op_marker(module))
                 } else {
+                    module
+                        .activated_module()
+                        .record_function_coverage_at_entry_ip(*ip);
                     *ip += 1;
                     Ok(())
                 }
@@ -12383,6 +12386,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(ResidentStatelessBifFailure::StaleRequest.into());
             }
+            self.cur_module
+                .activated_module()
+                .record_function_coverage_at_entry_ip(self.process.ip);
             match self.op_nif_start_bif_intercept(bif, arity) {
                 Err(InterpError::ProcessBifNotHandled) => {
                     self.process.ip += 1;
@@ -12390,6 +12396,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 result => return result,
             }
+        }
+        if matches!(
+            self.cur_module.instructions.get(self.process.ip),
+            Some(Instruction::Label { .. })
+        ) {
+            self.cur_module
+                .activated_module()
+                .record_function_coverage_at_entry_ip(self.process.ip);
+        } else if matches!(
+            self.cur_module.instructions.get(self.process.ip),
+            Some(Instruction::Line { .. })
+        ) {
+            self.cur_module
+                .activated_module()
+                .record_line_coverage_at_ip(self.process.ip);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -18218,16 +18239,41 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 None
             };
             let code_server = ctx.code_server.as_deref();
+            let module_table = ctx.module_table.as_deref();
+            let atom_table = ctx.atom_table;
+            let lookup_loaded_module =
+                |name: &erly_symbols::Atom| -> Option<Arc<ActivatedExecutionModule>> {
+                    if let Some(table) = module_table
+                        && let Ok(index) = atom_table.intern(name.as_str())
+                        && let Some(module) = table.get(&index)
+                    {
+                        return Some(Arc::clone(module));
+                    }
+                    code_server.and_then(|server| {
+                        server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .acquire_current_for_dispatch(name)
+                    })
+                };
             let local_fun_name_lookup = |metadata: &RegionSetFunMetadata| {
                 selected_local_fun_info_name(metadata, code_server)
             };
-            let coverage_module_loaded = |module: &erly_symbols::Atom| {
-                code_server.and_then(|server| {
-                    server
-                        .lock()
-                        .ok()
-                        .map(|server| server.is_curr_loaded(module))
-                })
+            let coverage_module_mode = |module: &erly_symbols::Atom| {
+                let loaded = lookup_loaded_module(module)
+                    .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?;
+                Ok(loaded.coverage_mode())
+            };
+            let coverage_module_get =
+                |module: &erly_symbols::Atom, level: dreamvm_term::CoverageLevel| {
+                    let loaded = lookup_loaded_module(module)
+                        .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?;
+                    loaded.get_coverage(level)
+                };
+            let coverage_module_reset = |module: &erly_symbols::Atom| {
+                let loaded = lookup_loaded_module(module)
+                    .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?;
+                loaded.reset_coverage()
             };
             let code_visibility = |query| {
                 dispatch::runtime_code_loading::selected_code_visibility(code_server, query)
@@ -18260,7 +18306,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let mut process =
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
-                    .with_coverage_module_loaded(&coverage_module_loaded)
+                    .with_coverage_module_mode(&coverage_module_mode)
+                    .with_coverage_module_get(&coverage_module_get)
+                    .with_coverage_module_reset(&coverage_module_reset)
                     .with_code_visibility(&code_visibility)
                     .with_ets_system_info(&ets_system_info)
                     .with_text_ref_scheduler_count(text_ref_scheduler_count)
