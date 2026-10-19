@@ -5394,3 +5394,136 @@ fn copied_store_map_reuses_its_original_binary_shell() {
     );
     owner.close();
 }
+
+#[test]
+fn incoming_float_message_copies_numeric_edges_and_strict_fit() {
+    let domain = Domain::new();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    for value in [-0.0_f64, 13.25] {
+        let recipe = PreparedTermBuildPlan::build(0, |builder, _| {
+            let number = builder.float(value)?;
+            let pair = builder.tuple(&[number, number])?;
+            builder.select_result(pair)
+        })
+        .unwrap();
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = sender
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                base,
+                recipe
+                    .try_duplicate_for_recoverable_preparation()
+                    .unwrap()
+                    .prepare_same_vm_process_term_build_with_transient_pins(
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        0,
+                        0,
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .exported_root;
+        assert_eq!(sender.heap_word_observation().young_words, 5);
+        let detached = sender
+            .detach_fragment_root_batch(&domain.lease, &[root])
+            .unwrap();
+        let owned = detached
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let before = owner_projection_state(&sender);
+        for (message, free, words, fragments) in [
+            (false, None, 5, 0),
+            (true, Some(8), 7, 0),
+            (true, Some(7), 7, 7),
+            (true, None, 7, 0),
+        ] {
+            let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![owned.clone()],
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let prepared = if message {
+                prepared.with_incoming_message_allocation(
+                    free.map(RegionSetIncomingMessageAllocation::new),
+                )
+            } else {
+                prepared
+            };
+            let commit = receiver
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    base,
+                )
+                .unwrap();
+            let observation = receiver.heap_word_observation();
+            assert_eq!(
+                (observation.young_words, observation.young_fragment_words),
+                (words, fragments)
+            );
+            assert_eq!(
+                receiver.generation_word_lens().0,
+                3,
+                "no physical filler words"
+            );
+            let (first, second) = receiver
+                .with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
+                    assert_eq!(term.flat_copy_words(), Ok(7));
+                    (
+                        term.tuple_element_word(0).unwrap().unwrap(),
+                        term.tuple_element_word(1).unwrap().unwrap(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(first == second, !message);
+            for number in [first, second] {
+                receiver
+                    .with_term_ref(&domain.lease, number, |term| {
+                        assert_eq!(
+                            term.exact_f64().unwrap().unwrap().to_bits(),
+                            value.to_bits()
+                        );
+                    })
+                    .unwrap();
+            }
+            receiver.close();
+            assert_eq!(owner_projection_state(&sender), before);
+        }
+        // Generated numeric nodes use the same original recipe copier and
+        // canonical writer, independently of imported-role duplication.
+        let (expanded, roles) = recipe.prepare_incoming_message_copy(&[]).unwrap();
+        assert!(roles.is_empty());
+        let prepared = expanded
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                0,
+            )
+            .unwrap()
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(7)));
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = receiver
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, prepared)
+            .unwrap();
+        let words = receiver.heap_word_observation();
+        assert_eq!((words.young_words, words.young_fragment_words), (7, 7));
+        receiver
+            .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                assert_ne!(
+                    term.tuple_element_word(0).unwrap(),
+                    term.tuple_element_word(1).unwrap()
+                );
+            })
+            .unwrap();
+        receiver.close();
+        assert_eq!(owner_projection_state(&sender), before);
+        sender.close();
+    }
+}

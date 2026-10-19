@@ -427,6 +427,10 @@ fn normalized_bigint_heap_words(limbs: usize) -> Option<usize> {
     limbs.checked_add(1)
 }
 
+// OTP-29.0.5 erl_term.h FLOAT_SIZE_OBJECT on the selected 64-bit BEAM:
+// one header followed by one IEEE-754 payload word. B5 record bytes stay separate.
+const FLOAT_HEAP_WORDS: usize = 2;
+
 /// Exact typed bits for one finite floating-point value.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -10188,12 +10192,12 @@ impl RegionSetOwner {
 
     /// Observe qualified semantic occupancy and the original mature prefix.
     ///
-    /// The directory walk borrows each normalized integer once. Its slot age
+    /// The directory walk borrows each boxed numeric record once. Its slot age
     /// selects the generation; reference aliases and cumulative construction
     /// reports do not select occupancy. No graph, workspace or owner is retained.
     ///
     /// # Panics
-    /// Panics if the published owner or its checked integer records are invalid.
+    /// Panics if the published owner or its checked numeric records are invalid.
     #[doc(hidden)]
     #[must_use]
     pub fn heap_word_observation(&self) -> RegionSetHeapWordObservation {
@@ -10212,7 +10216,10 @@ impl RegionSetOwner {
             let (slot, plan, record) = source
                 .record_pointer(index)
                 .expect("a published cold slot retains its checked record");
-            if plan.kind != DescriptorRecordKind::ResidentBigInt {
+            if !matches!(
+                plan.kind,
+                DescriptorRecordKind::ResidentBigInt | DescriptorRecordKind::ResidentFloat
+            ) {
                 continue;
             }
             let reference = DescriptorReference {
@@ -10225,19 +10232,19 @@ impl RegionSetOwner {
                 generation: slot.generation,
                 kind: plan.kind,
             };
-            let ResidentDescriptorView::BigInt(integer) = self
+            let numeric = self
                 .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
-                .expect("a published integer has a normalized magnitude")
-            else {
-                unreachable!()
+                .expect("a published numeric record retains its validated payload");
+            let count = match numeric {
+                ResidentDescriptorView::BigInt(integer) => {
+                    normalized_bigint_heap_words(integer.limbs.len())
+                        .expect("an allocated integer fits the semantic word quantity")
+                }
+                ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
+                _ => unreachable!("the checked slot selects a numeric record"),
             };
             words
-                .include_cold(
-                    slot.age,
-                    slot.placement,
-                    normalized_bigint_heap_words(integer.limbs.len())
-                        .expect("an allocated integer fits the semantic word quantity"),
-                )
+                .include_cold(slot.age, slot.placement, count)
                 .expect("published semantic occupancy fits the address space");
         }
         words
@@ -21468,6 +21475,11 @@ fn extend_b5_reachability(
                         unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
                             .validate()
                             .map_err(DescriptorPayloadRejection::Float)?;
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            slot.placement,
+                            FLOAT_HEAP_WORDS,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentRef
                     | DescriptorRecordKind::ResidentPort

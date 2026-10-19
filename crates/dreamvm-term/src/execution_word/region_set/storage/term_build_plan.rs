@@ -330,6 +330,7 @@ impl PreparedTermBuild {
                     TermBuildNode::Cons { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::BigInt { .. }
+                        | TermBuildNode::Float { .. }
                         | TermBuildNode::Ref { .. }
                         | TermBuildNode::Port { .. }
                         | TermBuildNode::Pid { .. }
@@ -958,6 +959,7 @@ impl TermBuildNode {
                     .checked_add(1)
                     .ok_or(RegionSetTermBuildRejection::Capacity);
             }
+            Self::Float { .. } => return Ok(FLOAT_HEAP_WORDS),
             Self::Ref { identity } => identity.beam_heap_words(),
             Self::Port { identity } => identity.beam_heap_words(),
             Self::Pid { identity } => identity.beam_heap_words(),

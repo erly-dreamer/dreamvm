@@ -2346,6 +2346,51 @@ fn collection_exclusion_counts_boxed_integer_words_once_per_original_object() {
 }
 
 #[test]
+fn collection_exclusion_counts_float_words_once_per_original_object() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::Float(
+                    ResidentFloatDescriptor::new(13.25).unwrap(),
+                )),
+                Some(ResidentDescriptorInput::Float(
+                    ResidentFloatDescriptor::new(-0.0).unwrap(),
+                )),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(owner.heap_word_observation().young_words, 4);
+    // Only the second float belongs exclusively to the mailbox root range.
+    let mut roots = [
+        external_word(1),
+        external_word(1),
+        external_word(2),
+        external_word(2),
+    ];
+    let commit = owner
+        .compact_stopped_roots_with_excluded_range(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            Some(RegionSetCollectionRootRange::new(1, 3)),
+        )
+        .unwrap();
+    assert_eq!(commit.report.excluded.young_heap_words_before, 2);
+    assert_eq!(commit.report.excluded.young_heap_words_after, 2);
+    assert_eq!(commit.report.excluded.young_direct_words_before, 0);
+    assert_eq!(owner.heap_word_observation().young_survivor_words, 4);
+    owner.close();
+}
+
+#[test]
 fn collection_exclusion_tracks_binary_payload_across_a_full_generation_transition() {
     let domain = Domain::new();
     let fixture = binary_graph_fixture(&domain);

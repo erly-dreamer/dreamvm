@@ -2605,6 +2605,7 @@ impl FragmentCopyPlan {
                 FragmentObjectShape::Tuple
                     | FragmentObjectShape::Cons
                     | FragmentObjectShape::BigInt
+                    | FragmentObjectShape::Float
             ) && !copied_map(object)
             {
                 return Ok(false);
@@ -2670,19 +2671,25 @@ impl FragmentCopyPlan {
                     });
                     continue;
                 }
-                if object.root.shape() == FragmentObjectShape::BigInt {
-                    let FragmentNumericProjection::BigInt { limbs, .. } = source
+                if matches!(
+                    object.root.shape(),
+                    FragmentObjectShape::BigInt | FragmentObjectShape::Float
+                ) {
+                    let copied_words = match source
                         .storage()
                         .numeric_projection(object.root)
                         .map_err(FragmentHeapCopyRejection::Projection)?
-                    else {
-                        return Err(FragmentHeapCopyRejection::InvalidNumeric);
+                    {
+                        FragmentNumericProjection::BigInt { limbs, .. } => {
+                            normalized_bigint_heap_words(limbs.len())
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?
+                        }
+                        FragmentNumericProjection::FloatBits(_) => FLOAT_HEAP_WORDS,
                     };
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
                         descriptors: 1,
-                        copied_words: normalized_bigint_heap_words(limbs.len())
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        copied_words,
                         ..Default::default()
                     });
                     continue;
@@ -2837,7 +2844,11 @@ impl FragmentCopyPlan {
                     HamtDescriptor::fresh(Arc::clone(&descriptor.store))
                         .map_err(FragmentHeapCopyRejection::MapSemantics)?,
                 )));
-            } else if object.reused.is_none() && object.root.shape() == FragmentObjectShape::BigInt
+            } else if object.reused.is_none()
+                && matches!(
+                    object.root.shape(),
+                    FragmentObjectShape::BigInt | FragmentObjectShape::Float
+                )
             {
                 object.placement = FragmentCopyPlacement::Cold {
                     zero_based_slot: first_descriptor
@@ -3080,7 +3091,7 @@ impl FragmentCopyPlan {
 
     pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
         // The same expanded plan retains the copied quantity separately from
-        // its physical direct extent. Big integers occupy ordinary cold slots.
+        // its physical direct extent. Boxed numbers occupy ordinary cold slots.
         self.objects
             .iter()
             .all(|object| {
@@ -3090,6 +3101,7 @@ impl FragmentCopyPlan {
                         FragmentObjectShape::Tuple
                             | FragmentObjectShape::Cons
                             | FragmentObjectShape::BigInt
+                            | FragmentObjectShape::Float
                     )
             })
             .then_some(self.imported_allocation_words)

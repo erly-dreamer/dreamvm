@@ -101,6 +101,46 @@ fn gc_info_uses_original_integer_age_and_placement_quantities() {
 }
 
 #[test]
+fn gc_info_uses_original_float_age_and_placement_quantities() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let number = builder.float(13.25)?;
+        let pair = builder.tuple(&[number, number])?;
+        builder.select_result(pair)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    assert_eq!(heap.observation().young_len, 3);
+    let snapshot = |heap: &mut ProcessHeap| {
+        let words = heap.with_term_scope(|scope| scope.gc_info_observation());
+        (
+            words.young_len,
+            words.young_contiguous_len,
+            words.young_survivor_len,
+            words.old_len,
+        )
+    };
+    assert_eq!(snapshot(&mut heap), (5, 5, 0, 0));
+    for (kind, expected) in [
+        (RegionSetCollectionKind::Minor, (5, 5, 5, 0)),
+        (RegionSetCollectionKind::Minor, (0, 0, 0, 5)),
+        (RegionSetCollectionKind::Full, (5, 5, 5, 0)),
+    ] {
+        collect(&mut heap, &lease, kind, Some(&mut root));
+        assert_eq!(snapshot(&mut heap), expected);
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(root, |term| {
+                    assert_eq!(term.flat_copy_words(), Ok(7));
+                })
+                .unwrap()
+        });
+    }
+}
+
+#[test]
 fn observation_distinguishes_the_mature_prefix_from_fresh_young_words() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
