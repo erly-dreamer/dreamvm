@@ -6,12 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
-[features]
-# Measured candidate: reserve selected envelope role paths only in arms that retain them.
-selected-envelope-lazy-role-reserve = []
-# Measured candidate: build selected role paths after ordinary envelope headers validate.
-selected-envelope-complete-role-preflight = []
-
 [dependencies]
 # Terms, identity wrappers, and canonical mailbox ownership.
 dreamvm-term = { path = "../dreamvm-term" }

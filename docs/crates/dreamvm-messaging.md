@@ -71,33 +71,18 @@ that checks the final counters and normal service termination before drained
 scheduler shutdown. The measurement includes runtime and service setup and
 teardown rather than timing envelope parsing alone.
 
-The default-off `selected-envelope-lazy-role-reserve` feature is a measured
-candidate for placing the existing role-vector reservations only in envelope
-arms that retain roles. It keeps each reservation before reference reads that
-can publish a MagicRef, and preserves the source across storage refusal and
-retry. A storage refusal may follow more cached header probes than with the
-default reservation point, so this is a failure-order trade, not a pure
-work-removal claim. The maintained ping-pong rows exercise the open
-gen_server draft path; selected-plan behavior remains covered by the existing
-selected-delivery controls. Repeated allocations across recognized-envelope
-retries are not addressed.
+Open and selected-envelope classification constructs retained role paths after
+the ordinary headers identify the roles it will keep. A typed call reuses the
+open call-header parser and retains only its reply-tag path; a typed cast keeps
+no role path. Reference headers that need MagicRef publication reserve
+transient role capacity before requesting the deferred reread, while ordinary
+header mismatches avoid allocating role vectors. Role vectors are rebuilt
+after suspension, so the source and publication behavior remain owned by the
+existing probe session.
 
-The separate default-off `selected-envelope-complete-role-preflight` candidate
-keeps the same bounded header-query order while constructing retained role
-paths only after each recognized envelope arm has completed its ordinary
-header probes. The typed call plan reuses the call-header parser and retains
-only its reply-tag path; a typed cast needs no role vector. `get_reference`
-still requests a MagicRef reread at its existing schema position. Before that
-special request is allowed to advance, the candidate makes a transient
-fallible reservation; ordinary missing headers do not allocate role-vector
-capacity.
-The completed role vector is not retained across suspension, so the special
-MagicRef path can reserve again after its publication retry. The source and
-deferred-publication behavior remain owned by the existing probe session.
-This candidate changes the point at which storage refusal can occur and still
-needs comparison against both the default path and the lazy-reserve candidate.
-If feature unification enables both selectors, complete preflight takes
-precedence over lazy reserve.
+The maintainer-only `direct_classifier` benchmark runs fixed-work open-call,
+typed-call, typed-cast, and ordinary-info classifications using retained
+canonical source terms.
 
 PG membership-list decoding uses a same-backing tail cursor. NodeInfo proplist
 decoding keeps its existing role-path walk. The maintained consumer is in
