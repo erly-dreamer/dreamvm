@@ -1838,6 +1838,12 @@ pub fn current_or_fallback() -> Arc<VmRegistries> {
     current_vm().expect("VM registry access requires an installed scheduler context")
 }
 
+/// Borrow the installed VM for the duration of one synchronous read if a
+/// scheduler slot is currently active on this thread.
+pub fn try_with_current<R>(f: impl FnOnce(&VmRegistries) -> R) -> Option<R> {
+    CURRENT_VM.with(|current| current.borrow().as_ref().map(|vm| f(vm)))
+}
+
 /// Borrow the exact installed VM for the duration of one synchronous read.
 ///
 /// The borrow cannot escape the thread-local callback. No owner is cloned and
@@ -1847,12 +1853,7 @@ pub fn current_or_fallback() -> Arc<VmRegistries> {
 ///
 /// Panics when called without the required installed scheduler context.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmRegistries) -> R) -> R {
-    CURRENT_VM.with(|current| {
-        let current = current.borrow();
-        f(current
-            .as_ref()
-            .expect("VM registry access requires an installed scheduler context"))
-    })
+    try_with_current(f).expect("VM registry access requires an installed scheduler context")
 }
 
 /// Snapshot the current VM's process spawn defaults.

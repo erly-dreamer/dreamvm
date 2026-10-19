@@ -204,6 +204,9 @@ impl PreparedCodeRegistry {
         on_load: bool,
     ) -> Result<dreamvm_term::MagicPayload, std::collections::TryReserveError> {
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let line_breakpoints =
+                crate::vm_registries::try_with_current(|vm| vm.debugger_line_breakpoints_enabled())
+                    .unwrap_or(false);
             let mut entries = self
                 .entries
                 .lock()
@@ -225,9 +228,6 @@ impl PreparedCodeRegistry {
                 on_load: AtomicBool::new(on_load),
             });
             handles.insert(reference.clone(), Arc::downgrade(&handle));
-            let line_breakpoints = crate::vm_registries::with_current_or_fallback(|vm| {
-                vm.debugger_line_breakpoints_enabled()
-            });
             entries
                 .images
                 .insert(reference, (module, beam, line_breakpoints));
@@ -274,15 +274,15 @@ impl PreparedCodeRegistry {
     /// lock panicked while holding it.
     pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let line_breakpoints =
+                crate::vm_registries::try_with_current(|vm| vm.debugger_line_breakpoints_enabled())
+                    .unwrap_or(false);
             let mut entries = self
                 .entries
                 .lock()
                 .expect("prepared-code registry is not poisoned");
             let additional = entries.rollback_reserved.saturating_add(1);
             entries.images.reserve(additional);
-            let line_breakpoints = crate::vm_registries::with_current_or_fallback(|vm| {
-                vm.debugger_line_breakpoints_enabled()
-            });
             entries
                 .images
                 .insert(handle, (module, beam, line_breakpoints));
