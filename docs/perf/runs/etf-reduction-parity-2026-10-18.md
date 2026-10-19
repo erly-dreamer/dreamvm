@@ -24,7 +24,8 @@ charges elsewhere, and it never bounded a slice: the build is one atomic step.
   count per 32 bytes copied; single-pattern `binary:match*`/`split` eight
   bytes a unit and ten units a reduction; Aho-Corasick fifty bytes a
   reduction; `unicode:characters_to_binary` 1.2 units a character;
-  `maps:from_list/1` one reduction per association read.
+  `maps:from_list/1` one reduction per association read; `phash2` one per
+  64 iterations, with a slice no longer ending at every stack growth.
 - A global `binary:split` or `matches` scans a window per slice instead of a
   slice per match, because a slice that bills nothing costs the scheduler one
   reduction.
@@ -50,26 +51,41 @@ charges elsewhere, and it never bounded a slice: the build is one atomic step.
 
 ## Measurement
 
-`etf_row:run(500)`, 5 interleaved repeats, release binaries, same beams.
+`perf stat -e instructions:u`, 5 interleaved repeats, release binaries.
 
-| | base | after |
-|---|---|---|
-| instructions:u (min..max) | 196.99G..197.39G | 193.56G..194.04G |
-| reductions | 612,944,448 | 48,544,425 |
-| context switches | 12,512 | 11,512 |
+| row | | base | after |
+|---|---|---|---|
+| `binary:split` global, 300 calls | instructions:u | 152.44G..152.69G | 110.96G..111.23G (-27%) |
+| | reductions | 987,479,222 | 1,530,313 (OTP: 1.32M) |
+| | context switches | 96,905 | 366 |
+| ETF `run(500)` | instructions:u | 197.26G..198.35G | 197.46G..198.35G |
+| | reductions | 618,100,692 | 48,701,808 (OTP: 4.0M) |
+| | context switches | 12,511 | 11,645 |
+| `maps:from_list`, 1500 calls | instructions:u | 722.2G..724.3G | 717.4G..721.5G (-0.6%) |
+| | reductions | 1,578,389,602 | 33,125,784 |
+| | context switches | 204,004 | 8,104 |
 
-`maps:from_list` of 20000 pairs, 1500 calls, 5 interleaved repeats:
+Where billing used to split a call into one slice per match, the saved
+instructions are real: the split row runs a quarter faster. Where it did not,
+instructions do not move and the gain is slots.
 
-| | base | after |
-|---|---|---|
-| instructions:u (min..max) | 722.2G..724.3G | 717.4G..721.5G |
-| reductions | 1,578,389,602 | 33,125,784 |
-| context switches | 204,004 | 8,104 |
+## The rest of the ETF row
 
-Instructions barely move; the cost of both rows is the work, not the billing.
-The gain is slots: 25x fewer context switches on `maps:from_list`. The ETF row
-still bills 12x OTP's 4.0M; the remainder is not codec or build billing and is
-not attributed here.
+Per iteration of `run/1` on this host, reductions by phase, base / after / OTP:
+
+| phase | base | after | OTP |
+|---|---|---|---|
+| `term_to_binary` | 5,664 | 1,085 | 1,040 |
+| `binary_to_term` | 1,132,539 | 1,599 | 557 |
+| `Back =:= Term` with the decode | 1,268,254 | 87,756 | 709 |
+| `erlang:crc32` over 85 KB | 8,535 | 8,535 | 8,005 |
+
+The 12x left on the row is the `=:=` on a large term: about 86,000 of the
+97,000 reductions an iteration, 43M of the 48.7M. That is the equality engine,
+which is designed separately. `binary_to_term` is exact in a process with a
+heap large enough that nothing collects; at the default heap it bills 1,599
+against OTP's 557, and a 10,000-deep decode bills 61,262 against 26,931. That
+is garbage-collection billing, not the codec.
 
 ## Open
 
@@ -77,5 +93,6 @@ not attributed here.
   800 KB bills 8,006); DREAM bills fifty bytes a reduction.
 - Small `maps:from_list` calls bill one reduction an association where OTP
   bills a flat two up to 32 associations.
-- Other yielding BIFs were not measured: `binary:replace`, `binary:copy`,
-  `binary:longest_common_*`, `lists:*`, `re`, `zlib`, jiffy.
+- Garbage-collection billing at the default heap, above.
+- Other yielding BIFs were not measured: `binary:copy`,
+  `binary:longest_common_*`, `re`, `zlib`, jiffy.
