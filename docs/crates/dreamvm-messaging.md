@@ -82,6 +82,22 @@ gen_server draft path; selected-plan behavior remains covered by the existing
 selected-delivery controls. Repeated allocations across recognized-envelope
 retries are not addressed.
 
+The separate default-off `selected-envelope-complete-role-preflight` candidate
+keeps the same bounded header-query order while constructing retained role
+paths only after each recognized envelope arm has completed its ordinary
+header probes. The typed call plan reuses the call-header parser and retains
+only its reply-tag path; a typed cast needs no role vector. `get_reference`
+still requests a MagicRef reread at its existing schema position. Before that
+special request is allowed to advance, the candidate makes a transient
+fallible reservation; ordinary missing headers do not allocate role storage.
+The completed role vector is not retained across suspension, so the special
+MagicRef path can reserve again after its publication retry. The source and
+deferred-publication behavior remain owned by the existing probe session.
+This candidate changes the point at which storage refusal can occur and still
+needs comparison against both the default path and the lazy-reserve candidate.
+If feature unification enables both selectors, complete preflight takes
+precedence over lazy reserve.
+
 PG membership-list decoding uses a same-backing tail cursor. NodeInfo proplist
 decoding keeps its existing role-path walk. The maintained consumer is in
 `dreamvm-bif-pg`: real `PgHost` join/leave notifications pass through the

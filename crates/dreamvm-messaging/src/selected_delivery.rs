@@ -333,6 +333,15 @@ enum EnvelopeProbeNext {
     Storage,
 }
 
+#[cfg(feature = "selected-envelope-complete-role-preflight")]
+fn reserve_role_paths(count: usize) -> Result<Vec<OwnedTermRolePath>, EnvelopeProbeNext> {
+    let mut roles = Vec::new();
+    roles
+        .try_reserve_exact(count)
+        .map_err(|_| EnvelopeProbeNext::Storage)?;
+    Ok(roles)
+}
+
 impl EnvelopeProbeNext {
     /// The header path to read and whether the envelope retains its reference.
     fn header_request(self) -> Option<(OwnedTermRolePath, bool)> {
@@ -391,6 +400,76 @@ impl EnvelopeProbe {
         self.get(path)
     }
 
+    // `ReferenceHeader` is still only a request; the resume loop publishes
+    // its deferred edge when it records that reread. Reserve transient role
+    // capacity only before that special request, never for an ordinary miss.
+    fn get_retained_reference(
+        &self,
+        path: OwnedTermRolePath,
+        role_count: usize,
+    ) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
+        match self.get_reference(path) {
+            Err(EnvelopeProbeNext::ReferenceHeader(path)) => {
+                #[cfg(feature = "selected-envelope-complete-role-preflight")]
+                let _guard = reserve_role_paths(role_count)?;
+                #[cfg(not(feature = "selected-envelope-complete-role-preflight"))]
+                let _ = role_count;
+                Err(EnvelopeProbeNext::ReferenceHeader(path))
+            }
+            result => result,
+        }
+    }
+
+    fn call_header(
+        &self,
+        root: &OwnedTermRolePath,
+        role_count: usize,
+    ) -> Result<Option<OpenGenServerCallHeader>, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        let from_path = root.tuple_field(1).map_err(storage)?;
+        if !matches!(self.get(from_path.clone())?, EnvelopeHeader::Tuple(2)) {
+            return Ok(None);
+        }
+        let from_pid = match self.get(from_path.tuple_field(0).map_err(storage)?)? {
+            EnvelopeHeader::Pid(pid) => pid,
+            _ => return Ok(None),
+        };
+        let tag_path = from_path.tuple_field(1).map_err(storage)?;
+        let (reply_ref, alias) = match self.get_retained_reference(tag_path.clone(), role_count)? {
+            EnvelopeHeader::Ref(reference) => (reference, false),
+            EnvelopeHeader::Cons => {
+                let head_path = tag_path.cons_head().map_err(storage)?;
+                let reference_path = match self.get(head_path.clone())? {
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {
+                        tag_path.cons_tail().map_err(storage)?
+                    }
+                    EnvelopeHeader::Cons => {
+                        match self.get(head_path.cons_head().map_err(storage)?)? {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {}
+                            _ => return Ok(None),
+                        }
+                        head_path.cons_tail().map_err(storage)?
+                    }
+                    _ => return Ok(None),
+                };
+                match self.get_retained_reference(reference_path, role_count)? {
+                    EnvelopeHeader::Ref(reference) => (reference, true),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(OpenGenServerCallHeader {
+            reply: ReplyDraft {
+                from_pid,
+                reply_ref,
+                tag_role: 0,
+                alias,
+            },
+            tag_path,
+        }))
+    }
+
     fn draft(&self) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
         let storage = |_| EnvelopeProbeNext::Storage;
         let root = OwnedTermRolePath::root();
@@ -406,75 +485,58 @@ impl EnvelopeProbe {
             _ => return Ok(OpenGenServerDeliveryDraft::info()),
         };
         let mut roles = Vec::new();
-        #[cfg(not(feature = "selected-envelope-lazy-role-reserve"))]
+        #[cfg(not(any(
+            feature = "selected-envelope-lazy-role-reserve",
+            feature = "selected-envelope-complete-role-preflight"
+        )))]
         roles
             .try_reserve_exact(3)
             .map_err(|_| EnvelopeProbeNext::Storage)?;
         let kind = match (arity, tag.as_str()) {
             (3, "$gen_call" | "system") => {
-                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                #[cfg(all(
+                    feature = "selected-envelope-lazy-role-reserve",
+                    not(feature = "selected-envelope-complete-role-preflight")
+                ))]
                 roles
                     .try_reserve_exact(3)
                     .map_err(|_| EnvelopeProbeNext::Storage)?;
-                let from_path = root.tuple_field(1).map_err(storage)?;
-                if !matches!(self.get(from_path.clone())?, EnvelopeHeader::Tuple(2)) {
+                let system = tag.as_str() == "system";
+                let role_count = if system { 3 } else { 2 };
+                let Some(call) = self.call_header(&root, role_count)? else {
                     return Ok(OpenGenServerDeliveryDraft::info());
-                }
-                let from_pid = match self.get(from_path.tuple_field(0).map_err(storage)?)? {
-                    EnvelopeHeader::Pid(pid) => pid,
-                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 };
-                let tag_path = from_path.tuple_field(1).map_err(storage)?;
-                let (reply_ref, alias) = match self.get_reference(tag_path.clone())? {
-                    EnvelopeHeader::Ref(reference) => (reference, false),
-                    EnvelopeHeader::Cons => {
-                        let head_path = tag_path.cons_head().map_err(storage)?;
-                        let reference_path = match self.get(head_path.clone())? {
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {
-                                tag_path.cons_tail().map_err(storage)?
-                            }
-                            EnvelopeHeader::Cons => {
-                                match self.get(head_path.cons_head().map_err(storage)?)? {
-                                    EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {}
-                                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
-                                }
-                                head_path.cons_tail().map_err(storage)?
-                            }
-                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
-                        };
-                        match self.get_reference(reference_path)? {
-                            EnvelopeHeader::Ref(reference) => (reference, true),
-                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
-                        }
-                    }
-                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
-                };
-                let reply = ReplyDraft {
-                    from_pid,
-                    reply_ref,
-                    tag_role: 0,
-                    alias,
-                };
-                roles.push(tag_path);
+                #[cfg(feature = "selected-envelope-complete-role-preflight")]
+                roles
+                    .try_reserve_exact(role_count)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
+                roles.push(call.tag_path);
                 roles.push(root.tuple_field(2).map_err(storage)?);
-                if tag.as_str() == "system" {
+                if system {
                     roles.push(root);
                     OpenGenServerDraftKind::System {
-                        reply,
+                        reply: call.reply,
                         payload_role: 1,
                         source_role: 2,
                     }
                 } else {
                     OpenGenServerDraftKind::Call {
-                        reply,
+                        reply: call.reply,
                         payload_role: 1,
                     }
                 }
             }
             (2, "$gen_cast") => {
-                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                #[cfg(all(
+                    feature = "selected-envelope-lazy-role-reserve",
+                    not(feature = "selected-envelope-complete-role-preflight")
+                ))]
                 roles
                     .try_reserve_exact(3)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
+                #[cfg(feature = "selected-envelope-complete-role-preflight")]
+                roles
+                    .try_reserve_exact(1)
                     .map_err(|_| EnvelopeProbeNext::Storage)?;
                 roles.push(root.tuple_field(1).map_err(storage)?);
                 OpenGenServerDraftKind::Cast { payload_role: 0 }
@@ -484,14 +546,23 @@ impl EnvelopeProbe {
                     EnvelopeHeader::Atom(atom) if atom.as_str() == "$gen_timeout" => {}
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 }
-                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                #[cfg(all(
+                    feature = "selected-envelope-lazy-role-reserve",
+                    not(feature = "selected-envelope-complete-role-preflight")
+                ))]
                 roles
                     .try_reserve_exact(3)
                     .map_err(|_| EnvelopeProbeNext::Storage)?;
-                let reference = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
+                let reference = match self
+                    .get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)?
+                {
                     EnvelopeHeader::Ref(reference) => reference,
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 };
+                #[cfg(feature = "selected-envelope-complete-role-preflight")]
+                roles
+                    .try_reserve_exact(1)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
                 roles.push(root.tuple_field(0).map_err(storage)?);
                 OpenGenServerDraftKind::Timeout {
                     reference,
@@ -633,6 +704,11 @@ pub struct ReplyDraft {
     reply_ref: Ref,
     tag_role: usize,
     alias: bool,
+}
+
+struct OpenGenServerCallHeader {
+    reply: ReplyDraft,
+    tag_path: OwnedTermRolePath,
 }
 
 #[derive(Debug)]
@@ -839,7 +915,10 @@ impl EnvelopeProbe {
             _ => None,
         };
         let mut roles = Vec::new();
-        #[cfg(not(feature = "selected-envelope-lazy-role-reserve"))]
+        #[cfg(not(any(
+            feature = "selected-envelope-lazy-role-reserve",
+            feature = "selected-envelope-complete-role-preflight"
+        )))]
         roles
             .try_reserve_exact(2)
             .map_err(|_| EnvelopeProbeNext::Storage)?;
@@ -848,11 +927,16 @@ impl EnvelopeProbe {
             {
                 return Ok(info());
             }
-            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            #[cfg(all(
+                feature = "selected-envelope-lazy-role-reserve",
+                not(feature = "selected-envelope-complete-role-preflight")
+            ))]
             roles
                 .try_reserve_exact(2)
                 .map_err(|_| EnvelopeProbeNext::Storage)?;
-            let mref = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
+            let mref = match self
+                .get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)?
+            {
                 EnvelopeHeader::Ref(reference) => reference,
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
             };
@@ -887,6 +971,10 @@ impl EnvelopeProbe {
                 }
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
             };
+            #[cfg(feature = "selected-envelope-complete-role-preflight")]
+            roles
+                .try_reserve_exact(1)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
             roles.push(root.tuple_field(4).map_err(storage)?);
             return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
                 roles,
@@ -902,9 +990,16 @@ impl EnvelopeProbe {
                 EnvelopeHeader::Pid(pid) => pid,
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
             };
-            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            #[cfg(all(
+                feature = "selected-envelope-lazy-role-reserve",
+                not(feature = "selected-envelope-complete-role-preflight")
+            ))]
             roles
                 .try_reserve_exact(2)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
+            #[cfg(feature = "selected-envelope-complete-role-preflight")]
+            roles
+                .try_reserve_exact(1)
                 .map_err(|_| EnvelopeProbeNext::Storage)?;
             roles.push(root.tuple_field(2).map_err(storage)?);
             return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
@@ -920,27 +1015,62 @@ impl EnvelopeProbe {
         if (arity == 3 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_call"))
             || (arity == 2 && tag.as_ref().is_some_and(|tag| tag.as_str() == "$gen_cast"))
         {
-            let mut draft = self.draft()?;
-            let payload = root
-                .tuple_field(if arity == 3 { 2 } else { 1 })
-                .map_err(storage)?;
-            let _ = self.get(payload.clone())?;
-            return Ok(match draft.kind {
-                OpenGenServerDraftKind::Call { reply, .. } => SelectedEnvelopePlan::Typed {
-                    payload: root.tuple_field(2).map_err(storage)?,
-                    finish: DecodeFinish::Call(reply),
-                    roles: {
-                        draft.roles.truncate(1);
-                        draft.roles
-                    },
-                },
-                OpenGenServerDraftKind::Cast { .. } => SelectedEnvelopePlan::Typed {
-                    payload: root.tuple_field(1).map_err(storage)?,
+            #[cfg(feature = "selected-envelope-complete-role-preflight")]
+            {
+                if arity == 3 {
+                    let call = self.call_header(&root, 1)?;
+                    let payload = root.tuple_field(2).map_err(storage)?;
+                    let _ = self.get(payload.clone())?;
+                    let Some(call) = call else {
+                        return Ok(SelectedEnvelopePlan::Ready(
+                            SelectedDeliveryDraft::foreign(),
+                        ));
+                    };
+                    let mut roles = Vec::new();
+                    roles
+                        .try_reserve_exact(1)
+                        .map_err(|_| EnvelopeProbeNext::Storage)?;
+                    roles.push(call.tag_path);
+                    return Ok(SelectedEnvelopePlan::Typed {
+                        payload,
+                        finish: DecodeFinish::Call(call.reply),
+                        roles,
+                    });
+                }
+                let payload = root.tuple_field(1).map_err(storage)?;
+                let _ = self.get(payload.clone())?;
+                return Ok(SelectedEnvelopePlan::Typed {
+                    payload,
                     finish: DecodeFinish::Cast,
-                    roles,
-                },
-                _ => SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()),
-            });
+                    roles: Vec::new(),
+                });
+            }
+            #[cfg(not(feature = "selected-envelope-complete-role-preflight"))]
+            {
+                let mut draft = self.draft()?;
+                let payload = root
+                    .tuple_field(if arity == 3 { 2 } else { 1 })
+                    .map_err(storage)?;
+                let _ = self.get(payload.clone())?;
+                return Ok(match draft.kind {
+                    OpenGenServerDraftKind::Call { reply, .. } => {
+                        SelectedEnvelopePlan::Typed {
+                            payload: root.tuple_field(2).map_err(storage)?,
+                            finish: DecodeFinish::Call(reply),
+                            roles: {
+                                draft.roles.truncate(1);
+                                draft.roles
+                            },
+                        }
+                    }
+                    OpenGenServerDraftKind::Cast { .. } => SelectedEnvelopePlan::Typed {
+                        payload: root.tuple_field(1).map_err(storage)?,
+                        finish: DecodeFinish::Cast,
+                        roles,
+                    },
+                    _ => SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()),
+                });
+            }
         }
         if arity == 2
             && tag.as_ref().is_some_and(|tag| tag.as_str() == "notify")
@@ -1000,11 +1130,16 @@ impl EnvelopeProbe {
         }
 
         if arity == 4 {
-            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            #[cfg(all(
+                feature = "selected-envelope-lazy-role-reserve",
+                not(feature = "selected-envelope-complete-role-preflight")
+            ))]
             roles
                 .try_reserve_exact(2)
                 .map_err(|_| EnvelopeProbeNext::Storage)?;
-            let subscription = match self.get_reference(root.tuple_field(0).map_err(storage)?)? {
+            let subscription = match self
+                .get_retained_reference(root.tuple_field(0).map_err(storage)?, 1)?
+            {
                 EnvelopeHeader::Ref(reference) => reference,
                 _ => return Ok(info()),
             };
@@ -1016,6 +1151,10 @@ impl EnvelopeProbe {
             if !mask.contains(KernelMask::PG) {
                 return Ok(info());
             }
+            #[cfg(feature = "selected-envelope-complete-role-preflight")]
+            roles
+                .try_reserve_exact(1)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
             roles.push(root.tuple_field(2).map_err(storage)?);
             return Ok(SelectedEnvelopePlan::Metadata(SelectedMetadata::new(
                 MetadataKind::Pg {
