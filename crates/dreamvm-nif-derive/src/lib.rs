@@ -259,7 +259,10 @@ fn validate_unique_map_fields(
     for field in fields {
         let ident = field.ident.as_ref().expect("named field has an identifier");
         let attrs = parse_term_attrs(&field.attrs)?;
-        let name = attrs.rename.unwrap_or_else(|| inferred_wire_name(ident));
+        let name = match attrs.rename {
+            Some(name) => name,
+            None => checked_wire_name(ident)?,
+        };
         if !names.insert(name.clone()) {
             return Err(syn::Error::new_spanned(
                 field,
@@ -279,9 +282,10 @@ fn validate_unique_variant_tags(
     let mut tuples = std::collections::HashSet::new();
     for variant in variants {
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = attrs
-            .rename
-            .unwrap_or_else(|| inferred_wire_name(&variant.ident));
+        let tag = match attrs.rename {
+            Some(tag) => tag,
+            None => checked_wire_name(&variant.ident)?,
+        };
         let names = if matches!(variant.fields, Fields::Unit) {
             &mut atoms
         } else {
@@ -454,6 +458,12 @@ fn rust_identifier(ident: &Ident) -> String {
 /// attributes bypass this conversion.
 fn inferred_wire_name(ident: &Ident) -> String {
     rust_identifier(ident).to_snake_case()
+}
+
+fn checked_wire_name(ident: &Ident) -> syn::Result<String> {
+    let name = inferred_wire_name(ident);
+    check_atom_length(&name, ident)?;
+    Ok(name)
 }
 
 /// The inner type of a surface `Option<..>`, else `None`. Map decode treats an
@@ -809,10 +819,10 @@ fn selected_encode_struct_body(
     fields: &Fields,
 ) -> syn::Result<TokenStream2> {
     if is_tuple_shaped(container, fields) {
-        let tag = container
-            .tag
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(ident));
+        let tag = match &container.tag {
+            Some(tag) => tag.clone(),
+            None => checked_wire_name(ident)?,
+        };
         let values = fields.iter().enumerate().map(|(index, field)| {
             let access = match &field.ident {
                 Some(ident) => quote!(&self.#ident),
@@ -837,7 +847,10 @@ fn selected_encode_struct_body(
         for field in &named.named {
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
+            let key = match attrs.rename {
+                Some(key) => key,
+                None => checked_wire_name(id)?,
+            };
             pushes.push(selected_map_pair_push(field, &key, quote!(&self.#id)));
         }
         Ok(quote! {
@@ -877,10 +890,10 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
     for variant in &data.variants {
         let ident = &variant.ident;
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = attrs
-            .rename
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(ident));
+        let tag = match attrs.rename {
+            Some(rename) => rename,
+            None => checked_wire_name(ident)?,
+        };
         match &variant.fields {
             Fields::Unit => arms.push(quote! {
                 Self::#ident => __context.atom(dreamvm_nif::__private::known_atom(#tag)),
@@ -928,9 +941,10 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                 for field in &fields.named {
                     let field_id = field.ident.as_ref().expect("named field");
                     let field_attrs = parse_term_attrs(&field.attrs)?;
-                    let key = field_attrs
-                        .rename
-                        .unwrap_or_else(|| inferred_wire_name(field_id));
+                    let key = match field_attrs.rename {
+                        Some(rename) => rename,
+                        None => checked_wire_name(field_id)?,
+                    };
                     pushes.push(selected_map_pair_push(field, &key, quote!(#field_id)));
                 }
                 arms.push(quote! {
@@ -1068,10 +1082,10 @@ fn selected_decode_enum_impl(
     for variant in &data.variants {
         let variant_ident = &variant.ident;
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = attrs
-            .rename
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(variant_ident));
+        let tag = match attrs.rename {
+            Some(rename) => rename,
+            None => checked_wire_name(variant_ident)?,
+        };
         accepted.push(tag.clone());
         match &variant.fields {
             Fields::Unit => {
@@ -1320,10 +1334,10 @@ fn selected_decode_tuple_struct_impl(
     ty_generics: TokenStream2,
     where_clause: TokenStream2,
 ) -> syn::Result<TokenStream2> {
-    let tag = container
-        .tag
-        .clone()
-        .unwrap_or_else(|| inferred_wire_name(ident));
+    let tag = match &container.tag {
+        Some(tag) => tag.clone(),
+        None => checked_wire_name(ident)?,
+    };
     let field_types = fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
     let tuple_type = quote!((dreamvm_nif::__private::Atom, #(#field_types,)*));
     let value_bindings = (0..fields.len())
@@ -1412,9 +1426,10 @@ fn selected_decode_map_struct_impl(
         let tuple_index = syn::Index::from(index);
         let field_ident = field.ident.as_ref().expect("named field");
         let attrs = parse_term_attrs(&field.attrs)?;
-        let wire_name = attrs
-            .rename
-            .unwrap_or_else(|| inferred_wire_name(field_ident));
+        let wire_name = match attrs.rename {
+            Some(rename) => rename,
+            None => checked_wire_name(field_ident)?,
+        };
         let optional_inner = option_inner(&field.ty);
         let decoder_ty = optional_inner.unwrap_or(&field.ty);
         wire_names.push(wire_name.clone());

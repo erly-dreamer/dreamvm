@@ -519,11 +519,13 @@ pub(super) fn configure_vm_flags(
     // boot path resolved, so `file:native_name_encoding/0` reports it.
     //
     // OTP resolves the request to a concrete encoding in
-    // `erts_init_sys_common_misc`: `l` -> latin1, `u` -> utf8, `a`/no-flag ->
-    // a locale probe (utf8 on a UTF-8 locale, else latin1). DREAM installs the
-    // concrete value for `+fnl`/`+fnu` and leaves the override unset for `+fna`
-    // and the no-flag case, so the BIF's locale probe runs -- byte-identical to
-    // OTP's `ERL_FILENAME_UNKNOWN` auto path.
+    // `erts_init_sys_common_misc`: `l` -> latin1, `u` -> utf8, `a` ->
+    // a locale probe (utf8 on a UTF-8 locale, else latin1). On macOS, Windows,
+    // and Android, the no-flag default is UTF-8 without probing locale.
+    // DREAM installs the concrete value for `+fnl`/`+fnu` (and no-flag on
+    // macOS/Windows/Android), and leaves the override unset for `+fna`
+    // (and no-flag on other platforms), so the BIF's locale probe runs --
+    // byte-identical to OTP's `ERL_FILENAME_UNKNOWN` auto path.
     match vm_flags.filename_encoding {
         Some(dreamvm_config::FilenameEncoding::Latin1) => {
             settings.set_native_name_encoding(Some(
@@ -543,7 +545,14 @@ pub(super) fn configure_vm_flags(
             settings.set_native_name_encoding(None);
             tracing::info!("+fna: filename encoding auto (locale-detected)");
         }
-        None => {}
+        None => {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
+            {
+                settings.set_native_name_encoding(Some(
+                    dreamvm_resources::vm_settings::NativeNameEncoding::Utf8,
+                ));
+            }
+        }
     }
 
     // The `w|i|e` warning-mode suffix on `+fnu`/`+fna` governs how a filename

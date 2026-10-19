@@ -970,7 +970,20 @@ impl SelectedEtfChunkVisitor {
             u32::try_from(last_nonzero_byte).map_err(|_| EtfError::UnsupportedTermShape {
                 reason: "bignum magnitude exceeds the ETF u32 byte width",
             })?;
-        if !self.size_only {
+        if !small_header && digits <= u32::from(u8::MAX) {
+            self.total_len -= 3;
+            if !self.size_only {
+                let sign_byte = self.chunks[header_chunk]
+                    .owned_bytes_mut()
+                    .expect("ETF headers retain copied storage")[5];
+                let mut header = Vec::new();
+                header
+                    .try_reserve_exact(3)
+                    .map_err(|_| storage("ETF bignum header allocation rejected"))?;
+                header.extend_from_slice(&[TAG_SMALL_BIG_EXT, digits as u8, sign_byte]);
+                self.chunks[header_chunk] = EncodedEtfChunk::from(header.into_boxed_slice());
+            }
+        } else if !self.size_only {
             if small_header {
                 self.chunks[header_chunk]
                     .owned_bytes_mut()
@@ -2521,8 +2534,8 @@ mod tests {
         SelectedEtfEncodeEvent, SelectedEtfEncodeFinishProgress, SelectedEtfEncodeOptions,
         SelectedEtfEncodeStream, SelectedEtfIovecSegment, SelectedEtfMinorVersion,
         SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, TAG_ATOM_EXT,
-        TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_NIL_EXT,
-        TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
+        TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LARGE_BIG_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_NIL_EXT,
+        TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
 
     fn decode_chunks(chunks: Vec<EncodedEtfChunk>) -> Term {
@@ -3335,6 +3348,75 @@ mod tests {
             }
         }
         assert_eq!(published, 65);
+    }
+
+    #[test]
+    fn bignum_header_downgrades_to_small_big_when_significant_bytes_fit_u8() {
+        // Test 1: 1 << 1984 -> 32 limbs, 249 significant bytes -> SMALL_BIG_EXT (tag 110)
+        let mut visitor_249 = SelectedEtfChunkVisitor::new(usize::MAX);
+        visitor_249
+            .begin_bigint(FragmentBigIntSign::Positive, 32)
+            .unwrap();
+        for _ in 0..31 {
+            visitor_249.bigint_limb(0).unwrap();
+        }
+        visitor_249.bigint_limb(1).unwrap();
+        visitor_249.end_bigint().unwrap();
+        let chunks_249 = visitor_249.finish().unwrap();
+        assert_eq!(chunks_249[0].as_ref(), &[TAG_SMALL_BIG_EXT, 249, 0]);
+
+        // Test 2: (1 << 2040) - 1 -> 32 limbs, 255 significant bytes -> SMALL_BIG_EXT (tag 110)
+        let mut visitor_255 = SelectedEtfChunkVisitor::new(usize::MAX);
+        visitor_255
+            .begin_bigint(FragmentBigIntSign::Positive, 32)
+            .unwrap();
+        for _ in 0..31 {
+            visitor_255.bigint_limb(u64::MAX).unwrap();
+        }
+        visitor_255.bigint_limb(0x00ff_ffff_ffff_ffff).unwrap();
+        visitor_255.end_bigint().unwrap();
+        let chunks_255 = visitor_255.finish().unwrap();
+        assert_eq!(chunks_255[0].as_ref(), &[TAG_SMALL_BIG_EXT, 255, 0]);
+
+        // Test 3: 1 << 2040 -> 32 limbs, 256 significant bytes -> LARGE_BIG_EXT (tag 111)
+        let mut visitor_256 = SelectedEtfChunkVisitor::new(usize::MAX);
+        visitor_256
+            .begin_bigint(FragmentBigIntSign::Positive, 32)
+            .unwrap();
+        for _ in 0..31 {
+            visitor_256.bigint_limb(0).unwrap();
+        }
+        visitor_256.bigint_limb(1 << 56).unwrap();
+        visitor_256.end_bigint().unwrap();
+        let chunks_256 = visitor_256.finish().unwrap();
+        assert_eq!(chunks_256[0].as_ref(), &[TAG_LARGE_BIG_EXT, 0, 0, 1, 0, 0]);
+
+        // Also assert external_size tracking for each
+        let test_size = |limb31: u64, is_all_ones: bool| -> usize {
+            let options = SelectedEtfEncodeOptions::otp_default();
+            let mut stream = SelectedEtfEncodeStream::new_external_size(options);
+            stream
+                .push(SelectedEtfEncodeEvent::BeginBigInt {
+                    sign: FragmentBigIntSign::Positive,
+                    limb_count: 32,
+                })
+                .unwrap();
+            for _ in 0..31 {
+                let limb = if is_all_ones { u64::MAX } else { 0 };
+                stream
+                    .push(SelectedEtfEncodeEvent::BigIntLimb(limb))
+                    .unwrap();
+            }
+            stream
+                .push(SelectedEtfEncodeEvent::BigIntLimb(limb31))
+                .unwrap();
+            stream.push(SelectedEtfEncodeEvent::EndBigInt).unwrap();
+            stream.finish_external_size().unwrap()
+        };
+
+        assert_eq!(test_size(1, false), 1 + 3 + 249);
+        assert_eq!(test_size(0x00ff_ffff_ffff_ffff, true), 1 + 3 + 255);
+        assert_eq!(test_size(1 << 56, false), 1 + 6 + 256);
     }
 }
 

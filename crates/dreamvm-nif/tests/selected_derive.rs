@@ -7,8 +7,10 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/ui-selected/selected_nested.rs");
     cases.pass("tests/ui-selected/selected_named_variant.rs");
+    cases.pass("tests/ui-selected/term_inferred_wire_name_legal.rs");
     cases.compile_fail("tests/ui-selected/term_untagged_removed.rs");
     cases.compile_fail("tests/ui-selected/term_wire_name_too_long.rs");
+    cases.compile_fail("tests/ui-selected/term_inferred_wire_name_too_long.rs");
 }
 
 #[derive(Debug, PartialEq, dreamvm_nif::Encode, dreamvm_nif::Decode)]

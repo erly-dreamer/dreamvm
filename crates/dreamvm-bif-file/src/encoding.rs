@@ -79,24 +79,40 @@ pub(crate) fn resolve_filename_warning_mode() -> FilenameWarningMode {
     dreamvm_resources::vm_settings::with_current_or_fallback(|s| s.filename_warning_mode())
 }
 
+/// Helper to detect whether locale variables indicate UTF-8 encoding.
+///
+/// Inspects `vars` in order, using the first non-empty value. If it contains
+/// `"UTF-8"` (case-sensitive, matching OTP's `PRIMITIVE_UTF8_CHECK`), returns `true`;
+/// if it is non-empty but does not contain `"UTF-8"`, returns `false`.
+/// If all variables are unset or empty, falls back to `default_utf8`.
+pub(crate) fn detect_utf8_from_locale_vars(vars: [Option<&str>; 3], default_utf8: bool) -> bool {
+    for val in vars.into_iter().flatten() {
+        if !val.is_empty() {
+            return val.contains("UTF-8");
+        }
+    }
+    default_utf8
+}
+
 /// Detect whether the OS filename encoding is UTF-8 (the OTP auto path).
 ///
 /// Checks `LC_ALL`, `LC_CTYPE`, and `LANG` in order (first non-empty wins).
 /// Returns `true` if the value contains the substring `UTF-8` (case-sensitive,
-/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch). Returns `true` by default
-/// when no relevant variable is set (modern Linux and macOS systems are UTF-8
-/// unless explicitly configured otherwise).
+/// matching OTP's `PRIMITIVE_UTF8_CHECK` branch). When no relevant variable is set,
+/// returns `true` on macOS/Windows/Android, and `false` on Linux/other Unix.
 fn detect_utf8_filename_encoding() -> bool {
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.is_empty()
-        {
-            return val.contains("UTF-8");
-        }
-    }
-    // No locale variable set: modern Linux/macOS default to UTF-8 (matches
-    // OTP's effective +fnu default on a typical Linux box).
-    true
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lc_ctype = std::env::var("LC_CTYPE").ok();
+    let lang = std::env::var("LANG").ok();
+    let default_utf8 = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ));
+    detect_utf8_from_locale_vars(
+        [lc_all.as_deref(), lc_ctype.as_deref(), lang.as_deref()],
+        default_utf8,
+    )
 }
 
 #[cfg(test)]
@@ -115,11 +131,47 @@ mod tests {
         set_native_name_encoding(Some(NativeNameEncoding::Utf8));
         assert_eq!(resolve_native_name_encoding(), NativeNameEncoding::Utf8);
 
-        // Unset -> falls back to the locale probe. On the CI/dev box the locale
-        // is UTF-8 (or unset, which also defaults to utf8), so this resolves to
-        // Utf8 -- the no-flag default that preserves today's behaviour.
+        // Unset -> falls back to the locale probe.
         set_native_name_encoding(None);
-        assert_eq!(resolve_native_name_encoding(), NativeNameEncoding::Utf8);
+        let expected = if detect_utf8_filename_encoding() {
+            NativeNameEncoding::Utf8
+        } else {
+            NativeNameEncoding::Latin1
+        };
+        assert_eq!(resolve_native_name_encoding(), expected);
+    }
+
+    #[test]
+    fn detect_utf8_from_locale_vars_cases() {
+        // First non-empty wins
+        assert!(detect_utf8_from_locale_vars(
+            [Some("en_US.UTF-8"), Some("C"), None],
+            false
+        ));
+        assert!(!detect_utf8_from_locale_vars(
+            [Some("C"), Some("en_US.UTF-8"), None],
+            true
+        ));
+        // Empty strings are skipped
+        assert!(detect_utf8_from_locale_vars(
+            [Some(""), Some("sv_SE.UTF-8"), None],
+            false
+        ));
+        assert!(!detect_utf8_from_locale_vars(
+            [None, Some(""), Some("POSIX")],
+            true
+        ));
+        // All unset or empty -> fallback to default_utf8
+        assert!(detect_utf8_from_locale_vars([None, None, None], true));
+        assert!(!detect_utf8_from_locale_vars([None, None, None], false));
+        assert!(detect_utf8_from_locale_vars(
+            [Some(""), Some(""), None],
+            true
+        ));
+        assert!(!detect_utf8_from_locale_vars(
+            [Some(""), None, Some("")],
+            false
+        ));
     }
 
     #[test]

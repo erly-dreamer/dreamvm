@@ -856,6 +856,84 @@ impl DirectRecipeDecoder {
         self.make_ref(node, creation, &ids)
     }
 
+    fn parse_legacy_float_field(raw: &[u8]) -> Result<f64, erly_etf::DecodeError> {
+        let Some(end) = raw.iter().position(|&b| b == 0) else {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        };
+        let slice = &raw[..end];
+        if slice.is_empty() || slice.len() > 31 {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+        let mut buf = [0_u8; 31];
+        let mut i = 0;
+
+        // 1. Optional '+' | '-'
+        if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
+            buf[i] = slice[i];
+            i += 1;
+        }
+
+        // 2. At least one ASCII digit
+        let start_digits = i;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            buf[i] = slice[i];
+            i += 1;
+        }
+        if i == start_digits {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+
+        // 3. Required '.' or ',' (normalized to '.')
+        if i >= slice.len() || (slice[i] != b'.' && slice[i] != b',') {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+        buf[i] = b'.';
+        i += 1;
+
+        // 4. At least one ASCII digit
+        let frac_digits = i;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            buf[i] = slice[i];
+            i += 1;
+        }
+        if i == frac_digits {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+
+        // 5. Optional exponent: 'e' | 'E', optional '+' | '-', at least one ASCII digit
+        if i < slice.len() && (slice[i] == b'e' || slice[i] == b'E') {
+            buf[i] = slice[i];
+            i += 1;
+            if i < slice.len() && (slice[i] == b'+' || slice[i] == b'-') {
+                buf[i] = slice[i];
+                i += 1;
+            }
+            let exp_digits = i;
+            while i < slice.len() && slice[i].is_ascii_digit() {
+                buf[i] = slice[i];
+                i += 1;
+            }
+            if i == exp_digits {
+                return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+            }
+        }
+
+        // 6. Must reach end (immediate NUL terminator, no trailing chars or whitespace)
+        if i != slice.len() {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+
+        let text = core::str::from_utf8(&buf[..end])
+            .map_err(|_| erly_etf::DecodeError::InvalidLegacyFloat)?;
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| erly_etf::DecodeError::InvalidLegacyFloat)?;
+        if !value.is_finite() {
+            return Err(erly_etf::DecodeError::InvalidLegacyFloat);
+        }
+        Ok(value)
+    }
+
     fn read_step(&mut self) -> Result<DirectDecodeStep, SelectedEtfDecodeFailure> {
         let tag = self.read_u8()?;
         if tag == direct_tag::LOCAL {
@@ -891,16 +969,7 @@ impl DirectRecipeDecoder {
             }
             direct_tag::FLOAT => {
                 let raw = self.read_bytes(31)?;
-                let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-                let text = std::str::from_utf8(&raw[..end])
-                    .map_err(|_| Self::malformed(erly_etf::DecodeError::InvalidLegacyFloat))?;
-                let value = text
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| Self::malformed(erly_etf::DecodeError::InvalidLegacyFloat))?;
-                if !value.is_finite() {
-                    return Err(Self::malformed(erly_etf::DecodeError::NonFiniteFloat));
-                }
+                let value = Self::parse_legacy_float_field(raw).map_err(Self::malformed)?;
                 self.push_op(BuildOp::Float(value))?;
             }
             direct_tag::ATOM
@@ -4004,5 +4073,60 @@ mod tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn legacy_float_parsing_matches_otp_sys_chars_to_double() {
+        let parse = |bytes: &[u8]| -> Result<f64, erly_etf::DecodeError> {
+            let mut field = [0u8; 31];
+            field[..bytes.len()].copy_from_slice(bytes);
+            DirectRecipeDecoder::parse_legacy_float_field(&field)
+        };
+
+        // Whitespace rejected
+        assert_eq!(
+            parse(b"  3.14\0").unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+        assert_eq!(
+            parse(b"3.14  \0").unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+
+        // Comma radix accepted and normalized to '.'
+        assert_eq!(parse(b"3,25\0").unwrap(), 3.25);
+        assert_eq!(parse(b"-3,25\0").unwrap(), -3.25);
+
+        // Radix-less rejected
+        assert_eq!(
+            parse(b"3e5\0").unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+
+        // Trailing dot without digits rejected
+        assert_eq!(
+            parse(b"3.\0").unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+
+        // Missing NUL terminator in 31 bytes rejected
+        let no_nul = [b'1'; 31];
+        assert_eq!(
+            DirectRecipeDecoder::parse_legacy_float_field(&no_nul).unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+
+        // Exponent overflow (finite check) rejected
+        assert_eq!(
+            parse(b"1.0e400\0").unwrap_err(),
+            erly_etf::DecodeError::InvalidLegacyFloat
+        );
+
+        // Valid standard floats accepted
+        assert_eq!(parse(b"3.25\0").unwrap(), 3.25);
+        assert_eq!(parse(b"+3.25\0").unwrap(), 3.25);
+        assert_eq!(parse(b"-0.5\0").unwrap(), -0.5);
+        assert_eq!(parse(b"1.0e-2\0").unwrap(), 0.01);
+        assert_eq!(parse(b"1.0E+2\0").unwrap(), 100.0);
     }
 }
