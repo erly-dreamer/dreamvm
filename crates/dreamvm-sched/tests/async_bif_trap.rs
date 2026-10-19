@@ -302,6 +302,35 @@ fn assert_ok_bytes(result: OwnedTerm, bytes: &[u8]) {
     );
 }
 
+fn is_parked(scheduler: &Scheduler, pid: &dreamvm_term::Pid) -> bool {
+    matches!(
+        scheduler.test_with_resident(pid, |p| p.status.clone()),
+        Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
+    )
+}
+
+/// Run slots until `pid` has taken its first blocking turn and is parked. A
+/// classic socket call parks its caller as `Waiting` on the port's home (not
+/// as a trap), and a caller that has not yet had a slot is still runnable,
+/// so the parked state is reached rather than assumed.
+fn settle_parked(scheduler: &mut Scheduler, pid: &dreamvm_term::Pid) {
+    for _ in 0..200 {
+        if is_parked(scheduler, pid) {
+            return;
+        }
+        match scheduler.run_one() {
+            RunResult::Exited(ref done, _, _) | RunResult::Exception(ref done, _)
+                if done == pid =>
+            {
+                panic!("blocked caller finished before it parked")
+            }
+            RunResult::Drained => scheduler.park_for_io_public(1),
+            _ => {}
+        }
+    }
+    panic!("blocked caller never parked");
+}
+
 fn assert_parked(scheduler: &mut Scheduler, receiver: &dreamvm_term::Pid) {
     for _ in 0..20 {
         let result = scheduler.run_one();
@@ -428,7 +457,7 @@ fn exit_while_trap_parked_cancels_trap() {
     let runtime = runtime();
     let _entered = runtime.enter();
     let (mut scheduler, _, receiver, mut client, _) = setup_recv("binary");
-    assert!(scheduler.has_pending_traps());
+    settle_parked(&mut scheduler, &receiver);
     scheduler.terminate_process(&receiver, ExitReason::SystemLimit);
     for _ in 0..100 {
         let _ = scheduler.run_one();
@@ -514,13 +543,7 @@ fn blocking_accept_parks_and_concurrent_process_runs() {
         drive_until_exit(&mut scheduler, &worker, 50).as_portable_small(),
         Some(99)
     );
-    assert!(
-        matches!(
-            scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
-            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
-        ),
-        "a blocked call keeps its caller parked"
-    );
+    settle_parked(&mut scheduler, &acceptor);
     let _client = TcpStream::connect(("127.0.0.1", port)).expect("connect client");
     let mut reply = fields(drive_until_exit(&mut scheduler, &acceptor, 200), 2);
     assert_eq!(
@@ -567,7 +590,8 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
     let worker = spawn(&mut scheduler, &module, "worker", vec![]);
     let mut worker_done = false;
     let mut drained = false;
-    for _ in 0..500 {
+    // Each acceptor takes a few slots to reach its port's home and park.
+    for _ in 0..5_000 {
         match scheduler.run_one() {
             RunResult::Exited(done, SchedulerExitReason::Normal, value) if done == worker => {
                 assert_eq!(value.as_portable_small(), Some(99));
@@ -587,10 +611,7 @@ fn hundred_parked_acceptors_do_not_wedge_the_scheduler() {
     );
     for acceptor in acceptors {
         assert!(
-            matches!(
-                scheduler.test_with_resident(&acceptor, |p| p.status.clone()),
-                Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
-            ),
+            is_parked(&scheduler, &acceptor),
             "a blocked call keeps its caller parked"
         );
     }
@@ -702,13 +723,7 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
         "message_queue_len",
     ] {
         assert_snapshot(&probe(&mut scheduler, &module, &receiver, atom(key)), key);
-        assert!(
-            matches!(
-                scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-                Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
-            ),
-            "a blocked call keeps its caller parked"
-        );
+        settle_parked(&mut scheduler, &receiver);
     }
     let name = scheduler.atom_table().existing("async_bif_trap").unwrap();
     assert!(Arc::ptr_eq(
@@ -749,6 +764,7 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
     })
     .expect("prepare actual list query");
     let key_list = build_argument(&mut scheduler, plan);
+    settle_parked(&mut scheduler, &receiver);
     let reply = probe(&mut scheduler, &module, &receiver, key_list);
     let Term::List { elements, tail } = &reply else {
         panic!("expected list query reply: {reply:?}")
@@ -756,15 +772,25 @@ fn process_info_list_form_on_trap_parked_target_does_not_wedge() {
     assert!(matches!(tail.as_ref(), Term::Nil));
     assert_eq!(elements.len(), keys.len());
     for (reply, key) in elements.iter().zip(keys) {
-        assert_snapshot(reply, key);
+        if key == "status" {
+            // A multi-key query is served in the target's own slot, so the
+            // status it reads is the one the target holds while serving: the
+            // single-key probes above read `waiting`, this one `runnable`.
+            let Term::Tuple(fields) = reply else {
+                panic!("expected status tuple: {reply:?}")
+            };
+            assert!(
+                matches!(
+                    fields[1],
+                    Term::Atom(ref status) if matches!(status.as_str(), "waiting" | "runnable")
+                ),
+                "unexpected status {fields:?}"
+            );
+        } else {
+            assert_snapshot(reply, key);
+        }
     }
-    assert!(
-        matches!(
-            scheduler.test_with_resident(&receiver, |p| p.status.clone()),
-            Some(ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
-        ),
-        "a blocked call keeps its caller parked"
-    );
+    settle_parked(&mut scheduler, &receiver);
 }
 
 #[test]
@@ -952,24 +978,34 @@ fn exit_interrupt_delivers_completed_compound_result() {
     );
 }
 
+/// A trapping process blocked in `gen_tcp:recv/3` is not interrupted by an
+/// exit signal: the signal becomes an `{'EXIT', From, Reason}` message and the
+/// receive stays blocked until its data arrives, as in OTP. (A process that is
+/// not trapping exits instead; `exit_while_trap_parked_cancels_trap` covers it.)
 #[test]
-fn exit_interrupt_abandons_pending_trap_with_error_closed() {
+fn exit_signal_to_a_trapping_receiver_leaves_its_recv_blocked() {
     let _lock = trap_lock();
     let runtime = runtime();
     let _entered = runtime.enter();
-    let (mut scheduler, _, receiver, _client, _) = setup_recv("binary");
+    let (mut scheduler, _, receiver, mut client, _) = setup_recv("binary");
     scheduler
         .test_with_resident_mut_preserving_membership(&receiver, |p| p.flags.trap_exit = true)
         .expect("live receiver");
     push_abnormal_exit(&mut scheduler, &receiver);
-    let result = dreamvm_etf::owned_to_etf(drive_until_exit(&mut scheduler, &receiver, 50))
-        .expect("project abandoned recv");
-    assert_eq!(
-        result,
-        Term::Tuple(vec![
-            Term::Atom(Atom::known("error")),
-            Term::Atom(Atom::known("closed"))
-        ])
+    assert_parked(&mut scheduler, &receiver);
+    let message = dreamvm_etf::owned_to_etf(
+        take_message(&mut scheduler, &receiver).expect("the exit signal becomes a message"),
+    )
+    .expect("project exit message");
+    let Term::Tuple(fields) = &message else {
+        panic!("expected an EXIT tuple: {message:?}")
+    };
+    assert_eq!(fields[0], Term::Atom(Atom::known("EXIT")));
+    assert_eq!(fields[2], Term::Atom(Atom::known("system_limit")));
+    client.write_all(b"after-exit").expect("send data");
+    assert_ok_bytes(
+        drive_until_exit(&mut scheduler, &receiver, 200),
+        b"after-exit",
     );
 }
 
