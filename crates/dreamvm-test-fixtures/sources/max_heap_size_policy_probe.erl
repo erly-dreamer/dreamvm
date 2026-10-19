@@ -18,7 +18,9 @@
          message_fit_boundaries/0, message_fit_target/2,
          heap_reservation_edges/0, message_fit_send_first_boundaries/0,
          message_fit_strict_boundaries/0, message_fit_strict_target/2,
-         introspection_reply_limit/0, introspection_reply_target/1]).
+         introspection_reply_limit/0, introspection_reply_target/1,
+         cold_message_edges/0, cold_message_edges_raw/0, cold_message_target/2,
+         cold_port_monitor_reason/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -783,3 +785,80 @@ introspection_reply_target(Parent) ->
     Parent ! ready,
     receive inspect -> Parent ! Data
     after 5000 -> error(query_limit_inspect_timeout) end.
+
+
+%% The dynamic boxed value has a header and two 64-bit limbs. A tuple with
+%% two incoming edges therefore requires nine copied words, independent of
+%% the source graph's six unique words. Source aliases are intentional.
+cold_message_edges() ->
+    [{Count, SourceSame, ReceivedSame, FlatWords, Fragmented}
+     || {Count, SourceSame, ReceivedSame, FlatWords, Fragmented, _Info}
+        <- cold_message_edges_raw()].
+
+cold_message_edges_raw() ->
+    process_flag(min_heap_size, 100000),
+    true = erlang:garbage_collect(),
+    Big = (1 bsl 80) + erlang:unique_integer([positive]),
+    3 = erts_debug:flat_size(Big),
+    Payload = {Big, Big},
+    true = erts_debug:same(element(1, Payload), element(2, Payload)),
+    9 = erts_debug:flat_size(Payload),
+    [cold_message_boundary(Count, Payload) || Count <- [108,109,110]].
+
+cold_message_boundary(Count, Payload) ->
+    Parent = self(),
+    {Pid, Monitor} = spawn_opt(?MODULE, cold_message_target, [Parent, Count],
+                               [monitor, {min_heap_size, 233}]),
+    Pid ! go,
+    receive ready -> ok after 5000 -> error(cold_message_ready_timeout) end,
+    true = erlang:suspend_process(Pid),
+    Pid ! Payload,
+    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
+    true = erlang:resume_process(Pid),
+    Pid ! stop,
+    ReceivedSame = receive {cold_message_data, Pid, Data, Received, Same} ->
+        Data = lists:seq(1, Count),
+        Payload = Received,
+        Same
+    after 5000 -> error(cold_message_data_timeout) end,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after 5000 -> error(cold_message_down_timeout) end,
+    Keys = [old_heap_block_size, heap_block_size, mbuf_size, recent_size,
+            stack_size, old_heap_size, heap_size, bin_vheap_size,
+            bin_vheap_block_size, bin_old_vheap_size, bin_old_vheap_block_size],
+    Keys = [Key || {Key, _} <- Info],
+    true = lists:all(fun({_, V}) -> is_integer(V) andalso V >= 0 end, Info),
+    {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, Info),
+    {stack_size, 3} = lists:keyfind(stack_size, 1, Info),
+    {recent_size, 0} = lists:keyfind(recent_size, 1, Info),
+    {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, Info),
+    {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, Info),
+    {Count, true, ReceivedSame, erts_debug:flat_size(Payload),
+     FragmentWords > 0, Info}.
+
+cold_message_target(Parent, Count) ->
+    receive go -> ok after 5000 -> error(cold_message_go_timeout) end,
+    process_flag(message_queue_data, on_heap),
+    true = erlang:garbage_collect(),
+    Data = lists:seq(1, Count),
+    Parent ! ready,
+    receive stop -> ok after 5000 -> error(cold_message_stop_timeout) end,
+    receive Payload when is_tuple(Payload), tuple_size(Payload) =:= 2 ->
+        Same = erts_debug:same(element(1, Payload), element(2, Payload)),
+        Parent ! {cold_message_data, self(), Data, Payload, Same}
+    after 5000 -> error(cold_message_payload_timeout) end.
+
+cold_port_monitor_reason() ->
+    Big = (1 bsl 80) + erlang:unique_integer([positive]),
+    3 = erts_debug:flat_size(Big),
+    Reason = {Big, Big},
+    true = erts_debug:same(element(1, Reason), element(2, Reason)),
+    Port = open_port({spawn, "/bin/cat"}, [binary]),
+    Monitor = erlang:monitor(port, Port),
+    true = unlink(Port),
+    true = exit(Port, Reason),
+    receive {'DOWN', Monitor, port, Port, Received} ->
+        Reason = Received,
+        {true, erts_debug:same(element(1, Received), element(2, Received)),
+         erts_debug:flat_size(Received)}
+    after 5000 -> error(cold_port_down_timeout) end.
