@@ -14,13 +14,33 @@ enum Work<'root> {
     Complete(UniqueFragmentIdentity, ResolvedFragmentRoot),
 }
 
+/// The graph families with both complete area and literal-copy support.
+/// An empty tuple still needs its canonical zero-word representation joined.
+pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
+    shape: FragmentObjectShape,
+    fields: usize,
+) -> bool {
+    match shape {
+        FragmentObjectShape::Tuple => fields != 0,
+        FragmentObjectShape::Cons
+        | FragmentObjectShape::BigInt
+        | FragmentObjectShape::Float
+        | FragmentObjectShape::Ref
+        | FragmentObjectShape::Pid
+        | FragmentObjectShape::Port
+        | FragmentObjectShape::Binary
+        | FragmentObjectShape::BitBinary => true,
+        _ => false,
+    }
+}
+
 /// Include the actual enclosing key/value pair and each original boxed locus
 /// once. In particular, a scalar projection must not erase a binary or numeric
 /// object's identity before the sharing decision.
 ///
-/// Maps and native record definitions currently lack a qualified unique census
-/// of their implicit containers. They return no complete quantity, never a
-/// partial size that can admit space.
+/// The result also selects the binding's complete literal-copy capability.
+/// Other graph families retain ordinary copied imports for the whole binding;
+/// no partial quantity can admit literal OLD storage.
 pub(in crate::execution_word) fn persistent_literal_area_words(
     key: &PersistentRoot,
     value: &PersistentRoot,
@@ -34,6 +54,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
         })?;
     pending.extend([Work::Root(value), Work::Root(key)]);
     let mut visits = HashMap::new();
+    let mut binary_carriers = HashSet::new();
     while let Some(work) = pending.pop() {
         let (root, resolved) = match work {
             Work::Complete(identity, resolved) => {
@@ -57,25 +78,53 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
             Some(Visit::Active) => return Err(PersistentMapRejection::CyclicFragmentGraph),
             None => {}
         }
-        if matches!(
-            resolved.shape(),
-            FragmentObjectShape::FlatMap
-                | FragmentObjectShape::HamtMap
-                | FragmentObjectShape::NativeRecord
-        ) {
+        let source = PersistentRootSemanticSource::new(root)?;
+        let backing = source.backing()?;
+        let tuple_fields = if resolved.shape() == FragmentObjectShape::Tuple {
+            backing.object_fields(resolved)?.len()
+        } else {
+            0
+        };
+        if !super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields) {
             return Ok(None);
         }
-        let source = PersistentRootSemanticSource::new(root)?;
-        let value = source.fragment_value(resolved)?;
-        let (own_words, fields) = match value {
-            SemanticValue::Scalar(scalar) => (semantic_scalar_flat_copy_words(scalar)?, 0),
-            SemanticValue::Object(_) => {
-                let header = source.fragment_header(resolved)?;
-                (
-                    semantic_container_copy_words(header)?
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-                    header.value_count(),
-                )
+        let (own_words, fields) = if matches!(
+            resolved.shape(),
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        ) {
+            use super::super::structural_fragment::FragmentBinaryProjection;
+            match backing.binary_projection(resolved)? {
+                FragmentBinaryProjection::Inline { bit_len, .. } => (2 + bit_len.div_ceil(64), 0),
+                projection => {
+                    let carrier = match projection {
+                        FragmentBinaryProjection::Leased { .. } => resolved,
+                        FragmentBinaryProjection::Alias { carrier, .. } => {
+                            backing.resolve_reference(carrier)?
+                        }
+                        FragmentBinaryProjection::Inline { .. } => unreachable!(),
+                    };
+                    binary_carriers.try_reserve(1).map_err(|_| {
+                        PersistentMapRejection::Storage {
+                            stage: "persistent literal binary identities",
+                        }
+                    })?;
+                    // copy.c shared calculation visits each original BinRef
+                    // once, independently of payload backing identity.
+                    let first = binary_carriers.insert((identity, carrier));
+                    (5 + if first { 3 } else { 0 }, 0)
+                }
+            }
+        } else {
+            match source.fragment_value(resolved)? {
+                SemanticValue::Scalar(scalar) => (semantic_scalar_flat_copy_words(scalar)?, 0),
+                SemanticValue::Object(_) => {
+                    let header = source.fragment_header(resolved)?;
+                    (
+                        semantic_container_copy_words(header)?
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                        header.value_count(),
+                    )
+                }
             }
         };
         words = words

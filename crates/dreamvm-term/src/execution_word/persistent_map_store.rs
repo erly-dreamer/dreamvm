@@ -88,7 +88,9 @@ use super::BINARY_WINDOW_INLINE;
 
 mod lexical;
 mod shared_copy_size;
-pub(super) use shared_copy_size::persistent_literal_area_words;
+pub(super) use shared_copy_size::{
+    persistent_literal_area_words, persistent_literal_copy_shape_supported,
+};
 #[cfg(test)]
 mod test_support;
 pub use lexical::*;

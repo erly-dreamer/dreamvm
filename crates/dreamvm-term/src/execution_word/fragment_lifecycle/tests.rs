@@ -4877,3 +4877,102 @@ fn module_literal_external_identity_admission_refuses_then_retains_the_vm_entry(
     drop(manifest);
     assert_eq!(vm.retained_node_identity_count(&node), 0);
 }
+
+#[test]
+fn persistent_literal_area_counts_original_binary_carriers_across_roles() {
+    for shared_carrier in [true, false] {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])))
+            .unwrap_or_else(|_| panic!("the original binary payload is admitted"));
+        let mut manifest = domain.begin_manifest().unwrap();
+        if !shared_carrier {
+            manifest
+                .acquire(
+                    &source,
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(4).unwrap(),
+                )
+                .unwrap();
+        }
+        manifest
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(9).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let proof = if shared_carrier {
+            binary_alias_window_structural_proof(
+                ObjectKind::BitBinary,
+                513,
+                7,
+                ObjectKind::Binary,
+                520,
+                0,
+            )
+        } else {
+            leased_binary_pair_structural_proof(1, 2, false)
+        };
+        let group = domain
+            .begin_local(proof, manifest.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap();
+        let cohort = OwnedTermCohort::new(group.into_terms().collect()).unwrap();
+        let version = crate::ResidentPersistentTermStoreVersion::new(vm)
+            .put_cohort(cohort)
+            .unwrap_or_else(|_| panic!("the exact pair retains one original Fragment"))
+            .into_version()
+            .unwrap();
+        let key = version.snapshot().unwrap().pop().unwrap().0;
+        let (_, release) = version.erase(key).unwrap().into_parts();
+        let release = release.unwrap();
+        assert!(release.requires_literal_collection());
+        // Both cases retain the same underlying payload. Only the exact
+        // original BinRef carrier identity changes their shared-copy area.
+        assert_eq!(
+            release.original_area_words(),
+            Ok(Some(if shared_carrier { 16 } else { 19 }))
+        );
+    }
+}
+
+#[test]
+fn persistent_empty_tuple_binding_keeps_owning_copy_purpose() {
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+    let value = domain
+        .begin_local(structural_proof().0, domain.empty_local_manifest().unwrap())
+        .unwrap()
+        .seal()
+        .unwrap()
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let version = crate::ResidentPersistentTermStoreVersion::new(vm)
+        .put(OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let old = version
+        .lookup(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.persistent_value_is_published(), Some(true));
+    let (_, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    assert!(!release.requires_literal_collection());
+    assert_eq!(release.original_area_words(), Ok(None));
+    release.retire();
+    assert_eq!(old.persistent_value_is_published(), Some(false));
+}
