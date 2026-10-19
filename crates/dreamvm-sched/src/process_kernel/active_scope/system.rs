@@ -1907,6 +1907,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             Query::LockChecking | Query::LockCounting => "false",
+            Query::ConstantPoolSupport => "true",
+            Query::BeamJumpTable => "true",
+            Query::LiteralTest => "range",
+            Query::BreakIgnored => "false",
+            Query::EagerCheckIo => "true",
+            Query::HaltFlushTimeout => "infinity",
+            Query::ModifiedTimingLevel => "undefined",
+            Query::HipeArchitecture => "undefined",
+            Query::EtsReallocMoves => "false",
+            Query::MessageQueueData => "on_heap",
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
             Query::Identity(_) => {
                 unreachable!("version metadata settles through its prepared plan")
@@ -2102,6 +2112,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                     builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(text.into_bytes()))?
                 }
+                Query::DelayedNodeTableGc => builder.small(60)?,
+                Query::TolerantTimeofday => builder.atom(erly_symbols::Atom::known(
+                    if vm.clock.has_time_correction()
+                        && matches!(
+                            vm.clock.offset_state(),
+                            dreamvm_timer::TimeOffsetState::Final
+                        )
+                    {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                ))?,
+                Query::MultiSchedulingBlockers
+                | Query::NormalMultiSchedulingBlockers
+                | Query::Taints => builder.nil()?,
                 // OTP erl_bif_info.c builds erts_this_node->creation as unsigned.
                 Query::DistBufBusyLimit => builder.unsigned_integer(
                     dist_buf_busy_limit.expect("the query borrowed its canonical environment owner"),

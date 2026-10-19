@@ -778,6 +778,56 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
+- **Native code coverage substrate (`code:coverage_support/0` and `code:set_coverage_mode/1` etc.).**
+  OTP 27+ introduced the native code coverage API in the `code` module (`code:coverage_support/0`,
+  `code:set_coverage_mode/1`, `code:get_coverage_mode/0,1`, `code:get_coverage/2`, `code:reset_coverage/1`).
+  DREAM currently returns `false` from `code:coverage_support/0`, its `code:set_coverage_mode/1` and
+  `code:get_coverage_mode/0,1` providers in `dreamvm-bif-erlang` (`src/stdlib.rs`) validate the mode and
+  return `none` without persisting coverage state, and `code:get_coverage/2` and `code:reset_coverage/1`
+  always raise `badarg`.
+  Implementation plan:
+  1. Add coverage state/mode tracking (`none`, `function`, `function_counters`, `line`, `line_counters`)
+     to the VM runtime configuration/registry.
+  2. Update `code:coverage_support/0` BIF to return `true` (or gate on an engine feature).
+  3. Wire persistent mode state in `code:set_coverage_mode/1` and `code:get_coverage_mode/0,1` in `dreamvm-bif-erlang`.
+  4. Introduce per-module coverage counters/bitmaps in loaded module representation across `dreamvm-ir`,
+     `dreamvm-code-server`, and `dreamvm-interp` (dispatching coverage increments on function entry or line instructions).
+  5. Implement `code:get_coverage/2` and `code:reset_coverage/1` in `dreamvm-bif-erlang` to read/clear coverage counters.
+
+- **Selective receive marker optimization (`recv_marker_reserve/bind/use/clear`).**
+  The BEAM compiler generates selective receive optimization instructions (`recv_marker_reserve`,
+  `recv_marker_bind`, `recv_marker_use`, `recv_marker_clear`) when creating references for calls such
+  as `gen_server:call/2,3`. These allow the runtime to record the current tail of the message queue
+  and skip scanning older messages when awaiting the reply matching that reference. In `dreamvm-interp`
+  (`src/lib.rs`), these instruction handlers (`op_recv_marker_reserve`, `op_recv_marker_bind`,
+  `op_recv_marker_clear`, `op_recv_marker_use`) are currently no-ops. While receive semantics remain correct,
+  processes with deep mailboxes suffer an O(N) traversal penalty.
+  Implementation plan (Option B):
+  1. Add a 4-slot marker cursor array to `dreamvm-process::Inbox` (`crates/dreamvm-process/src/inbox.rs`).
+  2. Implement `recv_marker_reserve` to allocate or mark a marker slot.
+  3. Implement `recv_marker_bind` to bind the reference term to the marker slot with the current mailbox tail.
+  4. Implement `recv_marker_use` to start the receive scan from the bound marker position rather than the head.
+  5. Implement `recv_marker_clear` to release the marker slot when the receive completes.
+
+- **`erlang:system_info/1` complex introspection keys (Step 2).**
+  Step 1 wired pure static, VM-configuration, and SPARC keys (`compat_rel`, `schedulers_total`,
+  `schedulers_active`, `constant_pool_support`, `beam_jump_table`, `literal_test`, `break_ignored`,
+  `eager_check_io`, `halt_flush_timeout`, `modified_timing_level`, `hipe_architecture`,
+  `ets_realloc_moves`, `message_queue_data`, `delayed_node_table_gc`, `tolerant_timeofday`,
+  `multi_scheduling_blockers`, `normal_multi_scheduling_blockers`, `taints`, and SPARC keys).
+  The remaining complex introspection keys still raise `RustPanic`:
+  `allocator`, `dist`, `heap_sizes`, `instruction_counts`, `loaded`, `procs`, `sequential_tracer`
+  (direct BIF path), `all_schedulers_state`, `check_io`, `compile_info`, `cpu_quota`,
+  `decentralized_counter_groups_map`, `dist_ctrl`, `embedded_3pps`, `emu_args`, `ethread_info`,
+  `ethread_used_tse`, `io_thread`, `max_integer`, `port_tasks`, `reader_groups_map`,
+  `schedulers_state`, `scheduling_statistics`, `snifs`, `thread_progress`,
+  `total_scheduling_statistics`, `update_cpu_info`, and tuple forms `{internal_cpu_topology, _}` /
+  `{memory_checker, _}`.
+  Implementation plan:
+  Incrementally implement query types in `dreamvm-process::process_bif::SelectedSystemInfoQuery`,
+  lower them through `runtime_system_info.rs` / `system.rs`, and route in `dreamvm-bif-erlang` matching
+  OTP `erts/emulator/beam/erl_bif_info.c`.
+
 - **Rust-host link, unlink and monitor aimed at an owner-migrating process panic
   the source scheduler.** While a BEAM process moves between schedulers its
   source slot keeps `Membership::Migrating` with no body until the destination

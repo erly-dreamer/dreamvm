@@ -2046,10 +2046,11 @@ fn system_flag_max_heap_size_updates_garbage_collection_info() {
 
 /// `erlang:system_flag(backtrace_depth, N)` returns the previous value;
 /// reading back via a second `system_flag/2` returns the value just set.
+/// Setting a depth > 64 clamps to MAX_BACKTRACE_SIZE (64) per OTP bif.c.
 /// `system_info(backtrace_depth)` is NOT a valid OTP key (raises badarg),
 /// `backtrace_depth` is a system_FLAG, not a system_info key.
 ///
-/// OTP source: `bif.c::system_flag_2` `am_backtrace_depth` arm.
+/// OTP source: `bif.c::system_flag_2` `am_backtrace_depth` arm and `error.h:206`.
 #[test]
 fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     let Some(erlc) = erlc_path() else {
@@ -2063,6 +2064,7 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     // `system_info(backtrace_depth)`; that is NOT a valid OTP system_info
     // key and raises badarg on OTP 29.0.5 (confirmed live; pinned in the
     // dreamvm-interp key-shape tests). `backtrace_depth` is a system_FLAG.
+    // Also verify that setting depth 100 clamps to 64 per OTP MAX_BACKTRACE_SIZE.
     compile(
         &erlc,
         &dir,
@@ -2071,15 +2073,16 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
          -export([run/0]).\n\
          run() ->\n\
              OldBtd = erlang:system_flag(backtrace_depth, 16),\n\
-             ReadBack = erlang:system_flag(backtrace_depth, OldBtd),\n\
-             {OldBtd, ReadBack}.\n",
+             ReadBack16 = erlang:system_flag(backtrace_depth, 100),\n\
+             Clamped64 = erlang:system_flag(backtrace_depth, OldBtd),\n\
+             {OldBtd, ReadBack16, Clamped64}.\n",
     );
 
     let value = drive_caller(&dir, "sys_flag_backtrace");
     let Term::Tuple(elems) = &value else {
-        panic!("expected 2-tuple, got {value:?}");
+        panic!("expected 3-tuple, got {value:?}");
     };
-    assert_eq!(elems.len(), 2);
+    assert_eq!(elems.len(), 3);
     let Some(old_btd) = term_to_i64(&elems[0]) else {
         panic!("old backtrace_depth must be int, got {:?}", elems[0]);
     };
@@ -2090,6 +2093,13 @@ fn system_flag_backtrace_depth_round_trips_and_system_info_reflects_it() {
     assert_eq!(
         read_back, 16,
         "system_flag(backtrace_depth) round-trip must read back 16, got {read_back}"
+    );
+    let Some(clamped) = term_to_i64(&elems[2]) else {
+        panic!("clamped backtrace_depth must be int, got {:?}", elems[2]);
+    };
+    assert_eq!(
+        clamped, 64,
+        "system_flag(backtrace_depth, 100) must clamp to 64, got {clamped}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -4192,5 +4202,145 @@ fn allocated_areas_observes_original_caller_and_sibling_backings_once() {
         Some(i64::try_from(expected).expect("bounded byte sum")),
         "each original heap contributes once regardless of ETF integer encoding"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:system_info/1` pure, VM-configuration, and platform keys (F-0003 Step 1).
+/// Verifies newly wired keys match pinned OTP 29 semantics:
+/// - `compat_rel` -> integer (29)
+/// - `schedulers_total` -> matches `schedulers` (integer)
+/// - `schedulers_active` -> matches `schedulers_online` (integer)
+/// - `constant_pool_support` -> true
+/// - `beam_jump_table` -> true
+/// - `literal_test` -> range
+/// - `break_ignored` -> false
+/// - `eager_check_io` -> true
+/// - `halt_flush_timeout` -> infinity
+/// - `modified_timing_level` -> undefined
+/// - `hipe_architecture` -> undefined
+/// - `ets_realloc_moves` -> false
+/// - `message_queue_data` -> on_heap
+/// - `delayed_node_table_gc` -> 60
+/// - `tolerant_timeofday` -> enabled | disabled
+/// - `multi_scheduling_blockers` -> []
+/// - `normal_multi_scheduling_blockers` -> []
+/// - `taints` -> []
+/// - SPARC-only keys raise badarg on non-SPARC:
+///   `ultrasparc_read_pic1`, `ultrasparc_read_pic2`, `ultrasparc_read_tick1`, `ultrasparc_read_tick2`
+#[test]
+fn erlang_system_info_step1_pure_and_vm_config_keys_match_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-step1");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_sysinfo_step1",
+        "-module(erlang_sysinfo_step1).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             CR   = erlang:system_info(compat_rel),\n\
+             ST   = erlang:system_info(schedulers_total),\n\
+             SA   = erlang:system_info(schedulers_active),\n\
+             CPS  = erlang:system_info(constant_pool_support),\n\
+             BJT  = erlang:system_info(beam_jump_table),\n\
+             LT   = erlang:system_info(literal_test),\n\
+             BI   = erlang:system_info(break_ignored),\n\
+             ECIO = erlang:system_info(eager_check_io),\n\
+             HFT  = erlang:system_info(halt_flush_timeout),\n\
+             MTL  = erlang:system_info(modified_timing_level),\n\
+             HA   = erlang:system_info(hipe_architecture),\n\
+             ERM  = erlang:system_info(ets_realloc_moves),\n\
+             MQD  = erlang:system_info(message_queue_data),\n\
+             DNTG = erlang:system_info(delayed_node_table_gc),\n\
+             TTOD = erlang:system_info(tolerant_timeofday),\n\
+             MSB  = erlang:system_info(multi_scheduling_blockers),\n\
+             NMSB = erlang:system_info(normal_multi_scheduling_blockers),\n\
+             T    = erlang:system_info(taints),\n\
+             UP1  = try erlang:system_info(ultrasparc_read_pic1) catch error:badarg -> badarg end,\n\
+             UP2  = try erlang:system_info(ultrasparc_read_pic2) catch error:badarg -> badarg end,\n\
+             UT1  = try erlang:system_info(ultrasparc_read_tick1) catch error:badarg -> badarg end,\n\
+             UT2  = try erlang:system_info(ultrasparc_read_tick2) catch error:badarg -> badarg end,\n\
+             {CR, ST, SA, CPS, BJT, LT, BI, ECIO, HFT, MTL, HA, ERM, MQD, DNTG, TTOD, MSB, NMSB, T, UP1, UP2, UT1, UT2}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_sysinfo_step1");
+    let Term::Tuple(elems) = &value else {
+        panic!("expected 22-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 22, "expected 22 elements, got {value:?}");
+
+    let atom_str = |t: &Term| match t {
+        Term::Atom(a) => a.as_str().to_owned(),
+        other => panic!("expected atom, got {other:?}"),
+    };
+
+    // compat_rel: 29
+    assert_eq!(term_to_i64(&elems[0]), Some(29));
+
+    // schedulers_total >= 1
+    assert!(term_to_i64(&elems[1]).is_some_and(|n| n >= 1));
+
+    // schedulers_active >= 1
+    assert!(term_to_i64(&elems[2]).is_some_and(|n| n >= 1));
+
+    // constant_pool_support: true
+    assert_eq!(atom_str(&elems[3]), "true");
+
+    // beam_jump_table: true
+    assert_eq!(atom_str(&elems[4]), "true");
+
+    // literal_test: range
+    assert_eq!(atom_str(&elems[5]), "range");
+
+    // break_ignored: false
+    assert_eq!(atom_str(&elems[6]), "false");
+
+    // eager_check_io: true
+    assert_eq!(atom_str(&elems[7]), "true");
+
+    // halt_flush_timeout: infinity
+    assert_eq!(atom_str(&elems[8]), "infinity");
+
+    // modified_timing_level: undefined
+    assert_eq!(atom_str(&elems[9]), "undefined");
+
+    // hipe_architecture: undefined
+    assert_eq!(atom_str(&elems[10]), "undefined");
+
+    // ets_realloc_moves: false
+    assert_eq!(atom_str(&elems[11]), "false");
+
+    // message_queue_data: on_heap
+    assert_eq!(atom_str(&elems[12]), "on_heap");
+
+    // delayed_node_table_gc: 60
+    assert_eq!(term_to_i64(&elems[13]), Some(60));
+
+    // tolerant_timeofday: enabled | disabled
+    let ttod = atom_str(&elems[14]);
+    assert!(ttod == "enabled" || ttod == "disabled");
+
+    // multi_scheduling_blockers: []
+    assert!(matches!(&elems[15], Term::Nil));
+
+    // normal_multi_scheduling_blockers: []
+    assert!(matches!(&elems[16], Term::Nil));
+
+    // taints: []
+    assert!(matches!(&elems[17], Term::Nil));
+
+    // SPARC keys: badarg on non-SPARC
+    #[cfg(not(target_arch = "sparc64"))]
+    {
+        assert_eq!(atom_str(&elems[18]), "badarg");
+        assert_eq!(atom_str(&elems[19]), "badarg");
+        assert_eq!(atom_str(&elems[20]), "badarg");
+        assert_eq!(atom_str(&elems[21]), "badarg");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

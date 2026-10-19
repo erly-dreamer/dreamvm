@@ -2153,3 +2153,7 @@ mod deferred_builder_owner_tests {
 /// OTP source: `erts/emulator/beam/error.h`, line 207:
 /// `#define DEFAULT_BACKTRACE_SIZE 8`
 pub const DEFAULT_BACKTRACE_SIZE: usize = 8;
+
+/// OTP source: `erts/emulator/beam/error.h`, line 206:
+/// `#define MAX_BACKTRACE_SIZE 64`
+pub const MAX_BACKTRACE_SIZE: usize = 64;

@@ -59,7 +59,7 @@ pub fn prepare_system_info_identity(
         Query::DriverVersion => &[DRIVER_VERSION],
         Query::NifVersion => &[NIF_VERSION],
         Query::Machine => &["BEAM"],
-        Query::InternalWordSize | Query::ExternalWordSize => &[],
+        Query::InternalWordSize | Query::ExternalWordSize | Query::CompatRel => &[],
     };
     PreparedTermBuildPlan::build(0, |builder, _roots| {
         let result = if matches!(query, Query::InternalWordSize | Query::ExternalWordSize) {
@@ -69,6 +69,8 @@ pub fn prepare_system_info_identity(
                 core::mem::size_of::<usize>()
             };
             builder.small(i64::try_from(bytes).expect("word width fits a BEAM small"))?
+        } else if matches!(query, Query::CompatRel) {
+            builder.small(PINNED_OTP_MAJOR.parse::<i64>().unwrap_or(29))?
         } else {
             let mut result = builder.nil()?;
             for part in text.iter().rev() {

@@ -2630,14 +2630,16 @@ fn selected_system_flag_plan(
             _ => Err(ExceptionSpec::Badarg),
         };
         let small = || match value.as_small() {
-            Some(n) if n >= 0 => Ok(n as usize),
+            Some(n) if (0..=(1_i64 << 59) - 1).contains(&n) => Ok(n as usize),
             _ => Err(ExceptionSpec::Badarg),
         };
         Ok(match name.as_str() {
             "fullsweep_after" => Flag::FullsweepAfter(small()?.min(u16::MAX as usize) as u32),
             "min_heap_size" => Flag::MinHeapSize(small()?),
             "min_bin_vheap_size" => Flag::MinBinVheapSize(small()?),
-            "backtrace_depth" => Flag::BacktraceDepth(small()?.min(128)),
+            "backtrace_depth" => {
+                Flag::BacktraceDepth(small()?.min(dreamvm_error::MAX_BACKTRACE_SIZE))
+            }
             "max_heap_size" => {
                 let class = selected_system_flag_projection(value.class())?;
                 let (size, kill, error_logger, include_shared_binaries) =

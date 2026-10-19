@@ -305,8 +305,31 @@ fn bif_system_info_selected<'call>(
             "process_limit" => Query::Vm(Vm::ProcessLimit),
             "atom_count" => Query::Vm(Vm::AtomCount),
             "atom_limit" => Query::Vm(Vm::AtomLimit),
-            "schedulers" | "run_queues" => Query::Vm(Vm::Schedulers),
-            "schedulers_online" => Query::Vm(Vm::SchedulersOnline),
+            "schedulers" | "schedulers_total" | "run_queues" => Query::Vm(Vm::Schedulers),
+            "schedulers_online" | "schedulers_active" => Query::Vm(Vm::SchedulersOnline),
+            "compat_rel" => Query::Identity(Identity::CompatRel),
+            "constant_pool_support" => Query::ConstantPoolSupport,
+            "beam_jump_table" => Query::BeamJumpTable,
+            "literal_test" => Query::LiteralTest,
+            "break_ignored" => Query::BreakIgnored,
+            "eager_check_io" => Query::EagerCheckIo,
+            "halt_flush_timeout" => Query::HaltFlushTimeout,
+            "modified_timing_level" => Query::ModifiedTimingLevel,
+            "hipe_architecture" => Query::HipeArchitecture,
+            "ets_realloc_moves" => Query::EtsReallocMoves,
+            "message_queue_data" => Query::MessageQueueData,
+            "delayed_node_table_gc" => Query::Vm(Vm::DelayedNodeTableGc),
+            "tolerant_timeofday" => Query::Vm(Vm::TolerantTimeofday),
+            "multi_scheduling_blockers" => Query::Vm(Vm::MultiSchedulingBlockers),
+            "normal_multi_scheduling_blockers" => Query::Vm(Vm::NormalMultiSchedulingBlockers),
+            "taints" => Query::Vm(Vm::Taints),
+            #[cfg(not(target_arch = "sparc64"))]
+            "ultrasparc_read_pic1"
+            | "ultrasparc_read_pic2"
+            | "ultrasparc_read_tick1"
+            | "ultrasparc_read_tick2" => {
+                return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+            }
             "dirty_cpu_schedulers" => Query::Vm(Vm::DirtyCpuSchedulers),
             "dirty_cpu_schedulers_online" => Query::Vm(Vm::DirtyCpuSchedulersOnline),
             "dirty_io_schedulers" => Query::Vm(Vm::DirtyIoSchedulers),
@@ -338,53 +361,31 @@ fn bif_system_info_selected<'call>(
             // missing authority distinct from an invalid user key.
             "alloc_util_allocators"
             | "allocator"
-            | "break_ignored"
-            | "compat_rel"
             | "dist"
             | "heap_sizes"
             | "instruction_counts"
             | "loaded"
-            | "message_queue_data"
             | "procs"
             | "sequential_tracer"
             | "all_schedulers_state"
-            | "beam_jump_table"
             | "check_io"
             | "compile_info"
-            | "constant_pool_support"
             | "cpu_quota"
             | "decentralized_counter_groups_map"
-            | "delayed_node_table_gc"
             | "dist_ctrl"
-            | "eager_check_io"
             | "embedded_3pps"
             | "emu_args"
             | "ethread_info"
             | "ethread_used_tse"
-            | "ets_realloc_moves"
-            | "halt_flush_timeout"
-            | "hipe_architecture"
             | "io_thread"
-            | "literal_test"
             | "max_integer"
-            | "modified_timing_level"
-            | "multi_scheduling_blockers"
-            | "normal_multi_scheduling_blockers"
             | "port_tasks"
             | "reader_groups_map"
-            | "schedulers_active"
             | "schedulers_state"
-            | "schedulers_total"
             | "scheduling_statistics"
             | "snifs"
-            | "taints"
             | "thread_progress"
-            | "tolerant_timeofday"
             | "total_scheduling_statistics"
-            | "ultrasparc_read_pic1"
-            | "ultrasparc_read_pic2"
-            | "ultrasparc_read_tick1"
-            | "ultrasparc_read_tick2"
             | "update_cpu_info" => {
                 return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
             }

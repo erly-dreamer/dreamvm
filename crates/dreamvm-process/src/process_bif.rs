@@ -438,6 +438,8 @@ pub enum SelectedSystemInfoIdentityQuery {
     InternalWordSize,
     /// External host word size in bytes.
     ExternalWordSize,
+    /// Major supported OTP release as an integer.
+    CompatRel,
 }
 
 /// Host observations that do not read VM-owned runtime state.
@@ -550,6 +552,16 @@ pub enum SelectedSystemInfoVmQuery {
     MinBinVHeapSize,
     /// Complete default maximum heap size policy.
     MaxHeapSize,
+    /// Delay in seconds before node table entry garbage collection.
+    DelayedNodeTableGc,
+    /// Whether time correction and final time offset are active.
+    TolerantTimeofday,
+    /// List of PIDs blocking multi-scheduling.
+    MultiSchedulingBlockers,
+    /// List of PIDs blocking normal multi-scheduling.
+    NormalMultiSchedulingBlockers,
+    /// List of tainted NIF modules.
+    Taints,
 }
 
 /// Validated finite allocator request, with no resident term coordinates.
@@ -618,6 +630,26 @@ pub enum SelectedSystemInfoQuery {
     Host(SelectedSystemInfoHostQuery),
     /// Read the exact VM's runtime counters and spawn defaults.
     Vm(SelectedSystemInfoVmQuery),
+    /// Constant pool sharing support.
+    ConstantPoolSupport,
+    /// BEAM instruction jump table support.
+    BeamJumpTable,
+    /// Literal address-range test implementation.
+    LiteralTest,
+    /// Whether break (Ctrl+C) handling is ignored.
+    BreakIgnored,
+    /// Eager check I/O support.
+    EagerCheckIo,
+    /// Halt flush timeout in milliseconds or infinity.
+    HaltFlushTimeout,
+    /// Modified timing level setting.
+    ModifiedTimingLevel,
+    /// HiPE architecture string or undefined.
+    HipeArchitecture,
+    /// Whether ETS table reallocation moves memory.
+    EtsReallocMoves,
+    /// Default process message queue location policy.
+    MessageQueueData,
 }
 
 /// Preadmitted scalar reply for one ordered native diagnostic observation.
