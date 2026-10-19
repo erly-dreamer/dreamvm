@@ -4249,7 +4249,7 @@ fn self_gc_external_return_retires_dead_x_before_collection() {
                 1,
             )
             .unwrap();
-        let result_atom = atoms.intern("true").unwrap().index();
+        let result_atom = atoms.intern("true").unwrap();
         heap.with_term_scope(|scope| {
             if self_gc {
                 process.finish_direct_self_gc_return_atom(&scope, call, &result_atom)
@@ -4263,7 +4263,7 @@ fn self_gc_external_return_retires_dead_x_before_collection() {
         };
         assert_eq!(
             process.x_regs[result_index as usize],
-            proof.atom(result_atom).unwrap()
+            proof.atom(result_atom.index()).unwrap()
         );
         assert_eq!(process.y_stack, [retained_y]);
         if retire_x {
