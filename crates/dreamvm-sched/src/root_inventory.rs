@@ -5787,6 +5787,43 @@ impl<'roots> RootInventory<'roots> {
         self.report
     }
 
+    /// Translate the actual Inbox message cohorts into this admitted inventory.
+    /// Payload and live-label categories are independently sealed; their words
+    /// need not be adjacent for one original message.
+    pub(crate) fn qualify_message_root_cohorts(&self, cohorts: &mut [(usize, Option<usize>)]) {
+        let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
+        let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
+        assert_eq!(
+            cohorts.len(),
+            messages.len,
+            "the original message traversal covers its verified category"
+        );
+        let mut label_count = 0usize;
+        for (ordinal, (payload, label)) in cohorts.iter_mut().enumerate() {
+            assert_eq!(
+                *payload, ordinal,
+                "payload ordinals follow the original Inbox traversal"
+            );
+            *payload = self
+                .category_global_ordinal(RootCategory::InboxMessage, ordinal)
+                .expect("the sealed message category contains this original payload");
+            if let Some(label) = label {
+                assert_eq!(
+                    *label, label_count,
+                    "live labels follow the original Inbox traversal"
+                );
+                *label = self
+                    .category_global_ordinal(RootCategory::InboxSeqTraceLabel, label_count)
+                    .expect("the sealed trace-label category contains this original label");
+                label_count += 1;
+            }
+        }
+        assert_eq!(
+            label_count, labels.len,
+            "the original message traversal covers every verified live label"
+        );
+    }
+
     /// Return the verified contiguous range containing every queued message
     /// root and queued sequence-trace label root.
     ///

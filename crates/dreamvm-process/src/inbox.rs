@@ -1852,6 +1852,43 @@ impl Inbox {
         (payloads, labels)
     }
 
+    /// Visit each original unread payload and its optional live trace label.
+    ///
+    /// Ordinals belong to their separate complete-root categories, in exactly
+    /// the order used by `visit_roots_mut`. Pending same-owner arrivals retain
+    /// their original payload role and have no published trace label yet.
+    /// No execution word or ownership reference leaves this scalar visit.
+    ///
+    /// # Panics
+    /// Panics if the existing message/root counts disagree with traversal.
+    #[doc(hidden)]
+    pub fn visit_message_root_cohorts(&self, mut visit: impl FnMut(usize, Option<usize>)) {
+        let mut payloads = 0usize;
+        let mut labels = 0usize;
+        for arrival in &self.same_owner_arrivals {
+            if arrival.payload.is_some() {
+                visit(payloads, None);
+                payloads += 1;
+            }
+        }
+        for entry in self.priority_messages.iter().chain(self.entries.iter()) {
+            if let InboxEntry::Message { token, .. } = entry {
+                let label = token.live_label().map(|_| {
+                    let label = labels;
+                    labels += 1;
+                    label
+                });
+                visit(payloads, label);
+                payloads += 1;
+            }
+        }
+        assert_eq!(
+            (payloads, labels),
+            self.resident_root_counts(),
+            "message cohorts retain the original complete root category counts"
+        );
+    }
+
     /// Count every resident signal root by its exact inbox role.
     ///
     /// Signals are cold relative to messages, so the immutable inventory walk
