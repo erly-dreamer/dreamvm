@@ -644,40 +644,6 @@ impl ProcessTermScope<'_> {
         })
     }
 
-    /// Append one ordinary cons without a portable plan or transient pins.
-    /// # Errors
-    /// Source, preparation and publication failures precede mutation.
-    #[doc(hidden)]
-    pub fn try_rooted_cons_build<E>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        prepare: impl FnOnce(
-            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
-        ) -> Result<[ExecutionWord; 2], E>,
-    ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
-        let base = self.policy.region_set_binary_vheap_base();
-        let commit = match self
-            .region
-            .owner_mut()
-            .try_rooted_cons_build(lease, base, prepare)?
-        {
-            Ok(Some(commit)) => commit,
-            Ok(None) => return Ok(Ok(None)),
-            Err(error) => return Ok(Err(error)),
-        };
-        self.policy
-            .account_constructed_words(commit.allocation_words);
-        self.policy.settle_region_set_binary_usage(
-            commit.replacement_young_binary_words,
-            commit.replacement_old_binary_words,
-        );
-        Ok(Ok(Some(ProcessBuiltTerm {
-            cohort_outputs: None,
-            word: commit.exported_root,
-            _thread_bound: core::marker::PhantomData,
-        })))
-    }
-
     /// Copy each incoming message edge from an original stopped peer without
     /// intermediate Fragment backing or collection of either owner.
     /// The receiver must root the returned cohort before its body loan ends.
@@ -714,36 +680,41 @@ impl ProcessTermScope<'_> {
         )
     }
 
-    /// Publish one original tuple using its single lexical field buffer.
+    /// Append one cons into vacant young capacity, if it fits.
+    ///
+    /// The cell is written and the young length published once, with no root
+    /// admission for the operands: a holder word is qualified when it is read.
+    /// `Ok(None)` is a capacity miss; nothing changed.
+    ///
     /// # Errors
-    /// Qualification, preparation and capacity checks precede mutation.
+    /// Rejects the interpreter-private non-value sentinel as an element.
     #[doc(hidden)]
-    pub fn try_rooted_tuple_build<E>(
+    pub fn try_put_list(
         &mut self,
-        lease: &SchedulerTermLease,
-        prepare: impl FnOnce(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
-    ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
-        let base = self.policy.region_set_binary_vheap_base();
-        let commit = match self
-            .region
-            .owner_mut()
-            .try_rooted_tuple_build(lease, base, prepare)?
-        {
-            Ok(Some(commit)) => commit,
-            Ok(None) => return Ok(Ok(None)),
-            Err(error) => return Ok(Err(error)),
-        };
-        self.policy
-            .account_constructed_words(commit.allocation_words);
-        self.policy.settle_region_set_binary_usage(
-            commit.replacement_young_binary_words,
-            commit.replacement_old_binary_words,
-        );
-        Ok(Ok(Some(ProcessBuiltTerm {
-            cohort_outputs: None,
-            word: commit.exported_root,
-            _thread_bound: core::marker::PhantomData,
-        })))
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        let built = self.region.try_append_cons(head, tail)?;
+        if built.is_some() {
+            self.policy.account_constructed_words(2);
+        }
+        Ok(built)
+    }
+
+    /// Append one tuple into vacant young capacity, if it fits.
+    ///
+    /// # Errors
+    /// Rejects the interpreter-private non-value sentinel as an element.
+    #[doc(hidden)]
+    pub fn try_put_tuple(
+        &mut self,
+        fields: &[ExecutionWord],
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        let built = self.region.try_append_tuple(fields)?;
+        if built.is_some() {
+            self.policy.account_constructed_words(fields.len() + 1);
+        }
+        Ok(built)
     }
 
     /// Try a bounded rooted-cons plan before enumerating complete roots.

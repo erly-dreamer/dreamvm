@@ -3,7 +3,7 @@
 //!
 //! The counts let a law on real fixtures bound how many times a slot opens a
 //! process's B5 storage, upgrades a term-domain edge, reads the VM wire
-//! identity or admits a holder word as a root while it builds a cons.
+//! identity while it reads and builds terms.
 
 use std::cell::Cell;
 
@@ -16,8 +16,6 @@ pub struct StorageAccessCounts {
     pub domain_upgrades: u64,
     /// Reads of the VM wire identity.
     pub wire_identity_reads: u64,
-    /// Holder words admitted as roots by a nonmoving cons build.
-    pub build_root_admissions: u64,
 }
 
 thread_local! {
@@ -26,7 +24,6 @@ thread_local! {
             source_openings: 0,
             domain_upgrades: 0,
             wire_identity_reads: 0,
-            build_root_admissions: 0,
         })
     };
 }
@@ -60,8 +57,4 @@ pub(crate) fn note_domain_upgrade() {
 
 pub(crate) fn note_wire_identity_read() {
     bump(|counts| counts.wire_identity_reads += 1);
-}
-
-pub(crate) fn note_build_root_admission() {
-    bump(|counts| counts.build_root_admissions += 1);
 }

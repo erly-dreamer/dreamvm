@@ -6860,6 +6860,10 @@ fn describe_with_segment(segment: &RegionSetSegment<'_>, word: ExecutionWord) ->
 enum SegmentStep {
     Install(Vec<i64>),
     Collect(bool),
+    /// Append a cons of two operands, each a live root or a small.
+    Cons(usize, usize),
+    /// Append a tuple of operands, each a live root or a small.
+    Tuple(Vec<usize>),
     Read,
 }
 
@@ -6867,6 +6871,8 @@ fn segment_step() -> impl Strategy<Value = SegmentStep> {
     prop_oneof![
         3 => proptest::collection::vec(-8i64..8, 0..5).prop_map(SegmentStep::Install),
         2 => any::<bool>().prop_map(SegmentStep::Collect),
+        3 => (0usize..8, 0usize..8).prop_map(|(head, tail)| SegmentStep::Cons(head, tail)),
+        2 => proptest::collection::vec(0usize..8, 0..4).prop_map(SegmentStep::Tuple),
         3 => Just(SegmentStep::Read),
     ]
 }
@@ -6876,7 +6882,7 @@ proptest! {
 
     /// Reads through a segment agree with reads that qualify the owner afresh,
     /// for every live root and every word a movement left stale, across
-    /// installs and collections made through the segment's mutation guard.
+    /// installs, collections and appends made through the segment.
     #[test]
     fn a_segment_reads_what_a_fresh_open_reads(
         steps in proptest::collection::vec(segment_step(), 1..14)
@@ -6917,6 +6923,28 @@ proptest! {
                         .owner_mut()
                         .compact_stopped_roots(&domain.lease, kind, &mut roots)
                         .unwrap();
+                }
+                SegmentStep::Cons(head, tail) => {
+                    let operand = |pick: usize| match roots.get(pick % (roots.len() + 1)) {
+                        Some(word) => *word,
+                        None => segment.owner().small_word(pick as i64).unwrap(),
+                    };
+                    let (head, tail) = (operand(head), operand(tail));
+                    if let Some(word) = segment.try_append_cons(head, tail).unwrap() {
+                        roots.push(word);
+                    }
+                }
+                SegmentStep::Tuple(picks) => {
+                    let fields: Vec<ExecutionWord> = picks
+                        .iter()
+                        .map(|pick| match roots.get(pick % (roots.len() + 1)) {
+                            Some(word) => *word,
+                            None => segment.owner().small_word(*pick as i64).unwrap(),
+                        })
+                        .collect();
+                    if let Some(word) = segment.try_append_tuple(&fields).unwrap() {
+                        roots.push(word);
+                    }
                 }
                 SegmentStep::Read => {}
             }

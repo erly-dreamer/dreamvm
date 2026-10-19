@@ -251,7 +251,6 @@ impl<'store> SelectedNativeRunLease<'store> {
                         zero_charge_lexical_root_admissions,
                         term_lease,
                         identity_domain,
-                        &environment.atom_table,
                         environment.code_load_epoch.as_atomic(),
                     )
                     .with_native_term_control_entry(request, plan, callback)
@@ -289,7 +288,6 @@ impl<'store> SelectedNativeRunLease<'store> {
 #[doc(hidden)]
 pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
-    atoms: &'scope dreamvm_atom_table::AtomTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
     trace_generation: Option<&'scope std::sync::atomic::AtomicU64>,
 }
@@ -324,7 +322,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         zero_charge_lexical_root_admissions: &'scope mut usize,
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
-        atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
@@ -337,7 +334,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 term_lease,
                 identity_domain,
             },
-            atoms,
             epoch,
             trace_generation: None,
         }
@@ -347,7 +343,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// `None` retains full current-key validation on every context operation.
     pub(crate) fn with_dispatcher(
         dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
-        atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Self {
@@ -356,7 +351,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 dispatcher,
                 identity_runtime_owner,
             },
-            atoms,
             epoch,
             trace_generation: None,
         }
@@ -408,7 +402,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             >,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
-        let atoms = self.atoms;
         let epoch = self.epoch;
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct {
@@ -436,7 +429,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                                     zero_charge_lexical_root_admissions,
                                     term_lease,
                                     identity_domain,
-                                    atoms,
                                     epoch,
                                 )?;
                             Ok(callback(&mut invocation))
@@ -454,7 +446,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                         let mut invocation =
                             dreamvm_interp::NativeTermControlInvocationScope::new_with_process_bif_context(
                                 &mut sealed,
-                                atoms,
                                 epoch,
                             )?;
                         Ok(callback(&mut invocation))

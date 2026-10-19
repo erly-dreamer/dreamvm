@@ -375,25 +375,16 @@ trait CurrentProcessHeapBackend {
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
     );
 
-    fn try_rooted_cons_build(
+    fn try_put_list(
         &mut self,
-        lease: &SchedulerTermLease,
-        prepare: &mut dyn FnMut(
-            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
-        ) -> Result<[ExecutionWord; 2], ()>,
-    ) -> Result<
-        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
-        dreamvm_term::RegionSetTermBuildRejection,
-    >;
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection>;
 
-    fn try_rooted_tuple_build(
+    fn try_put_tuple(
         &mut self,
-        lease: &SchedulerTermLease,
-        prepare: &mut dyn FnMut(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), ()>,
-    ) -> Result<
-        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
-        dreamvm_term::RegionSetTermBuildRejection,
-    >;
+        fields: &[ExecutionWord],
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection>;
 
     #[allow(
         clippy::result_large_err,

@@ -514,6 +514,104 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result
     }
 
+    /// One operand of a fitting cons or tuple as a word, when it needs no
+    /// materialization: a register, a small, nil, or an atom of the executing
+    /// module. `None` leaves the operand to the canonical holder.
+    fn construction_word(
+        &self,
+        owner: &ActivatedExecutionModule,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        operand: &Operand,
+    ) -> Result<Option<ExecutionWord>, InterpError> {
+        Ok(match operand {
+            Operand::Register(register) => Some(self.resident_process_word(*register)?),
+            Operand::Literal(value) => match **value {
+                ModuleValue::Small(value) => heap.small_word(value).ok(),
+                ModuleValue::Nil => Some(self.nil_word),
+                ModuleValue::Atom(locus) => {
+                    owner.atom(locus).and_then(|atom| heap.atom_word(atom).ok())
+                }
+                ModuleValue::Image(_) => None,
+            },
+        })
+    }
+
+    /// Build `[head | tail]` in vacant young capacity and store it in
+    /// `destination`, then step past the instruction. `Ok(false)` is a miss
+    /// that changed nothing: an operand that needs materialization, or no room.
+    ///
+    /// The destination is reserved before the cell is written, so a refusal
+    /// leaves the heap and the registers as they were.
+    ///
+    /// # Errors
+    /// Rejects an unreadable register, a destination reservation or a
+    /// non-value element.
+    pub(crate) fn put_list_in_place(
+        &mut self,
+        owner: &ActivatedExecutionModule,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        head: &Operand,
+        tail: &Operand,
+        destination: Register,
+    ) -> Result<bool, InterpError> {
+        let Some(head) = self.construction_word(owner, heap, head)? else {
+            return Ok(false);
+        };
+        let Some(tail) = self.construction_word(owner, heap, tail)? else {
+            return Ok(false);
+        };
+        let destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let Some(word) = heap
+            .try_put_list(head, tail)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        else {
+            return Ok(false);
+        };
+        *self.prepared_operand_destination_slot(destination) = word;
+        self.ip += 1;
+        Ok(true)
+    }
+
+    /// Build a tuple in vacant young capacity and store it in `destination`;
+    /// see [`Self::put_list_in_place`].
+    ///
+    /// # Errors
+    /// Rejects an unreadable register, a destination reservation or a
+    /// non-value element.
+    pub(crate) fn put_tuple_in_place(
+        &mut self,
+        owner: &ActivatedExecutionModule,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        elements: &[Operand],
+        destination: Register,
+    ) -> Result<bool, InterpError> {
+        const INLINE_FIELDS: usize = 8;
+        if elements.len() > INLINE_FIELDS {
+            return Ok(false);
+        }
+        let mut words = [self.nil_word; INLINE_FIELDS];
+        for (word, operand) in words.iter_mut().zip(elements) {
+            let Some(resolved) = self.construction_word(owner, heap, operand)? else {
+                return Ok(false);
+            };
+            *word = resolved;
+        }
+        let destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let Some(word) = heap
+            .try_put_tuple(&words[..elements.len()])
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        else {
+            return Ok(false);
+        };
+        *self.prepared_operand_destination_slot(destination) = word;
+        self.ip += 1;
+        Ok(true)
+    }
+
     /// Complete a fitting original Cons, or promote into its canonical holder.
     ///
     /// The saved dispatch owner and original registers remain the only sources.
@@ -527,9 +625,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: &ActivatedExecutionModule,
         request: &ResidentPutListRequest,
         heap: &dreamvm_process::ProcessTermContext<'_>,
-        lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        mut resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
@@ -553,80 +649,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let fitting = owner.belongs_to_vm(identity_domain)
-            && !request.operands.iter().any(|operand| {
-                matches!(
-                    operand,
-                    ResidentPutListOperand::Literal(ModuleValue::Image(_))
-                )
-            });
-        if fitting {
-            let mut destination = None;
-            let built = heap
-                .try_rooted_cons_build(lease, |loan| -> Result<_, InterpError> {
-                    let mut words = [loan.nil(); 2];
-                    for (ordinal, operand) in request.operands.iter().enumerate() {
-                        if let ResidentPutListOperand::Register(register) = operand {
-                            let word = self.resident_process_word(*register)?;
-                            words[ordinal] = loan
-                                .qualify_register(word)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        }
-                    }
-                    destination = Some(
-                        self.reserve_operand_destination(request.destination)
-                            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
-                    );
-                    // Prepare all scalar literals before destination admission and
-                    // atom resolution, matching the original portable plan order.
-                    for (ordinal, operand) in request.operands.iter().enumerate() {
-                        if let ResidentPutListOperand::Literal(value) = operand {
-                            words[ordinal] = match value {
-                                ModuleValue::Small(value) => loan
-                                    .small(*value)
-                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-                                ModuleValue::Nil => loan.nil(),
-                                ModuleValue::Atom(index) => {
-                                    owner
-                                        .atom(*index)
-                                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
-                                    loan.nil()
-                                }
-                                ModuleValue::Image(_) => {
-                                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
-                                }
-                            };
-                        }
-                    }
-                    loan.validate_publication()
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    for (ordinal, operand) in request.operands.iter().enumerate() {
-                        if let ResidentPutListOperand::Literal(ModuleValue::Atom(index)) = operand {
-                            let atom = owner
-                                .atom(*index)
-                                .expect("literal atom was validated before destination admission");
-                            words[ordinal] = loan
-                                .resolve_atom(atom.atom().clone(), &mut resolve_atom)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        }
-                    }
-                    Ok(words)
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
-            if let Some(built) = built {
-                built.publish_into(self.prepared_operand_destination_slot(
-                    destination.expect("prepared cons destination"),
-                ));
-                self.next_resident_stateless_bif_generation = request
-                    .generation
-                    .get()
-                    .checked_add(1)
-                    .and_then(core::num::NonZeroU64::new);
-                self.ip += 1;
-                return Ok(true);
-            }
+        if !owner.belongs_to_vm(identity_domain)
+            || !self.put_list_in_place(owner, heap, head, tail, *dst)?
+        {
+            return Ok(false);
         }
-        Ok(false)
+        self.next_resident_stateless_bif_generation = request
+            .generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Ok(true)
     }
 
     /// Settle the original construction through its current heap, or retain
@@ -638,9 +671,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: ResidentPutListRequest,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         let owner = self
             .dispatch_module
@@ -649,14 +680,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .dispatch_borrow();
         let fitting = {
             let terms = dreamvm_process::ProcessTermContext::new(heap);
-            self.try_running_put_list(
-                owner.activated_module(),
-                &request,
-                &terms,
-                lease,
-                identity_domain,
-                resolve_atom,
-            )
+            self.try_running_put_list(owner.activated_module(), &request, &terms, identity_domain)
         };
         if fitting? {
             // The scheduler received an uncharged construction request. Direct
@@ -702,9 +726,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: &ActivatedExecutionModule,
         request: &ResidentPutTupleRequest,
         heap: &dreamvm_process::ProcessTermContext<'_>,
-        lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        mut resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
@@ -723,99 +745,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if *dst != request.destination || elements.len() != request.arity {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let fitting = owner.belongs_to_vm(identity_domain)
-            && !elements.iter().any(|operand| {
-                matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
-            });
-        if fitting {
-            let mut destination = None;
-            let built = heap
-                .try_rooted_tuple_build(lease, |loan| -> Result<(), InterpError> {
-                    let Instruction::PutTuple { elements, .. } =
-                        &owner.module().instructions[request.resume_ip]
-                    else {
-                        unreachable!("validated PutTuple opcode");
-                    };
-                    for operand in elements {
-                        if let Operand::Register(register) = operand {
-                            let word = self.resident_process_word(*register)?;
-                            loan.inputs()
-                                .qualify_register(word)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        }
-                    }
-                    destination = Some(
-                        self.reserve_operand_destination(request.destination)
-                            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
-                    );
-                    let Instruction::PutTuple { elements, .. } =
-                        &owner.module().instructions[request.resume_ip]
-                    else {
-                        unreachable!("validated PutTuple opcode");
-                    };
-                    loan.begin(elements.len())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    // Registers remain unchanged after reservation. Read each original
-                    // field into the sole final buffer before any atom callback.
-                    for operand in elements {
-                        let word = match operand {
-                            Operand::Register(register) => self.resident_process_word(*register)?,
-                            Operand::Literal(value) => match **value {
-                                ModuleValue::Small(value) => loan
-                                    .inputs()
-                                    .small(value)
-                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-                                ModuleValue::Nil => loan.inputs().nil(),
-                                ModuleValue::Atom(index) => {
-                                    owner
-                                        .atom(index)
-                                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
-                                    loan.inputs().nil()
-                                }
-                                ModuleValue::Image(_) => {
-                                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
-                                }
-                            },
-                        };
-                        loan.push(word)
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    }
-                    loan.inputs()
-                        .validate_publication()
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    for (ordinal, operand) in elements.iter().enumerate() {
-                        if let Operand::Literal(value) = operand
-                            && let ModuleValue::Atom(index) = **value
-                        {
-                            let original = owner
-                                .atom(index)
-                                .expect("literal atom was validated before destination admission")
-                                .atom();
-                            let word = loan
-                                .inputs()
-                                .resolve_atom(original.clone(), &mut resolve_atom)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            loan.replace(ordinal, word)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        }
-                    }
-                    Ok(())
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
-            if let Some(built) = built {
-                built.publish_into(self.prepared_operand_destination_slot(
-                    destination.expect("prepared tuple destination"),
-                ));
-                self.next_resident_stateless_bif_generation = request
-                    .generation
-                    .get()
-                    .checked_add(1)
-                    .and_then(core::num::NonZeroU64::new);
-                self.ip += 1;
-                return Ok(true);
-            }
+        if !owner.belongs_to_vm(identity_domain)
+            || !self.put_tuple_in_place(owner, heap, elements, *dst)?
+        {
+            return Ok(false);
         }
-        Ok(false)
+        self.next_resident_stateless_bif_generation = request
+            .generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Ok(true)
     }
 
     /// Settle the original construction through its current heap, or retain
@@ -827,9 +767,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: ResidentPutTupleRequest,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
         let owner = self
             .dispatch_module
@@ -838,14 +776,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .dispatch_borrow();
         let fitting = {
             let terms = dreamvm_process::ProcessTermContext::new(heap);
-            self.try_running_put_tuple(
-                owner.activated_module(),
-                &request,
-                &terms,
-                lease,
-                identity_domain,
-                resolve_atom,
-            )
+            self.try_running_put_tuple(owner.activated_module(), &request, &terms, identity_domain)
         };
         if fitting? {
             // The scheduler received an uncharged construction request. Direct

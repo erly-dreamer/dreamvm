@@ -1098,6 +1098,43 @@ impl RegionSetOwner {
         self.validate_decoded_owner_term_in_source(decoded, source)
     }
 
+    /// Qualify one holder word entering a construction under `geometry`.
+    ///
+    /// A direct word needs its exact object start, an external word its slot,
+    /// root offset, kind and record locator; an immediate is canonical by
+    /// decode. A word this owner did not mint is refused before any write.
+    pub(super) fn qualify_holder_in(
+        &self,
+        geometry: &SegmentGeometry,
+        word: ExecutionWord,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let decoded = word
+            .decode()
+            .map_err(|error| RegionSetTermBuildRejection::Root {
+                index: 0,
+                rejection: RegionRootValidationRejection::Word(error),
+            })?;
+        let source = match decoded {
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
+                LiveB5Source::from_geometry(self, geometry)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(|rejection| RegionSetTermBuildRejection::Root {
+                        index: 0,
+                        rejection,
+                    })?,
+            ),
+            _ => None,
+        };
+        self.validate_decoded_owner_term_in_source(decoded, source.as_ref())
+            .map_err(|rejection| match rejection {
+                RegionSetTermRefRejection::Root(rejection) => RegionSetTermBuildRejection::Root {
+                    index: 0,
+                    rejection,
+                },
+                _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
+            })
+    }
+
     pub(super) fn validate_decoded_owner_term_in_source(
         &self,
         decoded: DecodedExecutionWord,

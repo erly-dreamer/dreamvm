@@ -424,6 +424,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if self.process.resident_stateless_bif.is_none() {
+            // A cons whose operands are registers and immediates, and that
+            // fits, is built here: no request object, no root admission.
+            if let Some(context) = self.proc_ctx.as_deref()
+                && let Some(terms) = context.term_context
+                && self
+                    .cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+            {
+                match self.process.put_list_in_place(
+                    self.cur_module.activated_module(),
+                    terms,
+                    head,
+                    tail,
+                    *dst,
+                ) {
+                    Ok(true) => return Ok(DispatchStep::Continue),
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.process.fcalls = fcalls_before_instruction;
+                        return Err(error);
+                    }
+                }
+            }
             let generation = self
                 .process
                 .next_resident_stateless_bif_generation
@@ -437,34 +461,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ResidentPutListOperand::from_operand(tail),
                 ],
             };
-            if let Some(context) = self.proc_ctx.as_deref_mut()
-                && let Some(terms) = context.term_context
-            {
-                let atoms = context.atom_table;
-                let domain = context.services.identity_domain();
-                let completed = context.resident_ops.with_term_domain_lease(|lease| {
-                    self.process.try_running_put_list(
-                        self.cur_module.activated_module(),
-                        &request,
-                        terms,
-                        lease,
-                        domain,
-                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    )
-                });
-                let completed = match completed {
-                    Ok(completed) => completed,
-                    Err(error) => {
-                        // Preparation fails before execution. Preserve the same
-                        // original unpaid budget as stopped request settlement.
-                        self.process.fcalls = fcalls_before_instruction;
-                        return Err(error);
-                    }
-                };
-                if completed {
-                    return Ok(DispatchStep::Continue);
-                }
-            }
+            #[cfg(feature = "test-observability")]
+            crate::dispatch_observation::note_construction_request();
             return Err(InterpError::PutListConstructionRequested { request });
         }
 
@@ -493,6 +491,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if self.process.resident_stateless_bif.is_none() {
+            // A tuple whose operands are registers and immediates, and that
+            // fits, is built here: no request object, no root admission.
+            if let Some(context) = self.proc_ctx.as_deref()
+                && let Some(terms) = context.term_context
+                && self
+                    .cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+            {
+                match self.process.put_tuple_in_place(
+                    self.cur_module.activated_module(),
+                    terms,
+                    elements,
+                    *dst,
+                ) {
+                    Ok(true) => return Ok(DispatchStep::Continue),
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.process.fcalls = fcalls_before_instruction;
+                        return Err(error);
+                    }
+                }
+            }
             let generation = self
                 .process
                 .next_resident_stateless_bif_generation
@@ -503,34 +524,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 destination: *dst,
                 arity: elements.len(),
             };
-            if let Some(context) = self.proc_ctx.as_deref_mut()
-                && let Some(terms) = context.term_context
-            {
-                let atoms = context.atom_table;
-                let domain = context.services.identity_domain();
-                let completed = context.resident_ops.with_term_domain_lease(|lease| {
-                    self.process.try_running_put_tuple(
-                        self.cur_module.activated_module(),
-                        &request,
-                        terms,
-                        lease,
-                        domain,
-                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    )
-                });
-                let completed = match completed {
-                    Ok(completed) => completed,
-                    Err(error) => {
-                        // Preparation fails before execution. Preserve the same
-                        // original unpaid budget as stopped request settlement.
-                        self.process.fcalls = fcalls_before_instruction;
-                        return Err(error);
-                    }
-                };
-                if completed {
-                    return Ok(DispatchStep::Continue);
-                }
-            }
+            #[cfg(feature = "test-observability")]
+            crate::dispatch_observation::note_construction_request();
             return Err(InterpError::PutTupleConstructionRequested { request });
         }
 

@@ -764,69 +764,6 @@ impl RegionSetOwner {
         }
     }
 
-    /// Append one original cons under a nonmoving lexical source loan.
-    ///
-    /// # Errors
-    /// Rejects malformed register sources, callback refusal, stale publication,
-    /// or invalid final roots before any write. A capacity miss changes nothing.
-    ///
-    /// # Panics
-    /// Panics if the exclusively borrowed owner changes after its complete
-    /// nonmoving append extent was qualified.
-    #[doc(hidden)]
-    pub fn try_rooted_cons_build<E>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        base: RegionSetFragmentInstallVHeapBase,
-        prepare: impl FnOnce(&mut RegionSetConsBuildLoan<'_>) -> Result<[ExecutionWord; 2], E>,
-    ) -> Result<Result<Option<RegionSetTermBuildCommit>, E>, RegionSetTermBuildRejection> {
-        let words = {
-            let mut loan = RegionSetConsBuildLoan {
-                owner: self,
-                lease,
-                source: None,
-            };
-            let words = match prepare(&mut loan) {
-                Ok(words) => words,
-                Err(error) => return Ok(Err(error)),
-            };
-            let identity = self
-                .root_scan_identity(lease)
-                .map_err(RegionSetTermBuildRejection::TermDomain)?;
-            let mut admission = RegionSetRootAdmissionView {
-                owner: self,
-                source: loan.source,
-            };
-            for (index, word) in words.iter().copied().enumerate() {
-                if word == ExecutionWord::non_value() {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                }
-                #[cfg(feature = "test-observability")]
-                crate::storage_access_observation::note_build_root_admission();
-                admission
-                    .admit(&identity, word)
-                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
-            }
-            if admission.source.is_none() {
-                admission.source = Some(
-                    LiveB5Source::open_region_set_detach(self)
-                        .map_err(map_term_build_relocation_rejection)?,
-                );
-            }
-            if !Self::has_cons_build_capacity(
-                admission.source.as_ref().expect("capacity source is open"),
-                2,
-            )? {
-                return Ok(Ok(None));
-            }
-            words
-        };
-        Ok(Ok(Some(
-            self.try_append_rooted_snapshot_cons(&[words[1]], 0, words[0], base)
-                .expect("the original cons extent was qualified before publication"),
-        )))
-    }
-
     /// Append one validated scalar overlay prefix under a single complete
     /// inventory admission. Every key and destination slot is checked before
     /// the first cons; the audited single-cons writer then has no retry edge.
@@ -1957,6 +1894,49 @@ impl RegionSetOwner {
         Ok(stage.map(|stage| self.commit_single_tuple_tail(stage, initialized, binary_base)))
     }
 
+    /// Append one tuple into vacant young capacity, from geometry the caller
+    /// qualified for this exact owner. A tuple too wide for the inline buffer,
+    /// or one that does not fit, is a miss that changes nothing.
+    pub(super) fn append_tuple_in_geometry(
+        &mut self,
+        geometry: &SegmentGeometry,
+        fields: &[ExecutionWord],
+    ) -> Result<Option<(ExecutionWord, CanonicalDescriptor)>, RegionSetTermBuildRejection> {
+        const INLINE_FIELDS: usize = 8;
+        if fields.len() > INLINE_FIELDS {
+            return Ok(None);
+        }
+        let words = fields.len() + 1;
+        let stage = {
+            let source = LiveB5Source::from_geometry(self, geometry)
+                .map_err(map_term_build_relocation_rejection)?;
+            match Self::prepare_single_tuple_tail_in_source(&source, words)? {
+                Some(stage) => stage,
+                None => return Ok(None),
+            }
+        };
+        let mut initialized = [ObjectStorageWord::from_raw(0); INLINE_FIELDS + 1];
+        initialized[0] = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        for (slot, field) in initialized[1..].iter_mut().zip(fields) {
+            *slot = ObjectStorageWord::execution(*field);
+        }
+        let result = stage.result;
+        let published = CanonicalDescriptor {
+            young_len: stage.end,
+            ..stage.descriptor
+        };
+        self.commit_single_tuple_tail(
+            stage,
+            &initialized[..words],
+            RegionSetFragmentInstallVHeapBase::default(),
+        );
+        Ok(Some((result, published)))
+    }
+
     pub(super) fn prepare_single_tuple_tail_in_source(
         source: &LiveB5Source<'_>,
         words: usize,
@@ -2028,80 +2008,6 @@ impl RegionSetOwner {
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
         }
-    }
-
-    /// Prepare one ordinary tuple under its exact nonmoving source loan.
-    /// # Errors
-    /// Source, callback, publication, field or extent refusal precedes writes.
-    #[doc(hidden)]
-    pub fn try_rooted_tuple_build<E>(
-        &mut self,
-        lease: &SchedulerTermLease,
-        base: RegionSetFragmentInstallVHeapBase,
-        prepare: impl FnOnce(&mut RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
-    ) -> Result<Result<Option<RegionSetTermBuildCommit>, E>, RegionSetTermBuildRejection> {
-        let (words, inline_words, inline_len, stage) = {
-            let mut loan = RegionSetTupleBuildLoan {
-                inputs: RegionSetConsBuildLoan {
-                    owner: self,
-                    lease,
-                    source: None,
-                },
-                words: BuildVec::new_in(capture_allocator()),
-                inline_words: [ObjectStorageWord::from_raw(0); 5],
-                inline_len: 0,
-                arity: None,
-            };
-            if let Err(error) = prepare(&mut loan) {
-                return Ok(Err(error));
-            }
-            let count = loan
-                .arity
-                .and_then(|arity| arity.checked_add(1))
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if loan.prepared_words().len() != count {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let identity = self
-                .root_scan_identity(lease)
-                .map_err(RegionSetTermBuildRejection::TermDomain)?;
-            let mut admission = RegionSetRootAdmissionView {
-                owner: self,
-                source: loan.inputs.source.take(),
-            };
-            for (index, field) in loan.prepared_words().iter().skip(1).copied().enumerate() {
-                let word = field
-                    .decode_execution()
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if word == ExecutionWord::non_value() {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                }
-                admission
-                    .admit(&identity, word)
-                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
-            }
-            if admission.source.is_none() {
-                admission.source = Some(
-                    LiveB5Source::open_region_set_detach(self)
-                        .map_err(map_term_build_relocation_rejection)?,
-                );
-            }
-            let stage = Self::prepare_single_tuple_tail_in_source(
-                admission
-                    .source
-                    .as_ref()
-                    .expect("tuple capacity source is open"),
-                count,
-            )?;
-            (loan.words, loan.inline_words, loan.inline_len, stage)
-        };
-        Ok(Ok(stage.map(|stage| {
-            if inline_len != 0 {
-                self.commit_single_tuple_tail(stage, &inline_words[..inline_len], base)
-            } else {
-                self.commit_single_tuple_tail(stage, words, base)
-            }
-        })))
     }
 
     /// Publish an already checked tail with no allocation or refusal afterward.

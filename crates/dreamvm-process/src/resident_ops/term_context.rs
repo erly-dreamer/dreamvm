@@ -47,80 +47,30 @@ impl<'scope> ProcessTermContext<'scope> {
         })
     }
 
-    /// Prepare one original fitting cons through this exact current heap lender.
-    /// A miss publishes nothing and retains the original opcode inputs.
+    /// Append one cons through this exact current heap lender, if it fits.
+    /// A miss publishes nothing and the caller keeps its original inputs.
+    ///
     /// # Errors
-    /// Returns original source, callback or canonical writer refusal.
-    /// # Panics
-    /// Panics if the backend violates its exactly-once preparation contract.
+    /// Rejects the interpreter-private non-value sentinel as an element.
     #[doc(hidden)]
-    pub fn try_rooted_cons_build<E>(
+    pub fn try_put_list(
         &self,
-        lease: &SchedulerTermLease,
-        prepare: impl FnOnce(
-            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
-        ) -> Result<[ExecutionWord; 2], E>,
-    ) -> Result<
-        Result<Option<dreamvm_gc::ProcessBuiltTerm>, E>,
-        dreamvm_term::RegionSetTermBuildRejection,
-    > {
-        let mut prepare = Some(prepare);
-        let mut failure = None;
-        let result =
-            self.heap
-                .borrow_mut()
-                .try_rooted_cons_build(lease, &mut |loan| match prepare
-                    .take()
-                    .expect("one original construction preparation")(
-                    loan
-                ) {
-                    Ok(value) => Ok(value),
-                    Err(error) => {
-                        failure = Some(error);
-                        Err(())
-                    }
-                })?;
-        Ok(match result {
-            Ok(built) => Ok(built),
-            Err(()) => Err(failure.expect("original preparation refusal")),
-        })
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.heap.borrow_mut().try_put_list(head, tail)
     }
 
-    /// Prepare one original fitting tuple through this exact current heap lender.
-    /// A miss publishes nothing and retains the original opcode inputs.
+    /// Append one tuple through this exact current heap lender, if it fits.
+    ///
     /// # Errors
-    /// Returns original source, callback or canonical writer refusal.
-    /// # Panics
-    /// Panics if the backend violates its exactly-once preparation contract.
+    /// Rejects the interpreter-private non-value sentinel as an element.
     #[doc(hidden)]
-    pub fn try_rooted_tuple_build<E>(
+    pub fn try_put_tuple(
         &self,
-        lease: &SchedulerTermLease,
-        prepare: impl FnOnce(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
-    ) -> Result<
-        Result<Option<dreamvm_gc::ProcessBuiltTerm>, E>,
-        dreamvm_term::RegionSetTermBuildRejection,
-    > {
-        let mut prepare = Some(prepare);
-        let mut failure = None;
-        let result =
-            self.heap
-                .borrow_mut()
-                .try_rooted_tuple_build(lease, &mut |loan| match prepare
-                    .take()
-                    .expect("one original construction preparation")(
-                    loan
-                ) {
-                    Ok(value) => Ok(value),
-                    Err(error) => {
-                        failure = Some(error);
-                        Err(())
-                    }
-                })?;
-        Ok(match result {
-            Ok(built) => Ok(built),
-            Err(()) => Err(failure.expect("original preparation refusal")),
-        })
+        fields: &[ExecutionWord],
+    ) -> Result<Option<ExecutionWord>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.heap.borrow_mut().try_put_tuple(fields)
     }
 
     /// Attempt the canonical nonmoving stateless result transaction through this

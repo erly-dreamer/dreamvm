@@ -2,7 +2,7 @@
 //!
 //! Every operand read once reopened the process's B5 storage, upgraded the
 //! owner's term-domain edge and read the VM wire identity; construction
-//! admitted each operand word as a root. These laws count that work per
+//! went through a request that admitted each operand word as a root. These laws count that work per
 //! operation on real fixtures, as the difference between a short and a long
 //! run of one workload so spawn, exit and activation cancel.
 #![cfg(feature = "test-observability")]
@@ -19,6 +19,7 @@ use std::sync::Arc;
 struct Cost {
     access: StorageAccessCounts,
     instructions: u64,
+    construction_requests: u64,
 }
 
 fn measure(function: &str, n: i32) -> Cost {
@@ -66,10 +67,11 @@ fn measure(function: &str, n: i32) -> Cost {
             for _ in 0..(100 * n as usize + 10_000) {
                 match scheduler.run_one() {
                     RunResult::Exited(exited, _, _) if exited == pid => {
+                        let dispatched = dreamvm_interp::dispatch_observation::snapshot();
                         return Cost {
                             access: access::snapshot(),
-                            instructions: dreamvm_interp::dispatch_observation::snapshot()
-                                .instructions,
+                            instructions: dispatched.instructions,
+                            construction_requests: dispatched.construction_requests,
                         };
                     }
                     RunResult::Exception(exited, error) if exited == pid => {
@@ -94,24 +96,23 @@ fn per_unit(function: &str, short: i32, long: i32) -> [f64; 5] {
         diff(b.access.source_openings, a.access.source_openings),
         diff(b.access.domain_upgrades, a.access.domain_upgrades),
         diff(b.access.wire_identity_reads, a.access.wire_identity_reads),
-        diff(
-            b.access.build_root_admissions,
-            a.access.build_root_admissions,
-        ),
+        diff(b.construction_requests, a.construction_requests),
         diff(b.instructions, a.instructions),
     ]
 }
 
-/// Ceilings per unit: `[openings, upgrades, wire reads, build admissions]`.
+/// Ceilings per unit: `[openings, upgrades, wire reads, construction requests]`.
 /// They are the cost the series has reached, rounded up; each commit that
 /// removes work tightens its row.
 fn assert_within(function: &str, cost: [f64; 5], ceilings: [f64; 4]) {
-    eprintln!("{function}: per unit {cost:?} (openings, upgrades, wire, admissions, instructions)");
+    eprintln!(
+        "{function}: per unit {cost:?} (openings, upgrades, wire, construction requests, instructions)"
+    );
     let names = [
         "source openings",
         "domain upgrades",
         "wire identity reads",
-        "build root admissions",
+        "construction requests",
     ];
     for ((name, got), ceiling) in names.iter().zip(cost).zip(ceilings) {
         assert!(
@@ -123,12 +124,12 @@ fn assert_within(function: &str, cost: [f64; 5], ceilings: [f64; 4]) {
 
 #[test]
 fn a_ring_hop_stays_within_its_storage_bounds() {
-    assert_within("hop", per_unit("hop", 50, 150), [48.0, 2.0, 2.0, 0.0]);
+    assert_within("hop", per_unit("hop", 50, 150), [46.0, 2.0, 2.0, 0.0]);
 }
 
 #[test]
 fn a_call_round_trip_stays_within_its_storage_bounds() {
-    assert_within("call", per_unit("call", 50, 150), [49.0, 2.0, 2.0, 0.0]);
+    assert_within("call", per_unit("call", 50, 150), [46.0, 2.0, 2.0, 0.0]);
 }
 
 /// The receive side of a selective receive: the cost of `selp` over the cost
@@ -146,5 +147,5 @@ fn a_skipped_message_stays_within_its_storage_bounds() {
 
 #[test]
 fn a_cons_cell_stays_within_its_storage_bounds() {
-    assert_within("cons", per_unit("cons", 1000, 3000), [3.1, 0.0, 0.0, 2.1]);
+    assert_within("cons", per_unit("cons", 1000, 3000), [1.1, 0.0, 0.0, 0.01]);
 }

@@ -4004,14 +4004,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::ResidentPutListRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
     {
-        let atoms = self.context.state.atom_table();
-        task.interp.settle_running_put_list(
-            request,
-            heap,
-            self.context.state.term_domain_lease(),
-            self.context.state.identity_domain(),
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-        )
+        task.interp
+            .settle_running_put_list(request, heap, self.context.state.identity_domain())
     }
 
     /// Settle the source-free ordinary tuple before admitting a cold holder.
@@ -4024,14 +4018,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::ResidentPutTupleRequest,
     ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequest>, dreamvm_interp::InterpError>
     {
-        let atoms = self.context.state.atom_table();
-        task.interp.settle_running_put_tuple(
-            request,
-            heap,
-            self.context.state.term_domain_lease(),
-            self.context.state.identity_domain(),
-            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-        )
+        task.interp
+            .settle_running_put_tuple(request, heap, self.context.state.identity_domain())
     }
 
     #[allow(

@@ -80,12 +80,10 @@ fn canonical_integer_build_reports_boxed_heap_words() {
     }
 }
 
-#[test]
-fn single_cons_loan_preserves_aliases_callback_refusal_and_capacity_miss() {
-    let domain = Domain::new();
+fn four_word_owner(domain: &Domain) -> RegionSetOwner {
     let mut young = FreshDirectInput::empty();
     young.capacity = 4;
-    let mut owner = RegionSetOwner::build(
+    RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young,
@@ -95,138 +93,66 @@ fn single_cons_loan_preserves_aliases_callback_refusal_and_capacity_miss() {
             descriptor_capacity: 0,
         },
     )
-    .unwrap();
-    let base = RegionSetFragmentInstallVHeapBase {
-        young_binary_words: 0,
-        old_binary_words: 0,
-    };
-    let untouched = owner_projection_state(&owner);
-    let original = atom("cons_original");
-    for resolved in [
-        atom("cons_other"),
-        AtomIndex::pack(original.atom().clone(), 0, 1),
-    ] {
-        let refusal = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
-            loan.validate_publication().unwrap();
-            let word = loan.resolve_atom(original.atom().clone(), &mut |_| {
-                Ok::<_, ()>(resolved.clone())
-            })?;
-            Ok::<_, TermBuildPlanPreparationRejection<()>>([word, loan.nil()])
-        });
-        assert!(matches!(
-            refusal,
-            Ok(Err(TermBuildPlanPreparationRejection::AtomIdentity))
-        ));
-        assert_eq!(owner_projection_state(&owner), untouched);
-    }
-    let first = owner
-        .try_rooted_cons_build(&domain.lease, base, |loan| {
-            loan.validate_publication().unwrap();
-            Ok::<_, ()>([loan.small(7).unwrap(), loan.nil()])
-        })
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let alias = first.exported_root;
+    .unwrap()
+}
+
+#[test]
+fn segment_cons_append_preserves_aliases_and_capacity_miss() {
+    let domain = Domain::new();
+    let mut owner = four_word_owner(&domain);
+    let seven = owner.small_word(7).unwrap();
+    let eight = owner.small_word(8).unwrap();
+    let nine = owner.small_word(9).unwrap();
     let before = owner_projection_state(&owner);
-    let refusal = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
-        loan.qualify_register(alias).unwrap();
-        Err::<[ExecutionWord; 2], _>(())
-    });
-    assert!(matches!(refusal, Ok(Err(()))));
-    assert_eq!(owner_projection_state(&owner), before);
-    let second = owner
-        .try_rooted_cons_build(&domain.lease, base, |loan| {
-            let tail = loan.qualify_register(alias).unwrap();
-            loan.validate_publication().unwrap();
-            Ok::<_, ()>([loan.small(8).unwrap(), tail])
-        })
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(matches!(
+        segment.try_append_cons(ExecutionWord::non_value(), nil_word()),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    let alias = segment
+        .try_append_cons(seven, nil_word())
         .unwrap()
+        .expect("the first cell fits");
+    let second = segment
+        .try_append_cons(eight, alias)
         .unwrap()
-        .unwrap();
-    assert!(second.rewritten_existing_roots.is_none());
-    assert_eq!(
-        owner_projection_state(&owner).base_address,
-        before.base_address
-    );
-    assert!(owner.with_owner_term_ref(alias, |_| ()).is_ok());
-    let full = owner_projection_state(&owner);
-    let miss = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
-        let tail = loan.qualify_register(second.exported_root).unwrap();
-        loan.validate_publication().unwrap();
-        Ok::<_, ()>([loan.small(9).unwrap(), tail])
-    });
-    assert!(matches!(miss, Ok(Ok(None))));
-    assert_eq!(owner_projection_state(&owner), full);
+        .expect("the second cell fits");
+    assert!(segment.with_term_ref(alias, |_| ()).is_ok());
+    assert!(segment.with_term_ref(second, |_| ()).is_ok());
+    let full = owner_projection_state(segment.owner());
+    assert_eq!(full.base_address, before.base_address);
+    assert!(matches!(segment.try_append_cons(nine, second), Ok(None)));
+    assert_eq!(owner_projection_state(segment.owner()), full);
     owner.close();
 }
 
 #[test]
-fn rooted_tuple_loan_preserves_aliases_and_capacity_miss() {
+fn segment_tuple_append_preserves_aliases_and_capacity_miss() {
     let domain = Domain::new();
-    let mut young = FreshDirectInput::empty();
-    young.capacity = 4;
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young,
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
-            descriptor_capacity: 0,
-        },
-    )
-    .unwrap();
-    let base = RegionSetFragmentInstallVHeapBase {
-        young_binary_words: 0,
-        old_binary_words: 0,
-    };
+    let mut owner = four_word_owner(&domain);
+    let seven = owner.small_word(7).unwrap();
     let before = owner_projection_state(&owner);
-    let first = owner
-        .try_rooted_tuple_build(&domain.lease, base, |loan| {
-            loan.begin(1).unwrap();
-            let value = loan.inputs().small(7).unwrap();
-            loan.push(value).unwrap();
-            loan.inputs().validate_publication().unwrap();
-            Ok::<_, ()>(())
-        })
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(matches!(
+        segment.try_append_tuple(&[ExecutionWord::non_value()]),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    let first = segment
+        .try_append_tuple(&[seven])
         .unwrap()
+        .expect("the first tuple fits");
+    let second = segment
+        .try_append_tuple(&[first])
         .unwrap()
-        .unwrap();
-    let second = owner
-        .try_rooted_tuple_build(&domain.lease, base, |loan| {
-            let value = loan.inputs().qualify_register(first.exported_root).unwrap();
-            loan.begin(1).unwrap();
-            loan.push(value).unwrap();
-            loan.inputs().validate_publication().unwrap();
-            Ok::<_, ()>(())
-        })
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(second.rewritten_existing_roots.is_none());
-    assert_eq!(
-        owner_projection_state(&owner).base_address,
-        before.base_address
-    );
-    assert!(
-        owner
-            .with_owner_term_ref(first.exported_root, |_| ())
-            .is_ok()
-    );
-    let full = owner_projection_state(&owner);
-    let miss = owner.try_rooted_tuple_build(&domain.lease, base, |loan| {
-        let value = loan
-            .inputs()
-            .qualify_register(second.exported_root)
-            .unwrap();
-        loan.begin(1).unwrap();
-        loan.push(value).unwrap();
-        loan.inputs().validate_publication().unwrap();
-        Ok::<_, ()>(())
-    });
-    assert!(matches!(miss, Ok(Ok(None))));
-    assert_eq!(owner_projection_state(&owner), full);
+        .expect("the second tuple fits");
+    assert!(segment.with_term_ref(first, |_| ()).is_ok());
+    assert!(segment.with_term_ref(second, |_| ()).is_ok());
+    let full = owner_projection_state(segment.owner());
+    assert_eq!(full.base_address, before.base_address);
+    assert!(matches!(segment.try_append_tuple(&[second]), Ok(None)));
+    assert_eq!(owner_projection_state(segment.owner()), full);
     owner.close();
 }
 
@@ -254,17 +180,15 @@ fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
         young_binary_words: 0,
         old_binary_words: 0,
     };
-    let root = sender
-        .try_rooted_tuple_build(&domain.lease, base, |loan| {
-            loan.begin(1)?;
-            let value = loan.inputs().small(7).expect("the fixture scalar fits");
-            loan.push(value)?;
-            Ok::<_, RegionSetTermBuildRejection>(())
-        })
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .exported_root;
+    let seven = sender.small_word(7).expect("the fixture scalar fits");
+    let root = {
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = sender.open_segment(&mut state);
+        segment
+            .try_append_tuple(&[seven])
+            .unwrap()
+            .expect("the fixture tuple fits")
+    };
     let source_before = owner_projection_state(&sender);
     let target_before = owner_projection_state(&receiver);
     let dropped =

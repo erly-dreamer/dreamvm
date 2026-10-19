@@ -101,7 +101,6 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         workspace: &PreparedLexicalSemanticWorkspace,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation as Operation};
         let TermControlFlow::Operation {
@@ -180,7 +179,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 next_ip: process.ip,
             });
         }
-        let execute = |terms: &dreamvm_process::ProcessTermContext<'_>| {
+        let mut execute = |terms: &dreamvm_process::ProcessTermContext<'_>| {
             let mut unrepresented_guard_failure = false;
             let result: Result<(), InterpError> = (|| {
                 match instruction {
@@ -327,9 +326,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                             owner.activated_module(),
                             &request,
                             terms,
-                            lease,
                             identity_domain,
-                            resolve_atom,
                         )? {
                             return Err(InterpError::PutTupleConstructionRequested { request });
                         }
@@ -707,7 +704,6 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         workspace: &PreparedLexicalSemanticWorkspace,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-        resolve_atom: impl dreamvm_term::AtomResolver,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         let site = *Self::qualify_site_parts(
             plan,
@@ -741,7 +737,6 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
             workspace,
             lease,
             identity_domain,
-            resolve_atom,
         ) {
             Ok(result) => result,
             // Qualification after debit must never masquerade as an unpaid
@@ -925,7 +920,6 @@ pub struct NativeTermControlInvocationScope<
 > {
     loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
     lexical: NativeLocalCallLexical<'services>,
-    atoms: &'services dreamvm_atom_table::AtomTable,
     escape: NativeTermControlInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
@@ -948,7 +942,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         zero_charge_lexical_root_admissions: &'services mut usize,
         lease: &'services SchedulerTermLease,
         identity_domain: &'services dreamvm_term::VmIdentityDomain,
-        atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         Self::new_with_lexical(
@@ -960,7 +953,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 lease,
                 identity_domain,
             },
-            atoms,
             epoch,
         )
     }
@@ -969,16 +961,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     #[doc(hidden)]
     pub fn new_with_process_bif_context(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
-        atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
-        Self::new_with_lexical(loan, NativeLocalCallLexical::Context, atoms, epoch)
+        Self::new_with_lexical(loan, NativeLocalCallLexical::Context, epoch)
     }
 
     fn new_with_lexical(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         mut lexical: NativeLocalCallLexical<'services>,
-        atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         let workspace_ready = loan.with_term_lexical_context(
@@ -1014,7 +1004,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         Ok(Self {
             loan,
             lexical,
-            atoms,
             escape: NativeTermControlInvocationEscape::default(),
             steps,
             epoch,
@@ -1725,7 +1714,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             } else {
                 let epoch = self.epoch;
                 let steps = self.steps;
-                let atoms = self.atoms;
                 let NativeTermControlLoan {
                     original,
                     plan,
@@ -1759,7 +1747,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             workspace,
                             lease,
                             identity_domain,
-                            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                         )
                     },
                 )?

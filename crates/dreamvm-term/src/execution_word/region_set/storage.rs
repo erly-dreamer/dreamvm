@@ -2768,180 +2768,6 @@ pub enum PreparedResidentBinaryMatchCompletion {
     Build(PreparedTermBuildCohortPlan),
 }
 
-/// Root qualification and scalar preparation inside one original cons loan.
-/// No source projection, movement or root publication is available here.
-#[doc(hidden)]
-pub struct RegionSetConsBuildLoan<'owner> {
-    owner: &'owner RegionSetOwner,
-    lease: &'owner SchedulerTermLease,
-    source: Option<LiveB5Source<'owner>>,
-}
-
-impl RegionSetConsBuildLoan<'_> {
-    /// Qualify one original register before destination or literal preparation.
-    /// # Errors
-    /// Rejects nonvalues, malformed words and foreign or stale owner coordinates.
-    pub fn qualify_register(
-        &mut self,
-        word: ExecutionWord,
-    ) -> Result<ExecutionWord, RegionSetTermRefRejection> {
-        let decoded = word.decode().map_err(|error| {
-            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
-        })?;
-        if self.source.is_none()
-            && matches!(
-                decoded,
-                DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
-            )
-        {
-            self.source = Some(
-                LiveB5Source::open_region_set_detach(self.owner)
-                    .map_err(map_root_storage_rejection)
-                    .map_err(RegionSetTermRefRejection::Root)?,
-            );
-        }
-        self.owner
-            .validate_decoded_owner_term_in_source(decoded, self.source.as_ref())?;
-        Ok(word)
-    }
-    /// Encode a canonical small integer.
-    /// # Errors
-    /// Rejects values outside the canonical small range.
-    pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
-        self.owner.small_word(value)
-    }
-    /// Encode an atom resolved by the original destination authority.
-    /// # Errors
-    /// Rejects an index outside the canonical atom payload.
-    pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
-        self.owner.atom_word(atom)
-    }
-    /// Resolve one original literal atom and retain canonical identity checks.
-    /// # Errors
-    /// Rejects resolver failure, identity mismatch, generation or reserved bits,
-    /// and an index outside the canonical atom payload.
-    pub fn resolve_atom<R: AtomResolver>(
-        &self,
-        original: Atom,
-        resolver: &mut R,
-    ) -> Result<ExecutionWord, TermBuildPlanPreparationRejection<R::Error>> {
-        let resolved = resolver
-            .resolve(original.clone())
-            .map_err(TermBuildPlanPreparationRejection::AtomResolution)?;
-        if resolved.atom() != &original || resolved.generation() != 0 || resolved.reserved() != 0 {
-            return Err(TermBuildPlanPreparationRejection::AtomIdentity);
-        }
-        self.atom(&resolved)
-            .map_err(TermBuildPlanPreparationRejection::ImmediateWord)
-    }
-    /// Return canonical nil.
-    pub fn nil(&self) -> ExecutionWord {
-        self.owner.nil_word()
-    }
-    /// Validate the original publication before resolving literal atoms.
-    /// # Errors
-    /// Rejects an expired domain or incompatible scheduler lease.
-    pub fn validate_publication(&self) -> Result<(), TermDomainClockRejection> {
-        self.owner.validate_term_publication(self.lease)
-    }
-}
-
-/// Preparation of one tuple inside the original nonmoving source loan.
-#[doc(hidden)]
-pub struct RegionSetTupleBuildLoan<'owner> {
-    inputs: RegionSetConsBuildLoan<'owner>,
-    words: BuildVec<ObjectStorageWord>,
-    inline_words: [ObjectStorageWord; 5],
-    inline_len: usize,
-    arity: Option<usize>,
-}
-
-impl<'owner> RegionSetTupleBuildLoan<'owner> {
-    /// Borrow original root qualification and scalar preparation.
-    pub fn inputs(&mut self) -> &mut RegionSetConsBuildLoan<'owner> {
-        &mut self.inputs
-    }
-    /// Reserve the final header and field buffer after destination reservation.
-    /// # Errors
-    /// Rejects repeated preparation, tuple extent overflow or allocation refusal.
-    pub fn begin(&mut self, arity: usize) -> Result<(), RegionSetTermBuildRejection> {
-        if self.arity.is_some() {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        let count = arity
-            .checked_add(1)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let header = ObjectStorageWord::header(
-            ObjectKind::Tuple,
-            u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-        )
-        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        if count <= self.inline_words.len() {
-            self.inline_words[0] = header;
-            self.inline_len = 1;
-        } else {
-            self.words
-                .try_reserve_exact(count)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            self.words.push(header);
-        }
-        self.arity = Some(arity);
-        Ok(())
-    }
-    /// Fill one original field in source order.
-    /// # Errors
-    /// Rejects a field outside the preadmitted tuple extent.
-    pub fn push(&mut self, word: ExecutionWord) -> Result<(), RegionSetTermBuildRejection> {
-        let arity = self
-            .arity
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        if self.prepared_words().len() > arity {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
-        if self.inline_len != 0 {
-            self.inline_words[self.inline_len] = ObjectStorageWord::execution(word);
-            self.inline_len += 1;
-        } else {
-            self.words.push(ObjectStorageWord::execution(word));
-        }
-        Ok(())
-    }
-    /// Replace a prepared literal atom after original destination admission.
-    /// # Errors
-    /// Rejects a field that has not been prepared.
-    pub fn replace(
-        &mut self,
-        index: usize,
-        word: ExecutionWord,
-    ) -> Result<(), RegionSetTermBuildRejection> {
-        let index = index
-            .checked_add(1)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let field = self
-            .prepared_words_mut()
-            .get_mut(index)
-            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        *field = ObjectStorageWord::execution(word);
-        Ok(())
-    }
-
-    fn prepared_words(&self) -> &[ObjectStorageWord] {
-        if self.inline_len != 0 {
-            &self.inline_words[..self.inline_len]
-        } else {
-            &self.words
-        }
-    }
-
-    fn prepared_words_mut(&mut self) -> &mut [ObjectStorageWord] {
-        if self.inline_len != 0 {
-            &mut self.inline_words[..self.inline_len]
-        } else {
-            &mut self.words
-        }
-    }
-}
-
 /// Borrowed root validation for one unchanged resident owner.
 ///
 /// Compound roots share one lazily reconstructed direct layout. Each word
@@ -11734,16 +11560,19 @@ impl RegionSetOwner {
         Ok((window.bit_len, descriptor))
     }
 
-    fn try_append_rooted_snapshot_cons(
+    /// Append one cons into vacant young capacity, from geometry the caller
+    /// qualified for this exact owner.
+    ///
+    /// Returns the new cell and the descriptor it published, or `None` when
+    /// the cell does not fit. A miss changes nothing.
+    fn append_cons_in_geometry(
         &mut self,
-        existing_roots: &[ExecutionWord],
-        accumulator_root_ordinal: usize,
-        item: ExecutionWord,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-    ) -> Option<RegionSetTermBuildCommit> {
-        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
+        geometry: &SegmentGeometry,
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Option<(ExecutionWord, CanonicalDescriptor)> {
         let (base, direct, descriptor, result) = {
-            let source = LiveB5Source::open_region_set_detach(self).ok()?;
+            let source = LiveB5Source::from_geometry(self, geometry).ok()?;
             let descriptor = source.descriptor;
             let next_len = descriptor.young_len.checked_add(2)?;
             if next_len > descriptor.young_capacity
@@ -11768,6 +11597,10 @@ impl RegionSetOwner {
             let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
             (source.base, source.direct, descriptor, result)
         };
+        let published = CanonicalDescriptor {
+            young_len: descriptor.young_len + 2,
+            ..descriptor
+        };
         // SAFETY: this is the audited coallocated B5 representation boundary.
         // The published descriptor and direct layout prove both word and
         // packed-start extents lie inside the live allocation. Both starts
@@ -11783,10 +11616,10 @@ impl RegionSetOwner {
                 .cast::<ObjectStorageWord>();
             words
                 .add(descriptor.young_len)
-                .write(ObjectStorageWord::execution(item));
+                .write(ObjectStorageWord::execution(head));
             words
                 .add(descriptor.young_len + 1)
-                .write(ObjectStorageWord::execution(accumulator));
+                .write(ObjectStorageWord::execution(tail));
             for (index, shape) in [
                 (descriptor.young_len, DirectStartShape::Cons),
                 (descriptor.young_len + 1, DirectStartShape::Interior),
@@ -11800,11 +11633,21 @@ impl RegionSetOwner {
             base.as_ptr()
                 .add(direct.descriptor_offset)
                 .cast::<CanonicalDescriptor>()
-                .write(CanonicalDescriptor {
-                    young_len: descriptor.young_len + 2,
-                    ..descriptor
-                });
+                .write(published);
         }
+        Some((result, published))
+    }
+
+    fn try_append_rooted_snapshot_cons(
+        &mut self,
+        existing_roots: &[ExecutionWord],
+        accumulator_root_ordinal: usize,
+        item: ExecutionWord,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Option<RegionSetTermBuildCommit> {
+        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
+        let geometry = LiveB5Source::open_region_set_detach(self).ok()?.geometry();
+        let (result, _) = self.append_cons_in_geometry(&geometry, item, accumulator)?;
         Some(RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,

@@ -226,6 +226,79 @@ impl<'o> RegionSetSegment<'o> {
         self.owner.is_owner_non_value_in(self.geometry(), word)
     }
 
+    /// Append one cons into vacant young capacity, if it fits.
+    ///
+    /// The cell is written and the young length published once; no root is
+    /// admitted for the operands, because a holder word is qualified when it
+    /// is read. `Ok(None)` is a capacity miss and changes nothing.
+    ///
+    /// # Errors
+    /// Rejects the interpreter-private non-value sentinel as an element.
+    #[doc(hidden)]
+    pub fn try_append_cons(
+        &mut self,
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if head == ExecutionWord::non_value() || tail == ExecutionWord::non_value() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        self.owner.qualify_holder_in(&geometry, head)?;
+        self.owner.qualify_holder_in(&geometry, tail)?;
+        let Some((word, descriptor)) = self.owner.append_cons_in_geometry(&geometry, head, tail)
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some(word))
+    }
+
+    /// Append one tuple into vacant young capacity, if it fits.
+    ///
+    /// # Errors
+    /// Rejects the interpreter-private non-value sentinel as an element.
+    #[doc(hidden)]
+    pub fn try_append_tuple(
+        &mut self,
+        fields: &[ExecutionWord],
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if fields.contains(&ExecutionWord::non_value()) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let Some(geometry) = self.geometry().copied() else {
+            return Ok(None);
+        };
+        for field in fields {
+            self.owner.qualify_holder_in(&geometry, *field)?;
+        }
+        let Some((word, descriptor)) = self.owner.append_tuple_in_geometry(&geometry, fields)?
+        else {
+            return Ok(None);
+        };
+        self.published(descriptor);
+        Ok(Some(word))
+    }
+
+    /// Record the descriptor an append published, so the next read need not
+    /// qualify the owner again.
+    fn published(&mut self, descriptor: CanonicalDescriptor) {
+        if let Some(Some(geometry)) = self.state.geometry.get_mut() {
+            geometry.descriptor = descriptor;
+        }
+        debug_assert_eq!(
+            self.state
+                .geometry
+                .get()
+                .and_then(|geometry| geometry.as_ref())
+                .map(|geometry| geometry.descriptor),
+            self.owner.current_descriptor().ok(),
+            "an append publishes the descriptor the segment now holds"
+        );
+    }
+
     /// Qualified semantic occupancy and the original mature prefix.
     #[doc(hidden)]
     #[must_use]

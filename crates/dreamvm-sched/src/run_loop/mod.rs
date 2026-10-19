@@ -1292,7 +1292,6 @@ enum DispatcherSlotOutcome {
 fn run_dispatcher_with_native_term_entry(
     dispatcher: &mut Dispatcher<'_, '_, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
-    atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
     trace_generation: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
@@ -1326,7 +1325,6 @@ fn run_dispatcher_with_native_term_entry(
             executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(
                     dispatcher,
-                    atoms,
                     epoch,
                     Some(identity_runtime_owner),
                 )
@@ -1354,7 +1352,6 @@ fn run_dispatcher_with_native_term_entry(
 fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     dispatcher: &mut Dispatcher<'_, 'ctx, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
-    atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
     trace_generation: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
@@ -1391,7 +1388,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(
                     dispatcher,
-                    atoms,
                     epoch,
                     Some(identity_runtime_owner),
                 )
@@ -1409,7 +1405,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         return run_dispatcher_with_native_term_entry(
             dispatcher,
             Some(executor),
-            atoms,
             epoch,
             trace_generation,
             identity_runtime_owner,
@@ -1426,7 +1421,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 return run_dispatcher_with_native_term_entry(
                     dispatcher,
                     Some(executor),
-                    atoms,
                     epoch,
                     trace_generation,
                     identity_runtime_owner,
@@ -1442,7 +1436,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             if let Some(entered) = executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(
                     dispatcher,
-                    atoms,
                     epoch,
                     Some(identity_runtime_owner),
                 )
@@ -1461,7 +1454,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             run_dispatcher_with_native_term_entry(
                 dispatcher,
                 Some(executor),
-                atoms,
                 epoch,
                 trace_generation,
                 identity_runtime_owner,
@@ -7682,7 +7674,6 @@ impl Scheduler {
                                                 &mut zero_charge_lexical_root_admissions,
                                                 active_kernel.native_term_lease(),
                                                 active_kernel.identity_domain(),
-                                                &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
                                             ))
                                             .into_parts()
@@ -7944,7 +7935,6 @@ impl Scheduler {
                                                                 continuation.resume_in_scope(
                                                                     crate::SelectedNativeRunScope::with_dispatcher(
                                                                         dispatcher,
-                                                                        &slot.env.atom_table,
                                                                         slot.env.code_load_epoch.as_atomic(),
                                                                         Some(slot.identity_runtime_owner),
                                                                     ),
@@ -7968,7 +7958,6 @@ impl Scheduler {
                                                         continuation.resume_in_scope(
                                                             crate::SelectedNativeRunScope::with_dispatcher(
                                                                 dispatcher,
-                                                                &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
                                                                 Some(slot.identity_runtime_owner),
                                                             ),
@@ -8031,7 +8020,6 @@ impl Scheduler {
                                                     match run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
-                                                        &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
                                                         &slot.env.vm_registries
                                                             .selected_trace_pattern_generation,
@@ -8070,7 +8058,6 @@ impl Scheduler {
                                             match run_dispatcher_with_lazy_native_term_workspace(
                                                 &mut dispatcher,
                                                 slot.env.native_executor.as_deref(),
-                                                &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
                                                 &slot.env.vm_registries
                                                     .selected_trace_pattern_generation,

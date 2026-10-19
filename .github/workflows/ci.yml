@@ -209,6 +209,8 @@ jobs:
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_growth_fault_matrix_preserves_original_authority_and_roots
             execution_word::region_set::storage::tests::b5_miri_segment_opens_reads_requalifies_and_rejects_a_stale_word
+            execution_word::region_set::storage::tests::term_builder::segment_cons_append_preserves_aliases_and_capacity_miss
+            execution_word::region_set::storage::tests::term_builder::segment_tuple_append_preserves_aliases_and_capacity_miss
             execution_word::region_set::storage::tests::a_panic_under_a_segment_guard_leaves_the_segment_readable
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases
             execution_word::region_set::storage::tests::b5_lifecycle::b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes
