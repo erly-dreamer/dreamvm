@@ -3828,11 +3828,13 @@ mod tests {
             reader_domain.with_node_name(|borrowed| {
                 let matched_before = borrowed == &reader_old_node;
                 let _ = entered_tx.send(());
-                let writer_finished_before_release = release_rx
-                    .recv_timeout(WAIT)
-                    .unwrap_or(false);
+                let writer_finished_before_release = release_rx.recv_timeout(WAIT).unwrap_or(false);
                 let matched_after = borrowed == &reader_old_node;
-                (matched_before, writer_finished_before_release, matched_after)
+                (
+                    matched_before,
+                    writer_finished_before_release,
+                    matched_after,
+                )
             })
         });
 
@@ -3870,7 +3872,10 @@ mod tests {
             reader_result.expect("borrowed-name reader completed");
         assert!(matched_before);
         assert!(observed_writer_completion);
-        assert!(matched_after, "the borrowed old name remains valid after publication");
+        assert!(
+            matched_after,
+            "the borrowed old name remains valid after publication"
+        );
         writer_result.expect("identity writer completed");
         assert_eq!(domain.wire_identity(), new_wire);
     }

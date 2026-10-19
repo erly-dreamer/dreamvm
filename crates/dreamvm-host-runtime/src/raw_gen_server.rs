@@ -1946,10 +1946,7 @@ mod context_tests {
         context
             .send(EtfTerm::Pid(local_pid), message.clone())
             .expect("local pid destination queues");
-        assert!(matches!(
-            take_send_destination(&rx),
-            SendDest::LocalPid(_)
-        ));
+        assert!(matches!(take_send_destination(&rx), SendDest::LocalPid(_)));
 
         context
             .send(EtfTerm::Atom(name.clone()), message.clone())

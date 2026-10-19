@@ -19,7 +19,9 @@ use dreamvm::Vm as BeamVm;
 use dreamvm_host_runtime::raw_gen_server::{
     Action, Call, CallReply, Context, EffectError, GenServer,
 };
-use dreamvm_host_runtime::{SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome, spawn_gen_server};
+use dreamvm_host_runtime::{
+    SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome, spawn_gen_server,
+};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
@@ -78,13 +80,41 @@ impl Row {
                 count: 1,
                 destination: DestinationKind::Pid,
             },
-            "pid-4096" => Self { name: "pid-4096", count: 4096, destination: DestinationKind::Pid },
-            "atom-1" => Self { name: "atom-1", count: 1, destination: DestinationKind::Name },
-            "atom-4096" => Self { name: "atom-4096", count: 4096, destination: DestinationKind::Name },
-            "tuple-1" => Self { name: "tuple-1", count: 1, destination: DestinationKind::LocalTuple },
-            "tuple-4096" => Self { name: "tuple-4096", count: 4096, destination: DestinationKind::LocalTuple },
-            "invalid-tuple-1" => Self { name: "invalid-tuple-1", count: 1, destination: DestinationKind::InvalidTuple },
-            "invalid-tuple-4096" => Self { name: "invalid-tuple-4096", count: 4096, destination: DestinationKind::InvalidTuple },
+            "pid-4096" => Self {
+                name: "pid-4096",
+                count: 4096,
+                destination: DestinationKind::Pid,
+            },
+            "atom-1" => Self {
+                name: "atom-1",
+                count: 1,
+                destination: DestinationKind::Name,
+            },
+            "atom-4096" => Self {
+                name: "atom-4096",
+                count: 4096,
+                destination: DestinationKind::Name,
+            },
+            "tuple-1" => Self {
+                name: "tuple-1",
+                count: 1,
+                destination: DestinationKind::LocalTuple,
+            },
+            "tuple-4096" => Self {
+                name: "tuple-4096",
+                count: 4096,
+                destination: DestinationKind::LocalTuple,
+            },
+            "invalid-tuple-1" => Self {
+                name: "invalid-tuple-1",
+                count: 1,
+                destination: DestinationKind::InvalidTuple,
+            },
+            "invalid-tuple-4096" => Self {
+                name: "invalid-tuple-4096",
+                count: 4096,
+                destination: DestinationKind::InvalidTuple,
+            },
             _ => panic!("unknown DREAM_RAW_CONTEXT_SEND_ROW: {name}"),
         }
     }
@@ -112,8 +142,9 @@ struct SendBatch {
     count: u32,
 }
 
-#[derive(Debug, Decode, Encode)]
-#[term(tuple)]
+type RunReportReply = (u64, (u64, u64, u64, u64, u64, u64));
+
+#[derive(Debug)]
 struct RunReport {
     accepted: u64,
     rejected: u64,
@@ -126,7 +157,7 @@ struct RunReport {
 
 #[derive(Decode, Encode, Request)]
 #[term(tuple)]
-#[reply(RunReport)]
+#[reply(RunReportReply)]
 struct ProbeCommand {
     command: Atom,
 }
@@ -149,7 +180,7 @@ impl GenServer for RawProbe {
     type State = ProbeState;
 
     fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        let EtfTerm::Tuple(fields) = args else {
+        let EtfTerm::Tuple(fields) = &args else {
             return Err(EtfTerm::Atom(atom("badarg")));
         };
         let [EtfTerm::Atom(destination), EtfTerm::Atom(local_node)] = fields.as_slice() else {
@@ -233,7 +264,7 @@ impl GenServer for RawProbe {
         message: EtfTerm,
         _context: &mut Context<'_>,
     ) -> Action<Self::State> {
-        match message {
+        match &message {
             EtfTerm::Atom(name) if name.as_str() == "batch_done" => state.barriers += 1,
             EtfTerm::Tuple(fields) if fields.len() == 2 => {
                 match (&fields[0], nonnegative_integer(&fields[1])) {
@@ -292,13 +323,8 @@ impl BenchRuntime {
                 EtfTerm::Atom(atom(row.destination.name())),
                 EtfTerm::Atom(local_node),
             ]);
-            spawn_gen_server::<RawProbe>(
-                scheduler,
-                atom(SERVICE_NAME),
-                init_args,
-                handle,
-            )
-            .expect("raw Context::send probe starts");
+            spawn_gen_server::<RawProbe>(scheduler, atom(SERVICE_NAME), init_args, handle)
+                .expect("raw Context::send probe starts");
             Ok::<_, Infallible>(IdleRuntimeService)
         })
         .expect("scheduler runtime starts");
@@ -327,25 +353,24 @@ fn run_fixed_row(row: Row) {
     let runtime = BenchRuntime::start(row);
     runtime
         .node
-        .cast_blocking(
-            atom(SERVICE_NAME),
-            SendBatch { count: row.count },
-        )
+        .cast_blocking(atom(SERVICE_NAME), SendBatch { count: row.count })
         .expect("the raw service accepts one fixed-work batch");
 
     let expected_received = row.expected_accepted();
     let deadline = Instant::now() + COMPLETION_TIMEOUT;
     let report = loop {
-        let report = runtime
-            .node
-            .call_blocking(
-                atom(SERVICE_NAME),
-                ProbeCommand {
-                    command: atom("snapshot"),
-                },
-                NATIVE_TIMEOUT,
-            )
-            .expect("probe snapshot returns");
+        let report = decode_run_report(
+            runtime
+                .node
+                .call_blocking(
+                    atom(SERVICE_NAME),
+                    ProbeCommand {
+                        command: atom("snapshot"),
+                    },
+                    NATIVE_TIMEOUT,
+                )
+                .expect("probe snapshot returns"),
+        );
         if report.barriers == 1 && report.received == expected_received {
             break report;
         }
@@ -362,16 +387,18 @@ fn run_fixed_row(row: Row) {
     assert_eq!(report.order_errors, 0);
     assert_eq!(report.unexpected, 0);
 
-    let final_report = runtime
-        .node
-        .call_blocking(
-            atom(SERVICE_NAME),
-            ProbeCommand {
-                command: atom("finish"),
-            },
-            NATIVE_TIMEOUT,
-        )
-        .expect("normal stop replies after terminate");
+    let final_report = decode_run_report(
+        runtime
+            .node
+            .call_blocking(
+                atom(SERVICE_NAME),
+                ProbeCommand {
+                    command: atom("finish"),
+                },
+                NATIVE_TIMEOUT,
+            )
+            .expect("normal stop replies after terminate"),
+    );
     assert_eq!(final_report.accepted, report.accepted);
     assert_eq!(final_report.rejected, report.rejected);
     assert_eq!(final_report.received, expected_received);
@@ -435,13 +462,39 @@ fn nonnegative_integer(term: &EtfTerm) -> Option<u64> {
 fn report_term(state: &ProbeState) -> EtfTerm {
     EtfTerm::Tuple(vec![
         EtfTerm::Integer(state.accepted as i32),
-        EtfTerm::Integer(state.rejected as i32),
-        EtfTerm::Integer(state.received as i32),
-        EtfTerm::Integer(state.next_sequence as i32),
-        EtfTerm::Integer(state.order_errors as i32),
-        EtfTerm::Integer(state.barriers as i32),
-        EtfTerm::Integer(state.unexpected as i32),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Integer(state.rejected as i32),
+            EtfTerm::Integer(state.received as i32),
+            EtfTerm::Integer(state.next_sequence as i32),
+            EtfTerm::Integer(state.order_errors as i32),
+            EtfTerm::Integer(state.barriers as i32),
+            EtfTerm::Integer(state.unexpected as i32),
+        ]),
     ])
+}
+
+fn decode_run_report(
+    (
+        accepted,
+        (
+        rejected,
+        received,
+        next_sequence,
+        order_errors,
+        barriers,
+        unexpected,
+        ),
+    ): RunReportReply,
+) -> RunReport {
+    RunReport {
+        accepted,
+        rejected,
+        received,
+        next_sequence,
+        order_errors,
+        barriers,
+        unexpected,
+    }
 }
 
 fn atom(name: &str) -> Atom {
