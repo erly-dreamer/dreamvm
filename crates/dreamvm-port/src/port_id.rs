@@ -671,6 +671,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_index_retains_queries_without_new_graph_admission() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let owner = domain.mint_pid(1, 0).unwrap();
+        let ids = PortIdGenerator::new();
+        let id = ids.next();
+        let port = domain.mint_port(id).unwrap();
+        ids.reserve_selected_port_live(7)
+            .unwrap()
+            .commit(id, &port, &owner);
+        let retirement = ids.withdraw_selected_port(id).unwrap();
+        assert!(!ids.selected_port_is_live(id));
+        assert_eq!(ids.selected_port_home(&port, &domain), None);
+        assert!(ids.prepare_selected_port_link(id, &port, &owner).is_err());
+        assert_eq!(ids.selected_port_name_home(&port, &domain), Some(7));
+        assert_eq!(ids.selected_port_parallelism(id), Some(false));
+        assert_eq!(ids.selected_port_count(), 1);
+        assert_eq!(ids.selected_port_identities().unwrap(), [port.clone()]);
+        drop(retirement);
+        assert_eq!(ids.selected_port_count(), 0);
+        assert!(ids.selected_port_identities().unwrap().is_empty());
+        assert_eq!(ids.selected_port_name_home(&port, &domain), None);
+    }
+
+    #[test]
     fn clones_share_one_id_sequence() {
         let first = PortIdGenerator::new();
         let second = first.clone();

@@ -1920,14 +1920,20 @@ pub(crate) fn retain_output_flush_notify(
     inner: &SocketInner,
     notify: &Arc<tokio::sync::Notify>,
 ) -> bool {
-    let mut history = inner.stats.history.lock()
+    let mut history = inner
+        .stats
+        .history
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !inner.closed.load(std::sync::atomic::Ordering::Acquire)
         || inner.stats.pending_output_bytes() == 0
     {
         return false;
     }
-    assert!(history.closing_notify.is_none(), "one original Closing handoff");
+    assert!(
+        history.closing_notify.is_none(),
+        "one original Closing handoff"
+    );
     history.closing_notify = Some(Arc::clone(notify));
     true
 }
