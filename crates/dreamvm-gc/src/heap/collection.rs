@@ -505,8 +505,10 @@ impl ProcessTermScope<'_> {
 
     /// Observe process-info heap quantities under the complete root owner.
     ///
-    /// The original mailbox range selects off-heap-exclusive observations;
-    /// all semantic Fragment storage remains included in process memory.
+    /// The original mailbox range and queue mode select unread visibility.
+    /// Off-heap words and binary credit stay excluded across placements;
+    /// on-heap words remain visible while exclusive Fragment binary credit
+    /// stays hidden. All Fragment storage remains included in process memory.
     /// Binary exclusions subtract from the existing process policy credit,
     /// preserving the deferred credit of OLD literal relocation. This reads
     /// the same source descriptors without collecting or rewriting roots.
@@ -528,7 +530,7 @@ impl ProcessTermScope<'_> {
             (
                 Rootset<'roots>,
                 ProcessRegionPostCollection<'roots>,
-                Option<dreamvm_term::RegionSetCollectionRootRange>,
+                Option<(dreamvm_term::RegionSetCollectionRootRange, bool)>,
             ),
             InventoryError,
         >,

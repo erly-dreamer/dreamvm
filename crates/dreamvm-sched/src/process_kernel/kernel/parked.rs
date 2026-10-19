@@ -2004,7 +2004,7 @@ impl ProcessKernel {
                         let mut zero = None;
                         let observation = heap_scope.observe_heap_with_root_inventory(term_lease, |admission| {
                             let inventory = RootInventory::admit(roots, plan, admission)?;
-                            let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                            let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
                             let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
                             zero = Some(zero_roots);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))
@@ -2268,7 +2268,7 @@ impl ProcessKernel {
                         let mut zero = None;
                         let observation = heap_scope.observe_heap_with_root_inventory(term_lease, |admission| {
                             let inventory = RootInventory::admit(roots, plan, admission)?;
-                            let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                            let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
                             let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
                             zero = Some(zero_roots);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))

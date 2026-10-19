@@ -7306,7 +7306,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .heap_word_observation_for_roots(
             &domain.lease,
             &roots,
-            Some(RegionSetCollectionRootRange::new(0, 1)),
+            Some((RegionSetCollectionRootRange::new(0, 1), true)),
         )
         .unwrap();
     assert_eq!(
@@ -7320,7 +7320,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .heap_word_observation_for_roots(
             &domain.lease,
             &shared,
-            Some(RegionSetCollectionRootRange::new(0, 1)),
+            Some((RegionSetCollectionRootRange::new(0, 1), true)),
         )
         .unwrap();
     assert_eq!(
@@ -7496,26 +7496,31 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
         );
         assert_eq!(vheap.old_binary_words, 11);
         let per_copy = if length == 4 { 9 } else { 19 };
-        let (visible, fragments, excluded_binary) = owner
-            .heap_word_observation_for_roots(
-                &domain.lease,
-                &roots,
-                Some(RegionSetCollectionRootRange::new(0, 2)),
-            )
-            .unwrap();
-        assert_eq!(visible.young_words, 0);
-        assert_eq!(fragments, 2 * per_copy);
-        assert_eq!(excluded_binary, [if length == 1024 { 512 } else { 0 }, 0]);
-        let shared = [roots[0], roots[1], roots[0]];
-        let (visible, _, excluded_binary) = owner
-            .heap_word_observation_for_roots(
-                &domain.lease,
-                &shared,
-                Some(RegionSetCollectionRootRange::new(0, 2)),
-            )
-            .unwrap();
-        assert_eq!(visible.young_words, per_copy);
-        assert_eq!(excluded_binary, [if length == 1024 { 256 } else { 0 }, 0]);
+        for off_heap in [false, true] {
+            let (visible, fragments, excluded_binary) = owner
+                .heap_word_observation_for_roots(
+                    &domain.lease,
+                    &roots,
+                    Some((RegionSetCollectionRootRange::new(0, 2), off_heap)),
+                )
+                .unwrap();
+            assert_eq!(visible.young_words, if off_heap { 0 } else { 2 * per_copy });
+            assert_eq!(fragments, 2 * per_copy);
+            assert_eq!(excluded_binary, [if length == 1024 { 512 } else { 0 }, 0]);
+            let shared = [roots[0], roots[1], roots[0]];
+            let (visible, _, excluded_binary) = owner
+                .heap_word_observation_for_roots(
+                    &domain.lease,
+                    &shared,
+                    Some((RegionSetCollectionRootRange::new(0, 2), off_heap)),
+                )
+                .unwrap();
+            assert_eq!(
+                visible.young_words,
+                if off_heap { per_copy } else { 2 * per_copy }
+            );
+            assert_eq!(excluded_binary, [if length == 1024 { 256 } else { 0 }, 0]);
+        }
         let physical_window_words = if length == 4 { 4 } else { 6 };
         assert_eq!(
             owner.young_word_len(),
@@ -7561,6 +7566,26 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             assert!(!a.borrowed_immutable && !b.borrowed_immutable);
         } else {
             assert!(windows[0].1.lease.is_none() && windows[1].1.lease.is_none());
+        }
+        drop(windows);
+        drop(source);
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        for off_heap in [false, true] {
+            let (_, fragments, excluded_binary) = owner
+                .heap_word_observation_for_roots(
+                    &domain.lease,
+                    &roots,
+                    Some((RegionSetCollectionRootRange::new(0, 2), off_heap)),
+                )
+                .unwrap();
+            assert_eq!(fragments, 0);
+            assert_eq!(
+                excluded_binary,
+                [if off_heap && length == 1024 { 512 } else { 0 }, 0],
+                "on-heap resident carriers remain visible after incorporation"
+            );
         }
     }
 }

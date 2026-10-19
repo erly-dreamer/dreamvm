@@ -1160,3 +1160,10 @@ existing policy credit and returns total semantic Fragment storage separately
 for memory. It neither rewrites roots nor runs a postcollection refresh. In
 particular, physical OLD BinRefs created by literal relocation do not acquire
 policy credit merely because an observer visits them.
+
+Unread on-heap messages keep attached Fragment words visible in `mbuf_size`,
+while their Inbox-exclusive Fragment BinRefs do not contribute to the observed
+process binary credit. The same complete Inbox range selects this attribution
+for both queue modes. Off-heap queues exclude their exclusive words and binary
+credit across placements; on-heap Heap carriers and resident-shared aliases
+stay visible. The query does not change the original import policy receipt.

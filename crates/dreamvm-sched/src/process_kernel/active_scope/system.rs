@@ -182,7 +182,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             heap_scope.observe_heap_with_root_inventory(lease, |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let excluded =
-                                    off_heap.then(|| inventory.selected_mailbox_root_range());
+                                    Some((inventory.selected_mailbox_root_range(), off_heap));
                                 let (roots, zero_roots, post) =
                                     inventory.into_process_region_collection_parts();
                                 zero = Some(zero_roots);

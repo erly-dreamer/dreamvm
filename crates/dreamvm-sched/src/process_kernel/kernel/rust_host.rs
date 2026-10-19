@@ -2568,7 +2568,7 @@ impl ProcessKernel {
                             term_lease,
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
-                                let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                                let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
                                 let (roots, zero, post) = inventory.into_process_region_collection_parts();
                                 zero_roots = Some(zero);
                                 Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))

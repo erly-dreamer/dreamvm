@@ -1713,6 +1713,7 @@ fn validate_direct_tail(
 pub(super) fn semantic_heap_observation(
     owner: &RegionSetOwner,
     marks: Option<&B5Reachability>,
+    binary_placement: Option<HeapObjectPlacement>,
     geometry: Option<&SegmentGeometry>,
 ) -> Result<(RegionSetHeapWordObservation, [usize; 2]), B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, geometry)?;
@@ -1816,9 +1817,11 @@ pub(super) fn semantic_heap_observation(
                     continue;
                 }
                 let generation = usize::from(value.generation == BinaryLeaseGeneration::Old);
-                binaries[generation] = binaries[generation]
-                    .checked_add(value.retained_words())
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                if binary_placement.is_none_or(|placement| placement == slot.placement) {
+                    binaries[generation] = binaries[generation]
+                        .checked_add(value.retained_words())
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                }
                 3
             }
             _ => unreachable!("the selected qualified record has a semantic extent"),
@@ -1833,9 +1836,10 @@ impl RegionSetOwner {
     ///
     /// Returns visible generation words, all allocated Fragment words for
     /// process memory, and young/old binary payload words exclusive to the
-    /// excluded roots. Only objects exclusive to the selected off-heap Inbox
-    /// roots are hidden from GC-info, including after resident collection;
-    /// an ordinary resident reference retains its original attribution.
+    /// original Inbox range. Its boolean is the original off-heap queue mode.
+    /// Off-heap unread words and binary credit stay excluded across placements.
+    /// On-heap unread words remain visible, while only exclusive Fragment
+    /// binary credit is hidden. Ordinary shared references stay attributed.
     ///
     /// # Errors
     /// Returns domain, root, range, scratch or original storage refusal.
@@ -1844,7 +1848,7 @@ impl RegionSetOwner {
         &self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-        excluded: Option<RegionSetCollectionRootRange>,
+        inbox: Option<(RegionSetCollectionRootRange, bool)>,
     ) -> Result<(RegionSetHeapWordObservation, usize, [usize; 2]), RegionSetCollectionRejection>
     {
         let identity = self
@@ -1854,7 +1858,7 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
         }
-        if let Some(range) = excluded
+        if let Some((range, _)) = inbox
             && range.checked_end(roots.len()).is_none()
         {
             return Err(RegionSetCollectionRejection::RootRange {
@@ -1864,10 +1868,13 @@ impl RegionSetOwner {
             });
         }
         let result = (|| {
-            let (mut visible, _) = semantic_heap_observation(self, None, None)?;
+            let (mut visible, _) = semantic_heap_observation(self, None, None, None)?;
             let mut excluded_binary = [0usize; 2];
             let fragment_words = visible.young_fragment_words;
-            if let Some(range) = excluded {
+            if let Some((range, off_heap)) = inbox
+                && range.len != 0
+            {
+                let binary_placement = (!off_heap).then_some(HeapObjectPlacement::Fragment);
                 let end = range
                     .checked_end(roots.len())
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
@@ -1890,7 +1897,7 @@ impl RegionSetOwner {
                         .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                 )?;
                 let (ordinary, ordinary_binary) =
-                    semantic_heap_observation(self, Some(&marks), None)?;
+                    semantic_heap_observation(self, Some(&marks), binary_placement, None)?;
                 extend_b5_reachability(
                     &source,
                     &mut marks,
@@ -1907,9 +1914,11 @@ impl RegionSetOwner {
                         }),
                 )?;
                 let (combined, combined_binary) =
-                    semantic_heap_observation(self, Some(&marks), None)?;
-                let exclusive = combined.checked_difference(ordinary)?;
-                visible = visible.checked_difference(exclusive)?;
+                    semantic_heap_observation(self, Some(&marks), binary_placement, None)?;
+                if off_heap {
+                    let exclusive = combined.checked_difference(ordinary)?;
+                    visible = visible.checked_difference(exclusive)?;
+                }
                 for generation in 0..2 {
                     excluded_binary[generation] = combined_binary[generation]
                         .checked_sub(ordinary_binary[generation])

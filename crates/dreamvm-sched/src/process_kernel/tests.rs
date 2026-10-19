@@ -7774,7 +7774,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                         Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
                             roots,
                             post,
-                            Some(excluded),
+                            Some((excluded, true)),
                         ))
                     })
                     .unwrap();
