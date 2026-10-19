@@ -794,7 +794,7 @@ impl RegionSetOwner {
             allocation_words,
             cold_descriptors,
             young_binary_words,
-            incoming_message_allocation: None,
+            message_purpose: TermBuildMessagePurpose::Ordinary,
             active_writable_alias: None,
             _thread_bound: PhantomData,
         };
