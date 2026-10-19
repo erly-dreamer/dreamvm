@@ -41,6 +41,7 @@ use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 
 use crate::ActivatedExecutionModule;
+use crate::nif_interception::NifInterception;
 
 // ---------------------------------------------------------------------------
 // ModuleGeneration
@@ -439,7 +440,7 @@ impl CodeServer {
     fn validate_staged_publication_token(
         &self,
         token: &StagedModuleToken,
-    ) -> Result<Arc<ActivatedExecutionModule>, PendingModuleError> {
+    ) -> Result<&Arc<ActivatedExecutionModule>, PendingModuleError> {
         if self.closed {
             return Err(PendingModuleError::CodeServerClosed);
         }
@@ -469,7 +470,7 @@ impl CodeServer {
                 module: token.module.clone(),
             });
         }
-        Ok(Arc::clone(&pending.module))
+        Ok(&pending.module)
     }
 
     /// Acquire the exact pending execution owner named by an `on_load` token.
@@ -482,7 +483,7 @@ impl CodeServer {
         &self,
         token: &StagedModuleToken,
     ) -> Result<Arc<ActivatedExecutionModule>, PendingModuleError> {
-        self.validate_staged_publication_token(token)
+        self.validate_staged_publication_token(token).cloned()
     }
 
     fn pending_on_load_token(&self, name: &Atom) -> Result<StagedModuleToken, PendingModuleError> {
@@ -821,13 +822,12 @@ impl CodeServer {
 
     /// Announce and record a native NIF-package interception when its module
     /// loads. Loud-once on the collision; warn-not-fail on version drift.
-    ///
-    /// No-op for any module not in [`crate::nif_interception`], the common
-    /// case, one cheap linear scan of a handful of static entries.
-    fn note_nif_interception(&mut self, module: &str, vsn: Option<&str>) {
-        let Some(entry) = crate::nif_interception::by_module(module) else {
-            return;
-        };
+    pub(super) fn record_nif_interception(
+        &mut self,
+        entry: &'static NifInterception,
+        module: &str,
+        vsn: Option<&str>,
+    ) {
         let first_seen = self.observed_nif_interceptions.insert(entry.package);
         if first_seen {
             tracing::info!(
@@ -1382,7 +1382,7 @@ impl CodeServer {
     pub fn module_snapshot(&self) -> Vec<ModuleSnapshot> {
         let mut out = Vec::with_capacity(self.modules.len());
         for entry in self.modules.values() {
-            let old_is_resident = self.has_old_code(&entry.name);
+            let old_is_resident = entry.effective_old_present();
             if entry.curr.is_none() && !old_is_resident {
                 continue;
             }

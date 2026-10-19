@@ -1,7 +1,5 @@
-use std::io::Write;
-
 use crate::serde::{atoms, error::Error, util};
-use crate::{Encoder, Env, OwnedBinary, Term, types::tuple};
+use crate::{Encoder, Env, Term, types::tuple};
 use serde::ser::{self, Serialize};
 
 #[inline]
@@ -150,26 +148,15 @@ impl<'a> ser::Serializer for Serializer<'a> {
 
     #[inline]
     fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-        let env = self.env;
-        let str_len = v.len();
-        let mut bin = match OwnedBinary::new(str_len) {
-            Some(bin) => bin,
-            None => panic!("binary term allocation fail"),
-        };
-        bin.as_mut_slice()
-            .write_all(v.as_bytes())
-            .expect("memory copy of string failed");
-        Ok(bin.release(env).to_term(env))
+        Ok(v.encode(self.env))
     }
 
     #[inline]
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        let mut binary = OwnedBinary::new(v.len()).unwrap();
-        binary
-            .as_mut_slice()
-            .write_all(v)
-            .or(Err(Error::InvalidBinary))?;
-        Ok(binary.release(self.env).to_term(self.env))
+        Ok(Term::from_selected(
+            self.env,
+            std::sync::Arc::new(crate::SelectedCallTerm::Binary(std::sync::Arc::from(v))),
+        ))
     }
 
     /// Serializes unit (empty tuple) as `nil`.

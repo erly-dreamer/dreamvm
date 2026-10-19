@@ -111,6 +111,15 @@ where
     }
 }
 
+static NIL_ATOM: std::sync::LazyLock<erly_symbols::Atom> =
+    std::sync::LazyLock::new(|| erly_symbols::Atom::known("nil"));
+static OK_ATOM: std::sync::LazyLock<erly_symbols::Atom> =
+    std::sync::LazyLock::new(|| erly_symbols::Atom::known("ok"));
+static ERROR_ATOM: std::sync::LazyLock<erly_symbols::Atom> =
+    std::sync::LazyLock::new(|| erly_symbols::Atom::known("error"));
+static UNDEFINED_ATOM: std::sync::LazyLock<erly_symbols::Atom> =
+    std::sync::LazyLock::new(|| erly_symbols::Atom::known("undefined"));
+
 #[inline]
 fn known_atom(name: &'static str) -> Atom {
     Atom::from_name(name).expect("Rustler's built-in atom names are valid")
@@ -120,7 +129,7 @@ impl<T: Encoder> Encoder for Option<T> {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         match self {
             Some(value) => value.encode(env),
-            None => known_atom("nil").encode(env),
+            None => root_selected(env, crate::SelectedCallTerm::Atom(NIL_ATOM.clone())),
         }
     }
 }
@@ -142,8 +151,16 @@ impl<'a, T: Decoder<'a>> Decoder<'a> for Option<T> {
 impl<T: Encoder, E: Encoder> Encoder for Result<T, E> {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         match self {
-            Ok(value) => (known_atom("ok"), value).encode(env),
-            Err(error) => (known_atom("error"), error).encode(env),
+            Ok(value) => (
+                root_selected(env, crate::SelectedCallTerm::Atom(OK_ATOM.clone())),
+                value,
+            )
+                .encode(env),
+            Err(error) => (
+                root_selected(env, crate::SelectedCallTerm::Atom(ERROR_ATOM.clone())),
+                error,
+            )
+                .encode(env),
         }
     }
 }
@@ -250,7 +267,7 @@ impl<T: Encoder> Encoder for ErlOption<T> {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         match self.as_ref() {
             Some(value) => value.encode(env),
-            None => known_atom("undefined").encode(env),
+            None => root_selected(env, crate::SelectedCallTerm::Atom(UNDEFINED_ATOM.clone())),
         }
     }
 }

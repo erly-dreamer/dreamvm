@@ -1087,9 +1087,10 @@ impl CodeServer {
                 .iter()
                 .enumerate()
                 .find_map(|(position, candidate)| {
-                    if batch.candidates[..position]
-                        .iter()
-                        .any(|earlier| earlier.module_name == candidate.module_name)
+                    if cfg!(debug_assertions)
+                        && batch.candidates[..position]
+                            .iter()
+                            .any(|earlier| earlier.module_name == candidate.module_name)
                     {
                         return Some(StageModuleInvariantError::DuplicateModule {
                             module: candidate.module_name.clone(),
@@ -1214,9 +1215,10 @@ impl CodeServer {
         batch: &mut ModuleActivationBatchClaim,
     ) -> Result<(), StageModuleInvariantError> {
         for (position, claim) in batch.claims.iter().enumerate() {
-            if batch.claims[..position]
-                .iter()
-                .any(|earlier| earlier.module_name == claim.module_name)
+            if cfg!(debug_assertions)
+                && batch.claims[..position]
+                    .iter()
+                    .any(|earlier| earlier.module_name == claim.module_name)
             {
                 return Err(StageModuleInvariantError::DuplicateModule {
                     module: claim.module_name.clone(),
@@ -1240,13 +1242,14 @@ impl CodeServer {
             }
         }
         for (position, candidate) in batch.prepared.iter().enumerate() {
-            if batch.prepared[..position]
-                .iter()
-                .any(|earlier| earlier.module_name == candidate.module_name)
-                || batch
-                    .claims
+            if cfg!(debug_assertions)
+                && (batch.prepared[..position]
                     .iter()
-                    .any(|claim| claim.module_name == candidate.module_name)
+                    .any(|earlier| earlier.module_name == candidate.module_name)
+                    || batch
+                        .claims
+                        .iter()
+                        .any(|claim| claim.module_name == candidate.module_name))
             {
                 return Err(StageModuleInvariantError::DuplicateModule {
                     module: candidate.module_name.clone(),

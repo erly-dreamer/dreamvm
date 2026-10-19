@@ -147,11 +147,6 @@ fn prepare_resolved_module_inner(
         return prepare_raw(expected, resolved, bifs, BootImageAdmission::NotConsidered);
     };
 
-    let expectation = SourceModuleExpectation {
-        source: origin.source().clone(),
-        entry: origin.entry().clone(),
-        raw_beam_sha256: RawBeamSha256::digest(&resolved.bytes),
-    };
     let image = match origin.image() {
         Ok(image) => image,
         Err(error) => {
@@ -162,6 +157,11 @@ fn prepare_resolved_module_inner(
                 BootImageFallback::Format(error.clone()),
             );
         }
+    };
+    let expectation = SourceModuleExpectation {
+        source: origin.source().clone(),
+        entry: origin.entry().clone(),
+        raw_beam_sha256: RawBeamSha256::digest(&resolved.bytes),
     };
     let selected = match image.select_source_module(origin.requirements(), &expectation) {
         Ok(ModuleApplicability::Applicable(selected)) => selected,

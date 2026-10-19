@@ -91,7 +91,7 @@ impl NativeGenerationAdmissionLease {
     /// activation lease. The service still owns binding admission and native
     /// execution additionally requires the scheduler's current RunLease.
     pub fn matches_callable_activation(&self, callable: &CallableGenerationLease) -> bool {
-        Weak::ptr_eq(&self.callable, &Arc::downgrade(&callable.record))
+        core::ptr::eq(self.callable.as_ptr(), Arc::as_ptr(&callable.record))
     }
 
     /// Whether the original callable generation still has a strong owner.

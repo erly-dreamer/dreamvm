@@ -6,7 +6,7 @@
 //! module-load callbacks, and resource callbacks. Arena handles cannot escape
 //! the call or be rebound to an independently owned environment.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
 #[cfg(feature = "big_integer")]
@@ -121,13 +121,17 @@ pub struct Truthy(pub(crate) bool);
 /// Selected calls traverse the immutable call document and root each cell in
 /// the same arena; an improper tail retains Rustler's iterator panic.
 pub struct ListIterator<'a> {
-    term: Term<'a>,
+    env: Env<'a>,
+    cursor: std::sync::Arc<crate::SelectedCallTerm>,
 }
 
 impl<'a> ListIterator<'a> {
     #[inline]
     fn new(term: Term<'a>) -> Option<Self> {
-        term.is_list().then_some(Self { term })
+        term.is_list().then(|| Self {
+            env: term.get_env(),
+            cursor: std::sync::Arc::clone(term.selected()),
+        })
     }
 }
 
@@ -135,19 +139,15 @@ impl<'a> Iterator for ListIterator<'a> {
     type Item = Term<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let env = self.term.get_env();
-        {
-            let selected = self.term.selected();
-            if let Some((head, tail)) = selected.cons_head_tail() {
-                let head = Term::from_selected(env, head);
-                self.term = Term::from_selected(env, tail);
-                return Some(head);
-            }
-            if selected.kind_name() == "nil" {
-                return None;
-            }
-            panic!("list iterator found improper list");
+        if let Some((head, tail)) = self.cursor.cons_head_tail() {
+            let head_term = Term::from_selected(self.env, head);
+            self.cursor = tail;
+            return Some(head_term);
         }
+        if self.cursor.kind_name() == "nil" {
+            return None;
+        }
+        panic!("list iterator found improper list");
     }
 }
 
@@ -246,17 +246,21 @@ fn selected_map_get(
     map: &crate::SelectedCallTerm,
     key: &crate::SelectedCallTerm,
 ) -> Option<std::sync::Arc<crate::SelectedCallTerm>> {
-    map.map_pairs()?.find_map(|pair| {
-        let (candidate, value) = pair?;
-        (candidate.as_ref() == key).then_some(value)
-    })
+    match map {
+        crate::SelectedCallTerm::Map(pairs) => {
+            let idx = pairs
+                .binary_search_by(|(candidate, _)| candidate.as_ref().cmp(key))
+                .ok()?;
+            Some(std::sync::Arc::clone(&pairs[idx].1))
+        }
+        _ => map.map_pairs()?.find_map(|pair| {
+            let (candidate, value) = pair?;
+            (candidate.as_ref() == key).then_some(value)
+        }),
+    }
 }
 
 #[inline]
-#[allow(
-    clippy::mutable_key_type,
-    reason = "exact term hash and equality use immutable document values; VM identity lifecycle atomics do not change BEAM keys"
-)]
 fn map_from_exact_pairs<'a>(
     env: Env<'a>,
     pairs: Vec<(
@@ -264,19 +268,12 @@ fn map_from_exact_pairs<'a>(
         std::sync::Arc<crate::SelectedCallTerm>,
     )>,
 ) -> NifResult<Term<'a>> {
-    // `enif_make_map_from_arrays` rejects duplicate BEAM keys. Detect against
-    // exact term equality before DREAM's ordinary map constructor can
-    // canonicalize and de-duplicate them.
-    let mut seen = HashSet::with_capacity(pairs.len());
-    for (key, _) in &pairs {
-        if !seen.insert(key) {
-            return Err(Error::BadArg);
-        }
+    let input_len = pairs.len();
+    let map = crate::SelectedCallTerm::map(pairs);
+    if map.map_pair_count() != Some(input_len) {
+        return Err(Error::BadArg);
     }
-    Ok(Term::from_selected(
-        env,
-        std::sync::Arc::new(crate::SelectedCallTerm::map(pairs)),
-    ))
+    Ok(Term::from_selected(env, std::sync::Arc::new(map)))
 }
 
 impl<'a> Term<'a> {
@@ -387,13 +384,16 @@ impl<'a> Term<'a> {
     #[inline]
     pub fn list_reverse(self) -> NifResult<Term<'a>> {
         let mut heads = Vec::new();
-        let mut cursor = self;
-        while !cursor.is_empty_list() {
-            let (head, tail) = cursor.list_get_cell()?;
+        let mut cursor = std::sync::Arc::clone(self.selected());
+        loop {
+            if cursor.kind_name() == "nil" {
+                break;
+            }
+            let (head, tail) = cursor.cons_head_tail().ok_or(Error::BadArg)?;
             heads
                 .try_reserve(1)
                 .map_err(|_| Error::RaiseAtom("system_limit"))?;
-            heads.push(head.selected().clone());
+            heads.push(head);
             cursor = tail;
         }
         heads.reverse();
@@ -548,6 +548,17 @@ impl<'a> Term<'a> {
         let env = self.get_env();
         let key = key.encode(env).selected().clone();
         let value = value.encode(env).selected().clone();
+        if let crate::SelectedCallTerm::Map(existing) = self.selected().as_ref() {
+            let mut pairs = existing.clone();
+            match pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(&key)) {
+                Ok(idx) => pairs[idx].1 = value,
+                Err(idx) => pairs.insert(idx, (key, value)),
+            }
+            return Ok(Term::from_selected(
+                env,
+                std::sync::Arc::new(crate::SelectedCallTerm::Map(pairs)),
+            ));
+        }
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
         pairs.push((key, value));
@@ -567,6 +578,16 @@ impl<'a> Term<'a> {
     pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
         let key = key.encode(env).selected().clone();
+        if let crate::SelectedCallTerm::Map(existing) = self.selected().as_ref() {
+            let mut pairs = existing.clone();
+            if let Ok(idx) = pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(&key)) {
+                pairs.remove(idx);
+            }
+            return Ok(Term::from_selected(
+                env,
+                std::sync::Arc::new(crate::SelectedCallTerm::Map(pairs)),
+            ));
+        }
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
         Ok(Term::from_selected(
@@ -587,6 +608,17 @@ impl<'a> Term<'a> {
         let env = self.get_env();
         let key = key.encode(env).selected().clone();
         let value = new_value.encode(env).selected().clone();
+        if let crate::SelectedCallTerm::Map(existing) = self.selected().as_ref() {
+            let mut pairs = existing.clone();
+            match pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(&key)) {
+                Ok(idx) => pairs[idx].1 = value,
+                Err(_) => return Err(Error::BadArg),
+            }
+            return Ok(Term::from_selected(
+                env,
+                std::sync::Arc::new(crate::SelectedCallTerm::Map(pairs)),
+            ));
+        }
         let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         let Some((_, current)) = pairs.iter_mut().find(|(candidate, _)| candidate == &key) else {
             return Err(Error::BadArg);

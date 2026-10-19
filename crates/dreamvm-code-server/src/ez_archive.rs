@@ -270,19 +270,22 @@ pub(crate) fn resolve_module_from_archive_entry(
 /// syntactic: whether the container and entry exist is decided by the
 /// subsequent read, not by a metadata probe.
 pub(crate) fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
-    let components: Vec<std::path::Component<'_>> = path.components().collect();
+    let mut components = path.components();
     let index = components
-        .iter()
-        .position(|component| component_is_archive(component))?;
-    let archive: PathBuf = components[..=index]
-        .iter()
+        .by_ref()
+        .position(|component| component_is_archive(&component))?;
+    let archive: PathBuf = path
+        .components()
+        .take(index + 1)
         .map(|component| component.as_os_str())
         .collect();
-    let suffix = components[index + 1..]
-        .iter()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let mut suffix = String::new();
+    for component in components {
+        if !suffix.is_empty() {
+            suffix.push('/');
+        }
+        suffix.push_str(&component.as_os_str().to_string_lossy());
+    }
     Some((archive, suffix))
 }
 

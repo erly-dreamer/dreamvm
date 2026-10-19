@@ -268,8 +268,7 @@ pub(super) struct GenerationReceiptRecord {
 }
 
 pub(super) struct PreparedStagedCommit {
-    pub(super) interception_module: String,
-    pub(super) vsn: Option<String>,
+    pub(super) interception: Option<(&'static NifInterception, Option<String>)>,
     pub(super) opened_pending_resource_types: bool,
 }
 
@@ -476,11 +475,15 @@ impl CodeServer {
             .and_then(|entry| entry.pending.as_ref())
             .expect("a validated publication token retains its candidate");
         debug_assert_eq!(pending.generation, token.generation);
-        let interception_module = pending.info.name.as_str().to_owned();
-        let vsn = crate::nif_interception::vsn_from_module(pending.module.module());
+        let interception =
+            if let Some(entry) = crate::nif_interception::by_module(token.module.as_str()) {
+                let vsn = crate::nif_interception::vsn_from_module(pending.module.module());
+                Some((entry, vsn))
+            } else {
+                None
+            };
         PreparedStagedCommit {
-            interception_module,
-            vsn,
+            interception,
             opened_pending_resource_types: false,
         }
     }
@@ -632,7 +635,9 @@ impl CodeServer {
             result
         };
 
-        self.note_nif_interception(&prepared.interception_module, prepared.vsn.as_deref());
+        if let Some((entry, vsn)) = prepared.interception {
+            self.record_nif_interception(entry, name.as_str(), vsn.as_deref());
+        }
         if let Some(started) = started {
             let outcome = match &result {
                 LoadResult::Loaded => "loaded",
@@ -641,7 +646,7 @@ impl CodeServer {
             };
             tracing::trace!(
                 target: "dreamvm_code_server::load",
-                module = prepared.interception_module,
+                module = name.as_str(),
                 outcome,
                 publish_us = started.elapsed().as_micros(),
                 "module generation published"
@@ -767,7 +772,7 @@ impl CodeServer {
                     return Err(error.into());
                 }
             };
-            modules.push((token.module.clone(), module));
+            modules.push((token.module.clone(), Arc::clone(module)));
         }
         let (generation_records, receipt) = self.reserve_generation_records(modules);
         self.observed_nif_interceptions.reserve(tokens.len());
@@ -889,9 +894,10 @@ impl CodeServer {
         }
 
         for (index, prepared) in receipt.records.iter().enumerate() {
-            if receipt.records[..index]
-                .iter()
-                .any(|earlier| earlier.module == prepared.module)
+            if cfg!(debug_assertions)
+                && receipt.records[..index]
+                    .iter()
+                    .any(|earlier| earlier.module == prepared.module)
             {
                 return Err(GenerationSealError::DuplicateModule {
                     module: prepared.module.clone(),

@@ -377,6 +377,148 @@ impl ProcessExitCleanup for EmbeddedMaterializationStore {
     }
 }
 
+/// The cached, parsed-once ZIP reader over a primary archive.
+type CachedPrimaryArchive = zip::ZipArchive<Cursor<PrimaryArchiveBytes>>;
+
+#[derive(Clone)]
+struct PrimaryArchiveBytes {
+    bytes: Arc<[u8]>,
+    start: usize,
+}
+
+impl AsRef<[u8]> for PrimaryArchiveBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedPrimaryArchiveError {
+    kind: ModuleReadErrorKind,
+    detail: String,
+}
+
+/// A registered primary escript archive with a shared parsed ZIP directory.
+#[derive(Clone)]
+pub struct PrimaryArchive {
+    path: PathBuf,
+    bytes: Arc<[u8]>,
+    archive: Arc<OnceLock<Result<CachedPrimaryArchive, CachedPrimaryArchiveError>>>,
+}
+
+impl PrimaryArchive {
+    /// Build a primary archive from an archive path and raw ZIP bytes.
+    pub fn new(path: PathBuf, bytes: Arc<[u8]>) -> Self {
+        Self {
+            path,
+            bytes,
+            archive: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// The filesystem path to the primary archive file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn parse_source_archive(&self) -> Result<CachedPrimaryArchive, CachedPrimaryArchiveError> {
+        let start = find_zip_start(&self.bytes).unwrap_or(0);
+        let cursor = Cursor::new(PrimaryArchiveBytes {
+            bytes: Arc::clone(&self.bytes),
+            start,
+        });
+        zip::ZipArchive::new(cursor).map_err(|error| {
+            let kind = match &error {
+                zip::result::ZipError::Io(error) => ModuleReadErrorKind::Io(error.kind()),
+                zip::result::ZipError::InvalidArchive(_) => ModuleReadErrorKind::InvalidArchive,
+                zip::result::ZipError::UnsupportedArchive(_) => {
+                    ModuleReadErrorKind::UnsupportedArchive
+                }
+                zip::result::ZipError::FileNotFound => ModuleReadErrorKind::InvalidArchive,
+            };
+            CachedPrimaryArchiveError {
+                kind,
+                detail: error.to_string(),
+            }
+        })
+    }
+
+    fn get_archive(&self) -> Result<CachedPrimaryArchive, CachedPrimaryArchiveError> {
+        self.archive
+            .get_or_init(|| self.parse_source_archive())
+            .clone()
+    }
+
+    fn with_archive<R>(&self, f: impl FnOnce(&mut CachedPrimaryArchive) -> Option<R>) -> Option<R> {
+        let mut archive = self.get_archive().ok()?;
+        f(&mut archive)
+    }
+
+    pub(crate) fn read_entry(&self, entry_path: &str) -> Option<Vec<u8>> {
+        let mut archive = self.get_archive().ok()?;
+        let mut file = archive.by_name(entry_path).ok()?;
+        let size = file.size();
+        read_archive_entry(&mut file, size).ok()
+    }
+
+    pub(crate) fn read_entry_typed(
+        &self,
+        entry_path: &str,
+    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
+        let mut archive = self.get_archive().map_err(|error| ModuleReadError {
+            source_kind: ModuleSourceKind::PrimaryArchive,
+            path: self.path.clone(),
+            entry: Some(entry_path.to_string()),
+            kind: error.kind,
+            detail: error.detail,
+        })?;
+        let mut file = match archive.by_name(entry_path) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(error) => {
+                return Err(ModuleReadError::archive(
+                    ModuleSourceKind::PrimaryArchive,
+                    &self.path,
+                    Some(entry_path.to_string()),
+                    error,
+                ));
+            }
+        };
+        let size = file.size();
+        let bytes = read_archive_entry(&mut file, size).map_err(|error| {
+            ModuleReadError::archive_entry_read(
+                ModuleSourceKind::PrimaryArchive,
+                &self.path,
+                Some(entry_path.to_string()),
+                &error,
+            )
+        })?;
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn enumerate_ebin_dirs(&self) -> Vec<String> {
+        self.with_archive(|zip| Some(collect_ebin_dirs_from_names(zip.file_names())))
+            .unwrap_or_default()
+    }
+}
+
+impl PartialEq for PrimaryArchive {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.bytes == other.bytes
+    }
+}
+
+impl Eq for PrimaryArchive {}
+
+impl fmt::Debug for PrimaryArchive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrimaryArchive")
+            .field("path", &self.path)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
 /// The runtime code search path: an ordered list of `ebin` directories.
 ///
 /// Module resolution walks the list front-to-back; the first directory that
@@ -396,11 +538,7 @@ pub struct CodePath {
     dirs: Vec<PathBuf>,
     /// The escript primary archive, if one has been registered via
     /// `erl_prim_loader:set_primary_archive/4`.
-    ///
-    /// `fst` is the absolute path to the escript file (used to recognise
-    /// virtual code-path entries that start with this prefix).
-    /// `snd` is the raw ZIP bytes read from the file.
-    primary_archive: Option<(PathBuf, Arc<[u8]>)>,
+    primary_archive: Option<PrimaryArchive>,
     /// Immutable ZIP-backed trees, in registration order. OTP, Elixir, and
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
@@ -704,15 +842,12 @@ impl CodePath {
         if self.embedded_owns(path) {
             return Some(self.embedded_list_dir(path));
         }
-        if let Some((archive_path, bytes)) = &self.primary_archive
-            && let Ok(suffix) = path.strip_prefix(archive_path)
+        if let Some(archive) = &self.primary_archive
+            && let Ok(suffix) = path.strip_prefix(archive.path())
         {
-            let start = find_zip_start(bytes).unwrap_or(0);
-            let names = zip::ZipArchive::new(Cursor::new(&bytes[start..]))
-                .ok()
-                .and_then(|mut zip| {
-                    archive_list_dir_from_zip(&mut zip, suffix.to_string_lossy().as_ref())
-                });
+            let names = archive.with_archive(|zip| {
+                archive_list_dir_from_zip(zip, suffix.to_string_lossy().as_ref())
+            });
             return Some(names);
         }
         ez_archive::archive_split(path).map(|_| ez_archive::archive_list_dir(&self.archives, path))
@@ -740,7 +875,7 @@ impl CodePath {
     /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which stores
     /// the open `PrimZip` handle keyed by the archive file path.
     pub fn set_primary_archive(&mut self, archive_path: PathBuf, bytes: Vec<u8>) {
-        self.primary_archive = Some((archive_path, Arc::from(bytes)));
+        self.primary_archive = Some(PrimaryArchive::new(archive_path, Arc::from(bytes)));
     }
 
     /// Clear the primary archive (undo a previous `set_primary_archive`).
@@ -753,7 +888,7 @@ impl CodePath {
 
     /// Return the absolute path of the registered primary archive, if any.
     pub fn primary_archive_path(&self) -> Option<&Path> {
-        self.primary_archive.as_ref().map(|(p, _)| p.as_path())
+        self.primary_archive.as_ref().map(|a| a.path())
     }
 
     /// Enumerate the `<app>/ebin` directory names inside the primary archive.
@@ -766,10 +901,10 @@ impl CodePath {
     /// over the zip with reversed-component matching. DREAM uses a forward
     /// string scan with the same semantics.
     pub fn enumerate_archive_ebin_dirs(&self) -> Vec<String> {
-        let Some((_, bytes)) = &self.primary_archive else {
+        let Some(archive) = &self.primary_archive else {
             return Vec::new();
         };
-        collect_ebin_dirs_from_zip(bytes)
+        archive.enumerate_ebin_dirs()
     }
 
     /// Try to read a `.beam` file from the primary archive.
@@ -784,9 +919,9 @@ impl CodePath {
     /// stored in `CodePath::dirs`; DREAM splits at the archive boundary and
     /// reads the remainder from the ZIP.
     fn read_from_primary_archive(&self, dir: &Path, module: &str) -> Option<Vec<u8>> {
-        let (archive_path, bytes) = self.primary_archive.as_ref()?;
+        let archive = self.primary_archive.as_ref()?;
         // `dir` must start with the archive path for it to be a virtual entry.
-        let suffix = dir.strip_prefix(archive_path).ok()?;
+        let suffix = dir.strip_prefix(archive.path()).ok()?;
         let suffix_str = suffix.to_string_lossy();
         // Build the in-archive entry path: <suffix>/<module>.beam
         // suffix is e.g. "rebar/ebin" when the virtual dir is "<archive>/rebar/ebin".
@@ -795,7 +930,7 @@ impl CodePath {
         } else {
             format!("{}/{module}.beam", suffix_str.trim_end_matches('/'))
         };
-        read_entry_from_zip(bytes, &entry)
+        archive.read_entry(&entry)
     }
 
     fn resolve_from_primary_archive(
@@ -803,10 +938,10 @@ impl CodePath {
         dir: &Path,
         module: &str,
     ) -> Result<Option<Vec<u8>>, ModuleReadError> {
-        let Some((archive_path, bytes)) = self.primary_archive.as_ref() else {
+        let Some(archive) = self.primary_archive.as_ref() else {
             return Ok(None);
         };
-        let Ok(suffix) = dir.strip_prefix(archive_path) else {
+        let Ok(suffix) = dir.strip_prefix(archive.path()) else {
             return Ok(None);
         };
         let suffix = suffix.to_string_lossy();
@@ -815,7 +950,7 @@ impl CodePath {
         } else {
             format!("{}/{module}.beam", suffix.trim_end_matches('/'))
         };
-        read_entry_from_zip_typed(bytes, archive_path, &entry)
+        archive.read_entry_typed(&entry)
     }
 
     /// Read an arbitrary file from the primary archive given its virtual path.
@@ -835,14 +970,14 @@ impl CodePath {
     /// via `code:where_is_file/1` then reads it through `erl_prim_loader`, which
     /// is archive-aware. DREAM routes the archive case here.
     pub fn read_file_from_primary_archive(&self, virtual_path: &Path) -> Option<Vec<u8>> {
-        let (archive_path, bytes) = self.primary_archive.as_ref()?;
-        let suffix = virtual_path.strip_prefix(archive_path).ok()?;
+        let archive = self.primary_archive.as_ref()?;
+        let suffix = virtual_path.strip_prefix(archive.path()).ok()?;
         let entry = suffix.to_string_lossy();
         let entry = entry.trim_start_matches('/');
         if entry.is_empty() {
             return None;
         }
-        read_entry_from_zip(bytes, entry)
+        archive.read_entry(entry)
     }
 
     /// Read one virtual loader filename from this immutable code-path state.
@@ -902,10 +1037,10 @@ impl CodePath {
 
     /// Whether `dir` is the primary archive's root or an interior directory.
     fn primary_archive_dir_exists(&self, dir: &Path) -> bool {
-        let Some((archive_path, bytes)) = self.primary_archive.as_ref() else {
+        let Some(archive) = self.primary_archive.as_ref() else {
             return false;
         };
-        let Ok(suffix) = dir.strip_prefix(archive_path) else {
+        let Ok(suffix) = dir.strip_prefix(archive.path()) else {
             return false;
         };
         let suffix = suffix.to_string_lossy();
@@ -913,13 +1048,15 @@ impl CodePath {
         if suffix.is_empty() {
             return true;
         }
-        let start = find_zip_start(bytes).unwrap_or(0);
-        let Ok(zip) = zip::ZipArchive::new(Cursor::new(&bytes[start..])) else {
-            return false;
-        };
         let prefix = format!("{suffix}/");
-        zip.file_names()
-            .any(|name| name == suffix || name.starts_with(&prefix))
+        archive
+            .with_archive(|zip| {
+                Some(
+                    zip.file_names()
+                        .any(|name| name == suffix || name.starts_with(&prefix)),
+                )
+            })
+            .unwrap_or(false)
     }
 
     /// Prepend a directory to the path (highest precedence).
@@ -1086,12 +1223,12 @@ impl CodePath {
         // `erl_prim_loader`; mirror that with a root lookup (suffix empty ->
         // `<module>.beam`). The per-dir loop wins first for the rebar3-style
         // `<app>/ebin/` layout, so this only fires for root-level modules.
-        if let Some((archive_path, _)) = &self.primary_archive
+        if let Some(archive) = &self.primary_archive
             && self
-                .read_from_primary_archive(archive_path, module.as_str())
+                .read_from_primary_archive(archive.path(), module.as_str())
                 .is_some()
         {
-            return Some(archive_path.join(&filename));
+            return Some(archive.path().join(&filename));
         }
         None
     }
@@ -1205,12 +1342,12 @@ impl CodePath {
         }
         // Case 4: primary-archive ROOT (flat `escript:create/2` archive). See
         // the matching note in `which`.
-        if let Some((archive_path, _)) = &self.primary_archive {
-            match self.resolve_from_primary_archive(archive_path, module.as_str()) {
+        if let Some(archive) = &self.primary_archive {
+            match self.resolve_from_primary_archive(archive.path(), module.as_str()) {
                 Ok(Some(bytes)) => {
                     trace_success("primary_archive", bytes.len());
                     return Ok(Some(ResolvedModule {
-                        filename: archive_path.join(&filename),
+                        filename: archive.path().join(&filename),
                         bytes,
                         boot_image_origin: None,
                     }));
@@ -1334,24 +1471,28 @@ impl CodePath {
         // rebar3 escript with ten ebin dirs paid eleven parses of the same
         // immutable bytes per `where_is_file` call. Carried as a TODO from the
         // v4 / v5 fresh-eyes rounds; no cache is needed, only one open.
-        if let Some((archive_path, bytes)) = &self.primary_archive {
-            let start = find_zip_start(bytes).unwrap_or(0);
-            let zip = zip::ZipArchive::new(Cursor::new(&bytes[start..])).ok()?;
-            let names: std::collections::HashSet<&str> = zip.file_names().collect();
-            for ebin_dir in collect_ebin_dirs_from_names(names.iter().copied()) {
-                let virtual_path = format!("{ebin_dir}/{filename}");
-                if names.contains(virtual_path.as_str()) {
-                    return Some(archive_path.join(&virtual_path));
+        if let Some(archive) = &self.primary_archive {
+            let matched = archive.with_archive(|zip| {
+                let names: std::collections::HashSet<&str> = zip.file_names().collect();
+                for ebin_dir in collect_ebin_dirs_from_names(names.iter().copied()) {
+                    let virtual_path = format!("{ebin_dir}/{filename}");
+                    if names.contains(virtual_path.as_str()) {
+                        return Some(archive.path().join(&virtual_path));
+                    }
                 }
-            }
-            // Primary-archive ROOT, the `where_is_file` counterpart of `which`
-            // case 4: `escript:create/2` lays a simple archive out flat, with
-            // no `<app>/ebin/` dir, so `collect_ebin_dirs_from_names` yields
-            // nothing and the loop above never tries the entry. OTP reaches a
-            // root-level entry through `erl_prim_loader`, whose archive split
-            // leaves an empty in-archive prefix.
-            if names.contains(filename) {
-                return Some(archive_path.join(filename));
+                // Primary-archive ROOT, the `where_is_file` counterpart of `which`
+                // case 4: `escript:create/2` lays a simple archive out flat, with
+                // no `<app>/ebin/` dir, so `collect_ebin_dirs_from_names` yields
+                // nothing and the loop above never tries the entry. OTP reaches a
+                // root-level entry through `erl_prim_loader`, whose archive split
+                // leaves an empty in-archive prefix.
+                if names.contains(filename) {
+                    return Some(archive.path().join(filename));
+                }
+                None
+            });
+            if let Some(resolved) = matched {
+                return Some(resolved);
             }
         }
         None
@@ -1524,9 +1665,10 @@ fn bundle_ebin_dir(lib_dir: &Path, bundle: &LibraryBundle) -> Option<PathBuf> {
         candidates.push(archive.join(&bundle.name).join("ebin"));
     }
     candidates.push(archive.join(base).join("ebin"));
-    candidates.into_iter().find(|candidate| {
-        ez_archive::archive_dir_exists(&ez_archive::ArchiveCache::default(), candidate)
-    })
+    let cache = ez_archive::ArchiveCache::default();
+    candidates
+        .into_iter()
+        .find(|candidate| ez_archive::archive_dir_exists(&cache, candidate))
 }
 
 /// Expand programmatic library directories into their `<app>/ebin` children.
@@ -1575,23 +1717,6 @@ pub(crate) fn archive_list_dir_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     directory: &str,
 ) -> Option<Vec<String>> {
-    let mut names = Vec::new();
-    names.try_reserve_exact(zip.len()).ok()?;
-    for index in 0..zip.len() {
-        names.push(zip.by_index_raw(index).ok()?.name().to_owned());
-    }
-    archive_list_dir_from_names(names.iter().map(String::as_str), directory)
-}
-
-/// Reproduce `erl_prim_loader:prim_list_dir/2`'s archive fold.
-///
-/// For an interior path, OTP requires an explicit directory entry before it
-/// reports success. Immediate files and directory entries are prepended in
-/// central-directory order, while deeper descendants are ignored.
-pub(crate) fn archive_list_dir_from_names<'a>(
-    names: impl Iterator<Item = &'a str>,
-    directory: &str,
-) -> Option<Vec<String>> {
     let directory = directory.trim_end_matches('/');
     let prefix = if directory.is_empty() {
         String::new()
@@ -1600,15 +1725,17 @@ pub(crate) fn archive_list_dir_from_names<'a>(
     };
     let mut found = false;
     let mut children = Vec::new();
-    for entry in names {
-        let Some(child) = entry.strip_prefix(&prefix) else {
+    for index in 0..zip.len() {
+        let entry = zip.by_index_raw(index).ok()?;
+        let name = entry.name();
+        let Some(child) = name.strip_prefix(&prefix) else {
             continue;
         };
         if child.is_empty() {
             found = true;
-        } else if let Some(name) = child.strip_suffix('/') {
-            if !name.is_empty() && !name.contains('/') {
-                children.push(name.to_owned());
+        } else if let Some(sub) = child.strip_suffix('/') {
+            if !sub.is_empty() && !sub.contains('/') {
+                children.push(sub.to_owned());
                 found |= directory.is_empty();
             }
         } else if !child.contains('/') {
@@ -1628,6 +1755,7 @@ pub(crate) fn archive_list_dir_from_names<'a>(
 ///
 /// This is the Rust equivalent of OTP's `erl_prim_loader:load_prim_archive/3`
 /// fold, which matches reversed components to collect ebin directories.
+#[cfg(test)]
 fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
     // Locate the ZIP signature -- escript files have a header before the ZIP.
     let start = find_zip_start(bytes).unwrap_or(0);
@@ -1644,7 +1772,7 @@ fn collect_ebin_dirs_from_zip(bytes: &[u8]) -> Vec<String> {
 /// Split out so a caller that has already parsed the central directory can
 /// reuse it rather than reopening the archive.
 fn collect_ebin_dirs_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut ebin_dirs = std::collections::BTreeSet::new();
+    let mut ebin_apps = std::collections::BTreeSet::new();
     for name in names {
         // Match entries of the form `<app>/ebin/` or `<app>/ebin/<file>`:
         // the second component must be `ebin`. Walking the split without
@@ -1655,16 +1783,20 @@ fn collect_ebin_dirs_from_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec
             continue;
         };
         if parts.next() == Some("ebin") {
-            ebin_dirs.insert(format!("{app}/ebin"));
+            ebin_apps.insert(app);
         }
     }
-    ebin_dirs.into_iter().collect()
+    ebin_apps
+        .into_iter()
+        .map(|app| format!("{app}/ebin"))
+        .collect()
 }
 
 /// Read a named entry from a ZIP archive byte slice.
 ///
 /// `entry_path` is the path inside the archive (e.g. `"rebar/ebin/rebar3.beam"`).
 /// Returns `None` if the archive cannot be parsed or the entry is absent.
+#[cfg(test)]
 fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
     let start = find_zip_start(bytes).unwrap_or(0);
     let cursor = Cursor::new(&bytes[start..]);
@@ -1672,45 +1804,6 @@ fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(entry_path).ok()?;
     let size = file.size();
     read_archive_entry(&mut file, size).ok()
-}
-
-fn read_entry_from_zip_typed(
-    bytes: &[u8],
-    archive_path: &Path,
-    entry_path: &str,
-) -> Result<Option<Vec<u8>>, ModuleReadError> {
-    let start = find_zip_start(bytes).unwrap_or(0);
-    let cursor = Cursor::new(&bytes[start..]);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
-        ModuleReadError::archive(
-            ModuleSourceKind::PrimaryArchive,
-            archive_path,
-            Some(entry_path.to_string()),
-            error,
-        )
-    })?;
-    let mut file = match archive.by_name(entry_path) {
-        Ok(file) => file,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(error) => {
-            return Err(ModuleReadError::archive(
-                ModuleSourceKind::PrimaryArchive,
-                archive_path,
-                Some(entry_path.to_string()),
-                error,
-            ));
-        }
-    };
-    let size = file.size();
-    let bytes = read_archive_entry(&mut file, size).map_err(|error| {
-        ModuleReadError::archive_entry_read(
-            ModuleSourceKind::PrimaryArchive,
-            archive_path,
-            Some(entry_path.to_string()),
-            &error,
-        )
-    })?;
-    Ok(Some(bytes))
 }
 
 fn clean_filesystem_miss(kind: io::ErrorKind) -> bool {

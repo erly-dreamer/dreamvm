@@ -99,9 +99,10 @@ struct IndexedFile {
 }
 
 #[derive(Debug)]
-struct ArchiveFile {
-    bytes: Vec<u8>,
+struct ArchiveFileEntry {
+    size: u64,
     mode: u32,
+    sha256: String,
 }
 
 impl EmbeddedApplication {
@@ -220,6 +221,8 @@ fn validate_archive(
     let mut declared_total_bytes = 0_u64;
     let mut inflated_total_bytes = 0_u64;
     let app_path = format!("ebin/{expected_name}.app");
+    let mut index_file = None;
+    let mut app_resource = None;
     for position in 0..zip.len() {
         let mut entry = zip
             .by_index(position)
@@ -285,12 +288,20 @@ fn validate_archive(
                 "inflated payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte limit"
             )));
         }
+        let digest = sha256_hex(&payload);
+        let entry_size = payload.len() as u64;
+        if path == ".dreamvm/index" {
+            index_file = Some((payload, mode));
+        } else if path == app_path {
+            app_resource = Some(payload);
+        }
         if files
             .insert(
                 path.clone(),
-                ArchiveFile {
-                    bytes: payload,
+                ArchiveFileEntry {
+                    size: entry_size,
                     mode,
+                    sha256: digest,
                 },
             )
             .is_some()
@@ -299,20 +310,19 @@ fn validate_archive(
         }
     }
 
-    let index_bytes = files
-        .remove(".dreamvm/index")
-        .ok_or(ApplicationBundleError::MissingIndex)?;
-    if index_bytes.mode != APPLICATION_FILE_MODE {
+    let (index_bytes, index_mode) = index_file.ok_or(ApplicationBundleError::MissingIndex)?;
+    files.remove(".dreamvm/index");
+    if index_mode != APPLICATION_FILE_MODE {
         return Err(ApplicationBundleError::InvalidIndex(format!(
             ".dreamvm/index mode {:o} is not the required {:o}",
-            index_bytes.mode, APPLICATION_FILE_MODE
+            index_mode, APPLICATION_FILE_MODE
         )));
     }
-    let index = std::str::from_utf8(&index_bytes.bytes)
+    let index = std::str::from_utf8(&index_bytes)
         .map_err(|error| ApplicationBundleError::InvalidIndex(error.to_string()))?;
     let indexed = parse_index(expected_name, expected_version, index)?;
 
-    let mut app_resource = None;
+    let mut app_resource_matched = false;
 
     for (path, expected) in &indexed {
         let actual = files
@@ -321,10 +331,10 @@ fn validate_archive(
                 path: path.clone(),
                 reason: "indexed file is absent".to_string(),
             })?;
-        if actual.bytes.len() as u64 != expected.size {
+        if actual.size != expected.size {
             return Err(ApplicationBundleError::PayloadMismatch {
                 path: path.clone(),
-                reason: format!("size {} != {}", actual.bytes.len(), expected.size),
+                reason: format!("size {} != {}", actual.size, expected.size),
             });
         }
         if actual.mode != expected.mode {
@@ -333,21 +343,27 @@ fn validate_archive(
                 reason: format!("mode {:o} != {:o}", actual.mode, expected.mode),
             });
         }
-        let digest = sha256_hex(&actual.bytes);
-        if digest != expected.sha256 {
+        if actual.sha256 != expected.sha256 {
             return Err(ApplicationBundleError::PayloadMismatch {
                 path: path.clone(),
                 reason: "SHA-256 digest differs".to_string(),
             });
         }
         if path == &app_path {
-            app_resource = Some(actual.bytes);
+            app_resource_matched = true;
         }
     }
     if let Some((path, _)) = files.into_iter().next() {
         return Err(ApplicationBundleError::PayloadMismatch {
             path,
             reason: "archive file is not indexed".to_string(),
+        });
+    }
+
+    if !app_resource_matched {
+        return Err(ApplicationBundleError::PayloadMismatch {
+            path: app_path.clone(),
+            reason: "required application resource is absent".to_string(),
         });
     }
 
@@ -462,15 +478,15 @@ fn parse_index(
         ));
     }
     let mut indexed = BTreeMap::new();
-    let mut previous: Option<String> = None;
+    let mut previous: Option<&str> = None;
     for line in lines {
         let record = line.strip_prefix("file=").ok_or_else(|| {
             ApplicationBundleError::InvalidIndex(format!("unknown record {line:?}"))
         })?;
         let mut fields = record.split('\t');
-        let path = fields.next().unwrap_or_default().to_string();
-        validate_relative_path(&path)?;
-        validate_application_payload_path(expected_name, &path)?;
+        let path = fields.next().unwrap_or_default();
+        validate_relative_path(path)?;
+        validate_application_payload_path(expected_name, path)?;
         let size = fields
             .next()
             .and_then(|value| value.parse::<u64>().ok())
@@ -491,21 +507,17 @@ fn parse_index(
                 "bad digest for {path}"
             )));
         }
-        if previous
-            .as_deref()
-            .is_some_and(|prior| prior >= path.as_str())
-        {
+        if previous.is_some_and(|prior| prior >= path) {
             return Err(ApplicationBundleError::InvalidIndex(
                 "file records are not strictly sorted".to_string(),
             ));
         }
-        previous = Some(path.clone());
-        if indexed
-            .insert(path.clone(), IndexedFile { size, mode, sha256 })
-            .is_some()
-        {
-            return Err(ApplicationBundleError::DuplicatePath(path));
-        }
+        previous = Some(path);
+        let replaced = indexed.insert(path.to_owned(), IndexedFile { size, mode, sha256 });
+        debug_assert!(
+            replaced.is_none(),
+            "strictly sorted index keys cannot collide"
+        );
     }
     Ok(indexed)
 }
@@ -550,7 +562,7 @@ impl ApplicationBundle {
         let applications: Vec<_> = applications.into_iter().collect();
         let mut names = BTreeSet::new();
         for application in &applications {
-            if !names.insert(application.name().to_owned()) {
+            if !names.insert(application.name()) {
                 return Err(ApplicationBundleError::DuplicateApplication(
                     application.name().to_owned(),
                 ));

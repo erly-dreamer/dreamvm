@@ -168,10 +168,11 @@ impl BootScript {
         self.instructions
             .iter()
             .filter_map(|i| match i {
-                BootInstruction::Path(dirs) => Some(dirs.clone()),
+                BootInstruction::Path(dirs) => Some(dirs.as_slice()),
                 _ => None,
             })
             .flatten()
+            .cloned()
             .collect()
     }
 
@@ -202,8 +203,13 @@ impl BootScript {
     where
         F: Fn(&str) -> Option<&'a str>,
     {
-        self.path_dirs()
+        self.instructions
             .iter()
+            .filter_map(|i| match i {
+                BootInstruction::Path(dirs) => Some(dirs.as_slice()),
+                _ => None,
+            })
+            .flatten()
             .map(|dir| resolve_path(dir, &lookup).map(PathBuf::from))
             .collect()
     }

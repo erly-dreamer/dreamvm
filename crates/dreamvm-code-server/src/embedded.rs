@@ -521,7 +521,7 @@ impl EmbeddedArchive {
 
     /// True when `path` is or lives under this archive's virtual root.
     pub fn owns(&self, path: &Path) -> bool {
-        self.strip_root(path).is_some()
+        path.strip_prefix(self.root.as_ref()).is_ok()
     }
 
     /// The virtual `<root>/lib/<app>-<vsn>/ebin` directories present in the
@@ -530,7 +530,7 @@ impl EmbeddedArchive {
     /// stdlib / etc. resolve on first reference.
     pub fn lib_ebin_dirs(&self) -> Vec<std::path::PathBuf> {
         self.with_archive(|zip| {
-            let mut dirs = std::collections::BTreeSet::new();
+            let mut apps = std::collections::BTreeSet::new();
             for name in zip.file_names() {
                 // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`. Walking the
                 // components without collecting them keeps a full OTP archive's
@@ -544,11 +544,11 @@ impl EmbeddedArchive {
                 if parts.next() != Some("ebin") || parts.next().is_none() {
                     continue;
                 }
-                dirs.insert(format!("lib/{app}/ebin"));
+                apps.insert(app);
             }
             Some(
-                dirs.into_iter()
-                    .map(|rel| Path::new(self.root.as_ref()).join(rel))
+                apps.into_iter()
+                    .map(|app| Path::new(self.root.as_ref()).join(format!("lib/{app}/ebin")))
                     .collect(),
             )
         })
