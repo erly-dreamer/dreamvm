@@ -1712,7 +1712,9 @@ impl Drop for QuiescenceAck {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.handles -= 1;
-        wake.notify_all();
+        if state.handles <= 1 {
+            wake.notify_all();
+        }
     }
 }
 

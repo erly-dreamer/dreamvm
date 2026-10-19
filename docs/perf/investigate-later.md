@@ -397,6 +397,91 @@ In `dreamvm-bif-crypto`, `crypto_one_time_aead_selected` for ChaCha20-Poly1305 c
 
 `dreamvm-jit-cranelift::execution_word_invocation::Scratch::new` allocates two vectors (`parents` of capacity $2N$ words, zeroed, and `typed_parents` of capacity $N$) for every cold native entry. While scratch is preserved across reduction yields on the active continuation, non-yielding calls and bytecode exits drop the scratch upon return. A process that repeatedly invokes short native functions pays heap allocation and zero-fill overhead on each entry. Recycling `Scratch` through a thread-local pool or scheduler-owned free list would eliminate per-entry allocation, but introduces shared or thread-local state. Measure memory footprint and CPU instructions on tight native loop benchmarks before scheduling.
 
+## Ordered map iteration linear association scan
+
+The first `maps:next/1` on an ordered, reversed, or comparator-ordered iterator
+(`crates/dreamvm-bif-maps/src/next.rs:551-605`) materializes the map's
+associations and searches that same association list from its head for each
+requested key. For a complete $N$-key traversal, every association rank is
+searched once, giving exactly $N(N+1)/2$ exact equality requests and
+association-cell visits, independent of the order of the unique requested keys.
+Yielding bounds each slice but does not remove the quadratic total. At $N=10000$
+this is 50,050,000 searches to emit 10,000 results.
+
+Replace the repeated `Scan` stage with a bounded rooted point lookup using the
+existing map owner's query service, exposed through the yielding destination
+boundary (`YieldingResumeContext`). Keep the requested key in the result,
+preserve arbitrary comparator ordering, duplicate requested keys and missing-key
+`badarg`, and retain the map/key/value seats through `Pending` and construction
+refusal. Do not introduce a second map implementation.
+
+## Prepared relocatable module body retention
+
+`prepare_relocatable_module` in `dreamvm-ir/src/relocatable.rs` decodes and
+validates a symbolic module, retains its image and FunT scratch capacities,
+then discards the body. `PreparedRelocatableModule::bind` reconstructs and
+validates the body again, including ETF roots and derived tables.
+
+Retain the validated portable module plus explicit canonical relocation sites;
+resolve fresh direct BIFs, external static/process slots and optional
+function-head intercepts at bind. Validation placeholders cannot execute. This
+needs a coordinated prepared representation/API design across the loader and
+JIT consumers and memory measurement on retained batches, literal/function/BIF-heavy
+modules, small controls, changed registries, missing BIFs and ordinary raw
+fallback.
+
+## Erlang VM batching across oracle generators
+
+Several oracle generators and verification commands in `crates/xtask/src/oracle/`
+spawn separate Erlang VMs where a single batched run would suffice:
+
+- **Interp oracle fixture batching (`interp.rs:226-245, 312-318`):** Each
+  distinct fixture in the committed oracle costs one `mise exec -- erl -noshell`
+  boot to evaluate that fixture's entries, where one program over all fixtures
+  (same `-pz fixtures_dir`, same `-pa fmt_dir`) would boot once. Preserve
+  per-fixture error attribution using a per-fixture delimiter line (the
+  transcript pattern used by `lists.rs`, `maps.rs`, `process.rs`, `zlib.rs`,
+  `zstd.rs`).
+- **PG spot-check consolidation (`pg.rs:65-142, 166-169`):** `run_spot_check`
+  is called ten times under `gen_pg_oracle`, each a separate `erl -noshell` boot.
+  Assigning distinct scope names per check and tagging per-check output lines
+  allows one joined eval program to perform all ten checks.
+- **Loader oracle fixture batching (`loader.rs:152-161, 244-247`):**
+  `project_fixture` spawns `erl -noshell` once per fixture, costing eight VM
+  boots across `FIXTURES`. Batching into a single `erl` invocation iterating
+  fixtures with the `IDX|` delimiter pattern avoids seven cold VM starts per sweep.
+
+## Committed oracle file read deduplication
+
+Partial-regenerator verify paths across thirteen oracle modules (`oracle/gc.rs:155-160, 192-193`,
+`lists.rs`, `maps.rs`, `persistent_term.rs`, `process.rs`, `zlib.rs`, `zstd.rs`,
+`interp.rs`, `bif.rs`, `code_server.rs`, `counters.rs`, `ets.rs`, `application.rs`)
+call `build_*_oracle_toml()` (which reads the committed oracle from disk to parse
+entries and carry provenance), and then read the identical file a second time to
+byte-compare against regenerated output. Returning the committed text in the
+build tuple or threading a pre-read buffer down eliminates the redundant file
+read per verify per sweep.
+
+## Single-spawn git inventory in `check-runtime-shims`
+
+`git_inventory` in `crates/xtask/src/check_runtime_shims.rs:99-113` spawns three
+separate `git ls-files` processes over the same `crates` pathspec (`--deleted`;
+`--cached --others --exclude-standard`; `--cached`). Spawning once with status
+tags (`git ls-files -t --cached --others --exclude-standard --deleted -z -- crates`)
+emits all three sets distinguished by status tags (`H`, `R`, `?`), at the cost
+of parsing tag characters, handling multiline/duplicate status outputs, and
+tracking git plumbing corner cases.
+
+## Native-text-corpus duplicate BEAM parsing
+
+`dreamvm_loader::parse_beam(&input.bytes)` runs on every input in the pre-pass
+(`validate_module_identity_merge`, `crates/xtask/src/native_text_corpus.rs:1199`)
+and again per input in `observe_module` (line 1259). The pre-pass's drift and
+ambiguity checks are largely recomputed later in `observe_module`. Eliminating
+the duplicate parse trades early fail-fast ordering against memory/time, or
+requires caching derived `(module_name, raw_sha256)` metadata from the first
+parse without retaining the full container representation tree in memory.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed

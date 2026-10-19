@@ -212,7 +212,26 @@ fn clone_jiffy(dest: &Path) -> Result<(), String> {
 /// other `.c` files). Returns the path to the compiled `.so`.
 fn compile_jiffy_nif(jiffy_src: &Path, erl_include: &Path, priv_dir: &Path) -> Result<(), String> {
     let jiffy_c = jiffy_src.join("c_src").join("jiffy.c");
+    let erl_nif_h = erl_include.join("erl_nif.h");
     let so_path = priv_dir.join("jiffy.so");
+
+    let is_newer = |out: &Path, src: &Path| -> bool {
+        let Ok(out_meta) = std::fs::metadata(out) else {
+            return false;
+        };
+        let Ok(src_meta) = std::fs::metadata(src) else {
+            return false;
+        };
+        let (Ok(out_mtime), Ok(src_mtime)) = (out_meta.modified(), src_meta.modified()) else {
+            return false;
+        };
+        out_mtime >= src_mtime
+    };
+
+    if is_newer(&so_path, &jiffy_c) && is_newer(&so_path, &erl_nif_h) {
+        return Ok(());
+    }
+
     let status = Command::new("cc")
         .args([
             "-O2",
@@ -242,25 +261,45 @@ fn compile_jiffy_erl(
     jiffy_src: &Path,
     ebin_dir: &Path,
 ) -> Result<(), String> {
-    for module in &["jiffy.erl", "jiffy_utf8.erl"] {
-        let src = jiffy_src.join("src").join(module);
-        let status = mise_in_workspace(workspace_root)
-            .args([
-                "exec",
-                "--",
-                "erlc",
-                "-o",
-                ebin_dir.to_str().unwrap_or("?"),
-                src.to_str().unwrap_or("?"),
-            ])
-            .status()
-            .map_err(|e| format!("spawning erlc for {module}: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "erlc {module} failed (exit {})",
-                status.code().unwrap_or(-1)
-            ));
-        }
+    let jiffy_beam = ebin_dir.join("jiffy.beam");
+    let jiffy_utf8_beam = ebin_dir.join("jiffy_utf8.beam");
+    let jiffy_erl = jiffy_src.join("src").join("jiffy.erl");
+    let jiffy_utf8_erl = jiffy_src.join("src").join("jiffy_utf8.erl");
+
+    let is_newer = |out: &Path, src: &Path| -> bool {
+        let Ok(out_meta) = std::fs::metadata(out) else {
+            return false;
+        };
+        let Ok(src_meta) = std::fs::metadata(src) else {
+            return false;
+        };
+        let (Ok(out_mtime), Ok(src_mtime)) = (out_meta.modified(), src_meta.modified()) else {
+            return false;
+        };
+        out_mtime >= src_mtime
+    };
+
+    if is_newer(&jiffy_beam, &jiffy_erl) && is_newer(&jiffy_utf8_beam, &jiffy_utf8_erl) {
+        return Ok(());
+    }
+
+    let status = mise_in_workspace(workspace_root)
+        .args([
+            "exec",
+            "--",
+            "erlc",
+            "-o",
+            ebin_dir.to_str().unwrap_or("?"),
+            jiffy_erl.to_str().unwrap_or("?"),
+            jiffy_utf8_erl.to_str().unwrap_or("?"),
+        ])
+        .status()
+        .map_err(|e| format!("spawning erlc for jiffy: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "erlc jiffy failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
     }
     Ok(())
 }

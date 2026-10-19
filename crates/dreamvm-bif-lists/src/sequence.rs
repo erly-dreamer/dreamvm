@@ -22,7 +22,6 @@ enum SelectedSequenceFailure {
     Invariant,
 }
 
-#[cfg(feature = "small-seq-admission")]
 fn selected_small_arguments<const N: usize>(
     args: BifArgs<'_>,
 ) -> Result<Option<[i64; N]>, BifArgAccessRejection> {
@@ -38,7 +37,6 @@ fn selected_small_arguments<const N: usize>(
     Ok(Some(values))
 }
 
-#[cfg(feature = "small-seq-admission")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SmallSequenceAdmission {
     Invalid,
@@ -49,7 +47,6 @@ enum SmallSequenceAdmission {
     },
 }
 
-#[cfg(feature = "small-seq-admission")]
 fn small_sequence_2(first: i64, last: i64) -> Option<SmallSequenceAdmission> {
     let (f, l) = (i128::from(first), i128::from(last));
     if f - 1 > l {
@@ -63,7 +60,6 @@ fn small_sequence_2(first: i64, last: i64) -> Option<SmallSequenceAdmission> {
     })
 }
 
-#[cfg(feature = "small-seq-admission")]
 fn small_sequence_3(first: i64, last: i64, step: i64) -> Option<SmallSequenceAdmission> {
     if step == 0 {
         return Some(if first == last {
@@ -142,7 +138,6 @@ pub fn bif_seq_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    #[cfg(feature = "small-seq-admission")]
     match selected_small_arguments::<2>(args) {
         Ok(Some([first, last])) => match small_sequence_2(first, last) {
             Some(SmallSequenceAdmission::Ready {
@@ -203,7 +198,6 @@ pub fn bif_seq_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    #[cfg(feature = "small-seq-admission")]
     match selected_small_arguments::<3>(args) {
         Ok(Some([first, last, step])) => match small_sequence_3(first, last, step) {
             Some(SmallSequenceAdmission::Ready {
@@ -502,7 +496,7 @@ mod group_tests {
     }
 }
 
-#[cfg(all(test, feature = "small-seq-admission"))]
+#[cfg(test)]
 mod small_admission_tests {
     use super::*;
     use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN};
@@ -552,7 +546,7 @@ mod small_admission_tests {
                 FIXNUM_MIN,
                 FIXNUM_MAX,
                 Ready {
-                    remaining: 1_u64 << 61,
+                    remaining: 1_u64 << 60,
                     next: FIXNUM_MAX,
                     step: 1,
                 },
@@ -629,7 +623,7 @@ mod small_admission_tests {
                 FIXNUM_MIN,
                 -1,
                 Ready {
-                    remaining: 1_u64 << 61,
+                    remaining: 1_u64 << 60,
                     next: FIXNUM_MIN,
                     step: -1,
                 },

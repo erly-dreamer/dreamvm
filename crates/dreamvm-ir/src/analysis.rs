@@ -996,12 +996,11 @@ impl DreamModule {
             return None;
         }
 
-        let next_entry = self
-            .functions
-            .iter()
-            .filter_map(|candidate| self.label_offsets.get(&candidate.entry).copied())
-            .filter(|candidate| *candidate > start)
-            .min()
+        let index = self.entry_ip_index();
+        let pos = index.partition_point(|&(off, _)| off <= start);
+        let next_entry = index
+            .get(pos)
+            .map(|&(off, _)| off)
             .unwrap_or(self.instructions.len());
         let mut end = next_entry.min(self.instructions.len());
 

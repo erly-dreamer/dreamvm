@@ -293,7 +293,9 @@ impl DistTlsConfig {
 /// so calling it on every config build is safe and keeps DREAM, not ambient
 /// crate-feature resolution, in charge of provider selection.
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
 }
 
 // ---------------------------------------------------------------------------

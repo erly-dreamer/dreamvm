@@ -94,21 +94,18 @@ Check pinned OTP source for guard order, exception class, and
 reduction behavior before changing one of these paths. A direct
 Rust equality or a neighboring BIF is not sufficient precedent.
 
-The private direct `small-seq-admission` comparator reads physical small
+The canonical small-sequence admission comparator reads physical small
 operands in their original argument order and falls back at the first other
 shape before projecting later operands. Widened count arithmetic may select
 the unchanged Small continuation; arbitrary-precision admission, error kinds,
-root seeds and grouped-loop charges remain unchanged. Extra branches and
-projection work on general inputs require measured controls. It adds no public
-API or retained state, and is not a selected policy.
+root seeds and grouped-loop charges remain unchanged. It adds no public API or
+retained state.
 
-The independent private `subtract-retire-roots` comparator releases a duplicate
-RHS head seat after its exact-equality match and releases a representative seat
+List subtraction canonically retires root seats by releasing a duplicate
+RHS head seat after its exact-equality match and releasing a representative seat
 before its last removal count reaches zero. Stable RHS indices and the existing
 positive-count guard preserve later lookup. Original argument roots still own
-the input graph, and slab capacity does not shrink; this is a root-occupancy
-tradeoff with extra release/branch work, not a graph-memory saving claim. It is
-not a selected policy.
+the input graph, and slab capacity does not shrink.
 
 ## Verification
 

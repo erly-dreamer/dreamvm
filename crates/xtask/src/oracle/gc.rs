@@ -119,16 +119,9 @@ fn parse_entries(committed: &str) -> Result<GcStressFile, String> {
 /// spot-checked only.
 pub fn gen_gc_oracle() -> Result<(), String> {
     let workspace_root = workspace_root()?;
-    if !mise_available(&workspace_root) {
-        return Err("mise not found on PATH; install via https://mise.jdx.dev/ \
-             then run `mise install` to activate the pinned OTP toolchain"
-            .to_string());
-    }
-
-    let otp_version = verify_resolved_otp_version(&workspace_root)?;
 
     // 1. Fully regenerate the gc_stress oracle.
-    let (toml, _otp_version, n) = build_gc_stress_oracle_toml()?;
+    let (toml, otp_version, n) = build_gc_stress_oracle_toml()?;
     let oracle_path = workspace_root.join(GC_STRESS_ORACLE_REL);
     std::fs::write(&oracle_path, toml)
         .map_err(|e| format!("writing {}: {e}", oracle_path.display()))?;

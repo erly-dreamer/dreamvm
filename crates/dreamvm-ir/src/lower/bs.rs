@@ -512,67 +512,68 @@ pub(super) fn lower_bs_create_bin_segments(
         let seg = bs_u32(op, items, base + 1, "segment number")?;
         let unit = bs_u32(op, items, base + 2, "segment unit")?;
         let flags = bs_flags(op, items, base + 3, "segment flags")?;
-        let value = lower_operand_val(op, &items[base + 4], "segment value", atom_table)?;
-        // items[base + 5] = Size (a unit count, a register, or `all`/`undefined`).
+        let segment = if type_name == "string" {
+            let bytes = match &items[base + 4] {
+                DisasmOperand::String(b) => b.clone(),
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "string segment value",
+                        &format!(
+                            "expected resolved String, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            BsConstructSegment::String { seg, bytes }
+        } else {
+            let value = lower_operand_val(op, &items[base + 4], "segment value", atom_table)?;
+            // items[base + 5] = Size (a unit count, a register, or `all`/`undefined`).
 
-        let segment = match type_name {
-            "integer" => BsConstructSegment::Integer {
-                seg,
-                flags,
-                size: lower_operand_val(op, &items[base + 5], "integer size", atom_table)?,
-                unit,
-                value,
-            },
-            "binary" | "bytes" => BsConstructSegment::Binary {
-                seg,
-                size: bs_construct_size_or_all(op, items, base + 5, atom_table)?,
-                unit,
-                value,
-            },
-            "utf8" => BsConstructSegment::Utf8 { seg, value },
-            "utf16" => BsConstructSegment::Utf16 { seg, flags, value },
-            "utf32" => BsConstructSegment::Utf32 { seg, flags, value },
-            "float" => BsConstructSegment::Float {
-                seg,
-                flags,
-                size: lower_operand_val(op, &items[base + 5], "float size", atom_table)?,
-                unit,
-                value,
-            },
-            "string" => {
-                let bytes = match &items[base + 4] {
-                    DisasmOperand::String(b) => b.clone(),
-                    other => {
-                        return Err(mismatch(
-                            op,
-                            "string segment value",
-                            &format!(
-                                "expected resolved String, got {:?}",
-                                std::mem::discriminant(other)
-                            ),
-                        ));
-                    }
-                };
-                BsConstructSegment::String { seg, bytes }
-            }
-            "private_append" => BsConstructSegment::Append {
-                seg,
-                value,
-                unit,
-                private: true,
-            },
-            "append" => BsConstructSegment::Append {
-                seg,
-                value,
-                unit,
-                private: false,
-            },
-            other => {
-                return Err(mismatch(
-                    op,
-                    "bs_create_bin segment",
-                    &format!("unsupported segment type `{other}`"),
-                ));
+            match type_name {
+                "integer" => BsConstructSegment::Integer {
+                    seg,
+                    flags,
+                    size: lower_operand_val(op, &items[base + 5], "integer size", atom_table)?,
+                    unit,
+                    value,
+                },
+                "binary" | "bytes" => BsConstructSegment::Binary {
+                    seg,
+                    size: bs_construct_size_or_all(op, items, base + 5, atom_table)?,
+                    unit,
+                    value,
+                },
+                "utf8" => BsConstructSegment::Utf8 { seg, value },
+                "utf16" => BsConstructSegment::Utf16 { seg, flags, value },
+                "utf32" => BsConstructSegment::Utf32 { seg, flags, value },
+                "float" => BsConstructSegment::Float {
+                    seg,
+                    flags,
+                    size: lower_operand_val(op, &items[base + 5], "float size", atom_table)?,
+                    unit,
+                    value,
+                },
+                "private_append" => BsConstructSegment::Append {
+                    seg,
+                    value,
+                    unit,
+                    private: true,
+                },
+                "append" => BsConstructSegment::Append {
+                    seg,
+                    value,
+                    unit,
+                    private: false,
+                },
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "bs_create_bin segment",
+                        &format!("unsupported segment type `{other}`"),
+                    ));
+                }
             }
         };
         segments.push(segment);

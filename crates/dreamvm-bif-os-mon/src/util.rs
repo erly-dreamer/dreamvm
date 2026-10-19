@@ -59,13 +59,19 @@ pub struct CpuDelta {
 /// counters; a defensive `saturating_sub` keeps a non-monotonic read (which
 /// "should never happen" per OTP's own comment) from underflowing.
 pub fn diff(new: &[CpuStat], old: &[CpuStat]) -> Vec<CpuDelta> {
+    let mut old_idx = 0;
     new.iter()
         .map(|n| {
-            let o = old
-                .iter()
-                .find(|o| o.id == n.id)
-                .copied()
-                .unwrap_or_default();
+            while old_idx < old.len() && old[old_idx].id < n.id {
+                old_idx += 1;
+            }
+            let o = if old_idx < old.len() && old[old_idx].id == n.id {
+                let stat = old[old_idx];
+                old_idx += 1;
+                stat
+            } else {
+                CpuStat::default()
+            };
             // Emit order reversed to OTP's prepend order (see CpuDelta docs).
             CpuDelta {
                 cpu: n.id,
@@ -196,24 +202,31 @@ fn rel_aggregate_detailed(deltas: &[CpuDelta]) -> UtilDesc {
     // Sum each state across CPUs, preserving the canonical state order.
     let busy_order = ["soft_irq", "hard_irq", "kernel", "nice_user", "user"];
     let non_busy_order = ["steal", "idle", "wait"];
-    let sum_state = |order: &[&'static str],
-                     pick: &dyn Fn(&CpuDelta) -> &Vec<(&'static str, u64)>| {
-        order
-            .iter()
-            .map(|&name| {
-                let v: u128 = deltas
-                    .iter()
-                    .flat_map(|d| pick(d).iter())
-                    .filter(|(s, _)| *s == name)
-                    .map(|(_, v)| u128::from(*v))
-                    .sum();
-                (name, v)
-            })
-            .collect::<Vec<_>>()
-    };
-    let busy = sum_state(&busy_order, &|d| &d.busy);
-    let non_busy = sum_state(&non_busy_order, &|d| &d.non_busy);
-    let total = state_sum(&busy) + state_sum(&non_busy);
+    let mut busy_sums = [0u128; 5];
+    let mut non_busy_sums = [0u128; 3];
+    for d in deltas {
+        for (idx, (_, val)) in d.busy.iter().enumerate() {
+            if idx < 5 {
+                busy_sums[idx] += u128::from(*val);
+            }
+        }
+        for (idx, (_, val)) in d.non_busy.iter().enumerate() {
+            if idx < 3 {
+                non_busy_sums[idx] += u128::from(*val);
+            }
+        }
+    }
+    let busy: Vec<(&'static str, u128)> = busy_order
+        .iter()
+        .zip(busy_sums)
+        .map(|(&name, sum)| (name, sum))
+        .collect();
+    let non_busy: Vec<(&'static str, u128)> = non_busy_order
+        .iter()
+        .zip(non_busy_sums)
+        .map(|(&name, sum)| (name, sum))
+        .collect();
+    let total = busy_sums.iter().sum::<u128>() + non_busy_sums.iter().sum::<u128>();
     // The detailed aggregate's `Cpus` field is the list of every CPU's index
     // (OTP's `cpu_util_rel_det` folds `cpu = [Cpu|CpuAcc]`), ascending. Not
     // `all` -- that shape is reserved for the bare (non-detailed) aggregate.

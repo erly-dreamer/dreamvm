@@ -109,19 +109,19 @@ impl WsClient {
         };
         let mask: [u8; 4] = [0xA5, 0x5A, 0x3C, 0xC3];
         header[header_len..header_len + mask.len()].copy_from_slice(&mask);
-        self.stream
-            .write_all(&header[..header_len + mask.len()])
-            .await
-            .map_err(|e| format!("ws write header: {e}"))?;
+        let header_total = header_len + mask.len();
         self.masked_payload.clear();
+        self.masked_payload
+            .extend_from_slice(&header[..header_total]);
+        let payload_offset = self.masked_payload.len();
         self.masked_payload.extend_from_slice(payload);
-        for (i, byte) in self.masked_payload.iter_mut().enumerate() {
+        for (i, byte) in self.masked_payload[payload_offset..].iter_mut().enumerate() {
             *byte ^= mask[i & 3];
         }
         self.stream
             .write_all(&self.masked_payload)
             .await
-            .map_err(|e| format!("ws write payload: {e}"))?;
+            .map_err(|e| format!("ws write frame: {e}"))?;
         self.stream
             .flush()
             .await

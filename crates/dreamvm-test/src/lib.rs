@@ -467,18 +467,20 @@ impl Vm {
     ) -> Result<Self, TestVmError> {
         let otp_root = otp_root.as_ref();
         let elixir_root = elixir_root.as_ref();
-        let otp_path = code_path_from_library_dirs(&[otp_root.join("lib")]);
-        if otp_path.is_empty() {
+
+        // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
+        // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
+        // ride the same path with no second lookup rule.
+        let otp_lib = otp_root.join("lib");
+        let path = code_path_from_library_dirs(&[otp_lib.clone(), elixir_root.join("lib")]);
+        if !path.get_path().iter().any(|p| p.starts_with(&otp_lib))
+            && code_path_from_library_dirs(&[otp_lib]).is_empty()
+        {
             return Err(TestVmError::EmptyOtpRoot(otp_root.to_path_buf()));
         }
         if !elixir_root.join("lib/elixir/ebin").is_dir() {
             return Err(TestVmError::EmptyElixirRoot(elixir_root.to_path_buf()));
         }
-
-        // ERL_LIBS is a `:`-separated list of LIBRARY dirs (each holding
-        // `<app>/ebin` children) -- the code server's own rule, so OTP and Elixir
-        // ride the same path with no second lookup rule.
-        let path = code_path_from_library_dirs(&[otp_root.join("lib"), elixir_root.join("lib")]);
         let mut inner = dreamvm::Vm::new();
         inner.configure_code_path(path.clone());
         Ok(Self {

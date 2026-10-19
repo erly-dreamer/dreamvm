@@ -15,7 +15,7 @@ use dreamvm_term::RegionSetTermBuildRejection;
 use erly_etf::{EtfFloat, Term as EtfTerm};
 use erly_symbols::Atom;
 use num_bigint::{BigInt, Sign};
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 
 use crate::disksup::{self, DiskUsage};
 use crate::proc;
@@ -38,25 +38,40 @@ fn atom_dyn(name: &str) -> EtfTerm {
 }
 
 fn integer_term(value: i64) -> EtfTerm {
-    exact_integer_term(BigInt::from(value))
+    if value >= 0 {
+        u128_integer_term(value as u128)
+    } else if let Ok(integer) = i32::try_from(value) {
+        EtfTerm::Integer(integer)
+    } else {
+        let magnitude = value.unsigned_abs();
+        let bytes = magnitude.to_le_bytes();
+        let used = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |index| index + 1);
+        EtfTerm::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: bytes[..used].to_vec(),
+        })
+    }
 }
 
-fn exact_integer_term(value: BigInt) -> EtfTerm {
-    if let Some(small) = value.to_u8() {
-        return EtfTerm::SmallInteger(small);
+fn u128_integer_term(value: u128) -> EtfTerm {
+    if let Ok(small) = u8::try_from(value) {
+        EtfTerm::SmallInteger(small)
+    } else if let Ok(integer) = i32::try_from(value) {
+        EtfTerm::Integer(integer)
+    } else {
+        let bytes = value.to_le_bytes();
+        let used = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |index| index + 1);
+        EtfTerm::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: bytes[..used].to_vec(),
+        })
     }
-    if let Some(integer) = value.to_i32() {
-        return EtfTerm::Integer(integer);
-    }
-    let (sign, digits) = value.to_bytes_le();
-    EtfTerm::BigInt(erly_etf::BigInt {
-        sign: if sign == Sign::Minus {
-            erly_etf::Sign::Negative
-        } else {
-            erly_etf::Sign::Positive
-        },
-        digits,
-    })
 }
 
 fn float_term(value: f64) -> EtfTerm {
@@ -80,8 +95,8 @@ fn kb_to_bytes(kb: u64) -> i64 {
 
 /// Build a `{Key, Bytes}` proplist pair term.
 fn mem_pair(key: &'static str, kb: u128) -> EtfTerm {
-    let bytes = BigInt::from(kb) * BigInt::from(1024_u16);
-    EtfTerm::Tuple(vec![atom(key), exact_integer_term(bytes)])
+    let bytes = kb.saturating_mul(1024);
+    EtfTerm::Tuple(vec![atom(key), u128_integer_term(bytes)])
 }
 
 /// Build a proper list term from a vector of element terms.
@@ -581,7 +596,7 @@ pub fn cpu_sup_util_for_process(
 fn disk_data_tuple(u: &DiskUsage) -> EtfTerm {
     EtfTerm::Tuple(vec![
         string_term(&u.id),
-        exact_integer_term(BigInt::from(u.total_kib)),
+        u128_integer_term(u.total_kib),
         integer_term(u.capacity as i64),
     ])
 }
@@ -591,8 +606,8 @@ fn disk_data_tuple(u: &DiskUsage) -> EtfTerm {
 fn disk_info_tuple(u: &DiskUsage) -> EtfTerm {
     EtfTerm::Tuple(vec![
         string_term(&u.id),
-        exact_integer_term(BigInt::from(u.total_kib)),
-        exact_integer_term(BigInt::from(u.available_kib)),
+        u128_integer_term(u.total_kib),
+        u128_integer_term(u.available_kib),
         integer_term(u.capacity as i64),
     ])
 }

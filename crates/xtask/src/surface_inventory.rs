@@ -37,7 +37,6 @@
 use crate::workspace::workspace_root;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 
 use syn::parse::Parser as _;
@@ -173,11 +172,11 @@ fn deduplicate_beam_verbs(verbs: &mut Vec<BeamVerb>) -> Result<(), String> {
 fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
     for file in rust_sources(&root.join("crates"))? {
-        if !source_may_define_top_level_dream_bif(&file)? {
-            continue;
-        }
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("reading {}: {e}", file.display()))?;
+        if !text.lines().any(line_is_top_level_dream_bif_attr) {
+            continue;
+        }
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
@@ -189,24 +188,6 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         }
     }
     Ok(verbs)
-}
-
-fn source_may_define_top_level_dream_bif(path: &Path) -> Result<bool, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        if read == 0 {
-            return Ok(false);
-        }
-        if line_is_top_level_dream_bif_attr(&line) {
-            return Ok(true);
-        }
-    }
 }
 
 fn line_is_top_level_dream_bif_attr(line: &str) -> bool {

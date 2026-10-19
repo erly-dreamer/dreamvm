@@ -301,13 +301,25 @@ pub fn buffered_count() -> usize {
 /// `tracing`'s `event!` macro requires a compile-time-constant level, so the
 /// five target levels are dispatched explicitly. The original OTP severity, the
 /// message, and the flattened metadata travel as structured fields.
+struct FormatMeta<'a>(&'a [(String, String)]);
+
+impl std::fmt::Display for FormatMeta<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (k, v)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{k}={v}")?;
+        }
+        Ok(())
+    }
+}
+
 fn bridge_to_tracing(event: &LogEvent) {
     let otp_level = event.level.atom_name();
     let msg = event.message.as_str();
-    // Render the metadata once as a compact string field. (Per-key dynamic
-    // `tracing` fields are not expressible through the static `event!` macro;
-    // a single `otp.meta` field keeps the bridge faithful and greppable.)
-    let meta = format_meta(&event.meta);
+    // Render the metadata on demand as a compact string field via Display.
+    let meta = FormatMeta(&event.meta);
     match event.level.to_tracing() {
         tracing::Level::ERROR => {
             tracing::error!(otp.level = otp_level, otp.meta = %meta, "{msg}")
@@ -335,15 +347,6 @@ fn bridge_to_tracing(event: &LogEvent) {
 /// registry.
 pub(crate) fn emit_host(event: &LogEvent) {
     bridge_to_tracing(event);
-}
-
-/// Render flattened metadata pairs to a compact `k=v, k=v` string for the
-/// `otp.meta` tracing field.
-fn format_meta(meta: &[(String, String)]) -> String {
-    meta.iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]

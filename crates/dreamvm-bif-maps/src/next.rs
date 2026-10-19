@@ -366,10 +366,20 @@ impl YieldingBifContinuation for Next {
                     self.wanted = None;
                 }
                 Phase::Open => {
-                    let direction = if (self.list && self.enumeration.is_none()) || self.ordered {
-                        YieldingMapSnapshotDirection::Reverse
+                    let (direction, role) = if !self.large
+                        && let Some(role) = self.enumeration
+                    {
+                        (YieldingMapSnapshotDirection::Reverse, role)
+                    } else if (self.list && self.enumeration.is_none()) || self.ordered {
+                        (
+                            YieldingMapSnapshotDirection::Reverse,
+                            YieldingMapSnapshotRole::Association,
+                        )
                     } else {
-                        YieldingMapSnapshotDirection::Forward
+                        (
+                            YieldingMapSnapshotDirection::Forward,
+                            YieldingMapSnapshotRole::Association,
+                        )
                     };
                     // Large unordered producers already order all rows by
                     // routing hash and exact collision keys in Collect/Sort.
@@ -380,12 +390,7 @@ impl YieldingBifContinuation for Next {
                     } else {
                         YieldingMapSnapshotOrder::ExactKey
                     };
-                    self.snapshot = context.open_map_snapshot(
-                        self.map,
-                        direction,
-                        YieldingMapSnapshotRole::Association,
-                        order,
-                    )?;
+                    self.snapshot = context.open_map_snapshot(self.map, direction, role, order)?;
                     if self.snapshot.is_none() {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
@@ -404,7 +409,7 @@ impl YieldingBifContinuation for Next {
                         }
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {
-                            if self.list && !self.large && self.enumeration.is_none() {
+                            if self.list && !self.large {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: billed });
                             }

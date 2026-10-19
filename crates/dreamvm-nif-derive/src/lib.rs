@@ -834,7 +834,11 @@ fn selected_encode_struct_body(
             quote!(dreamvm_nif::Encode::encode_selected(#access, __context)?)
         });
         Ok(quote! {
-            let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+            let __tag = {
+                static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                    ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
+                __context.atom((*__TAG).clone())?
+            };
             let __fields = [__tag, #(#values),*];
             __context.tuple(&__fields)
         })
@@ -843,7 +847,7 @@ fn selected_encode_struct_body(
             unreachable!("non-tuple-shaped structs always have named fields")
         };
         validate_unique_map_fields(&named.named)?;
-        let mut pushes = Vec::new();
+        let mut field_entries = Vec::new();
         for field in &named.named {
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
@@ -851,12 +855,16 @@ fn selected_encode_struct_body(
                 Some(key) => key,
                 None => checked_wire_name(id)?,
             };
-            pushes.push(selected_map_pair_push(field, &key, quote!(&self.#id)));
+            field_entries.push((key, field, quote!(&self.#id)));
         }
+        field_entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let pushes = field_entries
+            .into_iter()
+            .map(|(key, field, value)| selected_map_pair_push(field, &key, value))
+            .collect::<Vec<_>>();
         Ok(quote! {
             let mut __pairs = ::std::vec::Vec::new();
             #(#pushes)*
-            __pairs.sort_by(|left, right| left.0.cmp(&right.0));
             __context.ordered_atom_map(&__pairs)
         })
     }
@@ -866,11 +874,18 @@ fn selected_encode_struct_body(
 /// field. An `Option` field omits its key when `None`: the decoder reads a
 /// present key as the inner value, so `nil` would not round-trip.
 fn selected_map_pair_push(field: &syn::Field, key: &str, value: TokenStream2) -> TokenStream2 {
+    let key_atom = quote! {
+        {
+            static __KEY: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#key));
+            (*__KEY).clone()
+        }
+    };
     if option_inner(&field.ty).is_some() {
         quote! {
             if let ::core::option::Option::Some(__value) = #value {
                 __pairs.push((
-                    dreamvm_nif::__private::known_atom(#key),
+                    #key_atom,
                     dreamvm_nif::Encode::encode_selected(__value, __context)?,
                 ));
             }
@@ -878,7 +893,7 @@ fn selected_map_pair_push(field: &syn::Field, key: &str, value: TokenStream2) ->
     } else {
         quote! {
             __pairs.push((
-                dreamvm_nif::__private::known_atom(#key),
+                #key_atom,
                 dreamvm_nif::Encode::encode_selected(#value, __context)?,
             ));
         }
@@ -896,7 +911,11 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
         };
         match &variant.fields {
             Fields::Unit => arms.push(quote! {
-                Self::#ident => __context.atom(dreamvm_nif::__private::known_atom(#tag)),
+                Self::#ident => {
+                    static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                        ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
+                    __context.atom((*__TAG).clone())
+                }
             }),
             Fields::Unnamed(fields) => {
                 let bindings = (0..fields.unnamed.len())
@@ -907,7 +926,9 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                 );
                 arms.push(quote! {
                     Self::#ident(#(#bindings),*) => {
-                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
+                        let __tag = __context.atom((*__TAG).clone())?;
                         let __fields = [__tag, #(#values),*];
                         __context.tuple(&__fields)
                     }
@@ -924,7 +945,9 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                 );
                 arms.push(quote! {
                     Self::#ident { #(#bindings),* } => {
-                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
+                        let __tag = __context.atom((*__TAG).clone())?;
                         let __fields = [__tag, #(#values),*];
                         __context.tuple(&__fields)
                     }
@@ -937,7 +960,7 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                     .iter()
                     .map(|field| field.ident.as_ref().expect("named field"))
                     .collect::<Vec<_>>();
-                let mut pushes = Vec::new();
+                let mut field_entries = Vec::new();
                 for field in &fields.named {
                     let field_id = field.ident.as_ref().expect("named field");
                     let field_attrs = parse_term_attrs(&field.attrs)?;
@@ -945,15 +968,21 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
                         Some(rename) => rename,
                         None => checked_wire_name(field_id)?,
                     };
-                    pushes.push(selected_map_pair_push(field, &key, quote!(#field_id)));
+                    field_entries.push((key, field, quote!(#field_id)));
                 }
+                field_entries.sort_by(|left, right| left.0.cmp(&right.0));
+                let pushes = field_entries
+                    .into_iter()
+                    .map(|(key, field, value)| selected_map_pair_push(field, &key, value))
+                    .collect::<Vec<_>>();
                 arms.push(quote! {
                     Self::#ident { #(#bindings),* } => {
                         let mut __pairs = ::std::vec::Vec::new();
                         #(#pushes)*
-                        __pairs.sort_by(|left, right| left.0.cmp(&right.0));
                         let __payload = __context.ordered_atom_map(&__pairs)?;
-                        let __tag = __context.atom(dreamvm_nif::__private::known_atom(#tag))?;
+                        static __TAG: ::std::sync::LazyLock<dreamvm_nif::__private::Atom> =
+                            ::std::sync::LazyLock::new(|| dreamvm_nif::__private::known_atom(#tag));
+                        let __tag = __context.atom((*__TAG).clone())?;
                         __context.tuple(&[__tag, __payload])
                     }
                 });

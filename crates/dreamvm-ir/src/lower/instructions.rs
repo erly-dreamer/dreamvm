@@ -35,12 +35,15 @@ use super::operand::{
 /// ONLY to the side table. A no-op for non-`TypedReg` operands and for typed
 /// operands the projection rejects (unions, `any`, non-numeric kinds).
 fn record_operand_fact(
-    facts: &mut OperandTypeFacts,
+    facts: &mut Option<OperandTypeFacts>,
     ip: usize,
     role: OperandRole,
     args: &[DisasmOperand],
     pos: usize,
 ) {
+    let Some(facts) = facts.as_mut() else {
+        return;
+    };
     if let Some(DisasmOperand::TypedReg { typ, .. }) = args.get(pos)
         && let Some(fact) = project_fact(typ)
     {
@@ -60,7 +63,7 @@ pub(super) fn lower_instruction_into(
     bif_resolver: &impl BifResolver,
     local_funs: &LocalFunLoweringContext<'_>,
     out: &mut Vec<Instruction>,
-    facts: &mut OperandTypeFacts,
+    facts: &mut Option<OperandTypeFacts>,
 ) -> Result<(), IrError> {
     let op = instr.op;
     let args = &instr.args;

@@ -1046,8 +1046,16 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 
     fn etf_term(&mut self, term: &erly_etf::Term) -> Result<(), RelocatableCodecError> {
-        let bytes = erly_etf::encode_with_prefix(term);
-        self.raw_bytes(&bytes)
+        let length_pos = self.bytes.len();
+        self.u64(0);
+        let start_pos = self.bytes.len();
+        self.bytes.push(131);
+        erly_etf::encode_term(term, &mut self.bytes);
+        let payload_len = self.bytes.len() - start_pos;
+        let count = u64::try_from(payload_len)
+            .map_err(|_| RelocatableCodecError::HostSize("etf payload"))?;
+        self.bytes[length_pos..length_pos + 8].copy_from_slice(&count.to_le_bytes());
+        Ok(())
     }
 
     fn module_term_index(&mut self, index: ModuleTermIndex) -> Result<(), RelocatableCodecError> {
@@ -3025,7 +3033,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             let mut seen = HashSet::with_capacity(field_count);
             for _ in 0..field_count {
                 let field_name = self.atom()?;
-                if !seen.insert(self.resolved(field_name).as_str().to_owned()) {
+                if !seen.insert(field_name) {
                     return Err(RelocatableCodecError::InvalidModule(
                         "duplicate native-record field".to_owned(),
                     ));

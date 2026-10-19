@@ -230,7 +230,30 @@ struct ModuleInput {
     archive_ordinal: Option<u64>,
     boot_observation: Option<BootObservation>,
     expected_module: Option<String>,
+    raw_sha256: String,
     bytes: Vec<u8>,
+}
+
+impl ModuleInput {
+    fn new(
+        source: SourceIdentity,
+        load_ordinal: Option<u64>,
+        archive_ordinal: Option<u64>,
+        boot_observation: Option<BootObservation>,
+        expected_module: Option<String>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        let raw_sha256 = fingerprint(&bytes).to_string();
+        Self {
+            source,
+            load_ordinal,
+            archive_ordinal,
+            boot_observation,
+            expected_module,
+            raw_sha256,
+            bytes,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -354,18 +377,18 @@ fn open_beam_source(input: &BeamSourceInput) -> Result<OpenBeamSource, String> {
                 input.name
             )
         })?;
-        modules.push(ModuleInput {
-            source: SourceIdentity {
+        modules.push(ModuleInput::new(
+            SourceIdentity {
                 kind: input.kind.as_str().to_owned(),
                 name: input.name.clone(),
                 relative_path: relative_path.clone(),
             },
-            load_ordinal: None,
-            archive_ordinal: None,
-            boot_observation: None,
-            expected_module: None,
+            None,
+            None,
+            None,
+            None,
             bytes,
-        });
+        ));
     }
     Ok(OpenBeamSource {
         kind: input.kind,
@@ -531,7 +554,7 @@ fn reject_duplicate_paths(paths: &[String]) -> Result<(), String> {
 
 fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
     let bif_table = inventory_bif_table();
-    let boot = resolve_boot_population(
+    let mut boot = resolve_boot_population(
         &BootPopulationInputs {
             transcript: options.transcript.clone(),
             runtime_manifest: options.runtime_manifest.clone(),
@@ -563,7 +586,7 @@ fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
 
     let mut inputs = Vec::new();
     let mut source_identities = BTreeMap::new();
-    let mut boot_modules = boot.modules.iter().collect::<Vec<_>>();
+    let mut boot_modules = std::mem::take(&mut boot.modules);
     boot_modules.sort_by_key(|module| module.observed.load_ordinal);
     for module in boot_modules {
         let archive_ordinal = u64::try_from(module.archive.archive_ordinal)
@@ -574,7 +597,7 @@ fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
                 ArchiveRole::Application => "application_archive",
             }
             .to_owned(),
-            name: module.archive.archive_name.clone(),
+            name: module.archive.archive_name,
             relative_path: normalize_relative_path(Path::new(&module.archive.entry)).map_err(
                 |error| {
                     format!(
@@ -587,18 +610,18 @@ fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
         merge_module_input(
             &mut inputs,
             &mut source_identities,
-            ModuleInput {
+            ModuleInput::new(
                 source,
-                load_ordinal: Some(module.observed.load_ordinal),
-                archive_ordinal: Some(archive_ordinal),
-                boot_observation: Some(BootObservation {
-                    resolution_source: module.observed.source.clone(),
-                    admission: module.observed.admission.clone(),
-                    publication: module.observed.outcome.clone(),
+                Some(module.observed.load_ordinal),
+                Some(archive_ordinal),
+                Some(BootObservation {
+                    resolution_source: module.observed.source,
+                    admission: module.observed.admission,
+                    publication: module.observed.outcome,
                 }),
-                expected_module: Some(module.observed.name.clone()),
-                bytes: module.archive.bytes.clone(),
-            },
+                Some(module.observed.name),
+                module.archive.bytes,
+            ),
         )?;
     }
 
@@ -634,7 +657,7 @@ fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
                 "archive_ordinal": input.archive_ordinal,
                 "boot_observation": input.boot_observation.as_ref().map(BootObservation::json),
                 "bytes": input.bytes.len(),
-                "sha256": fingerprint(&input.bytes).to_string(),
+                "sha256": &input.raw_sha256,
             })
         })
         .collect::<Vec<_>>();
@@ -706,8 +729,8 @@ fn build_corpus(options: &CorpusOptions) -> Result<Value, String> {
         .collect::<Vec<_>>();
     let aggregates = aggregate_records(&records, measurement_availability(&provider))?;
     let modules = records
-        .iter()
-        .map(|record| record.value.clone())
+        .into_iter()
+        .map(|record| record.value)
         .collect::<Vec<_>>();
     let mut report = json!({
         "schema_version": SCHEMA_VERSION,
@@ -1169,9 +1192,9 @@ fn merge_module_input(
     sources: &mut BTreeMap<SourceIdentity, String>,
     input: ModuleInput,
 ) -> Result<(), String> {
-    let raw_sha256 = fingerprint(&input.bytes).to_string();
+    let raw_sha256 = &input.raw_sha256;
     match sources.get(&input.source) {
-        Some(previous) if previous != &raw_sha256 => Err(format!(
+        Some(previous) if previous != raw_sha256 => Err(format!(
             "source provenance drift for {} `{}` entry `{}`: `{previous}` versus `{raw_sha256}`",
             input.source.kind, input.source.name, input.source.relative_path
         )),
@@ -1180,7 +1203,7 @@ fn merge_module_input(
             input.source.kind, input.source.name, input.source.relative_path
         )),
         None => {
-            sources.insert(input.source.clone(), raw_sha256);
+            sources.insert(input.source.clone(), input.raw_sha256.clone());
             modules.push(input);
             Ok(())
         }
@@ -1201,7 +1224,7 @@ fn validate_module_identity_merge(inputs: &[ModuleInput]) -> Result<(), String> 
                 "source provenance drift: transcript names module `{expected}`, BEAM names `{module}`"
             ));
         }
-        let raw_sha256 = fingerprint(&input.bytes).to_string();
+        let raw_sha256 = input.raw_sha256.clone();
         if let Some(previous) = modules.insert(module.to_owned(), raw_sha256.clone())
             && previous != raw_sha256
         {
@@ -1237,7 +1260,7 @@ fn observe_module(
     runtime: &RuntimeIdentity,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<ModuleRecord, String> {
-    let raw_sha256 = fingerprint(&input.bytes).to_string();
+    let raw_sha256 = input.raw_sha256;
     let source = input.source;
     let base = json!({
         "population_ordinal": ordinal,
@@ -4566,18 +4589,18 @@ mod tests {
     #[test]
     fn source_merge_rejects_drift_and_ambiguous_repetition() {
         fn input(bytes: &[u8]) -> ModuleInput {
-            ModuleInput {
-                source: SourceIdentity {
+            ModuleInput::new(
+                SourceIdentity {
                     kind: "beam_root".to_owned(),
                     name: "fixture".to_owned(),
                     relative_path: "arith.beam".to_owned(),
                 },
-                load_ordinal: None,
-                archive_ordinal: None,
-                boot_observation: None,
-                expected_module: None,
-                bytes: bytes.to_vec(),
-            }
+                None,
+                None,
+                None,
+                None,
+                bytes.to_vec(),
+            )
         }
         let mut modules = Vec::new();
         let mut sources = BTreeMap::new();
@@ -4665,18 +4688,18 @@ mod tests {
         .expect("boot population");
         let record = observe_module(
             0,
-            ModuleInput {
-                source: SourceIdentity {
+            ModuleInput::new(
+                SourceIdentity {
                     kind: "beam_root".to_owned(),
                     name: "invalid".to_owned(),
                     relative_path: "invalid.beam".to_owned(),
                 },
-                load_ordinal: None,
-                archive_ordinal: None,
-                boot_observation: None,
-                expected_module: None,
-                bytes: b"not a BEAM".to_vec(),
-            },
+                None,
+                None,
+                None,
+                None,
+                b"not a BEAM".to_vec(),
+            ),
             &boot.manifest.key().dimensions().runtime,
             &bifs,
         )

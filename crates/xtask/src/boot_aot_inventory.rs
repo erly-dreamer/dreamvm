@@ -355,62 +355,53 @@ fn open_archives(inputs: &[ArchiveInput]) -> Result<Vec<OpenArchive>, String> {
         .collect()
 }
 
+type IndexedArchive<'a> = (
+    zip::ZipArchive<Cursor<&'a [u8]>>,
+    BTreeMap<String, Vec<usize>>,
+);
+
 fn resolve_archive_module(
     module: &TranscriptModule,
     archives: &[OpenArchive],
+    indexed_archives: &mut [IndexedArchive<'_>],
 ) -> Result<ResolvedArchiveModule, String> {
     let expected = format!("{}.beam", module.name);
     let mut candidates = Vec::new();
-    for (archive_ordinal, archive) in archives.iter().enumerate() {
-        let mut zip = zip::ZipArchive::new(Cursor::new(&archive.bytes)).map_err(|error| {
-            format!(
-                "{} archive `{}` became unreadable: {error}",
-                archive.role.as_str(),
-                archive.name
-            )
-        })?;
-        if zip.len() > MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
-                "{} archive `{}` has {} entries, above the {} entry bound",
-                archive.role.as_str(),
-                archive.name,
-                zip.len(),
-                MAX_ARCHIVE_ENTRIES
-            ));
-        }
-        for index in 0..zip.len() {
-            let mut entry = zip.by_index(index).map_err(|error| {
-                format!(
-                    "cannot inspect {} archive `{}` entry {index}: {error}",
-                    archive.role.as_str(),
-                    archive.name
-                )
-            })?;
-            let name = entry.name().to_owned();
-            if entry.is_dir() || !is_module_entry(&name, &expected) {
-                continue;
+    for (archive_ordinal, (archive, (zip, index))) in
+        archives.iter().zip(indexed_archives.iter_mut()).enumerate()
+    {
+        if let Some(entry_indices) = index.get(&expected) {
+            for &entry_idx in entry_indices {
+                let mut entry = zip.by_index(entry_idx).map_err(|error| {
+                    format!(
+                        "cannot inspect {} archive `{}` entry {entry_idx}: {error}",
+                        archive.role.as_str(),
+                        archive.name
+                    )
+                })?;
+                let name = entry.name().to_owned();
+                if entry.size() > MAX_BEAM_BYTES {
+                    return Err(format!(
+                        "archive entry `{name}` for module `{}` exceeds the {} byte bound",
+                        module.name, MAX_BEAM_BYTES
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut bytes).map_err(|error| {
+                    format!(
+                        "cannot read {} archive `{}` entry `{name}`: {error}",
+                        archive.role.as_str(),
+                        archive.name
+                    )
+                })?;
+                candidates.push(ResolvedArchiveModule {
+                    archive_ordinal,
+                    archive_role: archive.role,
+                    archive_name: archive.name.clone(),
+                    entry: name,
+                    bytes,
+                });
             }
-            if entry.size() > MAX_BEAM_BYTES {
-                return Err(format!(
-                    "archive entry `{name}` for module `{}` exceeds the {} byte bound",
-                    module.name, MAX_BEAM_BYTES
-                ));
-            }
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut bytes).map_err(|error| {
-                format!(
-                    "cannot read {} archive `{}` entry `{name}`: {error}",
-                    archive.role.as_str(),
-                    archive.name
-                )
-            })?;
-            candidates.push(ResolvedArchiveModule {
-                archive_ordinal,
-                archive_role: archive.role,
-                archive_name: archive.name.clone(),
-                entry: name,
-                bytes,
-            });
         }
     }
     match candidates.len() {
@@ -442,11 +433,6 @@ fn resolve_archive_module(
     }
 }
 
-fn is_module_entry(entry: &str, expected: &str) -> bool {
-    let mut components = entry.rsplit('/');
-    components.next() == Some(expected) && components.next() == Some("ebin")
-}
-
 pub(crate) fn resolve_boot_population(
     inputs: &BootPopulationInputs,
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -472,13 +458,56 @@ pub(crate) fn resolve_boot_population(
     validate_runtime(runtime, &archives)?;
     validate_linked_abis(runtime, bif_table)?;
 
-    let modules = transcript
-        .into_iter()
-        .map(|observed| {
-            let archive = resolve_archive_module(&observed, &archives)?;
-            Ok(ResolvedBootModule { observed, archive })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut indexed_archives = Vec::with_capacity(archives.len());
+    for archive in &archives {
+        let mut zip =
+            zip::ZipArchive::new(Cursor::new(archive.bytes.as_slice())).map_err(|error| {
+                format!(
+                    "{} archive `{}` became unreadable: {error}",
+                    archive.role.as_str(),
+                    archive.name
+                )
+            })?;
+        if zip.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "{} archive `{}` has {} entries, above the {} entry bound",
+                archive.role.as_str(),
+                archive.name,
+                zip.len(),
+                MAX_ARCHIVE_ENTRIES
+            ));
+        }
+        let mut index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for entry_idx in 0..zip.len() {
+            let entry = zip.by_index(entry_idx).map_err(|error| {
+                format!(
+                    "cannot inspect {} archive `{}` entry {entry_idx}: {error}",
+                    archive.role.as_str(),
+                    archive.name
+                )
+            })?;
+            if !entry.is_dir() {
+                let mut components = entry.name().rsplit('/');
+                if let (Some(file_name), Some("ebin")) = (components.next(), components.next())
+                    && file_name.ends_with(".beam")
+                {
+                    index
+                        .entry(file_name.to_owned())
+                        .or_default()
+                        .push(entry_idx);
+                }
+            }
+        }
+        indexed_archives.push((zip, index));
+    }
+
+    let mut modules = Vec::with_capacity(transcript.len());
+    for observed in transcript {
+        let archive = resolve_archive_module(&observed, &archives, &mut indexed_archives)?;
+        modules.push(ResolvedBootModule { observed, archive });
+    }
+    drop(indexed_archives);
+
     Ok(ResolvedBootPopulation {
         transcript_bytes,
         manifest_bytes,

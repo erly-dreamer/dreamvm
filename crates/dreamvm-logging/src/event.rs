@@ -114,28 +114,46 @@ fn fallback_format(format: String, args: &EtfTerm) -> String {
 
 /// Render a report map or list in stable host diagnostic form.
 pub fn render_report(report: &EtfTerm) -> String {
+    use std::fmt::Write as _;
+
     match report {
-        EtfTerm::Map(pairs) => pairs
-            .iter()
-            .map(|(key, value)| {
-                format!("{}: {}", erly_io_lib::write(key), erly_io_lib::write(value))
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        EtfTerm::List { elements, .. } => elements
-            .iter()
-            .map(|item| match item {
-                EtfTerm::Tuple(parts) if parts.len() == 2 => {
-                    format!(
-                        "{}: {}",
-                        erly_io_lib::write(&parts[0]),
-                        erly_io_lib::write(&parts[1])
-                    )
+        EtfTerm::Map(pairs) => {
+            let mut out = String::new();
+            for (i, (key, value)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
                 }
-                _ => erly_io_lib::write(item),
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
+                let _ = write!(
+                    out,
+                    "{}: {}",
+                    erly_io_lib::write(key),
+                    erly_io_lib::write(value)
+                );
+            }
+            out
+        }
+        EtfTerm::List { elements, .. } => {
+            let mut out = String::new();
+            for (i, item) in elements.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                match item {
+                    EtfTerm::Tuple(parts) if parts.len() == 2 => {
+                        let _ = write!(
+                            out,
+                            "{}: {}",
+                            erly_io_lib::write(&parts[0]),
+                            erly_io_lib::write(&parts[1])
+                        );
+                    }
+                    _ => {
+                        out.push_str(&erly_io_lib::write(item));
+                    }
+                }
+            }
+            out
+        }
         EtfTerm::Nil => String::new(),
         _ => erly_io_lib::write(report),
     }

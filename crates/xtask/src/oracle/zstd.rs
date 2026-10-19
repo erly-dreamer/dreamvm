@@ -348,9 +348,8 @@ fn render_toml(
 
         if let Some(idx) = cur_idx
             && let Some(entry) = entries.get(idx)
-            && let Some(field) = authored_fields(&entry.kind)
-                .iter()
-                .find(|f| trimmed.starts_with(&format!("{f} = ")))
+            && let Some((key, _)) = trimmed.split_once(" = ")
+            && let Some(field) = authored_fields(&entry.kind).iter().find(|&&f| f == key)
         {
             let value = captured
                 .get(&idx)

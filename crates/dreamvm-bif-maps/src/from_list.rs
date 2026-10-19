@@ -343,7 +343,7 @@ impl YieldingBifContinuation for Construction {
                     }
                     if self.key.is_none() {
                         self.key = Some(if self.common.is_some() {
-                            context.retain_root(item)?
+                            item
                         } else {
                             context.retain_tuple_element(item, 0)?
                         });
@@ -355,7 +355,9 @@ impl YieldingBifContinuation for Construction {
                             context.retain_tuple_element(item, 1)?
                         });
                     }
-                    context.release_root(item)?;
+                    if self.common.is_none() {
+                        context.release_root(item)?;
+                    }
                     self.item = None;
                     self.rows.push(Row {
                         key: self.key.take().unwrap(),

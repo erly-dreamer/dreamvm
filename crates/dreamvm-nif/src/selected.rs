@@ -593,9 +593,9 @@ fn encode_nif_call_term<'build>(
                     .len()
                     .checked_sub(child_count)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let children: Vec<_> = built.drain(start..).collect();
+                let children = &built[start..];
                 let value = if matches!(source, NifCallBuildSource::Call(CallDocument::Tuple(_))) {
-                    context.tuple(&children)?
+                    context.tuple(children)?
                 } else if matches!(
                     source,
                     NifCallBuildSource::Call(CallDocument::Cons(_, _))
@@ -627,7 +627,7 @@ fn encode_nif_call_term<'build>(
                         .kind(node)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     {
-                        Kind::Tuple { .. } => context.tuple(&children)?,
+                        Kind::Tuple { .. } => context.tuple(children)?,
                         Kind::Cons if children.len() == 2 => {
                             context.cons(children[0], children[1])?
                         }
@@ -661,7 +661,7 @@ fn encode_nif_call_term<'build>(
                                 header.old_index,
                                 header.old_uniq,
                                 header.new_uniq,
-                                &children,
+                                children,
                             )?,
                             FunKind::External => {
                                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -709,6 +709,7 @@ fn encode_nif_call_term<'build>(
                         _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
                     }
                 };
+                built.truncate(start);
                 built.push(value);
             }
         }

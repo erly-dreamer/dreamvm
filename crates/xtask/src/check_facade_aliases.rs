@@ -146,13 +146,15 @@ struct Requirement {
 /// Entry point for `cargo xtask check-facade-aliases`.
 pub fn cmd_check_facade_aliases() -> Result<(), String> {
     let root = workspace_root()?;
-    let exports = shim_exports(&root.join(SHIM))?;
+    let shim_path = root.join(SHIM);
+    let shim_content = read(&shim_path)?;
+    let exports = shim_exports(&shim_path, &shim_content)?;
     let lowering = read(&root.join(RUSTLER_MACROS).join("lib.rs"))?;
 
     let mut errors: Vec<String> = Vec::new();
     check_exclusion_pins(&lowering, &mut errors);
 
-    let requirements = collect_requirements(&root, &exports)?;
+    let requirements = collect_requirements(&root, &exports, &shim_content, &lowering)?;
 
     // Group by the missing name: one absent re-export is emitted from many
     // sites, and a reader needs the name and one example, not every line.
@@ -249,7 +251,12 @@ fn check_exclusion_pins(lowering: &str, errors: &mut Vec<String>) {
 // Requirements: what the macros emit
 // ---------------------------------------------------------------------------
 
-fn collect_requirements(root: &Path, exports: &Exports) -> Result<Vec<Requirement>, String> {
+fn collect_requirements(
+    root: &Path,
+    exports: &Exports,
+    shim_content: &str,
+    lowering: &str,
+) -> Result<Vec<Requirement>, String> {
     let mut requirements = Vec::new();
 
     // `#[bif]` emits component-crate paths; `rewrite_runtime_paths` swaps the
@@ -273,15 +280,20 @@ fn collect_requirements(root: &Path, exports: &Exports) -> Result<Vec<Requiremen
 
     // The shim's own `macro_rules!` bodies expand in the user crate, so their
     // `$crate::__private::` paths are generated ABI too.
-    let direct: [(PathBuf, &[&str]); 2] = [
-        (root.join(SHIM), &[DOLLAR_CRATE_SEGMENT, "__private"]),
+    let direct: [(PathBuf, &str, &[&str]); 2] = [
+        (
+            root.join(SHIM),
+            shim_content,
+            &[DOLLAR_CRATE_SEGMENT, "__private"],
+        ),
         (
             root.join(RUSTLER_MACROS).join("lib.rs"),
+            lowering,
             &["rustler", "__private"],
         ),
     ];
-    for (file, prefix) in direct {
-        let code = code_only(&read(&file)?);
+    for (file, file_code, prefix) in direct {
+        let code = code_only(file_code);
         for (line, segments) in scan_absolute_paths(&code) {
             if segments.len() <= prefix.len()
                 || !segments.iter().zip(prefix).all(|(had, want)| had == want)
@@ -439,8 +451,8 @@ impl Exports {
     }
 }
 
-fn shim_exports(path: &Path) -> Result<Exports, String> {
-    let file = syn::parse_file(&read(path)?).map_err(|e| format!("parsing {SHIM}: {e}"))?;
+fn shim_exports(path: &Path, content: &str) -> Result<Exports, String> {
+    let file = syn::parse_file(content).map_err(|e| format!("parsing {SHIM}: {e}"))?;
     let private = file
         .items
         .iter()

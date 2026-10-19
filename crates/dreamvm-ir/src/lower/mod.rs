@@ -106,7 +106,9 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
     let mut lowering_provenance = LoweringProvenance::default();
     // Compiler-proven operand types from the `Type` chunk. Populated as a pure
     // overlay alongside the instruction stream; the stream itself is unchanged.
-    let mut operand_type_facts = OperandTypeFacts::default();
+    // Deciding trust once upfront avoids recording facts that will be discarded.
+    let mut operand_type_facts =
+        type_chunk_version_trusted(module.type_chunk_version).then(OperandTypeFacts::default);
 
     // The frame `{file, _}` rule is documented on [`resolve_frame_file`].
     let module_source_default = format!("{}.erl", module.name.as_str());
@@ -366,11 +368,6 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
     // a structural invariant: every downstream JIT consumer sees only facts it
     // may trust, with no per-consumer version check, and an untrusted module is
     // byte-identical to one with no `Type` chunk (guards do their job).
-    let operand_type_facts = if type_chunk_version_trusted(module.type_chunk_version) {
-        operand_type_facts
-    } else {
-        OperandTypeFacts::default()
-    };
 
     Ok(DreamModule {
         atom_image,
@@ -386,7 +383,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         metadata,
         line_map,
         breakpoint_lines,
-        operand_type_facts,
+        operand_type_facts: operand_type_facts.unwrap_or_default(),
         lowering_provenance,
         native_process_entry: false,
         function_index: std::sync::OnceLock::new(),

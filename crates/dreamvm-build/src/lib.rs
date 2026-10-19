@@ -273,7 +273,7 @@ fn collect_application_tree(
             path: directory.to_owned(),
             source,
         })?;
-    entries.sort_by_key(std::fs::DirEntry::file_name);
+    entries.sort_by_cached_key(std::fs::DirEntry::file_name);
 
     for entry in entries {
         let path = entry.path();
@@ -330,10 +330,16 @@ fn collect_application_tree(
                 "application payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte uncompressed limit at {relative:?}"
             )));
         }
-        if files.insert(relative.clone(), bytes).is_some() {
-            return Err(PackApplicationError::InvalidInput(format!(
-                "duplicate application path {relative:?}"
-            )));
+        match files.entry(relative) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bytes);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let relative = entry.key();
+                return Err(PackApplicationError::InvalidInput(format!(
+                    "duplicate application path {relative:?}"
+                )));
+            }
         }
     }
     Ok(())

@@ -1113,7 +1113,16 @@ impl DreamModule {
 
         // Pick the function with the highest entry offset that is still <= ip,
         // via one binary search over the ascending entry index.
-        let index = self.entry_ip_index.get_or_init(|| {
+        let index = self.entry_ip_index();
+        let upper = index.partition_point(|&(off, _)| off <= ip);
+        index
+            .get(upper.checked_sub(1)?)
+            .map(|&(_, idx)| &self.functions[idx])
+    }
+
+    /// Return the ascending `(entry instruction offset, function index)` index.
+    pub(crate) fn entry_ip_index(&self) -> &[(usize, usize)] {
+        self.entry_ip_index.get_or_init(|| {
             let mut entries: Vec<(usize, usize)> = self
                 .functions
                 .iter()
@@ -1128,11 +1137,7 @@ impl DreamModule {
             entries.sort_by_key(|&(off, _)| off);
             entries.dedup_by_key(|&mut (off, _)| off);
             entries
-        });
-        let upper = index.partition_point(|&(off, _)| off <= ip);
-        index
-            .get(upper.checked_sub(1)?)
-            .map(|&(_, idx)| &self.functions[idx])
+        })
     }
 }
 

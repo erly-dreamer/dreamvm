@@ -308,29 +308,22 @@ macro_rules! impl_base_integer {
                     let selected = term.selected();
                     return match selected.as_ref() {
                         crate::SelectedCallTerm::Integer(value) => value.$to().ok_or(Error::BadArg),
-                        crate::SelectedCallTerm::Bounded { document, node } => match document
-                            .kind(*node)
-                        {
-                            Some(dreamvm_bif_traits::NifLoadTermNodeKind::Small(value)) => {
-                                <$ty>::try_from(*value).map_err(|_| Error::BadArg)
-                            }
-                            Some(dreamvm_bif_traits::NifLoadTermNodeKind::BigInt {
-                                sign,
-                                limbs,
-                            }) => {
-                                let mut value = TermBigInt::from(0_u8);
-                                let limbs = document.limbs(*limbs).ok_or(Error::BadArg)?;
-                                for limb in limbs.iter().rev() {
-                                    value = (value << 64) + TermBigInt::from(*limb);
+                        crate::SelectedCallTerm::Bounded { document, node } => {
+                            match document.kind(*node) {
+                                Some(dreamvm_bif_traits::NifLoadTermNodeKind::Small(value)) => {
+                                    <$ty>::try_from(*value).map_err(|_| Error::BadArg)
                                 }
-                                if matches!(sign, dreamvm_bif_traits::FragmentBigIntSign::Negative)
-                                {
-                                    value = -value;
+                                Some(dreamvm_bif_traits::NifLoadTermNodeKind::BigInt {
+                                    sign,
+                                    limbs,
+                                }) => {
+                                    let limbs = document.limbs(*limbs).ok_or(Error::BadArg)?;
+                                    let value = dreamvm_bif_traits::bigint_from_limbs(*sign, limbs);
+                                    value.$to().ok_or(Error::BadArg)
                                 }
-                                value.$to().ok_or(Error::BadArg)
+                                _ => Err(Error::BadArg),
                             }
-                            _ => Err(Error::BadArg),
-                        },
+                        }
                         _ => Err(Error::BadArg),
                     };
                 }

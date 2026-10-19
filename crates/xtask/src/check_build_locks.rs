@@ -100,9 +100,10 @@ pub(crate) fn cmd_check_build_locks() -> Result<(), String> {
 
     // Every lock is audited even after one fails: they go stale as a family, so
     // reporting the first alone would understate the work by eight.
+    let version = workspace_version(&root)?;
     let mut failures = Vec::new();
     for lock in &locks {
-        if let Err(report) = audit_lock(&root, lock, scratch.path()) {
+        if let Err(report) = audit_lock(&root, lock, scratch.path(), &version) {
             failures.push((lock.manifest.clone(), report));
         }
     }
@@ -222,13 +223,13 @@ fn committed_build_locks(root: &Path) -> Result<Vec<BuildLock>, String> {
 }
 
 /// Verify one committed lock, returning a rendered report when it is stale.
-fn audit_lock(root: &Path, lock: &BuildLock, scratch: &Path) -> Result<(), String> {
+fn audit_lock(root: &Path, lock: &BuildLock, scratch: &Path, version: &str) -> Result<(), String> {
     let probe = scratch.join(probe_directory_name(&lock.lock));
     std::fs::create_dir_all(probe.join("src"))
         .map_err(|error| format!("cannot create the probe crate directory: {error}"))?;
     std::fs::write(
         probe.join("Cargo.toml"),
-        probe_manifest(root, &lock.manifest)?,
+        probe_manifest(root, &lock.manifest, version)?,
     )
     .map_err(|error| format!("cannot write the probe manifest: {error}"))?;
     std::fs::write(probe.join("src/main.rs"), "fn main() {}\n")
@@ -305,7 +306,7 @@ fn resolve(probe: &Path, locked: bool) -> Result<std::process::Output, String> {
 /// native crate entries, and the same three conditional `[patch.crates-io]`
 /// redirects. Paths point at this checkout rather than an unpacked copy, which
 /// a lockfile cannot distinguish.
-fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
+fn probe_manifest(root: &Path, manifest_rel: &Path, version: &str) -> Result<String, String> {
     let manifest_path = root.join(manifest_rel);
     let manifest_dir = manifest_path
         .parent()
@@ -335,7 +336,6 @@ fn probe_manifest(root: &Path, manifest_rel: &Path) -> Result<String, String> {
             .map(|f| (*f).to_owned()),
     );
 
-    let version = workspace_version(root)?;
     let mut dependencies = format!(
         "dreamvm-cli = {{ version = \"={version}\", path = {}, default-features = false, \
          features = [{}] }}\n\
@@ -676,8 +676,9 @@ mod tests {
     #[test]
     fn committed_manifests_only_name_profiles_the_probe_understands() {
         let root = workspace_root().expect("workspace root");
+        let version = workspace_version(&root).expect("workspace version");
         for lock in committed_build_locks(&root).expect("enumerate committed build locks") {
-            probe_manifest(&root, &lock.manifest)
+            probe_manifest(&root, &lock.manifest, &version)
                 .unwrap_or_else(|error| panic!("{}: {error}", lock.manifest.display()));
         }
     }
@@ -799,7 +800,8 @@ mod tests {
         std::fs::write(&manifest, format!(
             "[runtime]\nprofile = \"elixir\"\n[[native.crates]]\nname = \"probe-native\"\nversion = \"0.1.0\"\nrustler_shim = {rustler_shim}\nfeatures = [{features}]\n"
         )).expect("write authored manifest input");
-        probe_manifest(&root, &manifest).expect("probe manifest")
+        let version = workspace_version(&root).expect("workspace version");
+        probe_manifest(&root, &manifest, &version).expect("probe manifest")
     }
 
     /// The probe must reproduce the generator's conditional patches: a native

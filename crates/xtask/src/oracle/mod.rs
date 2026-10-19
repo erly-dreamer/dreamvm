@@ -354,8 +354,14 @@ pub(crate) fn verify_resolved_otp_version(workspace_root: &Path) -> Result<Strin
     Ok(actual)
 }
 
-pub(crate) fn compile_term_formatter(workspace_root: &Path) -> Result<tempfile::TempDir, String> {
-    const FORMATTER_SRC: &str = r##"-module(dream_oracle_fmt).
+pub(crate) fn compile_term_formatter(
+    workspace_root: &Path,
+) -> Result<&'static tempfile::TempDir, String> {
+    static CACHED: std::sync::OnceLock<Result<tempfile::TempDir, String>> =
+        std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            const FORMATTER_SRC: &str = r##"-module(dream_oracle_fmt).
 -export([fmt/1]).
 fmt(T) -> lists:flatten(f(T)).
 f(B) when is_bitstring(B) ->
@@ -380,34 +386,37 @@ fmt_list([H|T], Acc) ->
   ["[", lists:join(",", lists:reverse([f(H)|Acc])), "|", f(T), "]"].
 "##;
 
-    let dir = tempfile::Builder::new()
-        .prefix("dream-oracle-fmt-")
-        .tempdir()
-        .map_err(|e| format!("creating temp dir for the oracle formatter: {e}"))?;
-    let src_path = dir.path().join("dream_oracle_fmt.erl");
-    std::fs::write(&src_path, FORMATTER_SRC)
-        .map_err(|e| format!("writing the oracle formatter source: {e}"))?;
+            let dir = tempfile::Builder::new()
+                .prefix("dream-oracle-fmt-")
+                .tempdir()
+                .map_err(|e| format!("creating temp dir for the oracle formatter: {e}"))?;
+            let src_path = dir.path().join("dream_oracle_fmt.erl");
+            std::fs::write(&src_path, FORMATTER_SRC)
+                .map_err(|e| format!("writing the oracle formatter source: {e}"))?;
 
-    let out = mise_in_workspace(workspace_root)
-        .args([
-            "exec",
-            "--",
-            "erlc",
-            "-o",
-            &dir.path().display().to_string(),
-            &src_path.display().to_string(),
-        ])
-        .output()
-        .map_err(|e| format!("spawning erlc for the oracle formatter: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "erlc failed compiling the oracle formatter (exit {}):\n{}",
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+            let out = mise_in_workspace(workspace_root)
+                .args([
+                    "exec",
+                    "--",
+                    "erlc",
+                    "-o",
+                    &dir.path().display().to_string(),
+                    &src_path.display().to_string(),
+                ])
+                .output()
+                .map_err(|e| format!("spawning erlc for the oracle formatter: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "erlc failed compiling the oracle formatter (exit {}):\n{}",
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
 
-    Ok(dir)
+            Ok(dir)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// True if `mise` is on PATH and functional in the workspace.
