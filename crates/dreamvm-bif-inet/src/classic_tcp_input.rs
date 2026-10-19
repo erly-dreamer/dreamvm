@@ -674,7 +674,12 @@ impl ClassicTcpInput {
             // Register before checking durable terminal state. A close between
             // polls cannot strand a read-half handoff or a selected input wait.
             let stopped = self.stopped.as_mut().poll(cx);
-            if let Err(error) = self.inner.preflight_current_input() {
+            let terminal = if request_length.is_some() {
+                self.inner.preflight_current_input()
+            } else {
+                self.inner.peek_current_input()
+            };
+            if let Err(error) = terminal {
                 return Poll::Ready(ClassicTcpInputEvent::Error(error));
             }
             if stopped.is_ready() {
@@ -747,7 +752,11 @@ impl ClassicTcpInput {
                         }
                         Ok(event) => event,
                         Err(error) => {
-                            let error = if self.current_role() == crate::TcpRole::Connected {
+                            // An active socket's error settles once, with active
+                            // delivery, in `publish_active_input`.
+                            let error = if self.current_role() == crate::TcpRole::Connected
+                                && self.is_passive()
+                            {
                                 crate::resource::finish_classic_input_error(&self.inner, error)
                             } else {
                                 error

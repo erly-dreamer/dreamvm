@@ -111,6 +111,49 @@ pub(super) fn normalized_terminal(
 }
 
 impl SocketInner {
+    /// OTP's `TCP_REQ_RECV` on a descriptor that is no longer connected answers
+    /// the delayed `closed` (or shown `econnreset`) a failed send left behind
+    /// before it falls back to `enotconn` (inet_drv.c:12270-12285).
+    pub(crate) fn take_delayed_read_reason(&self) -> Option<&'static str> {
+        let mut terminal = self
+            .io_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let reason = terminal.delayed_read.take()?;
+        terminal.delayed_write = None;
+        Some(match reason {
+            TerminalReason::ConnectionReset => "econnreset",
+            TerminalReason::Closed | TerminalReason::PacketTooLarge => "closed",
+        })
+    }
+
+    /// The terminal state a receive would observe, without delivering a delayed
+    /// result. An input poll with no receive outstanding must leave the delayed
+    /// `closed`/`econnreset` for the next `recv`, as OTP's flag stays set until
+    /// `TCP_REQ_RECV` clears it.
+    pub(crate) fn peek_current_input(&self) -> Result<(), std::io::Error> {
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(socket_closed_error());
+        }
+        let terminal = self
+            .io_terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(reason) = terminal.delayed_read {
+            return Err(reason.into_error());
+        }
+        if terminal.read_half_closed && !terminal.read_closed {
+            return Err(TerminalReason::Closed.into_error());
+        }
+        if terminal.read_closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket is not connected",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn preflight_current_input(&self) -> Result<(), std::io::Error> {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Err(socket_closed_error());

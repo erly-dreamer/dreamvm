@@ -3873,7 +3873,9 @@ fn validate_classic_tcp_receive(
         })
         .map_err(|_| atom_closed())?;
     if *inner.role.lock().expect("TCP role mutex poisoned") != crate::resource::TcpRole::Connected {
-        return Err(erly_symbols::Atom::known("enotconn"));
+        return Err(erly_symbols::Atom::known(
+            inner.take_delayed_read_reason().unwrap_or("enotconn"),
+        ));
     }
     let frame_mode = FrameMode::from_packet_mode(&packet);
     if inner
