@@ -1587,7 +1587,31 @@ impl FragmentCopyPlan {
                     continue;
                 }
                 match root.shape() {
-                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                    FragmentObjectShape::Tuple
+                    | FragmentObjectShape::Cons
+                    | FragmentObjectShape::Fun
+                    | FragmentObjectShape::FlatMap
+                    | FragmentObjectShape::HamtMap => {
+                        // Discovery walks a map's or fun's own fields only when its
+                        // children live in this plan. A literal or joined HAMT keeps
+                        // them in other sources, where they are exported roots.
+                        let module_literal_hamt = module_literal_lineage
+                            .and_then(|lineage| lineage.representation(root))
+                            .is_some_and(|representation| {
+                                matches!(
+                                    representation,
+                                    ModuleLiteralMapRepresentation::Hamt { .. }
+                                )
+                            });
+                        let manifest_hamt = root.shape() == FragmentObjectShape::HamtMap
+                            && source.has_joined_persistent_map(root).map_err(|_| {
+                                FragmentHeapCopyRejection::MapSemantics(
+                                    PersistentMapRejection::InvalidFragmentProjection,
+                                )
+                            })?;
+                        if module_literal_hamt || manifest_hamt {
+                            continue;
+                        }
                         let fields = source
                             .storage()
                             .object_fields(root)
@@ -1612,8 +1636,11 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::BigInt
                     | FragmentObjectShape::Float
                     | FragmentObjectShape::Binary
-                    | FragmentObjectShape::BitBinary => {}
-                    _ => opaque = true,
+                    | FragmentObjectShape::BitBinary
+                    | FragmentObjectShape::Resource
+                    | FragmentObjectShape::MagicRef => {}
+                    // A native record's children are enumerated by its own planner.
+                    FragmentObjectShape::NativeRecord => opaque = true,
                 }
             }
             if !opaque {
