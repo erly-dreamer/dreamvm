@@ -609,12 +609,11 @@ impl EnvelopeProbe {
                     .try_reserve_exact(3)
                     .map_err(|_| EnvelopeProbeNext::Storage)?;
                 #[cfg(feature = "selected-envelope-complete-role-preflight")]
-                let reference = match self
-                    .get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)?
-                {
-                    EnvelopeHeader::Ref(reference) => reference,
-                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
-                };
+                let reference =
+                    match self.get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)? {
+                        EnvelopeHeader::Ref(reference) => reference,
+                        _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                    };
                 #[cfg(not(feature = "selected-envelope-complete-role-preflight"))]
                 let reference = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
                     EnvelopeHeader::Ref(reference) => reference,
@@ -997,12 +996,11 @@ impl EnvelopeProbe {
                 .try_reserve_exact(2)
                 .map_err(|_| EnvelopeProbeNext::Storage)?;
             #[cfg(feature = "selected-envelope-complete-role-preflight")]
-            let mref = match self
-                .get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)?
-            {
-                EnvelopeHeader::Ref(reference) => reference,
-                _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
-            };
+            let mref =
+                match self.get_retained_reference(root.tuple_field(1).map_err(storage)?, 1)? {
+                    EnvelopeHeader::Ref(reference) => reference,
+                    _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
+                };
             #[cfg(not(feature = "selected-envelope-complete-role-preflight"))]
             let mref = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
                 EnvelopeHeader::Ref(reference) => reference,
@@ -1090,9 +1088,7 @@ impl EnvelopeProbe {
                     let payload = root.tuple_field(2).map_err(storage)?;
                     let _ = self.get(payload.clone())?;
                     let Some(call) = call else {
-                        return Ok(SelectedEnvelopePlan::Ready(
-                            SelectedDeliveryDraft::foreign(),
-                        ));
+                        return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign()));
                     };
                     let mut roles = Vec::new();
                     roles
@@ -1121,16 +1117,14 @@ impl EnvelopeProbe {
                     .map_err(storage)?;
                 let _ = self.get(payload.clone())?;
                 return Ok(match draft.kind {
-                    OpenGenServerDraftKind::Call { reply, .. } => {
-                        SelectedEnvelopePlan::Typed {
-                            payload: root.tuple_field(2).map_err(storage)?,
-                            finish: DecodeFinish::Call(reply),
-                            roles: {
-                                draft.roles.truncate(1);
-                                draft.roles
-                            },
-                        }
-                    }
+                    OpenGenServerDraftKind::Call { reply, .. } => SelectedEnvelopePlan::Typed {
+                        payload: root.tuple_field(2).map_err(storage)?,
+                        finish: DecodeFinish::Call(reply),
+                        roles: {
+                            draft.roles.truncate(1);
+                            draft.roles
+                        },
+                    },
                     OpenGenServerDraftKind::Cast { .. } => SelectedEnvelopePlan::Typed {
                         payload: root.tuple_field(1).map_err(storage)?,
                         finish: DecodeFinish::Cast,
@@ -1206,12 +1200,11 @@ impl EnvelopeProbe {
                 .try_reserve_exact(2)
                 .map_err(|_| EnvelopeProbeNext::Storage)?;
             #[cfg(feature = "selected-envelope-complete-role-preflight")]
-            let subscription = match self
-                .get_retained_reference(root.tuple_field(0).map_err(storage)?, 1)?
-            {
-                EnvelopeHeader::Ref(reference) => reference,
-                _ => return Ok(info()),
-            };
+            let subscription =
+                match self.get_retained_reference(root.tuple_field(0).map_err(storage)?, 1)? {
+                    EnvelopeHeader::Ref(reference) => reference,
+                    _ => return Ok(info()),
+                };
             #[cfg(not(feature = "selected-envelope-complete-role-preflight"))]
             let subscription = match self.get_reference(root.tuple_field(0).map_err(storage)?)? {
                 EnvelopeHeader::Ref(reference) => reference,
