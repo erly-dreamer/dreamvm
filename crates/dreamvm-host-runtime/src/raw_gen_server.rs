@@ -410,11 +410,7 @@ impl<'a> Context<'a> {
     /// the message cannot be represented by DREAM, or
     /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
-        let dest = send_destination(
-            &destination,
-            self.host_op_tx.identity_domain(),
-            &self.host_op_tx.live_node(),
-        )
+        let dest = send_destination(&destination, self.host_op_tx)
         .ok_or_else(|| EffectError::InvalidDestination(destination))?;
 
         self.queue_selected_send(dest, &message)
@@ -665,11 +661,11 @@ pub enum EffectError {
 
 fn send_destination(
     destination: &EtfTerm,
-    identity_domain: &dreamvm_term::VmIdentityDomain,
-    local_node: &erly_symbols::NodeName,
+    host_op_tx: &RuntimeHostEffects,
 ) -> Option<SendDest> {
     match destination {
         EtfTerm::Pid(pid) => {
+            let identity_domain = host_op_tx.identity_domain();
             let pid = identity_domain.classify_pid(pid.clone(), None).ok()?;
             if pid.local_parts(identity_domain).is_some() {
                 Some(SendDest::LocalPid(pid))
@@ -683,7 +679,7 @@ fn send_destination(
                 return None;
             };
             let node = erly_symbols::NodeName::from_atom(node.clone()).ok()?;
-            if &node == local_node {
+            if node == host_op_tx.live_node() {
                 Some(SendDest::LocalName(name.clone()))
             } else {
                 Some(SendDest::RemoteName {
