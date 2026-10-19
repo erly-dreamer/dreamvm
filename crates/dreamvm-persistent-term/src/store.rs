@@ -491,11 +491,11 @@ impl PersistentTermTable {
         Ok(PersistentTermReleaseFanout::Target(result))
     }
 
-    /// Bound one dispatcher pass by the removed bindings already queued.
+    /// Whether the original dispatcher still owes a captured target or source.
     #[must_use]
     #[doc(hidden)]
-    pub fn pending_retired_value_count(&self) -> usize {
-        self.read().releases.len()
+    pub fn has_pending_retired_values(&self) -> bool {
+        !self.read().releases.is_empty()
     }
 
     /// Atomically replace the current table with one empty same-VM version.

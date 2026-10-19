@@ -4,93 +4,67 @@ use crate::process_kernel::*;
 
 enum LiteralReleaseTargetAttempt {
     Accepted,
-    Source(bool, dreamvm_term::ResidentPersistentTermRelease),
+    Source(dreamvm_term::ResidentPersistentTermRelease),
     Delivery(dreamvm_process::PreparedResidentSignalDelivery),
-    Incident(bool, crate::host_attachment::HostPanic),
+    Incident(crate::host_attachment::HostPanic),
 }
 
 impl ProcessKernel {
-    /// Advance the original table cursor through its captured target set.
+    /// Attempt one original captured target in this scheduler service pass.
     pub(crate) fn drive_persistent_literal_releases(&mut self) -> bool {
         use dreamvm_persistent_term::PersistentTermReleaseFanout as Step;
         let Some(table) = self.persistent_term_table.clone() else {
             return false;
         };
-        let count = table.pending_retired_value_count();
         let owner = std::cell::RefCell::new(self);
-        for _ in 0..count {
-            loop {
-                let step = table.with_next_retired_value_target(
-                    || owner.borrow().state.try_live_pids(),
-                    |pid, source, accepted| {
-                        let mut owner = owner.borrow_mut();
-                        let route = match owner.state.prepare_resident_delivery_route(pid) {
-                            Ok(Some(route)) => route,
-                            Ok(None) => {
-                                // Only the canonical directory's absence ends
-                                // this exact target without a publication.
-                                accepted();
-                                return LiteralReleaseTargetAttempt::Source(true, source);
-                            }
-                            Err(()) => return LiteralReleaseTargetAttempt::Source(false, source),
-                        };
-                        let delivery = match route.prepare_persistent_term_release_request(source) {
-                            Ok(delivery) => delivery,
-                            Err(source) => {
-                                return LiteralReleaseTargetAttempt::Source(false, source);
-                            }
-                        };
-                        let mut committed = false;
-                        let outcome = owner.with_resident_owner(|context| {
-                            dreamvm_process::commit_prepared_resident_literal_release_with(
-                                context,
-                                delivery,
-                                |_| {
-                                    accepted();
-                                    committed = true;
-                                },
-                            )
-                        });
-                        match outcome {
-                            Ok(Ok(())) => LiteralReleaseTargetAttempt::Accepted,
-                            Ok(Err(delivery)) => LiteralReleaseTargetAttempt::Delivery(delivery),
-                            Err(incident) => {
-                                LiteralReleaseTargetAttempt::Incident(committed, incident)
-                            }
-                        }
-                    },
-                );
-                let retry = match step {
-                    Err(_) | Ok(Step::Empty) => return table.pending_retired_value_count() != 0,
-                    Ok(Step::Complete(source)) => {
-                        retire_persistent_literal_release(source);
-                        break;
+        let step = table.with_next_retired_value_target(
+            || owner.borrow().state.try_live_pids(),
+            |pid, source, accepted| {
+                let mut owner = owner.borrow_mut();
+                let route = match owner.state.prepare_resident_delivery_route(pid) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        // Only canonical directory absence ends this target
+                        // without its original ingress publication.
+                        accepted();
+                        return LiteralReleaseTargetAttempt::Source(source);
                     }
-                    Ok(Step::Target(LiteralReleaseTargetAttempt::Accepted)) => false,
-                    Ok(Step::Target(LiteralReleaseTargetAttempt::Source(committed, source))) => {
-                        retire_persistent_literal_release(source);
-                        !committed
-                    }
-                    Ok(Step::Target(LiteralReleaseTargetAttempt::Delivery(delivery))) => {
-                        if let Some(incident) = retire_selected_send_values(delivery) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        true
-                    }
-                    Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(
-                        committed,
-                        incident,
-                    ))) => {
-                        crate::host_attachment::retire_panic_contained(incident);
-                        !committed
-                    }
+                    Err(()) => return LiteralReleaseTargetAttempt::Source(source),
                 };
-                if retry {
-                    return true;
+                let delivery = match route.prepare_persistent_term_release_request(source) {
+                    Ok(delivery) => delivery,
+                    Err(source) => return LiteralReleaseTargetAttempt::Source(source),
+                };
+                match owner.with_resident_owner(|context| {
+                    dreamvm_process::commit_prepared_resident_literal_release_with(
+                        context,
+                        delivery,
+                        |_| accepted(),
+                    )
+                }) {
+                    Ok(Ok(())) => LiteralReleaseTargetAttempt::Accepted,
+                    Ok(Err(delivery)) => LiteralReleaseTargetAttempt::Delivery(delivery),
+                    Err(incident) => LiteralReleaseTargetAttempt::Incident(incident),
+                }
+            },
+        );
+        match step {
+            Err(_) | Ok(Step::Empty) | Ok(Step::Target(LiteralReleaseTargetAttempt::Accepted)) => {}
+            Ok(
+                Step::Complete(source) | Step::Target(LiteralReleaseTargetAttempt::Source(source)),
+            ) => {
+                retire_persistent_literal_release(source);
+            }
+            Ok(Step::Target(LiteralReleaseTargetAttempt::Delivery(delivery))) => {
+                if let Some(incident) = retire_selected_send_values(delivery) {
+                    crate::host_attachment::retire_panic_contained(incident);
                 }
             }
+            Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(incident))) => {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
-        table.pending_retired_value_count() != 0
+        table.has_pending_retired_values()
     }
 
     /// Withdraw the retained relationship at the current HostOp FIFO head.
@@ -3649,10 +3623,7 @@ impl ProcessKernel {
 pub(super) fn retire_persistent_literal_release(
     source: dreamvm_term::ResidentPersistentTermRelease,
 ) {
-    let (key, value) = source.into_original_roots();
-    for root in [key, value] {
-        if let Some(incident) = retire_selected_send_values(root) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
+    if let Err(incident) = crate::run_loop::retire_persistent_literal_source(source) {
+        crate::host_attachment::retire_panic_contained(incident);
     }
 }

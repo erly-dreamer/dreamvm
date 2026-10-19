@@ -13024,6 +13024,20 @@ fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<(
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
+    #[cfg(feature = "beam")]
+    if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut execution
+        && let Some(pending) = task
+            .pending_post_dispatch_gc
+            .as_mut()
+            .and_then(|seat| seat[0].as_mut())
+        && let Err(incident) = pending.retire_literal_source()
+    {
+        if first.is_none() {
+            first = Some(incident);
+        } else {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
     catch_terminal_drop(execution, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
 

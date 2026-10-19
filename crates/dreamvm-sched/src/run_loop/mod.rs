@@ -619,7 +619,7 @@ pub(crate) struct PendingSystemTaskGc {
 pub(crate) enum PendingSystemTaskGcPurpose {
     Requests,
     LiteralRelease {
-        source: dreamvm_term::ResidentPersistentTermRelease,
+        source: Option<dreamvm_term::ResidentPersistentTermRelease>,
         copied: bool,
     },
 }
@@ -639,7 +639,49 @@ pub(crate) enum PendingSelectedGcPhase {
     Cancelled,
 }
 
+impl PendingSystemTaskGcPurpose {
+    fn retire_literal_source(&mut self) -> std::thread::Result<()> {
+        match self {
+            Self::LiteralRelease { source, .. } => source
+                .take()
+                .map_or(Ok(()), retire_persistent_literal_source),
+            Self::Requests => Ok(()),
+        }
+    }
+}
+
+impl Drop for PendingSystemTaskGcPurpose {
+    fn drop(&mut self) {
+        // Normal retirement returns incidents through its original terminal.
+        // Abandoned task and transfer metadata still retire each role.
+        if let Err(incident) = self.retire_literal_source() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+pub(crate) fn retire_persistent_literal_source(
+    source: dreamvm_term::ResidentPersistentTermRelease,
+) -> std::thread::Result<()> {
+    let mut first = None;
+    let (key, value) = source.into_original_roots();
+    for root in [key, value] {
+        crate::process_kernel::retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root))),
+            &mut first,
+        );
+    }
+    first.map_or(Ok(()), Err)
+}
+
 impl PendingGc {
+    pub(crate) fn retire_literal_source(&mut self) -> std::thread::Result<()> {
+        match self {
+            Self::SystemTask(pending) => pending.purpose.retire_literal_source(),
+            Self::PostDispatch(_) => Ok(()),
+        }
+    }
+
     pub(crate) fn is_literal_release(&self) -> bool {
         matches!(
             self,

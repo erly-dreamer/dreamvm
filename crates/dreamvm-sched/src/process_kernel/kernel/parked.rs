@@ -2622,11 +2622,13 @@ impl ProcessKernel {
                     };
                     let purpose = if literal_release {
                         Purpose::LiteralRelease {
-                            source: resident
-                                .process_mut()
-                                .take_ready_persistent_literal_release()
-                                .expect("the original ready request moves after admission")
-                                .source,
+                            source: Some(
+                                resident
+                                    .process_mut()
+                                    .take_ready_persistent_literal_release()
+                                    .expect("the original ready request moves after admission")
+                                    .source,
+                            ),
                             copied: false,
                         }
                     } else {
@@ -2730,14 +2732,8 @@ impl ProcessKernel {
                 {
                     retain_first_panic(trace.retire(), &mut first);
                 }
-                if let Some(PendingGc::SystemTask(pending)) =
-                    seat.as_mut().and_then(|seat| seat[0].as_mut())
-                {
-                    if let Purpose::LiteralRelease { source, .. } =
-                        std::mem::replace(&mut pending.purpose, Purpose::Requests)
-                    {
-                        super::signals::retire_persistent_literal_release(source);
-                    }
+                if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
+                    retain_first_panic(pending.retire_literal_source(), &mut first);
                 }
                 retain_first_panic(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(seat))),
@@ -2949,6 +2945,9 @@ impl ProcessKernel {
                     task.pending_post_dispatch_gc = Some(seat);
                     return Some(false);
                 }
+                let source = source
+                    .as_ref()
+                    .expect("an unfinished literal copy retains its source");
                 let root_plan = RootCountPlan::running(
                     resident.process(),
                     &task.interp,

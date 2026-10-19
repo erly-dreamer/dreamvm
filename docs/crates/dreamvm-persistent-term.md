@@ -123,6 +123,12 @@ reservation, unread-message purpose and late ingress/private-birth cutoff
 remain unfinished. This partial runtime join does not qualify borrowing for
 publication.
 
+Each dispatcher pass attempts one captured target or retires one completed
+table source. The same cursor remains retry authority. Normal and fatal target
+retirement withdraw each literal source's key and value at the original
+post-loan resident-body boundary. Abandoned task and owner-transfer metadata
+retain independent contained retirement for those roles as well.
+
 The target operations have distinct copy purposes. `handle_cla` in
 `erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
 and copies their retained literal objects into each message's own heap
