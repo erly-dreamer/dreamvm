@@ -10191,66 +10191,9 @@ impl RegionSetOwner {
         &self,
         geometry: Option<&SegmentGeometry>,
     ) -> RegionSetHeapWordObservation {
-        let source = LiveB5Source::open_detach_in(self, geometry)
-            .expect("a published RegionSet retains checked physical storage");
-        let mut words = RegionSetHeapWordObservation {
-            young_words: source.descriptor.young_len,
-            young_fragment_words: source.descriptor.young_fragment_words,
-            old_words: source.descriptor.old_len,
-            young_survivor_words: source.descriptor.young_survivor_words,
-        };
-        let (owner_generation, scope_epoch) = self
-            .owner_identity()
-            .expect("a published RegionSet retains its original identity");
-        for index in 0..source.descriptor.cold_len {
-            let (slot, plan, record) = source
-                .record_pointer(index)
-                .expect("a published cold slot retains its checked record");
-            if !matches!(
-                plan.kind,
-                DescriptorRecordKind::ResidentBigInt
-                    | DescriptorRecordKind::ResidentFloat
-                    | DescriptorRecordKind::ResidentRef
-                    | DescriptorRecordKind::ResidentPort
-                    | DescriptorRecordKind::ResidentPid
-            ) {
-                continue;
-            }
-            let reference = DescriptorReference {
-                one_based_slot: NonZeroU32::new(
-                    u32::try_from(index + 1).expect("cold slot fits its word"),
-                )
-                .unwrap(),
-                owner_generation,
-                scope_epoch,
-                generation: slot.generation,
-                kind: plan.kind,
-            };
-            let projected = self
-                .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
-                .expect("a published qualified record retains its validated payload");
-            let count = match projected {
-                ResidentDescriptorView::BigInt(integer) => {
-                    normalized_bigint_heap_words(integer.limbs.len())
-                        .expect("an allocated integer fits the semantic word quantity")
-                }
-                ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
-                ResidentDescriptorView::Ref(value) => {
-                    usize::try_from(value.identity.beam_heap_words()).unwrap()
-                }
-                ResidentDescriptorView::Port(value) => {
-                    usize::try_from(value.identity.beam_heap_words()).unwrap()
-                }
-                ResidentDescriptorView::Pid(value) => {
-                    usize::try_from(value.identity.beam_heap_words()).unwrap()
-                }
-                _ => unreachable!("the checked slot selects a numeric or identity record"),
-            };
-            words
-                .include_cold(slot.age, slot.placement, count)
-                .expect("published semantic occupancy fits the address space");
-        }
-        words
+        collection::semantic_heap_observation(self, None, false, geometry)
+            .expect("published ordinary objects retain qualified semantic extents")
+            .0
     }
 
     /// Return occupied cold record storage in machine words.

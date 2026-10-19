@@ -1706,3 +1706,211 @@ fn validate_direct_tail(
     }
     Ok(())
 }
+
+/// Project the original allocated objects without retaining an observation cache.
+/// A mark view restricts the same census; Fragment-only attribution uses the
+/// original placement metadata rather than an independent mailbox ledger.
+pub(super) fn semantic_heap_observation(
+    owner: &RegionSetOwner,
+    marks: Option<&B5Reachability>,
+    fragment_only: bool,
+    geometry: Option<&SegmentGeometry>,
+) -> Result<(RegionSetHeapWordObservation, [usize; 2]), B5RelocationRejection> {
+    let source = LiveB5Source::open_detach_in(owner, geometry)?;
+    let mut words = RegionSetHeapWordObservation::default();
+    let mut binaries = [0usize; 2];
+    for (space, len) in [
+        (DirectSpace::Young, source.descriptor.young_len),
+        (DirectSpace::Old, source.descriptor.old_len),
+    ] {
+        let mut index = 0usize;
+        while index < len {
+            let end = direct_object_end(&source, space, index)?;
+            let metadata = source.start_metadata(space, index)?;
+            let word = source.direct_root_word(space, index)?;
+            if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1)
+                && (!fragment_only || metadata.placement == HeapObjectPlacement::Fragment)
+                && !source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == word)
+            {
+                let mut count = end - index;
+                if metadata.shape == DirectStartShape::Boxed {
+                    let header = match source.word(space, index)?.decode_control() {
+                        Ok(ObjectStorageControl::Header(header)) => header,
+                        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+                    };
+                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                        source.validate_binary_window(space, index, header)?;
+                        // B5 stores the mode and extent explicitly. OTP uses
+                        // HeapBits2 or SubBits5; the shared BinRef is counted at
+                        // its original descriptor below, not per payload owner.
+                        count = count
+                            .checked_sub(1)
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    }
+                }
+                let age = match space {
+                    DirectSpace::Old => HeapObjectAge::Old,
+                    DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                        HeapObjectAge::Survivor
+                    }
+                    DirectSpace::Young => HeapObjectAge::Fresh,
+                };
+                words.include_cold(age, metadata.placement, count)?;
+            }
+            index = end;
+        }
+    }
+    let (owner_generation, scope_epoch) = owner.owner_identity()?;
+    for index in 0..source.descriptor.cold_len {
+        let (slot, plan, record) = source.record_pointer(index)?;
+        if marks.is_some_and(|marks| marks.descriptors[index] == 0)
+            || (fragment_only && slot.placement != HeapObjectPlacement::Fragment)
+            || source.literal_origins.iter().any(|origin| {
+                matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
+                    if reference.owner_slot() as usize == index + 1)
+            })
+        {
+            continue;
+        }
+        if !matches!(
+            plan.kind,
+            DescriptorRecordKind::ResidentBigInt
+                | DescriptorRecordKind::ResidentFloat
+                | DescriptorRecordKind::ResidentRef
+                | DescriptorRecordKind::ResidentPort
+                | DescriptorRecordKind::ResidentPid
+                | DescriptorRecordKind::ResidentBinaryLease
+        ) {
+            continue;
+        }
+        let reference = DescriptorReference {
+            one_based_slot: NonZeroU32::new(
+                u32::try_from(index + 1)
+                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+            )
+            .unwrap(),
+            owner_generation,
+            scope_epoch,
+            generation: slot.generation,
+            kind: plan.kind,
+        };
+        let value =
+            owner.project_descriptor_at_checked_locus(reference, slot, plan.kind, record)?;
+        let count = match value {
+            ResidentDescriptorView::BigInt(integer) => {
+                normalized_bigint_heap_words(integer.limbs.len())
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+            }
+            ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
+            ResidentDescriptorView::Ref(value) => {
+                usize::try_from(value.identity.beam_heap_words()).unwrap()
+            }
+            ResidentDescriptorView::Port(value) => {
+                usize::try_from(value.identity.beam_heap_words()).unwrap()
+            }
+            ResidentDescriptorView::Pid(value) => {
+                usize::try_from(value.identity.beam_heap_words()).unwrap()
+            }
+            ResidentDescriptorView::BinaryLease(value) => {
+                if value.borrowed_immutable {
+                    continue;
+                }
+                let generation = usize::from(value.generation == BinaryLeaseGeneration::Old);
+                binaries[generation] = binaries[generation]
+                    .checked_add(value.retained_words())
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                3
+            }
+            _ => unreachable!("the selected qualified record has a semantic extent"),
+        };
+        words.include_cold(slot.age, slot.placement, count)?;
+    }
+    Ok((words, binaries))
+}
+
+impl RegionSetOwner {
+    /// Observe current semantic words and binary descriptors under complete roots.
+    ///
+    /// Returns visible generation words, all allocated Fragment words for
+    /// process memory, and young/old binary payload words exclusive to the excluded roots. Only objects
+    /// exclusive to the selected off-heap Inbox roots are hidden from GC-info;
+    /// an ordinary resident reference retains its original attribution.
+    ///
+    /// # Errors
+    /// Returns domain, root, range, scratch or original storage refusal.
+    #[doc(hidden)]
+    pub fn heap_word_observation_for_roots(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        excluded: Option<RegionSetCollectionRootRange>,
+    ) -> Result<(RegionSetHeapWordObservation, usize, [usize; 2]), RegionSetCollectionRejection>
+    {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetCollectionRejection::TermDomain)?;
+        for (index, root) in roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, root)
+                .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
+        }
+        let result = (|| {
+            let (mut visible, _) = semantic_heap_observation(self, None, false, None)?;
+            let mut excluded_binary = [0usize; 2];
+            let fragment_words = visible.young_fragment_words;
+            if let Some(range) = excluded {
+                let end = range
+                    .checked_end(roots.len())
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                let source = LiveB5Source::open(self)?;
+                let (mut marks, mut pending, mut origins, bound) =
+                    new_b5_reachability_trace(&source, roots.len())?;
+                let mut cursor = 0usize;
+                extend_b5_reachability(
+                    &source,
+                    &mut marks,
+                    &mut pending,
+                    &mut cursor,
+                    &mut origins,
+                    bound,
+                    roots
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(index, _)| *index < range.start || *index >= end)
+                        .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+                )?;
+                let (ordinary, ordinary_binary) =
+                    semantic_heap_observation(self, Some(&marks), true, None)?;
+                extend_b5_reachability(
+                    &source,
+                    &mut marks,
+                    &mut pending,
+                    &mut cursor,
+                    &mut origins,
+                    bound,
+                    roots[range.start..end]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, word)| {
+                            (word, RelocationWordLocation::Root(range.start + index))
+                        }),
+                )?;
+                let (combined, combined_binary) =
+                    semantic_heap_observation(self, Some(&marks), true, None)?;
+                let exclusive = combined.checked_difference(ordinary)?;
+                visible = visible.checked_difference(exclusive)?;
+                for generation in 0..2 {
+                    excluded_binary[generation] = combined_binary[generation]
+                        .checked_sub(ordinary_binary[generation])
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                }
+            }
+            Ok((visible, fragment_words, excluded_binary))
+        })();
+        result.map_err(map_production_collection_rejection)
+    }
+}
