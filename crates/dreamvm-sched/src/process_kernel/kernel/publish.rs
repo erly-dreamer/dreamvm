@@ -3054,6 +3054,9 @@ impl ProcessKernel {
                         crate::resident_store::ResidentRootAuthorityBlock::Execution(_) => {
                             ResidentMailboxPublicationFailure::UnsupportedExecution
                         }
+                        crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease => {
+                            ResidentMailboxPublicationFailure::RootInventory
+                        }
                     })?
             }
             ResidentExecutionKind::Fiber

@@ -748,6 +748,9 @@ impl ProcessKernel {
                 Err(crate::resident_store::ResidentRootAuthorityBlock::Execution(_)) => {
                     Err(ResidentMailboxPublicationFailure::UnsupportedExecution)
                 }
+                Err(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease) => {
+                    Err(ResidentMailboxPublicationFailure::RootInventory)
+                }
             };
 
         let (outcome, wake, disposition) = match transaction {

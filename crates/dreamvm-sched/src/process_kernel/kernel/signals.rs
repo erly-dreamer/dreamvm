@@ -114,7 +114,12 @@ impl ProcessKernel {
             retire_persistent_literal_release(source);
             return Ok(true);
         }
-        if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost) {
+        let rust_host = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost);
+        if rust_host
+            && self
+                .with_resident(pid, dreamvm_process::Process::persistent_literal_release_freezes_source)
+                .unwrap_or(false)
+        {
             return self.complete_rust_host_persistent_literal_release(pid);
         }
         debug_assert_ne!(
@@ -148,7 +153,12 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("literal absence restores its exact resident");
-        let Some(source) = source? else {
+        let source = match source {
+            Ok(source) => source,
+            Err(()) if rust_host => return self.complete_rust_host_persistent_literal_release(pid),
+            Err(()) => return Err(()),
+        };
+        let Some(source) = source else {
             return Ok(false);
         };
         retire_persistent_literal_release(source);
