@@ -525,21 +525,19 @@ impl ReservedBeamProcess<'_> {
             })?;
             // The old guard contains retired cells by design. The next loop
             // captures the newly installed X roots, never that old cohort.
-            if let Some(arguments) = arguments {
-                if let Some(incident) =
+            if let Some(arguments) = arguments
+                && let Some(incident) =
                     crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
-                {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-            }
-        };
-        let _ = resident.commit();
-        if let Some(arguments) = arguments {
-            if let Some(incident) =
-                crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
             {
                 crate::host_attachment::retire_panic_contained(incident);
             }
+        };
+        let _ = resident.commit();
+        if let Some(arguments) = arguments
+            && let Some(incident) =
+                crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
+        {
+            crate::host_attachment::retire_panic_contained(incident);
         }
         Ok(pid)
     }

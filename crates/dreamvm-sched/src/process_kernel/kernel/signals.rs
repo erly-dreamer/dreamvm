@@ -3,6 +3,10 @@
 use crate::process_kernel::*;
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an unaccepted delivery returns its original preallocated carrier for off-loan retirement"
+)]
 enum LiteralReleaseTargetAttempt {
     Accepted,
     Source(dreamvm_term::ResidentPersistentTermRelease),
