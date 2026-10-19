@@ -10,13 +10,13 @@ enum LiteralReleaseTargetAttempt {
 }
 
 impl ProcessKernel {
-    /// Finish a native target that has no installed reference to this source.
+    /// Advance the original accepted native literal-release front.
     ///
-    /// This borrows the actual resident heap, independently of its execution
-    /// home. Taskless unread messages use their original complete inventory
-    /// before resident-reference selection, without recording a collection.
+    /// Taskless unread messages use their complete inventory without an
+    /// invented collection. Active RustHost references use the same native
+    /// root owner, retaining completed Major progress through copy retries.
     #[cfg(feature = "beam")]
-    pub(crate) fn complete_unreferenced_persistent_literal_release(
+    pub(crate) fn complete_native_persistent_literal_release(
         &mut self,
         pid: &DreamPid,
     ) -> Result<bool, ()> {
@@ -2142,7 +2142,7 @@ impl ProcessKernel {
                     })
                     .unwrap_or((false, false, false));
                 if literal_pending {
-                    match self.complete_unreferenced_persistent_literal_release(pid) {
+                    match self.complete_native_persistent_literal_release(pid) {
                         Ok(true) => {
                             progressed = true;
                             continue;
@@ -2288,7 +2288,7 @@ impl ProcessKernel {
                     break;
                 }
                 progressed = true;
-                match self.complete_unreferenced_persistent_literal_release(pid) {
+                match self.complete_native_persistent_literal_release(pid) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(()) => break,

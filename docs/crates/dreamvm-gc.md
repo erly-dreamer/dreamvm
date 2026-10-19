@@ -1125,3 +1125,24 @@ internal PID/Port zero-word quantities and exact heap/fragment placement.
 Identity age and exclusive-root subtraction use the same original slot facts.
 Remaining cold, literal and off-heap lifetime geometry is not established by
 these controls.
+
+The native persistent-literal owner shares lexical physical relocation through
+one complete-root implementation with an optional current-dispatch capability.
+A native caller supplies its original root inventory rather than fabricating a
+BEAM capability. The accepted task retains its completed Major; relocation
+refreshes the original roots and postcollection holders without counting
+another GC or settling OLD binary credit.
+
+Unread persistent literal copying uses the existing Message append writer.
+Every committed edge updates the same original import vheap base from its
+allocation report. Both success and later refusal publish the complete roots
+and postcollection holders, and settle the accepted prefix before retry. This
+preserves the original arrival-time policy credit; it does not qualify binary
+pressure timing before message consumption.
+
+Readonly process-info observation admits the same complete root inventory and
+original off-heap mailbox range. It subtracts only exclusive binary words from
+existing policy credit and returns total semantic Fragment storage separately
+for memory. It neither rewrites roots nor runs a postcollection refresh. In
+particular, physical OLD BinRefs created by literal relocation do not acquire
+policy credit merely because an observer visits them.

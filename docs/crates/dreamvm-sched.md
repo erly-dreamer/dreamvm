@@ -1775,6 +1775,38 @@ map is fiber-only. The attachment store does not grant resident mutation, add
 a selector, or make hosts movable. The resident switch places the same exact
 key in `ResidentBody` and supplies `ResidentOps` from `RunLease`.
 
+VM-backed persistent literal release uses that same native root owner. Its
+accepted internal task first copies retired unread message edges with Message
+semantics, then uses the complete-root residual query to select a real Major
+only for resident references. A refused later message edge publishes the safe
+copied prefix and retains the original task. A completed Major is recorded
+once in that front; subsequent OLD literal relocation neither repeats GC
+accounting nor starts a user callback. Dictionary, Inbox, pending native
+operations and external holder roots remain in the original complete inventory.
+
+A pending native receive trace or selected send settles through its original
+service before marking. After Major, ordinary native scopes and peer imports
+refuse mutation until the same literal-release scope finishes or terminal
+withdrawal takes the source. Restored membership precedes original source
+retirement. Startup activation and gate release remain independent of the host
+callback veto, so an inactive attachment with installed origins can become
+active and expose its original complete root inventory. The no-installed-origin
+hint alone can finish absence before activation.
+
+These VM-global sources require the BEAM composition: the runtime table starts
+absent, its sole setter and fanout producer are BEAM-gated, and native-only
+host driving has no table producer. This does not claim a VM-global lifecycle
+for manually constructed standalone Store values.
+
+Native process-info requests for memory or garbage-collection information use
+the same complete root inventory for a readonly semantic observation. Off-heap
+Inbox-exclusive words and binary credit are excluded from GC information;
+process memory includes the full semantic Message Fragment extent. Other
+fields retain their header-only path. Observation preserves the original
+binary policy, including deferred OLD literal-copy credit. Message allocation
+still credits the existing import policy at arrival; low binary-vheap pressure
+before receive is not qualified by this observation boundary.
+
 Root Rust hosts enter that store through one typed scheduler admission.
 Process reservation, off-heap mailbox policy, pending-message tracking,
 native initial-call identity, exit policy, and attachment capacity all complete

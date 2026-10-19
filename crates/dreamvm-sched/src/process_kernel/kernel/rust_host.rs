@@ -2552,7 +2552,7 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                    let observation = if selected_process_info_requires_heap_inventory(&parsed) {
+                    let observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
                         let off_heap = process.flags.message_queue_data_off_heap;
                         let plan = RootCountPlan::rust_host(process);
                         let authorities = RustHostResidentRootAuthorities {

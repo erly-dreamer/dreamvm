@@ -1941,8 +1941,16 @@ public predecessor positions and every later accepted task. The release's
 unmarked dependency captures one original persistent-term holder generation;
 the same generation may finish, but later calls cannot replace that dependency
 and prolong the wait. Target exit retires each removed entry's original key
-and value independently outside the owner loan. Runtime release scheduling,
-collection execution and late-admission fences remain unfinished.
+and value independently outside the owner loan. For RustHost execution, the
+same accepted front records whether its original Major has completed. Later
+literal-copy refusal keeps that progress and the same source, without another
+collection debit. The ready request blocks new host callbacks while original
+receive and send settlements retain their service route. Post-Major copy also
+blocks ordinary mutable heap scopes; terminal withdrawal keeps its original
+owner. The native owner publishes any safe unread-message copy prefix before
+retrying that same front, and does not start Major until unread copying ends.
+Other release scheduling and late-admission coverage remains tracked by the
+persistent-term owner.
 
 Selected arrival ownership records an exact count of staged public system-task
 requests beside the ordinary message and signal counts. This is a FIFO-drain
