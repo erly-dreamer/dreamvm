@@ -1145,7 +1145,7 @@ impl HeapParts<'_> {
                 self.policy.binary_vheap_policy = self
                     .policy
                     .binary_vheap_policy
-                    .after_minor(report.young_binary_words, report.old_binary_words);
+                    .after_minor(report.young_binary_words, report.promoted_binary_words);
                 self.policy.minor_gc_count = self.policy.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {

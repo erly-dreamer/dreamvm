@@ -144,6 +144,7 @@ impl RegionSetOwner {
                     cold_references_rewritten: 0,
                     region_set_allocations_live_before_swap: 1,
                     binary_vheap: B5BinaryVHeapScan::default(),
+                    promoted_binary_words: 0,
                     excluded: RegionSetCollectionExcludedReachability::default(),
                 },
                 retirement_incident: None,
@@ -734,6 +735,11 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                promoted_binary_words: if mode == B5CollectionMode::Minor {
+                    reachability.young_binary_survivors.young_words
+                } else {
+                    0
+                },
                 excluded,
             },
             retirement: source.retirement_plan(),

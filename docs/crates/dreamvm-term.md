@@ -931,8 +931,12 @@ retains its exact backing byte extent but contributes no process binary-heap
 charge, including after ordinary collection. A copied snapshot key retains its
 ordinary charged role even when it shares backing with the borrowed value.
 Borrowed leases cannot admit active or pinned writer epochs. This metadata
-does not implement literal release: an actual release must copy retained
-global objects and create charged OLD BinRefs through its target owner.
+does not implement the target release service. The selected stopped relocation
+can consume one retired binding's origins and create owned OLD leases after
+the target's ordinary Major. Physical OLD custody does not immediately credit
+the process binary-vheap policy: Minor adds only actual young promotions, and
+Full recomputes usage. Ordered release, late-message and birth publication
+remain unfinished.
 
 ## Public surface
 

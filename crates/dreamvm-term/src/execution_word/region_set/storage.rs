@@ -2252,6 +2252,9 @@ pub struct RegionSetCollectionReport {
     /// Reachable old-generation binary lease payload words after the selected
     /// generation transition.
     pub old_binary_words: usize,
+    /// Actual charged young-survivor payload words promoted by this Minor.
+    /// Older owned leases can retain a separate process-policy credit.
+    pub promoted_binary_words: usize,
     /// Reachable young-generation BinRef-equivalent lease records.
     pub young_binary_leases: usize,
     /// Reachable old-generation BinRef-equivalent lease records.
@@ -6197,6 +6200,7 @@ struct B5CollectionReport {
     cold_references_rewritten: usize,
     region_set_allocations_live_before_swap: usize,
     binary_vheap: B5BinaryVHeapScan,
+    promoted_binary_words: usize,
     excluded: RegionSetCollectionExcludedReachability,
 }
 
@@ -10562,6 +10566,7 @@ impl RegionSetOwner {
                     roots_rewritten: success.report.roots_rewritten,
                     young_binary_words: success.report.binary_vheap.young_words,
                     old_binary_words: success.report.binary_vheap.old_words,
+                    promoted_binary_words: success.report.promoted_binary_words,
                     young_binary_leases: success.report.binary_vheap.young_leases,
                     old_binary_leases: success.report.binary_vheap.old_leases,
                     excluded: success.report.excluded,
@@ -10698,6 +10703,7 @@ impl RegionSetOwner {
                 roots_rewritten: success.report.roots_rewritten,
                 young_binary_words: success.report.binary_vheap.young_words,
                 old_binary_words: success.report.binary_vheap.old_words,
+                promoted_binary_words: success.report.promoted_binary_words,
                 young_binary_leases: success.report.binary_vheap.young_leases,
                 old_binary_leases: success.report.binary_vheap.old_leases,
                 excluded: success.report.excluded,

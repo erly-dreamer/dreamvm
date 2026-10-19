@@ -50,6 +50,107 @@ fn collect(
 }
 
 #[test]
+fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
+    let vm = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut seed = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let tag = builder.small(7)?;
+        let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; 1024]))?;
+        let value = builder.tuple(&[tag, binary])?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    let original = build(&mut seed, &lease, plan);
+    let value = seed
+        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, original))
+        .unwrap();
+    drop(seed);
+    let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(vm)
+        .put(dreamvm_term::OwnedTerm::portable_small(1).unwrap(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let lookup = || {
+        version
+            .lookup(dreamvm_term::OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let prepared = dreamvm_term::OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![lookup(), lookup()],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("the retained values have no atoms") },
+    )
+    .unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let imported = heap
+        .region_set
+        .install_prepared_same_vm_owned_term_import_batch(
+            &lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(imported.report.replacement_young_binary_words, 0);
+    let mut values = imported.exported_roots.into_vec();
+    let (_replacement, release) = version
+        .erase(dreamvm_term::OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    release.retire();
+    heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Full, |admission| {
+        let mut roots = Rootset::with_capacity(values.len());
+        for value in &mut values {
+            admission.admit(*value).unwrap();
+            roots.push(value);
+        }
+        Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+    })
+    .unwrap();
+    assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), (0, 0));
+    heap.region_set
+        .copy_retired_persistent_literals(&lease, &mut values, &release)
+        .unwrap();
+    assert!(heap.old_len() > 0);
+    assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), (0, 0));
+
+    // OTP's literal-copy pass links owned OLD BinRefs without adding virtual
+    // heap credit. Minor retains that credit; only a later Full recomputes it.
+    for (kind, expected) in [
+        (RegionSetCollectionKind::Minor, (0, 0)),
+        (RegionSetCollectionKind::Full, (128, 0)),
+    ] {
+        heap.collect_with_region_root_inventory(&lease, kind, |admission| {
+            let mut roots = Rootset::with_capacity(values.len());
+            for value in &mut values {
+                admission.admit(*value).unwrap();
+                roots.push(value);
+            }
+            Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+        })
+        .unwrap();
+        assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), expected);
+        assert_eq!(values[0], values[1]);
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(values[0], |value| {
+                    assert_eq!(value.tuple_arity().unwrap(), Some(2));
+                    assert_eq!(
+                        value
+                            .with_tuple_element(1, |binary| binary.as_binary_bytes().unwrap())
+                            .unwrap(),
+                        Some(Some(vec![7; 1024]))
+                    );
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[test]
 fn gc_info_uses_original_integer_age_and_placement_quantities() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();

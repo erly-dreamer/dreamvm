@@ -217,13 +217,19 @@ impl ProcessBinaryVHeapPolicy {
         }
     }
 
-    /// Settle one minor collection from its complete physical usage report.
-    pub(super) fn after_minor(self, bin_vheap: usize, bin_old_vheap: usize) -> Self {
+    /// Retain old credit and add only the actual young survivors promoted.
+    ///
+    /// A Minor does not sweep the old off-heap list. Literal release can create
+    /// owned OLD leases without crediting that list until the next Full sweep.
+    pub(super) fn after_minor(self, bin_vheap: usize, promoted_words: usize) -> Self {
         Self {
             bin_vheap,
             bin_vheap_sz: do_next_bin_vheap_size(bin_vheap, self.bin_vheap_sz)
                 .max(self.min_bin_vheap_size),
-            bin_old_vheap,
+            bin_old_vheap: self
+                .bin_old_vheap
+                .checked_add(promoted_words)
+                .expect("the complete marked census bounds old credit plus promotions"),
             ..self
         }
     }
