@@ -17,6 +17,124 @@ struct MessageLiteralGraft {
 }
 
 impl RegionSetOwner {
+    /// Inspect real resident references after the original unread edge copies.
+    ///
+    /// Complete root values and every allocated ordinary object's fields count,
+    /// including unreachable resident garbage. Immutable-origin object bodies
+    /// belong to their original global backing and are not process references.
+    ///
+    /// # Errors
+    /// Returns an unready source, foreign root, or malformed owner storage.
+    #[doc(hidden)]
+    pub fn contains_retired_persistent_literal_references(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
+    ) -> Result<bool, RegionSetCollectionRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetCollectionRejection::TermDomain)?;
+        if release.is_published()
+            || !release
+                .source()
+                .root
+                .belongs_to_vm(&lease.vm_identity_domain())
+        {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        }
+        let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
+        let selected = |word| {
+            source.literal_origins.iter().any(|entry| {
+                entry.word == word && entry.origin.matches_persistent_source(release.source())
+            })
+        };
+        for (index, root) in roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, root)
+                .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
+            if selected(root) {
+                return Ok(true);
+            }
+        }
+        for (space, len) in [
+            (DirectSpace::Young, source.descriptor.young_len),
+            (DirectSpace::Old, source.descriptor.old_len),
+        ] {
+            let mut index = 0;
+            while index < len {
+                let word = source
+                    .direct_root_word(space, index)
+                    .map_err(map_production_collection_rejection)?;
+                let end = direct_object_end(&source, space, index)
+                    .map_err(map_production_collection_rejection)?;
+                if !source
+                    .literal_origins
+                    .iter()
+                    .any(|entry| entry.word == word)
+                {
+                    let first = match source
+                        .start(space, index)
+                        .map_err(map_production_collection_rejection)?
+                    {
+                        DirectStartShape::Cons => Some(index),
+                        DirectStartShape::Boxed => {
+                            let header = source
+                                .word(space, index)
+                                .map_err(map_production_collection_rejection)?
+                                .decode_control()
+                                .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?;
+                            match header {
+                                ObjectStorageControl::Header(header)
+                                    if header.kind() == ObjectKind::Tuple =>
+                                {
+                                    Some(index + 1)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => return Err(RegionSetCollectionRejection::OwnerStorageInvariant),
+                    };
+                    if let Some(first) = first {
+                        for child in first..end {
+                            let child = source
+                                .word(space, child)
+                                .map_err(map_production_collection_rejection)?
+                                .decode_execution()
+                                .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?;
+                            if selected(child) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                index = end;
+            }
+        }
+        for index in 0..source.descriptor.cold_len {
+            let borrowed = source.literal_origins.iter().any(|entry| {
+                matches!(entry.word.decode(), Ok(DecodedExecutionWord::External(reference))
+                    if reference.owner_slot() as usize == index + 1)
+            });
+            if borrowed {
+                continue;
+            }
+            let mut found = false;
+            Self::visit_unread_descriptor_fields(&source, index, |_, fields| {
+                found |= fields.iter().copied().any(selected);
+                Ok(())
+            })
+            .map_err(|rejection| match rejection {
+                FragmentHeapCopyRejection::Allocation => {
+                    RegionSetCollectionRejection::AllocationFailure
+                }
+                _ => RegionSetCollectionRejection::OwnerStorageInvariant,
+            })?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// Copy only this retired binding's edges in actual unread messages.
     ///
     /// Each index pair is one original payload and its optional live trace label.

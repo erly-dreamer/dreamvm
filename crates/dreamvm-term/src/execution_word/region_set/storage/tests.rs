@@ -7275,6 +7275,16 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
         .unwrap();
     assert_eq!(owner.young_word_len(), before + 4);
+    assert!(
+        owner
+            .contains_retired_persistent_literal_references(&domain.lease, &roots, &release)
+            .unwrap()
+    );
+    assert!(
+        !owner
+            .contains_retired_persistent_literal_references(&domain.lease, &roots[..1], &release)
+            .unwrap()
+    );
     assert_eq!(
         owner.heap_word_observation().young_fragment_words,
         fragment_before + 4
@@ -7455,10 +7465,10 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
 
 #[test]
 fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
-    for kind in [0, 1, 2] {
+    for kind in [0, 1, 2, 3, 4] {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
-        let (value, _probe) = fragments.tuple_root(&[7]);
+        let (value, probe) = fragments.tuple_root(&[7]);
         let version = crate::ResidentPersistentTermStoreVersion::new(domain.vm.clone())
             .put(
                 OwnedTerm::portable_small(1).unwrap(),
@@ -7489,7 +7499,18 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         let copies = if kind == 1 { 33 } else { 2 };
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let value = builder.existing(roots.get(0).unwrap())?;
-            let result = if kind == 2 {
+            let result = if kind == 3 {
+                builder.local_fun(
+                    Atom::known("unread_module"),
+                    domain.vm.mint_pid(0, 0).unwrap(),
+                    2,
+                    3,
+                    -8,
+                    91,
+                    [7; 16],
+                    &[value, value],
+                )?
+            } else if kind == 2 {
                 let module = builder.atom(Atom::known("unread_module"))?;
                 let name = builder.atom(Atom::known("unread_record"))?;
                 let first = builder.atom(Atom::known("first"))?;
@@ -7513,7 +7534,9 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
         )
         .unwrap()
-        .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+        .with_incoming_message_allocation(
+            (kind != 4).then(|| RegionSetIncomingMessageAllocation::new(0)),
+        );
         let built = owner
             .install_prepared_term_build(
                 &domain.lease,
@@ -7537,6 +7560,16 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         owner
             .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
             .unwrap();
+        if kind == 4 {
+            assert_eq!(owner.young_word_len(), before);
+            assert!(
+                owner
+                    .contains_retired_persistent_literal_references(&domain.lease, &[], &release)
+                    .unwrap(),
+                "allocated ordinary garbage fields still require the resident Major"
+            );
+            continue;
+        }
         assert_eq!(owner.young_word_len(), before + copies * 2);
         assert_eq!(
             roots[0], roots[2],
@@ -7546,6 +7579,20 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
             panic!()
         };
+        if kind == 1 {
+            let (_, plan, record) = source
+                .record_pointer((reference.owner_slot() - 1) as usize)
+                .unwrap();
+            assert_eq!(plan.kind, DescriptorRecordKind::HamtMap);
+            // SAFETY: the original checked record selects this exact initialized
+            // HAMT descriptor under the immutable source loan.
+            let map = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+            assert_eq!(
+                map.store.len(),
+                0,
+                "Message HAMT base holds no original Store roots"
+            );
+        }
         let mut children = Vec::new();
         RegionSetOwner::visit_unread_descriptor_fields(
             &source,
@@ -7556,6 +7603,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             },
         )
         .unwrap();
+        drop(source);
         assert!(children.iter().all(|child| *child != roots[1]));
         let mut copied = Vec::new();
         for word in children {
@@ -7580,5 +7628,11 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 })
                 .unwrap();
         }
+        drop(release);
+        drop(version);
+        assert!(
+            probe.upgrade().is_none(),
+            "surrounding Message containers retain no original source roots"
+        );
     }
 }
