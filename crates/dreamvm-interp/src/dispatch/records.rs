@@ -3,13 +3,15 @@
 use crate::*;
 
 #[cfg(feature = "native-record-final-admission-buffers")]
-fn reserve_exact_native_record_buffer<T>(count: usize) -> Result<Vec<T>, InterpError> {
+fn reserve_exact_native_record_buffer<T>(
+    count: usize,
+) -> Result<Vec<T>, PutRecordMaterializationFailure> {
     let mut buffer = Vec::new();
     buffer
         .try_reserve_exact(count)
         .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
     if buffer.capacity() != count {
-        return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        return Err(PutRecordMaterializationFailure::HolderAllocation);
     }
     Ok(buffer)
 }

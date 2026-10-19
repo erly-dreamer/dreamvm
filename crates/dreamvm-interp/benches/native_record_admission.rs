@@ -96,8 +96,9 @@ fn expected(row: &Row) -> Term {
             integer(99),
         ]),
         Work::Create => Term::Tuple(vec![integer(0), integer(sum_to(row.iterations))]),
-        Work::NonRecordDispatch => parse_term_notation("false")
-            .expect("nonrecord is_record probe returns false"),
+        Work::NonRecordDispatch => {
+            parse_term_notation("false").expect("nonrecord is_record probe returns false")
+        }
     }
 }
 
@@ -147,11 +148,7 @@ fn main() {
 
     println!(
         "schema=dreamvm-perf-v1 workload=native-record-admission row={} iterations={} completed={} checked_result=ok request_bytes={} interp_error_bytes={}",
-        row.name,
-        row.iterations,
-        row.iterations,
-        layout_request_bytes,
-        layout_error_bytes
+        row.name, row.iterations, row.iterations, layout_request_bytes, layout_error_bytes
     );
     println!(
         "work_digest=native-record-admission:{}:{}:checked",
