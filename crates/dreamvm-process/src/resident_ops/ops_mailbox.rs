@@ -440,15 +440,27 @@ impl<'a> ResidentOps<'a> {
                 return false;
             };
             process.inbox.reset_save();
+            process.flags.receive_timeout_started = false;
             true
         })
     }
 
-    /// Whether a resident already owns a receive-after timer.
+    /// Retain the original receive's classified finite or infinity timeout.
+    pub fn mark_receive_timeout_started(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.flags.receive_timeout_started = true;
+            true
+        })
+    }
+
+    /// Whether the original receive has already classified its timeout.
     #[must_use]
-    pub fn receive_timer_armed(&self, pid: &Pid) -> bool {
+    pub fn receive_timeout_started(&self, pid: &Pid) -> bool {
         self.read_process(pid, |process| {
-            process.is_some_and(|process| process.receive_timer.is_some())
+            process.is_some_and(|process| process.flags.receive_timeout_started)
         })
     }
 

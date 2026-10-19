@@ -3007,3 +3007,10 @@ The matching Port exit consumes its option only after successful signal
 folding or normal-exit discard; unlink and plain linking reset it. Process
 introspection reads these live options alongside PID links, monitors and the
 canonical alias owner query, independently of unread priority messages.
+
+An accepted BEAM receive timeout retains its classification in the original
+process flags, including `infinity`, which has no timer-wheel entry. Finite
+arming retains the same flag beside the original reference. Matching removal
+and Timeout reset it; owner movement and timer pause retain it. This lets an
+accepted wait discard dead interpreter X roots without reclassifying the
+original timeout on an unrelated wake.

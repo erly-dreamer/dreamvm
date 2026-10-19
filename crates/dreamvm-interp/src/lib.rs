@@ -10463,25 +10463,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// does NOT propagate signals (OTP's `erts_halt` bypasses
     /// `erts_do_exit_process`).
     fn finalize_step(&mut self, step: DispatchStep) -> Result<ProcessWord, InterpError> {
-        if std::env::var_os("DREAM_DIAG_WAIT_X").is_some()
-            && matches!(
-                step,
-                DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. }
-            )
-            && let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
-        {
-            for (index, word) in self.process.x_regs.iter().copied().enumerate() {
-                let _ = terms.with_term_ref(word, &mut |term| {
-                    if term.tuple_arity().ok().flatten() == Some(2) {
-                        let first = term.with_tuple_element(0, |first| first.as_atom());
-                        eprintln!(
-                            "wait root diagnostic pid={:?} X{index} word={word:?} first={first:?}",
-                            self.process.pid,
-                        );
-                    }
-                });
-            }
-        }
         match step {
             DispatchStep::Continue => {
                 unreachable!("finalize_step called with Continue")
@@ -10497,6 +10478,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(InterpError::Yielded { resume_ip })
             }
             DispatchStep::Wait { resume_ip } => {
+                // OTP beam_jit_wait_locked publishes arity zero: an accepted
+                // receive wait has no live X values. Retained holders and Y
+                // roots keep their own original inventory roles.
+                self.process.x_regs.fill(self.process.nil_word);
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
                 Err(InterpError::WaitingForMessage { resume_ip })
@@ -10506,6 +10491,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 timeout_ip,
                 timeout_ms,
             } => {
+                // The timeout operand is already classified into this scalar.
+                self.process.x_regs.fill(self.process.nil_word);
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
                 Err(InterpError::WaitingForTimeout {
@@ -20546,6 +20533,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // A message is waiting: retry the receive match at LoopRec.
             self.process.ip = resolve_label(&self.cur_module, *start)?;
         } else {
+            // OTP checks F_INSLPQUEUE/F_TIMO before reading the operand.
+            // An accepted receive has already discarded its X arguments,
+            // including a runtime infinity or finite timeout held there.
+            let timeout_started = self
+                .proc_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.resident_ops.receive_timeout_started(&self.process.pid));
+            if timeout_started {
+                let resume_ip = resolve_label(&self.cur_module, *start)?;
+                self.save_dispatch_module();
+                return Ok(DispatchStep::Wait { resume_ip });
+            }
             // Classify the timeout operand.
 
             let timeout_ms: Option<u64> = {
@@ -20596,6 +20595,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
 
             let resume_ip = resolve_label(&self.cur_module, *start)?;
+            if timeout_ms != Some(0)
+                && let Some(ctx) = self.proc_ctx.as_mut()
+            {
+                ctx.resident_ops
+                    .mark_receive_timeout_started(&self.process.pid);
+            }
             match timeout_ms {
                 // infinity: park forever, no timer (identical to `wait`).
                 None => {
@@ -20608,22 +20613,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(0) => {
                     self.process.ip += 1;
                 }
-                // Positive: arm a receive-after timer and park -- but only
-                // if one is not already armed. A self.process woken by a
-                // non-matching message re-enters `wait_timeout`; OTP
-                // guards re-arming with `(c_p->flags & (F_INSLPQUEUE |
-                // F_TIMO)) == 0` (`wait.src`) so the ORIGINAL deadline is
-                // preserved. DREAM mirrors this: if `receive_timer` is
-                // already set, park via `WaitingForMessage` (no re-arm).
+                // Positive: the scheduler arms the original finite timer.
+                // Further unmatched wakes use the accepted flag above.
                 Some(ms) => {
-                    let already_armed = self.proc_ctx.as_mut().is_some_and(|ctx| {
-                        let caller = &self.process.pid;
-                        ctx.resident_ops.receive_timer_armed(caller)
-                    });
-                    if already_armed {
-                        self.save_dispatch_module();
-                        return Ok(DispatchStep::Wait { resume_ip });
-                    }
                     self.save_dispatch_module();
                     return Ok(DispatchStep::WaitTimeout {
                         resume_ip,

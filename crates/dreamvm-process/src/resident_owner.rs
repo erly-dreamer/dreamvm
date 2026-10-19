@@ -245,6 +245,7 @@ pub trait ResidentOwner {
             dreamvm_timer::DeliveryKind::ReceiveTimeout,
         );
         self.with_resident_mut(pid, |process| {
+            process.flags.receive_timeout_started = true;
             process.receive_timer = Some(timer_ref);
             process.receive_timeout_ip = Some(resume_ip);
         });

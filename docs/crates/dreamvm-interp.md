@@ -1,5 +1,13 @@
 # dreamvm-interp
 
+An accepted receive wait discards its dead X-register values before returning
+the wait outcome. Y slots and retained operation holders keep their original
+root roles. A receive timeout is classified before that frontier; its original
+process flag retains finite or infinity acceptance through unmatched wakes,
+so reentry neither reads discarded arguments nor rearms a finite timer.
+Zero timeouts, pending-message retries, errors and ordinary yields retain
+their existing X-register behavior.
+
 An unsent busy-port send retains the same selected send holder and original
 argument roots. Its non-reusable attempt generation and instruction position
 qualify the drain-only resume. Successful resumption retires that attempt and

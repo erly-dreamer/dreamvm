@@ -6316,6 +6316,155 @@ fn link_exit_for_unlinking_link_is_dropped() {
 //   - other             -> error:timeout_value (EXC_TIMEOUT_VALUE).
 // -----------------------------------------------------------------------
 
+#[test]
+fn accepted_wait_releases_x_and_retains_the_original_timeout() {
+    use dreamvm_process::{ProcessBifTable, ProcessTable, SpawnOpts};
+
+    for finite in [false, true] {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let providers = ProcessBifTable::new();
+        let mut table = ProcessTable::new(Arc::clone(&atoms));
+        let mut heap =
+            dreamvm_gc::ProcessHeap::new_in_term_domain(table.term_domain_lease()).unwrap();
+        let mut admission = table.reserve_direct_process(SpawnOpts::default()).unwrap();
+        let pid = admission.pid().clone();
+        let mut process = admission
+            .with_initial_term_scope(|scope| Process::new_in_term_scope(pid.clone(), scope));
+        admission.publish(&mut table);
+        let module = minimal_module(vec![
+            Instruction::Label { n: 1 },
+            Instruction::WaitTimeout {
+                start: Label(1),
+                timeout: Operand::Register(Register::X(1)),
+            },
+            Instruction::Timeout,
+            Instruction::Return,
+        ]);
+        let proof = dreamvm_term::execution_word_proof();
+        let retained_y = proof.small(37).unwrap();
+        process.y_stack.push(retained_y);
+        process.y_top = 1;
+        process.stack_words = 1;
+        process.x_regs[0] = retained_y;
+        process.x_regs[1] = if finite {
+            proof.small(60_000).unwrap()
+        } else {
+            proof
+                .atom(atoms.intern("infinity").unwrap().index())
+                .unwrap()
+        };
+        process.x_regs[2] = retained_y;
+
+        let first = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            context.term_context = Some(&terms);
+            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context), false)
+        });
+        if finite {
+            assert!(matches!(
+                first,
+                Err(InterpError::WaitingForTimeout {
+                    resume_ip: 0,
+                    timeout_ip: 2,
+                    timeout_ms: 60_000,
+                })
+            ));
+            table.arm_receive_timer(&pid, 60_000, 2);
+        } else {
+            assert!(matches!(
+                first,
+                Err(InterpError::WaitingForMessage { resume_ip: 0 })
+            ));
+        }
+        assert!(process.x_regs.iter().all(|word| *word == process.nil_word));
+        assert_eq!(process.y_stack, [retained_y]);
+        let timer = table.get(&pid).unwrap().receive_timer.clone();
+        assert_eq!(timer.is_some(), finite);
+        assert!(table.get(&pid).unwrap().flags.receive_timeout_started);
+
+        // An unrelated wake reenters the original wait with the original
+        // timeout X slot already nil. It must not classify it or arm again.
+        process.ip = 0;
+        let repeated = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            context.term_context = Some(&terms);
+            dispatch_loop::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context), false)
+        });
+        assert!(matches!(
+            repeated,
+            Err(InterpError::WaitingForMessage { resume_ip: 0 })
+        ));
+        assert_eq!(table.get(&pid).unwrap().receive_timer, timer);
+        assert_eq!(process.y_stack, [retained_y]);
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            context.term_context = Some(&terms);
+            if let Some(timer) = &timer {
+                assert!(context.resident_ops.fire_receive_timeout(&pid, timer));
+            }
+            let mut dispatcher =
+                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context));
+            let image = dispatcher.cur_module.owner().dispatch_borrow();
+            dispatcher.op_timeout(&image).unwrap();
+            assert!(
+                !dispatcher
+                    .proc_ctx
+                    .as_ref()
+                    .unwrap()
+                    .resident_ops
+                    .receive_timeout_started(&pid)
+            );
+
+            // A new zero timeout falls through without discarding its X input
+            // or accepting another timed receive.
+            dispatcher.process.x_regs[1] = proof.small(0).unwrap();
+            let step = dispatcher
+                .op_wait_timeout(&Label(1), &Operand::Register(Register::X(1)), &image)
+                .unwrap();
+            assert!(matches!(step, DispatchStep::Continue));
+            assert_eq!(dispatcher.process.x_regs[1], proof.small(0).unwrap());
+            assert!(
+                !dispatcher
+                    .proc_ctx
+                    .as_ref()
+                    .unwrap()
+                    .resident_ops
+                    .receive_timeout_started(&pid)
+            );
+
+            let bad = proof
+                .atom(atoms.intern("bad_timeout").unwrap().index())
+                .unwrap();
+            dispatcher.process.x_regs[1] = bad;
+            assert!(
+                dispatcher
+                    .op_wait_timeout(&Label(1), &Operand::Register(Register::X(1)), &image,)
+                    .is_err()
+            );
+            assert_eq!(dispatcher.process.x_regs[1], bad);
+            assert!(
+                !dispatcher
+                    .proc_ctx
+                    .as_ref()
+                    .unwrap()
+                    .resident_ops
+                    .receive_timeout_started(&pid)
+            );
+        });
+        // The common matching-removal terminal also ends infinity acceptance
+        // without inventing a timer reference.
+        let resident = table.get_mut(&pid).unwrap();
+        resident.flags.receive_timeout_started = true;
+        assert!(resident.take_armed_receive_timer().is_none());
+        assert!(!resident.flags.receive_timeout_started);
+    }
+}
+
 // -----------------------------------------------------------------------
 // Float-arithmetic family (v0.5 A3): fconv / fmove / fadd / fsub / fmul /
 // fdiv / fnegate + the per-op finite-check badarith model.

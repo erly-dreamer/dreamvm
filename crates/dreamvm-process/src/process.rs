@@ -2006,6 +2006,12 @@ impl MonitorNodesOpts {
 #[derive(Debug)]
 
 pub struct ProcessFlags {
+    /// The original receive has accepted a finite or infinity timeout.
+    ///
+    /// OTP's F_TIMO keeps classification across unmatched wakes even when no
+    /// finite timer exists. Matching removal or Timeout clears this flag.
+    pub receive_timeout_started: bool,
+
     /// Whether this process traps exit signals as messages.
     ///
     /// When `true`, exit signals from linked processes arrive in the mailbox
@@ -2390,6 +2396,7 @@ pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;
 impl Default for ProcessFlags {
     fn default() -> Self {
         Self {
+            receive_timeout_started: false,
             trap_exit: false,
             min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             priority: ProcessPriority::Normal,
@@ -2431,6 +2438,7 @@ impl ProcessFlags {
     )]
     fn assert_gc_field_contract(&self) {
         let Self {
+            receive_timeout_started,
             trap_exit,
             min_heap_size,
             priority,
@@ -2457,6 +2465,7 @@ impl ProcessFlags {
             system_monitor_msgq_low,
             is_fiber,
         } = self;
+        let _: &bool = receive_timeout_started;
         let _: &bool = trap_exit;
         let _: &usize = min_heap_size;
         let _: &ProcessPriority = priority;
@@ -10994,6 +11003,7 @@ impl Process {
     /// armed entry. The standalone reference backend exposes the same split via
     /// [`ProcessTable::cancel_receive_timer`](crate::ProcessTable::cancel_receive_timer).
     pub fn take_armed_receive_timer(&mut self) -> Option<DreamRef> {
+        self.flags.receive_timeout_started = false;
         self.receive_timeout_ip = None;
         self.receive_timed_out = None;
         self.receive_timer.take()
