@@ -216,8 +216,10 @@ impl RegionSetOwner {
             }
             let grafts = self.prepare_unread_literal_grafts(roots, messages, release)?;
             #[cfg(test)]
-            let mut copied_prefix = 0;
+            let grafts = grafts.into_iter().enumerate();
             for graft in grafts {
+                #[cfg(test)]
+                let (copied_prefix, graft) = graft;
                 let mut existing = Vec::new();
                 existing
                     .try_reserve_exact(roots.len())
@@ -286,10 +288,6 @@ impl RegionSetOwner {
                 vheap.young_binary_words = commit.report.replacement_young_binary_words;
                 vheap.old_binary_words = commit.report.replacement_old_binary_words;
                 retirement_incident |= commit.retirement_incident;
-                #[cfg(test)]
-                {
-                    copied_prefix += 1;
-                }
                 if let Some(rewritten) = &commit.rewritten_existing_roots {
                     roots.copy_from_slice(rewritten);
                 }

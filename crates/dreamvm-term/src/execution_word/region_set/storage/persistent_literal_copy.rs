@@ -447,11 +447,9 @@ pub(super) fn prepare(
     while let Some(occurrence) = work.pop() {
         let original = occurrence.original;
         let literal = occurrence.literal || literals[original];
-        if !literal {
-            if let Some(node) = ordinary[original] {
-                set_destination(&mut bindings, occurrence.destination, node);
-                continue;
-            }
+        if !literal && let Some(node) = ordinary[original] {
+            set_destination(&mut bindings, occurrence.destination, node);
+            continue;
         }
         let node_ordinal = nodes.len();
         let mut node = traversal.nodes[original].clone();
@@ -462,26 +460,24 @@ pub(super) fn prepare(
         words = words
             .checked_add(node.fragment_span)
             .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-        match node.binary {
-            Some(
-                RegionSetDetachBinaryMode::Carrier { key, .. }
-                | RegionSetDetachBinaryMode::Alias { key, .. },
-            ) => {
-                let previous = binary_carriers.get(&key).copied();
-                if !literal && previous.is_some_and(|prior| !bindings.is_literal(prior)) {
-                    node.binary = Some(RegionSetDetachBinaryMode::Alias {
-                        key,
-                        carrier_ordinal: previous.unwrap(),
-                    });
-                } else {
-                    let manifest_id = next_detach_manifest_id(&mut manifest_count)?;
-                    node.binary = Some(RegionSetDetachBinaryMode::Carrier { key, manifest_id });
-                    if !literal || previous.is_none() {
-                        binary_carriers.insert(key, node_ordinal);
-                    }
+        if let Some(
+            RegionSetDetachBinaryMode::Carrier { key, .. }
+            | RegionSetDetachBinaryMode::Alias { key, .. },
+        ) = node.binary
+        {
+            let previous = binary_carriers.get(&key).copied();
+            if !literal && previous.is_some_and(|prior| !bindings.is_literal(prior)) {
+                node.binary = Some(RegionSetDetachBinaryMode::Alias {
+                    key,
+                    carrier_ordinal: previous.unwrap(),
+                });
+            } else {
+                let manifest_id = next_detach_manifest_id(&mut manifest_count)?;
+                node.binary = Some(RegionSetDetachBinaryMode::Carrier { key, manifest_id });
+                if !literal || previous.is_none() {
+                    binary_carriers.insert(key, node_ordinal);
                 }
             }
-            _ => {}
         }
         if let Some(mode) = node.manifest {
             node.manifest = Some(reset_manifest(
