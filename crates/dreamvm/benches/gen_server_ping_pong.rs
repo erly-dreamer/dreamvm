@@ -510,13 +510,7 @@ impl Encode for NodeInfoValue {
     }
 }
 
-#[derive(Encode)]
-#[term(tuple)]
-struct NodeInfoEvent {
-    tag: Atom,
-    node: Atom,
-    info: Vec<(Atom, NodeInfoValue)>,
-}
+type NodeInfoEvent = (Atom, Atom, Vec<(Atom, NodeInfoValue)>);
 
 fn node_info_event(row: NodeInfoRow) -> (NodeInfoEvent, Option<dreamvm_nif::ResourceRef>) {
     let connection_id = atom("connection_id");
@@ -554,7 +548,7 @@ fn node_info_event(row: NodeInfoRow) -> (NodeInfoEvent, Option<dreamvm_nif::Reso
     assert_eq!(info.len(), row.info_pairs(), "fixed NodeInfo input size");
     let tag = atom(if row.is_down() { "nodedown" } else { "nodeup" });
     let node = atom("node_info_peer@127.0.0.1");
-    (NodeInfoEvent { tag, node, info }, reason_ref)
+    ((tag, node, info), reason_ref)
 }
 
 fn run_fixed_node_info_row(row_name: &str) {
