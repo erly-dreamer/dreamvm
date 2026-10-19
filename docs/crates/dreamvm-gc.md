@@ -553,9 +553,10 @@ both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
 capacities. Qualified semantic occupancy includes direct objects and normalized
-boxed integers and finite floats. Their header, magnitude limbs or float payload
-contribute once per original object. A transient directory walk uses each
-numeric record's allocation age;
+boxed integers, finite floats and ordinary identity shells. Their canonical
+header, payload or identity quantity contributes once per original object.
+Internal PID and Port values contribute zero. A transient directory walk uses
+each qualified record's allocation age;
 reference aliases add no second box. Remaining cold families, opaque map
 payloads and immutable literal provenance do not yet have a complete semantic
 occupancy contract. The generic heap observation remains a direct-header
@@ -563,7 +564,7 @@ snapshot; the semantic walk runs for selected GC-info requests and at stopped
 collection boundaries. The header observation's young survivor length reads the
 original direct mature-prefix ordinal from that same descriptor, without
 scanning cold records or reconstructing maturity from current young usage. The
-qualified observation additionally counts numeric survivor slots. Growth
+qualified observation additionally counts numeric and identity survivor slots. Growth
 preserves their original ages, fresh appends leave the mature prefix unchanged,
 and successful collection publishes the new prefix.
 
@@ -924,11 +925,12 @@ block and a prospective young block. The original young unused interval,
 including stack and gap, participates in the hard max check. Actual destination
 sizing instead uses the stopped stack. Potential old allocation and old-space
 admission use the original survivor prefix, including objects that tracing
-will drop. Direct and qualified numeric ages supply that prefix; post-sweep
+will drop. Direct and qualified numeric and identity ages supply that prefix; post-sweep
 promotion counts cannot replace it. Successful Minor semantic sizing follows
 the original need and shrink conditions. Both scheduler consumers use the
 same transient collection result. Exact mailbox exclusions include integer and
-float words once per descriptor while preserving ordinary shared roots and the
+float and ordinary identity shell words once per descriptor while preserving
+ordinary shared roots and the
 independent binary-payload policy.
 
 The original discarded small-list and boxed-boundary churn controls agree
@@ -1077,11 +1079,11 @@ ordinal into a caller-owned output root. Source, ordinal and child validation
 precede output mutation; non-record and out-of-range cases leave it unchanged.
 Name-based language field projection remains a separate operation.
 
-## Boxed-numeric Message observations
+## Qualified Message observations
 
 Selected GC-info and GC trace snapshots use the existing per-object age and
-placement observation for normalized boxed integers and finite floats. The complete incoming
-copy quantity remains distinct from physical direct storage. Fresh Fragment
+placement observation for normalized boxed integers, finite floats and
+ordinary identity shells. The complete incoming copy quantity remains distinct from physical direct storage. Fresh Fragment
 words appear only in the message-buffer quantity; actual collection incorporates
 them before publishing the mature prefix. Simple process-info requests retain
 the ordinary header observation unless they select GC-info.
@@ -1094,5 +1096,9 @@ pins every GC-info field beside strict copied-word fit and alias checks. The
 adjacent dynamic-float control pins the two-word boxed representation, copied
 edge independence and every heap/fragment field. Float generation
 transitions and exclusive-root subtraction use the original slot metadata.
+The identity controls cover ordinary references and external PID/Port/reference
+shells, including mixed reference/float graphs. Complete GC-info rows retain
+internal PID/Port zero-word quantities and exact heap/fragment placement.
+Identity age and exclusive-root subtraction use the same original slot facts.
 Remaining cold, literal and off-heap lifetime geometry is not established by
-these numeric controls.
+these controls.

@@ -328,12 +328,15 @@ target heap, so constructing the response does not add words to the target or
 trigger its garbage collection. Other boxed-cold and literal geometry remain tracked in the
 [parity gaps](otp-parity-gaps.md).
 
-Repeated boxed integers and finite floats in nonliteral tuple or cons graphs
-whose other leaves are immediate values copy independently. Generated Port monitor DOWN messages
-also copy their qualified reason graphs independently. On-heap fit uses the
-complete copied quantity, and GC-info reports the copied numeric words in the
-contiguous heap or message buffer as appropriate. Message graphs mixing other
-cold leaves retain their [parity gaps](otp-parity-gaps.md).
+Repeated boxed integers, finite floats, ordinary references and external
+PID, Port or reference values copy independently in nonliteral tuple or cons
+graphs with these leaves and immediate values. Generated Port monitor DOWN
+messages also copy their qualified reason graphs independently. On-heap fit
+uses the complete copied quantity, and GC-info reports their allocated words
+in the contiguous heap or message buffer as appropriate. Internal PIDs and
+Ports remain zero-word immediate identities, including independently obtained
+values compared with `erts_debug:same/2`. Other cold leaves and literal graphs
+retain their [parity gaps](otp-parity-gaps.md).
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary

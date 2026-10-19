@@ -218,8 +218,9 @@ and publication, without converting cumulative construction totals into live
 occupancy.
 
 At stopped collection boundaries, the original owner separately observes
-current direct, normalized boxed-integer and finite-float words. It reads each live
-slot once and uses Fresh, Survivor or Old allocation age, including original
+current direct, normalized boxed-integer, finite-float and ordinary identity
+shell words. Internal PID and Port descriptors contribute zero. It reads each
+live slot once and uses Fresh, Survivor or Old allocation age, including original
 survivors that may be unreachable in the next sweep. The collector's existing
 reachability traversal supplies the matching exclusive-root subtraction.
 This scalar observation retains no graph or authority and never substitutes
@@ -1803,13 +1804,15 @@ publishes the actual copied objects with their birth placement. A failed or
 dropped preparation leaves both owners unchanged. Independently backed Message
 roles use the same retained-source nonmoving core before complete-root
 admission, with occurrence expansion independent of the optional fit. A miss
-retains the original source Vec for guarded installation. Literal, zero-word
-tuple, identity and remaining cold graphs still use their original delivery
-fallback; their complete message-purpose fit and copying remain unfinished.
+retains the original source Vec for guarded installation. Literal, zero-word tuple and remaining unqualified cold graphs retain their
+original delivery fallback; their complete message-purpose fit and copying
+remain unfinished.
 
-Within qualified cons/tuple graphs with immediate, boxed-integer or finite-float
-leaves, numbers use the original fallible numeric constructor for each Message
-occurrence. The copied quantity includes normalized integer headers and limbs
+Within qualified cons/tuple graphs with immediate, boxed-integer, finite-float
+or ordinary Ref/PID/Port leaves, numbers use the original fallible numeric
+constructor for each Message occurrence. Ordinary identities clone their exact
+original validated descriptor template, preserving canonical VM and external
+node leases without resolving them again. The copied quantity includes normalized integer headers and limbs
 or the float header and payload, independently of physical direct storage. Generated Message recipes
 expand repeated source roles and recipe nodes through the original node copier
 and canonical builder before the same imported-role writer. Checked occurrence
@@ -1819,7 +1822,17 @@ ordinary tuple and Port monitor-DOWN controls qualify repeated dynamic 80-bit
 integer and finite-float edges with complete numeric GC-info reports. Float
 copying preserves signed-zero bits; original slot age and placement select its
 occupied words, and shared-root exclusion counts each original object once.
-Other cold families and literal copy geometry remain open.
+Identity shell quantities come from the canonical identity types, independently
+of the physical descriptor size. References and external identities copy per
+edge. Internal PID and Port values take zero words and compare by their exact
+VM-local identity after the original owner check and raw-word fast path;
+references, external identities and other boxed values retain physical word
+identity. The independent spawn/self and Port-list controls distinguish these
+BEAM immediates from private descriptor coordinates. The complete raw identity
+rows qualify copied-word fit and placement, while the owning laws retain
+Ordinary aliases, Incoming(None), generated recipes and shared-root exclusions.
+Payload-bearing references, other cold families and literal copy geometry
+remain open.
 
 Message copies of opaque Store maps select the original ordered key/value
 roots and cached routes, then append their compound fields to that same

@@ -288,7 +288,6 @@ fn generated_port_down_copies_float_reason_edges() {
 }
 
 #[test]
-#[ignore = "ordinary identity Message copies and quantities differ from OTP"]
 fn ordinary_identity_message_numeric_rows_match_otp() {
     // Complete pinned rows, including the zero-word internal identity cases.
     // Keep copied words separate from the three original heap/mbuf placements.
