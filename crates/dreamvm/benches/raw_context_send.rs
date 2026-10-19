@@ -437,17 +437,23 @@ fn request_command(request: &EtfTerm) -> Option<&str> {
     let EtfTerm::Tuple(fields) = request else {
         return None;
     };
-    match fields.first()? {
-        EtfTerm::Atom(command) => Some(command.as_str()),
-        _ => None,
-    }
+    let [EtfTerm::Atom(tag), EtfTerm::Atom(command)] = fields.as_slice() else {
+        return None;
+    };
+    (tag.as_str() == "probe_command").then_some(command.as_str())
 }
 
 fn tuple_first_nonnegative(term: &EtfTerm) -> Option<u32> {
     let EtfTerm::Tuple(fields) = term else {
         return None;
     };
-    let count = nonnegative_integer(fields.first()?)?;
+    let [EtfTerm::Atom(tag), count_term] = fields.as_slice() else {
+        return None;
+    };
+    if tag.as_str() != "send_batch" {
+        return None;
+    }
+    let count = nonnegative_integer(count_term)?;
     u32::try_from(count).ok()
 }
 
