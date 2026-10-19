@@ -7647,34 +7647,15 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             .map_or(value, |roots| roots[0]);
         let mut message = built.exported_root;
         if kind == 1 {
-            // Construct the actual Store-backed Message map source. A flat
-            // descriptor remains flat when detached, regardless of its arity.
-            let global = version
-                .lookup(OwnedTerm::portable_small(1).unwrap())
-                .unwrap()
-                .unwrap();
-            let super::super::super::fragment_lifecycle::OwnedTermStorage::PersistentTermValue(
-                source,
-            ) = global.storage
-            else {
-                panic!()
-            };
+            // Build the actual incoming HAMT with independent immediate Store
+            // inputs. Then author one value token in the SAME stopped B5 for
+            // this constructed custody law, without bypassing Store admission.
             let pairs = (0..33)
-                .map(|key| {
-                    (
-                        persistent_small(key as i64),
-                        if key == 0 {
-                            PersistentRoot::from_persistent_term_source(Arc::clone(&source))
-                        } else {
-                            persistent_small(key as i64)
-                        },
-                    )
-                })
+                .map(|key| (persistent_small(key), persistent_small(key)))
                 .collect();
             let store = Arc::new(
                 PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
             );
-            drop(source);
             let edge = PersistentNestedStoreEdge::from_shared(store);
             let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
             drop(edge);
@@ -7702,12 +7683,64 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 )
                 .unwrap();
             message = imported.exported_roots[0];
+            let global = version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap();
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![global],
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let imported = owner
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([message]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            message = imported
+                .rewritten_existing_roots
+                .as_ref()
+                .map_or(message, |roots| roots[0]);
+            value = imported.exported_roots[0];
             let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-            value = source
-                .literal_origins
-                .first()
-                .expect("the published value retains its original origin")
-                .word;
+            let DecodedExecutionWord::External(reference) = message.decode().unwrap() else {
+                panic!()
+            };
+            let qualified = owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            let map = owner.project_hamt_descriptor(qualified).unwrap();
+            let mut value_record = None;
+            for entry in map.origins.entries() {
+                let key = source
+                    .qualify_resident_map_origin(
+                        map,
+                        *entry.key(),
+                        ResidentMapOriginRole::Key,
+                        RelocationWordLocation::Root(0),
+                    )
+                    .unwrap();
+                if key.descriptor.children[0] == ExecutionWord::small(0).unwrap() {
+                    let selected = source
+                        .qualify_resident_map_origin(
+                            map,
+                            *entry.value(),
+                            ResidentMapOriginRole::Value,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .unwrap();
+                    value_record = Some(selected.source_index);
+                }
+            }
+            drop(source);
+            owner.graft_unread_descriptor_field(
+                value_record.expect("the original key token remains present"),
+                1,
+                value,
+            );
         }
         let mut roots = [message, value, message];
         let (_, release) = version
@@ -7791,6 +7824,37 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                             ));
                         })
                         .unwrap()
+                })
+                .unwrap();
+        }
+        if kind == 1 {
+            owner
+                .with_owner_term_ref(roots[0], |map| {
+                    let RegionSetBoundedMapProjection::Pairs(mut pairs) =
+                        map.bounded_map_pairs(33, 1).unwrap()
+                    else {
+                        panic!()
+                    };
+                    pairs.sort_by_key(|(key, _)| match key {
+                        crate::LexicalBoundedMapField::Small(key) => *key,
+                        _ => panic!(),
+                    });
+                    let expected = (0..33)
+                        .map(|key| {
+                            (
+                                crate::LexicalBoundedMapField::Small(key),
+                                if key == 0 {
+                                    crate::LexicalBoundedMapField::SmallTuple(Box::new([7]))
+                                } else {
+                                    crate::LexicalBoundedMapField::Small(key)
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        pairs, expected,
+                        "the original HAMT key/hash/token order still returns every value"
+                    );
                 })
                 .unwrap();
         }
