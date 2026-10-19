@@ -9,7 +9,10 @@
 
 use allocator_api2::alloc::System;
 use hashbrown::{HashTable, hash_table};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicU16, Ordering},
+};
 
 // Splitting the index across shards lets threads freeing unrelated blocks
 // take different locks.
@@ -30,6 +33,17 @@ fn shard_of(hash: u64) -> usize {
     ((hash >> 32) as usize) % SHARDS
 }
 
+// A counting filter in front of the shards. A free of a block that was never
+// tracked, which is nearly every free, finds a zero counter and returns without
+// taking a lock. A counter is nonzero while any tracked block hashes to it, so
+// a collision only costs a lock, never a wrong answer. Zero pages cost nothing
+// until touched.
+const FILTER: usize = 1 << 18;
+
+fn filter_index(hash: u64) -> usize {
+    ((hash >> 8) as usize) & (FILTER - 1)
+}
+
 type Entry = (usize, u16);
 
 // The table allocates from `System` directly. Allocating through the global
@@ -45,12 +59,14 @@ struct Shard(Mutex<Entries>);
 /// The origin slot of each tracked block, keyed by block address.
 pub(crate) struct SlimIndex {
     shards: [Shard; SHARDS],
+    filter: [AtomicU16; FILTER],
 }
 
 impl SlimIndex {
     pub(crate) const fn new() -> Self {
         Self {
             shards: [const { Shard(Mutex::new(HashTable::new_in(System))) }; SHARDS],
+            filter: [const { AtomicU16::new(0) }; FILTER],
         }
     }
 
@@ -61,6 +77,18 @@ impl SlimIndex {
             Ok(guard) => guard,
             Err(_) => std::process::abort(),
         }
+    }
+
+    fn may_track(&self, hash: u64) -> bool {
+        self.filter[filter_index(hash)].load(Ordering::Relaxed) != 0
+    }
+
+    fn counted(&self, hash: u64) {
+        self.filter[filter_index(hash)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn uncounted(&self, hash: u64) {
+        self.filter[filter_index(hash)].fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Records the block. Fails only if the shard cannot grow.
@@ -75,6 +103,7 @@ impl SlimIndex {
             return false;
         }
         insert_unique(&mut entries, hash, address, slot);
+        self.counted(hash);
         true
     }
 
@@ -92,6 +121,9 @@ impl SlimIndex {
         resize: impl FnOnce() -> *mut u8,
     ) -> Option<(u16, *mut u8)> {
         let hash = hash_address(address);
+        if !self.may_track(hash) {
+            return None;
+        }
         let mut entries = self.shard(hash);
         let (_, slot) = *entries.find(hash, |(key, _)| *key == address)?;
         let resized = resize();
@@ -102,6 +134,7 @@ impl SlimIndex {
             std::process::abort();
         };
         occupied.remove();
+        self.uncounted(hash);
         drop(entries);
         // The block has already moved, so it can be neither refused nor left
         // uncounted. If the shard cannot grow, the allocator is out of memory
@@ -112,6 +145,7 @@ impl SlimIndex {
             std::process::abort();
         }
         insert_unique(&mut entries, new_hash, resized.addr(), slot);
+        self.counted(new_hash);
         Some((slot, resized))
     }
 
@@ -129,9 +163,13 @@ impl SlimIndex {
 
     pub(crate) fn remove(&self, address: usize) -> Option<u16> {
         let hash = hash_address(address);
+        if !self.may_track(hash) {
+            return None;
+        }
         let mut entries = self.shard(hash);
         let occupied = entries.find_entry(hash, |(key, _)| *key == address).ok()?;
         let ((_, slot), _) = occupied.remove();
+        self.uncounted(hash);
         Some(slot)
     }
 }

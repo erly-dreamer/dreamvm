@@ -20,6 +20,9 @@ struct Block {
     pointer: *mut u8,
     layout: Layout,
     slot: u16,
+    /// The chunk owner it must sit in: its slot when allocated on a thread
+    /// with explicit caches, 0 (the default arena, indexed) otherwise.
+    placed: u16,
 }
 
 // SAFETY: a raw block moved between test threads that free it exactly once.
@@ -52,15 +55,17 @@ fn allocate(vm: &VmAccounting, category: AllocationCategory, state: &mut u64) ->
     });
     assert!(!pointer.is_null());
     assert_eq!(pointer.addr() % align, 0);
+    let placed = if arena::thread_has_caches() { slot } else { 0 };
     assert_eq!(
         arena::origin_of(pointer.addr()),
-        slot,
-        "a block lives in the chunk of the origin it is charged to"
+        placed,
+        "a block lives in its origin's chunk on a cached thread, else in the default arena"
     );
     Block {
         pointer,
         layout,
         slot,
+        placed,
     }
 }
 
@@ -73,16 +78,17 @@ fn grow(block: Block, state: &mut u64) -> Block {
     // Resized with no scope at all: the block stays charged to its origin.
     let pointer = unsafe { GLOBAL.realloc(block.pointer, block.layout, new_size) };
     assert!(!pointer.is_null());
-    assert_eq!(arena::origin_of(pointer.addr()), block.slot);
+    assert_eq!(arena::origin_of(pointer.addr()), block.placed);
     Block {
         pointer,
         layout: Layout::from_size_align(new_size, block.layout.align()).unwrap(),
         slot: block.slot,
+        placed: block.placed,
     }
 }
 
 fn release(block: Block) {
-    assert_eq!(arena::origin_of(block.pointer.addr()), block.slot);
+    assert_eq!(arena::origin_of(block.pointer.addr()), block.placed);
     unsafe { GLOBAL.dealloc(block.pointer, block.layout) };
 }
 
@@ -170,6 +176,7 @@ fn a_dropped_vm_with_live_blocks_keeps_its_origin_until_they_are_freed() {
         pointer: block,
         layout,
         slot,
+        placed: 0,
     };
     assert_eq!(account::live_bytes(slot), 100);
     std::thread::spawn(move || release(handoff)).join().unwrap();
@@ -245,6 +252,7 @@ fn a_block_freed_after_its_thread_caches_are_destroyed_stays_exact() {
 
 #[test]
 fn handles_allocate_in_their_origin_and_grow_exactly() {
+    crate::use_thread_caches();
     let vm = certified();
     let context = vm.context(AllocationCategory::Ets);
     let slot = context.account().slot();
@@ -266,6 +274,7 @@ fn handles_allocate_in_their_origin_and_grow_exactly() {
 
 #[test]
 fn chunks_are_whole_and_aligned() {
+    crate::use_thread_caches();
     let vm = certified();
     let layout = Layout::from_size_align(3 * CHUNK + 1, 4096).unwrap();
     let context = vm.context(AllocationCategory::Code);

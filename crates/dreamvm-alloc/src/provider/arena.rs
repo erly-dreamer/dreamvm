@@ -404,6 +404,14 @@ pub(crate) fn use_thread_caches() {
     OWNER.with(|_| {});
 }
 
+/// Whether the calling thread opted in to explicit caches, and so allocates in
+/// origin arenas. Other threads take blocks from the backend and are tracked
+/// in the slim index.
+#[inline]
+pub(crate) fn thread_has_caches() -> bool {
+    TABLE.with(|table| table.get().is_some())
+}
+
 /// Returns the calling thread's cached blocks to their arenas, for a
 /// scheduler that is about to park.
 pub(crate) fn flush_thread_caches() {

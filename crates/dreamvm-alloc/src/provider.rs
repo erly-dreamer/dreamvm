@@ -133,17 +133,17 @@ pub fn flush_thread_caches() {
 }
 
 impl<A: GlobalAlloc + 'static> Allocator<A> {
-    /// The slot's block, or `None` when it must be a host block instead.
+    /// A block charged to `slot`: placed in the slot's arena on a thread with
+    /// explicit caches, otherwise taken from the backend and recorded in the
+    /// slim index.
     unsafe fn allocate(&self, layout: Layout, slot: u16, zeroed: bool) -> *mut u8 {
         #[cfg(feature = "jemalloc")]
-        if places_in_arenas::<A>() {
+        if places_in_arenas::<A>() && arena::thread_has_caches() {
             // SAFETY: the caller supplies a valid layout with a nonzero size.
-            return match unsafe { arena::alloc(slot, layout, zeroed) } {
-                Ok(block) => block,
-                // No arena for this slot: an untracked host block.
-                // SAFETY: as above.
-                Err(()) => unsafe { self.host_allocate(layout, zeroed) },
-            };
+            if let Ok(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
+                return block;
+            }
+            // No arena for this slot: an indexed block in the default arena.
         }
         // SAFETY: as above.
         let pointer = unsafe { self.host_allocate(layout, zeroed) };
@@ -203,9 +203,6 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Allocator<A> {
                 unsafe { arena::dealloc(slot, pointer, layout) };
                 return;
             }
-            // SAFETY: a host block, forwarded unchanged.
-            unsafe { self.inner.dealloc(pointer, layout) };
-            return;
         }
         let slot = self.slim.remove(pointer.addr());
         // SAFETY: the caller passes a live block and the layout it was
@@ -227,14 +224,11 @@ unsafe impl<A: GlobalAlloc + 'static> GlobalAlloc for Allocator<A> {
         #[cfg(feature = "jemalloc")]
         if places_in_arenas::<A>() {
             let slot = arena::origin_of(pointer.addr());
-            return if slot != 0 {
+            if slot != 0 {
                 // SAFETY: a live block of that origin with `old`'s layout and
                 // a nonzero size that keeps the alignment valid.
-                unsafe { arena::realloc(slot, pointer, old, new.size()) }
-            } else {
-                // SAFETY: a host block, forwarded unchanged.
-                unsafe { self.inner.realloc(pointer, old, new.size()) }
-            };
+                return unsafe { arena::realloc(slot, pointer, old, new.size()) };
+            }
         }
         // SAFETY (both calls): the caller passes a live block, its layout, and
         // a nonzero size that keeps the alignment valid.
@@ -295,15 +289,12 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
         #[cfg(feature = "jemalloc")]
-        if slot != 0 && places_in_arenas::<A>() {
+        if slot != 0 && places_in_arenas::<A>() && arena::thread_has_caches() {
             // SAFETY: the layout has a nonzero size.
             if let Ok(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
                 let pointer = NonNull::new(block).ok_or(AllocError)?;
                 return Ok(NonNull::slice_from_raw_parts(pointer, layout.size()));
             }
-            // No arena for the slot: an uncharged host block, like a handle
-            // that was never confirmed. It is freed the same way.
-            return self.host_direct(layout, zeroed);
         }
         let block = self.host_direct(layout, zeroed)?;
         if slot != 0 {
@@ -324,13 +315,6 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
             unsafe { arena::dealloc(slot, pointer.as_ptr(), layout) };
             return;
         }
-        #[cfg(feature = "jemalloc")]
-        if slot != 0 && places_in_arenas::<A>() {
-            // An uncharged host block from a slot that had no arena.
-            // SAFETY: as above.
-            unsafe { self.inner.dealloc(pointer.as_ptr(), layout) };
-            return;
-        }
         // SAFETY: the handle that allocated this block passes it back with
         // the layout it was allocated with.
         unsafe { self.inner.dealloc(pointer.as_ptr(), layout) };
@@ -349,14 +333,10 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
         slot: u16,
     ) -> Result<NonNull<[u8]>, AllocError> {
         #[cfg(feature = "jemalloc")]
-        if slot != 0 && places_in_arenas::<A>() {
-            let resized = if arena::origin_of(pointer.as_ptr().addr()) == slot {
-                // SAFETY: a live block of this arena with `old`'s layout.
-                unsafe { arena::realloc(slot, pointer.as_ptr(), old, new.size()) }
-            } else {
-                // SAFETY: an uncharged host block, resized in the backend.
-                unsafe { self.inner.realloc(pointer.as_ptr(), old, new.size()) }
-            };
+        if slot != 0 && places_in_arenas::<A>() && arena::origin_of(pointer.as_ptr().addr()) == slot
+        {
+            // SAFETY: a live block of this arena with `old`'s layout.
+            let resized = unsafe { arena::realloc(slot, pointer.as_ptr(), old, new.size()) };
             let resized = NonNull::new(resized).ok_or(AllocError)?;
             return Ok(NonNull::slice_from_raw_parts(resized, new.size()));
         }
@@ -437,8 +417,8 @@ impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
     /// Whether `address` is attributed to `slot` by this provider.
     fn attributes(&self, address: usize, slot: u16) -> bool {
         #[cfg(feature = "jemalloc")]
-        if places_in_arenas::<A>() {
-            return arena::origin_of(address) == slot;
+        if places_in_arenas::<A>() && arena::origin_of(address) == slot {
+            return true;
         }
         self.slim.slot_of(address) == Some(slot)
     }
