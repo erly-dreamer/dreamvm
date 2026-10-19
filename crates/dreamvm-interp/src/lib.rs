@@ -16994,6 +16994,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "persistent_term"
                 | "unicode"
                 | "error_logger"
+                | "records"
         )
     }
 

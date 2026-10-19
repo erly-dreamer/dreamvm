@@ -1691,6 +1691,164 @@ impl<'owner> RegionSetTermRef<'owner> {
         })))
     }
 
+    /// Lend one native-record value field at a zero-based declaration index.
+    ///
+    /// A non-record or out-of-bounds index returns `None`. The child execution
+    /// word stays inside the lexical callback and is validated before the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the record descriptor or selected
+    /// child word is invalid for this exact owner.
+    pub fn with_native_record_field_at<R>(
+        &self,
+        index: usize,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(ResidentDescriptorView::NativeRecord(record)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        let Some(&word) = record.children.slots.get(index) else {
+            return Ok(None);
+        };
+        self.owner
+            .validate_owner_term_word(word)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source: None,
+            _thread_bound: PhantomData,
+        })))
+    }
+
+    /// Visit every key-value entry in one map (flat map or HAMT map).
+    ///
+    /// The higher-ranked visitor callback receives borrowed [`RegionSetTermRef`]
+    /// views for each key and value, validating them before invocation.
+    ///
+    /// Non-map values return `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the map descriptor or any child
+    /// word is invalid for this exact owner.
+    pub fn visit_map_entries(
+        &self,
+        mut visit: impl for<'child> FnMut(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> bool,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        if let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? {
+            for index in 0..map.pair_count {
+                let key_slot = index
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let value_slot = key_slot
+                    .checked_add(1)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let key_word = map
+                    .children
+                    .slots
+                    .get(key_slot)
+                    .copied()
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let value_word = map
+                    .children
+                    .slots
+                    .get(value_slot)
+                    .copied()
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                self.owner
+                    .validate_owner_term_word(key_word)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                self.owner
+                    .validate_owner_term_word(value_word)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let key_ref = RegionSetTermRef {
+                    owner: self.owner,
+                    word: key_word,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                let value_ref = RegionSetTermRef {
+                    owner: self.owner,
+                    word: value_word,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                if !visit(key_ref, value_ref) {
+                    break;
+                }
+            }
+            return Ok(Some(map.pair_count));
+        }
+
+        if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            live.validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::HamtMap {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(qualified)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                descriptor
+                    .validate_vm(live.marker())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let mut visited = 0;
+                for entry in descriptor.origins.entries() {
+                    let role_word = |token, role| {
+                        let qualified = live
+                            .qualify_resident_map_origin(
+                                descriptor,
+                                token,
+                                role,
+                                RelocationWordLocation::Root(0),
+                            )
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        qualified
+                            .descriptor
+                            .child(qualified.offset)
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    };
+                    let key_word = role_word(*entry.key(), ResidentMapOriginRole::Key)?;
+                    let value_word = role_word(*entry.value(), ResidentMapOriginRole::Value)?;
+                    self.owner
+                        .validate_owner_term_word(key_word)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.owner
+                        .validate_owner_term_word(value_word)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let key_ref = RegionSetTermRef {
+                        owner: self.owner,
+                        word: key_word,
+                        source: None,
+                        _thread_bound: PhantomData,
+                    };
+                    let value_ref = RegionSetTermRef {
+                        owner: self.owner,
+                        word: value_word,
+                        source: None,
+                        _thread_bound: PhantomData,
+                    };
+                    visited += 1;
+                    if !visit(key_ref, value_ref) {
+                        break;
+                    }
+                }
+                return Ok(Some(visited));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Test one tuple's exact arity and leading canonical atom.
     ///
     /// # Errors

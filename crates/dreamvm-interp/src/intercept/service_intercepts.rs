@@ -1187,6 +1187,7 @@ pub(crate) fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arit
                     | ("halt", 2)
             )
         }
+        "records" => matches!((func_name, arity), ("get_definition", 2)),
         _ => false,
     }
 }

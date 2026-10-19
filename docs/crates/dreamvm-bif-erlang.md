@@ -419,10 +419,19 @@ Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
 accepts both aligned and partial-byte binary classes; unary `is_record`
 accepts native records only, while tuple record checks belong to its
 separate arity forms.
-The selected `records` accessors read module, name, export status, and field
-names from the resident record descriptor. `records:get/2` lends the field
+The selected `records` accessors implement OTP 29's native record functions:
+`get_module/1`, `get_name/1`, `get_field_names/1`, `is_exported/1`, `get/2`,
+`create/4`, `update/4`, and `get_definition/2`. `records:get/2` lends the field
 value through the same owner and installs it directly as the call result;
-invalid records and missing fields raise `badarg`.
+`records:create/4` stages a new native record with declared fields and options;
+`records:update/4` updates existing fields from a map while retaining unchanged
+fields; and `records:get_definition/2` resolves loaded module record definitions.
+Exact OTP error taxonomy is preserved: non-record inputs in `get_field_names/1`,
+`is_exported/1`, and `update/4` raise `{badrecord, Culprit}`; invalid module/name
+arguments in `create/4` and `update/4` raise `{badrecord, Name}`; non-map options
+raise `{badmap, Options}`; non-atom or unknown field names raise
+`{badfield, {{Module, Name}, Field}}`; and invalid records in `get_module/1`,
+`get_name/1`, and missing fields in `get/2` raise `badarg`.
 Selected `erlang:fun_info_mfa/1` and `fun_info/2` project canonical fun
 identity and scalar metadata without constructing an owning closure. Local
 names resolve through a borrowed CodeServer observation of the exact digest,

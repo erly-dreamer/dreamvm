@@ -16,6 +16,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erlang"
             && module_name != "erts_internal"
             && module_name != "dreamvm_on_load_coordinator"
+            && module_name != "records"
         {
             return None;
         }
@@ -470,6 +471,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(result) = self.try_intercept_selected_system_logger_swap(site, dest_arity) {
                 return Some(result);
             }
+        }
+
+        if module_name == "records" && func_name == "get_definition" && arity == 2 {
+            return Some(self.try_intercept_selected_record_definition(site, dest_arity));
         }
 
         if module_name == "erlang" && func_name == "get_module_info" && matches!(arity, 1 | 2) {

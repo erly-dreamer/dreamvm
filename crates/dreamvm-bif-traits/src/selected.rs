@@ -21,6 +21,22 @@ pub use dreamvm_term::{
     RegionSetListVisit, RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
 };
 
+thread_local! {
+    static PENDING_BADFIELD_RECORD: std::cell::RefCell<Option<(Atom, Atom)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_pending_badfield_record(record: (Atom, Atom)) {
+    PENDING_BADFIELD_RECORD.with(|cell| {
+        *cell.borrow_mut() = Some(record);
+    });
+}
+
+/// Take the pending record identity (module, name) for a `badfield` exception.
+#[must_use]
+pub fn take_pending_badfield_record() -> Option<(Atom, Atom)> {
+    PENDING_BADFIELD_RECORD.with(|cell| cell.borrow_mut().take())
+}
+
 /// Why one lexical BIF argument could not be projected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArgAccessRejection {
@@ -506,6 +522,70 @@ impl<'view> TermRef<'view> {
                 joined: &child,
                 _thread_bound: PhantomData,
             })
+        })
+    }
+
+    /// Lend one native-record field at a zero-based declaration index.
+    ///
+    /// A non-record or out-of-bounds index returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OwnerStorageMalformed` if the resident record descriptor or
+    /// selected child word is invalid for this exact owner.
+    pub fn with_native_record_field_at<R>(
+        self,
+        index: usize,
+        read: impl for<'child> FnOnce(TermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_native_record_field_at(index, |child| {
+            read(TermRef {
+                original_argument: None,
+                brand: self.brand,
+                joined: &child,
+                _thread_bound: PhantomData,
+            })
+        })
+    }
+
+    /// Test whether this term is a map without enumerating its fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the owner storage is malformed.
+    pub fn is_map(self) -> Result<bool, RegionSetTermProjectionRejection> {
+        Ok(matches!(
+            self.joined.class()?,
+            dreamvm_term::LexicalTermClass::Map { .. }
+        ))
+    }
+
+    /// Visit every key-value entry in one map.
+    ///
+    /// Non-map values return `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if owner storage is malformed.
+    pub fn visit_map_entries(
+        self,
+        mut visit: impl for<'child> FnMut(TermRef<'child>, TermRef<'child>) -> bool,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.joined.visit_map_entries(|k, v| {
+            visit(
+                TermRef {
+                    original_argument: None,
+                    brand: self.brand,
+                    joined: &k,
+                    _thread_bound: PhantomData,
+                },
+                TermRef {
+                    original_argument: None,
+                    brand: self.brand,
+                    joined: &v,
+                    _thread_bound: PhantomData,
+                },
+            )
         })
     }
 
@@ -1421,6 +1501,10 @@ pub enum ExceptionSpec {
     RustPanic,
     /// OTP `badmap` failure carrying the exact offending lexical value.
     Badmap,
+    /// OTP `badrecord` failure carrying the offending lexical value.
+    Badrecord,
+    /// OTP `badfield` failure carrying the module, record name, and offending field.
+    Badfield,
     /// OTP `pg` locality failure carrying the first offending lexical value.
     PgNotLocal,
 }
@@ -1789,6 +1873,35 @@ impl<'build> NativeBuild<'_, 'build> {
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         self.inner
             .ordered_atom_map_projected(pairs, |value| value.inner)
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one native record from module, name, export flag, and field pairs.
+    ///
+    /// Declaration order is preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact plan storage cannot be allocated.
+    pub fn native_record(
+        &mut self,
+        module: Atom,
+        name: Atom,
+        is_exported: bool,
+        fields: &[(Atom, NativeBuilt<'build>)],
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let module = self.inner.atom(module)?;
+        let name = self.inner.atom(name)?;
+        let mut field_pairs = Vec::new();
+        field_pairs
+            .try_reserve_exact(fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for (field_name, field_value) in fields {
+            let field_name = self.inner.atom(field_name.clone())?;
+            field_pairs.push((field_name, field_value.inner));
+        }
+        self.inner
+            .native_record(module, name, is_exported, &field_pairs)
             .map(|inner| NativeBuilt { inner })
     }
 
@@ -2508,6 +2621,8 @@ impl<'call> NativeCall<'call> {
         if matches!(
             exception,
             ExceptionSpec::Badmap
+                | ExceptionSpec::Badrecord
+                | ExceptionSpec::Badfield
                 | ExceptionSpec::PgNotLocal
                 | ExceptionSpec::SocketInvalidHow
                 | ExceptionSpec::SocketInvalidData
@@ -2608,6 +2723,35 @@ impl<'call> NativeCall<'call> {
         value: TermRef<'_>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
         self.raise_pinned(ExceptionSpec::Badmap, value)
+    }
+
+    /// Install `error:{badrecord, Culprit}` for one lexical record or name value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, allocation exhaustion, or private backend invariant failure.
+    pub fn raise_badrecord(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.raise_pinned(ExceptionSpec::Badrecord, value)
+    }
+
+    /// Install `error:{badfield, {{Module, Name}, Field}}` for one offending field.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, allocation exhaustion, or private backend invariant failure.
+    pub fn raise_badfield(
+        &mut self,
+        module: Atom,
+        name: Atom,
+        field: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        set_pending_badfield_record((module, name));
+        self.raise_pinned(ExceptionSpec::Badfield, field)
     }
 
     /// Install `error:{invalid, {how, How}}` for one lexical socket option.

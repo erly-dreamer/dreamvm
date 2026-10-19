@@ -15,6 +15,7 @@ pub(crate) enum ModuleInfoKey {
     NativeAddresses,
     Native,
     DebugInfo,
+    RecordDefinition { record_index: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,12 @@ impl ModuleInfoMaterializationRequest {
             self.key,
             self.stripped,
         )
+    }
+
+    /// Whether this request imports native-record field default literals.
+    #[must_use]
+    pub const fn uses_record_literal_roles(&self) -> bool {
+        matches!(self.key, ModuleInfoKey::RecordDefinition { .. })
     }
 }
 
@@ -355,6 +362,17 @@ pub(crate) fn prepare_module_info_literals(
     let debug_info_needed = key == ModuleInfoKey::DebugInfo
         && module.breakpoint_lines.debug_info().is_some()
         && owner.activated_module().line_breakpoint_instrumented();
+    let record_literal_count = match key {
+        ModuleInfoKey::RecordDefinition { record_index } => {
+            module.records.get(record_index).map_or(0, |def| {
+                def.fields
+                    .iter()
+                    .filter(|f| matches!(f.default, Some(ModuleValue::Image(_))))
+                    .count()
+            })
+        }
+        _ => 0,
+    };
     let literal_count = usize::from(
         !stripped
             && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Attributes)
@@ -363,7 +381,8 @@ pub(crate) fn prepare_module_info_literals(
         !stripped
             && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Compile)
             && module.metadata.compile.is_some(),
-    ) + usize::from(debug_info_needed);
+    ) + usize::from(debug_info_needed)
+        + record_literal_count;
     let mut literals = Vec::new();
     literals
         .try_reserve_exact(literal_count)
@@ -420,6 +439,18 @@ pub(crate) fn prepare_module_info_literals(
     } else {
         None
     };
+    if let ModuleInfoKey::RecordDefinition { record_index } = key
+        && let Some(def) = module.records.get(record_index)
+    {
+        for field in &def.fields {
+            if let Some(ModuleValue::Image(index)) = field.default {
+                literals.push(ResidentActivatedOperandCoordinate {
+                    owner: ResidentActivatedOperandOwner::Execution,
+                    value: ModuleValue::Image(index),
+                });
+            }
+        }
+    }
     let _ = (attributes_role, compile_role, debug_info_role);
     Ok(literals)
 }
@@ -456,10 +487,23 @@ pub(crate) fn prepare_module_info_term_build_plan(
         None
     };
 
+    let record_root_count = match key {
+        ModuleInfoKey::RecordDefinition { record_index } => {
+            module.records.get(record_index).map_or(0, |def| {
+                def.fields
+                    .iter()
+                    .filter(|f| matches!(f.default, Some(ModuleValue::Image(_))))
+                    .count()
+            })
+        }
+        _ => 0,
+    };
+
     let descriptors = owner.activated_module().nif_descriptors();
     let local_root_count = usize::from(attributes_role.is_some())
         + usize::from(compile_role.is_some())
-        + usize::from(debug_info_role.is_some());
+        + usize::from(debug_info_role.is_some())
+        + record_root_count;
     let has_debug_info = module.breakpoint_lines.debug_info().is_some();
     let line_breakpoint_instrumented = owner.activated_module().line_breakpoint_instrumented();
     let plan =
@@ -565,6 +609,60 @@ pub(crate) fn prepare_module_info_term_build_plan(
                                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                             )?
                         }
+                    }
+                    ModuleInfoKey::RecordDefinition { record_index } => {
+                        let def = module
+                            .records
+                            .get(record_index)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let is_exported_key = builder.atom(module_info_atom("is_exported"))?;
+                        let is_exported_val = builder.atom(if def.is_exported {
+                            module_info_atom("true")
+                        } else {
+                            module_info_atom("false")
+                        })?;
+                        let options_map =
+                            builder.singleton_map(is_exported_key, is_exported_val)?;
+
+                        let mut field_roots_idx = 0;
+                        let mut field_specs = Vec::new();
+                        for field in &def.fields {
+                            let field_name_atom = owner.atom(field.name).atom().clone();
+                            let field_spec = match field.default {
+                                None => builder.atom(field_name_atom)?,
+                                Some(ModuleValue::Small(val)) => {
+                                    let k = builder.atom(field_name_atom)?;
+                                    let v = builder.small(val)?;
+                                    builder.tuple(&[k, v])?
+                                }
+                                Some(ModuleValue::Atom(atom_idx)) => {
+                                    let k = builder.atom(field_name_atom)?;
+                                    let v = builder.atom(owner.atom(atom_idx).atom().clone())?;
+                                    builder.tuple(&[k, v])?
+                                }
+                                Some(ModuleValue::Nil) => {
+                                    let k = builder.atom(field_name_atom)?;
+                                    let v = builder.nil()?;
+                                    builder.tuple(&[k, v])?
+                                }
+                                Some(ModuleValue::Image(_)) => {
+                                    let root_seat = roots
+                                        .get(field_roots_idx)
+                                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                                    field_roots_idx += 1;
+                                    let k = builder.atom(field_name_atom)?;
+                                    let v = builder.existing(root_seat)?;
+                                    builder.tuple(&[k, v])?
+                                }
+                            };
+                            field_specs.push(field_spec);
+                        }
+
+                        let mut list = builder.nil()?;
+                        for spec in field_specs.into_iter().rev() {
+                            list = builder.cons(spec, list)?;
+                        }
+                        builder.tuple(&[options_map, list])?
                     }
                 };
             builder.select_result(answer)

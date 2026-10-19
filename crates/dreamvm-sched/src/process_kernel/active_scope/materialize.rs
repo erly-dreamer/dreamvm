@@ -3793,19 +3793,46 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                                 })?;
                         let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
-                            term_lease,
-                            literals,
-                            plan,
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
+                        let prepared = if request.uses_record_literal_roles() {
+                            let root_map =
+                                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                                    0,
+                                    Box::new([]),
+                                )
+                                .map_err(|_| ModuleInfoMaterializationFailure::RootInventory)?;
+                            heap_scope.prepare_same_vm_native_record_term_build(
+                                term_lease,
+                                literals,
+                                plan,
+                                root_map,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            )
+                        } else {
+                            heap_scope.prepare_same_vm_module_literal_term_build(
+                                term_lease,
+                                literals,
+                                plan,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            )
+                        };
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
                             Err(PreparationFailure::Inventory(_)) => {

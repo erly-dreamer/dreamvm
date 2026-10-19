@@ -48,6 +48,7 @@ pub use selected::{
     RegionSetTermWalkEdge, RegionSetTermWalkVisit, RegionTermRefPairVisitor, RegionTermRefVisitor,
     RegisterCause, ResolvedBifCost, TermNumber, TermRef, TermRefListItem, TermRefWalkEvent,
     TermScope, TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
+    take_pending_badfield_record,
 };
 
 /// Opaque VM-membership proof retained by Rustler `LocalPid`.

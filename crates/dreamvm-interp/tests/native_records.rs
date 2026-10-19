@@ -27,6 +27,7 @@ use std::fs;
 use std::process::Command;
 
 use dreamvm::Vm;
+use dreamvm_error::Class;
 use dreamvm_test_fixtures::fixture_bytes;
 use dreamvm_test_harness::Harness;
 use dreamvm_test_toolchain::OtpInstallation;
@@ -41,6 +42,26 @@ fn harness() -> Harness {
 
 fn atom(name: &str) -> Term {
     dreamvm_test_harness::parse_term_notation(name).expect("atom parse")
+}
+
+fn list(items: Vec<Term>) -> Term {
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::Nil, |tail, head| cons(head, tail))
+}
+
+fn call_bif(
+    harness: &Harness,
+    module: &str,
+    function: &str,
+    args: &[Term],
+) -> dreamvm_test_harness::CallResult {
+    harness.call(
+        "erlang",
+        "apply",
+        &[atom(module), atom(function), list(args.to_vec())],
+    )
 }
 
 /// Call and assert the returned term equals the OTP notation `expected`.
@@ -496,4 +517,409 @@ fn records_survive_garbage_collection() {
     // records whose fields did NOT survive intact -- 0 means the moving
     // collector traced every record field value correctly. OTP: 0.
     assert_returns(&h, "gc_stress", &[integer(1000)], "0");
+}
+
+// ---------------------------------------------------------------------------
+// Native records BIFs: get_definition, create, is_exported, get, update
+// ---------------------------------------------------------------------------
+
+#[test]
+fn records_get_definition_exported_and_unexported() {
+    let h = harness();
+    // Exported record pt3: {#{is_exported => true}, [{x, 0}, {y, 0}, {z, 0}]}
+    let res = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("native_records"), atom("pt3")],
+    )
+    .expect_ok();
+    let got = portable(res);
+    let want = dreamvm_test_harness::parse_term_notation(
+        "{#{is_exported => true}, [{x, 0}, {y, 0}, {z, 0}]}",
+    )
+    .unwrap();
+    assert_eq!(got, want);
+
+    // Unexported record point: {#{is_exported => false}, [{x, 0}, {y, 0}]}
+    let res = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("native_records"), atom("point")],
+    )
+    .expect_ok();
+    let got = portable(res);
+    let want =
+        dreamvm_test_harness::parse_term_notation("{#{is_exported => false}, [{x, 0}, {y, 0}]}")
+            .unwrap();
+    assert_eq!(got, want);
+
+    // Exported record mand with mandatory field (no default) and default: {#{is_exported => true}, [req, {opt, 42}]}
+    let res = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("native_records"), atom("mand")],
+    )
+    .expect_ok();
+    let got = portable(res);
+    let want =
+        dreamvm_test_harness::parse_term_notation("{#{is_exported => true}, [req, {opt, 42}]}")
+            .unwrap();
+    assert_eq!(got, want);
+
+    // Unexported record withdef with compound literal defaults:
+    // {#{is_exported => false}, [{a, 1}, {b, [x, y, z]}, {c, {tag, 1}}, {d, #{k => v}}]}
+    let res = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("native_records"), atom("withdef")],
+    )
+    .expect_ok();
+    let got = portable(res);
+    let want = dreamvm_test_harness::parse_term_notation(
+        "{#{is_exported => false}, [{a, 1}, {b, [x, y, z]}, {c, {tag, 1}}, {d, #{k => v}}]}",
+    )
+    .unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn records_get_definition_errors_on_nonexistent_or_badarg() {
+    let h = harness();
+    // Nonexistent record
+    let exc = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("native_records"), atom("nonexistent")],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(portable(exc.reason().clone()), atom("badarg"));
+
+    // Nonexistent module
+    let exc = call_bif(
+        &h,
+        "records",
+        "get_definition",
+        &[atom("no_such_module"), atom("pt3")],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(portable(exc.reason().clone()), atom("badarg"));
+
+    // Non-atom argument
+    let exc =
+        call_bif(&h, "records", "get_definition", &[integer(42), atom("pt3")]).expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(portable(exc.reason().clone()), atom("badarg"));
+}
+
+#[test]
+fn records_create_get_is_exported_update_lifecycle() {
+    let h = harness();
+    // Create record with fields
+    let fields = dreamvm_test_harness::parse_term_notation("[{a, 10}, {b, 20}]").unwrap();
+    let opts = dreamvm_test_harness::parse_term_notation("#{is_exported => true}").unwrap();
+    let rec_val = call_bif(
+        &h,
+        "records",
+        "create",
+        &[atom("test_mod"), atom("my_rec"), fields, opts],
+    )
+    .expect_ok();
+    let rec_term = portable(rec_val);
+
+    // is_exported
+    let exp_val = call_bif(
+        &h,
+        "records",
+        "is_exported",
+        std::slice::from_ref(&rec_term),
+    )
+    .expect_ok();
+    assert_eq!(portable(exp_val), atom("true"));
+
+    // get
+    let a_val = call_bif(&h, "records", "get", &[atom("a"), rec_term.clone()]).expect_ok();
+    assert_eq!(portable(a_val), integer(10));
+    let b_val = call_bif(&h, "records", "get", &[atom("b"), rec_term.clone()]).expect_ok();
+    assert_eq!(portable(b_val), integer(20));
+
+    // update field b to 99
+    let update_map = dreamvm_test_harness::parse_term_notation("#{b => 99}").unwrap();
+    let updated_val = call_bif(
+        &h,
+        "records",
+        "update",
+        &[
+            rec_term.clone(),
+            atom("test_mod"),
+            atom("my_rec"),
+            update_map,
+        ],
+    )
+    .expect_ok();
+    let updated_term = portable(updated_val);
+
+    let updated_b = call_bif(&h, "records", "get", &[atom("b"), updated_term.clone()]).expect_ok();
+    assert_eq!(portable(updated_b), integer(99));
+    let unchanged_a =
+        call_bif(&h, "records", "get", &[atom("a"), updated_term.clone()]).expect_ok();
+    assert_eq!(portable(unchanged_a), integer(10));
+
+    // wildcard update with '_'
+    let wild_map = dreamvm_test_harness::parse_term_notation("#{a => 55}").unwrap();
+    let wild_val = call_bif(
+        &h,
+        "records",
+        "update",
+        &[updated_term, atom("_"), atom("_"), wild_map],
+    )
+    .expect_ok();
+    let wild_term = portable(wild_val);
+    let wild_a = call_bif(&h, "records", "get", &[atom("a"), wild_term.clone()]).expect_ok();
+    assert_eq!(portable(wild_a), integer(55));
+    let wild_b = call_bif(&h, "records", "get", &[atom("b"), wild_term]).expect_ok();
+    assert_eq!(portable(wild_b), integer(99));
+}
+
+#[test]
+fn records_bif_errors_parity() {
+    let h = harness();
+    let fields = dreamvm_test_harness::parse_term_notation("[{x, 1}, {y, 2}]").unwrap();
+    let opts = dreamvm_test_harness::parse_term_notation("#{is_exported => true}").unwrap();
+    let rec_val = call_bif(
+        &h,
+        "records",
+        "create",
+        &[atom("m"), atom("r"), fields, opts],
+    )
+    .expect_ok();
+    let rec_term = portable(rec_val);
+
+    // badrecord on non-record
+    let exc = call_bif(&h, "records", "is_exported", &[atom("not_a_record")]).expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badrecord, not_a_record}").unwrap()
+    );
+
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[
+            atom("not_a_record"),
+            atom("m"),
+            atom("r"),
+            dreamvm_test_harness::parse_term_notation("#{}").unwrap(),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badrecord, not_a_record}").unwrap()
+    );
+
+    // badrecord on mismatch module or name in update
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[
+            rec_term.clone(),
+            atom("wrong_m"),
+            atom("r"),
+            dreamvm_test_harness::parse_term_notation("#{x => 3}").unwrap(),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badrecord, r}").unwrap()
+    );
+
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[
+            rec_term.clone(),
+            atom("m"),
+            atom("wrong_r"),
+            dreamvm_test_harness::parse_term_notation("#{x => 3}").unwrap(),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badrecord, wrong_r}").unwrap()
+    );
+
+    // badrecord on create with invalid module / name
+    let exc = call_bif(
+        &h,
+        "records",
+        "create",
+        &[
+            integer(123),
+            atom("r"),
+            dreamvm_test_harness::parse_term_notation("[]").unwrap(),
+            dreamvm_test_harness::parse_term_notation("#{is_exported => true}").unwrap(),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badrecord, r}").unwrap()
+    );
+
+    // badmap on non-map in create and update
+    let exc = call_bif(
+        &h,
+        "records",
+        "create",
+        &[
+            atom("m"),
+            atom("r"),
+            dreamvm_test_harness::parse_term_notation("[]").unwrap(),
+            atom("not_a_map"),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badmap, not_a_map}").unwrap()
+    );
+
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[rec_term.clone(), atom("m"), atom("r"), atom("not_a_map")],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badmap, not_a_map}").unwrap()
+    );
+
+    // badfield on non-atom field name in create
+    let bad_fields = dreamvm_test_harness::parse_term_notation("[{123, 1}]").unwrap();
+    let exc = call_bif(
+        &h,
+        "records",
+        "create",
+        &[
+            atom("m"),
+            atom("r"),
+            bad_fields,
+            dreamvm_test_harness::parse_term_notation("#{is_exported => true}").unwrap(),
+        ],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badfield, {{m, r}, 123}}").unwrap()
+    );
+
+    // badfield on unknown field name or non-atom in update
+    let unknown_map = dreamvm_test_harness::parse_term_notation("#{unknown_field => 1}").unwrap();
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[rec_term.clone(), atom("m"), atom("r"), unknown_map],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badfield, {{m, r}, unknown_field}}").unwrap()
+    );
+
+    let non_atom_key_map = dreamvm_test_harness::parse_term_notation("#{999 => 1}").unwrap();
+    let exc = call_bif(
+        &h,
+        "records",
+        "update",
+        &[rec_term.clone(), atom("m"), atom("r"), non_atom_key_map],
+    )
+    .expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(
+        portable(exc.reason().clone()),
+        dreamvm_test_harness::parse_term_notation("{badfield, {{m, r}, 999}}").unwrap()
+    );
+
+    // badarg on missing field in get
+    let exc =
+        call_bif(&h, "records", "get", &[atom("missing"), rec_term.clone()]).expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(portable(exc.reason().clone()), atom("badarg"));
+
+    // badarg on non-record in get
+    let exc = call_bif(&h, "records", "get", &[atom("x"), atom("not_a_record")]).expect_exception();
+    assert_eq!(exc.class(), Class::Error);
+    assert_eq!(portable(exc.reason().clone()), atom("badarg"));
+}
+
+#[test]
+fn records_update_with_hamt_map() {
+    let h = harness();
+    // Build a 40-field record
+    let mut field_specs = Vec::new();
+    for i in 1..=40 {
+        field_specs.push(Term::Tuple(vec![atom(&format!("f{i}")), integer(i)]));
+    }
+    let fields = list(field_specs);
+    let opts = dreamvm_test_harness::parse_term_notation("#{is_exported => true}").unwrap();
+    let rec_val = call_bif(
+        &h,
+        "records",
+        "create",
+        &[atom("m"), atom("big_rec"), fields, opts],
+    )
+    .expect_ok();
+    let rec_term = portable(rec_val);
+
+    // Build a 35-entry update map (> 32 entries, which becomes a HamtMap)
+    let mut map_entries = Vec::new();
+    for i in 1..=35 {
+        map_entries.push((atom(&format!("f{i}")), integer(i * 10)));
+    }
+    let update_map = Term::Map(map_entries);
+
+    let updated_val = call_bif(
+        &h,
+        "records",
+        "update",
+        &[rec_term, atom("m"), atom("big_rec"), update_map],
+    )
+    .expect_ok();
+    let updated_term = portable(updated_val);
+
+    // Verify updated fields
+    let f1 = call_bif(&h, "records", "get", &[atom("f1"), updated_term.clone()]).expect_ok();
+    assert_eq!(portable(f1), integer(10));
+    let f35 = call_bif(&h, "records", "get", &[atom("f35"), updated_term.clone()]).expect_ok();
+    assert_eq!(portable(f35), integer(350));
+
+    // Verify untouched fields retained original values
+    let f36 = call_bif(&h, "records", "get", &[atom("f36"), updated_term.clone()]).expect_ok();
+    assert_eq!(portable(f36), integer(36));
+    let f40 = call_bif(&h, "records", "get", &[atom("f40"), updated_term]).expect_ok();
+    assert_eq!(portable(f40), integer(40));
 }

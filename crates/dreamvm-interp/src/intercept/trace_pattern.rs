@@ -16,6 +16,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
     }
 
+    fn selected_record_definition_badarg(&mut self) -> InterpError {
+        self.process
+            .request_bif_badarg_materialization("records", "get_definition", 2)
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+    }
+
     fn selected_trace_pattern_badarg(&mut self, module: &'static str, arity: u32) -> InterpError {
         self.process.clear_selected_trace_pattern_compile();
         self.process
@@ -1251,6 +1257,85 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             owner,
             module_atom,
             ModuleInfoKey::DebugInfo,
+            false,
+            self.process.ip,
+            site.into(),
+        ) {
+            Ok(value) => {
+                self.process.x_regs[0] = value;
+                if site.is_tail() {
+                    self.tail_return_step()
+                } else {
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn try_intercept_selected_record_definition(
+        &mut self,
+        site: DispatchSite,
+        dest_arity: u32,
+    ) -> Result<DispatchStep, InterpError> {
+        let ready_replay = self
+            .process
+            .is_ready_module_info_replay(self.process.ip, site.into());
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            return Err(self.selected_record_definition_badarg());
+        };
+        let Some(terms) = ctx.term_context else {
+            return Err(self.selected_record_definition_badarg());
+        };
+        let module_atom =
+            match with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            }) {
+                Ok(atom) => atom,
+                Err(()) => return Err(self.selected_record_definition_badarg()),
+            };
+        let name_atom = match with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+            value.as_atom().map_err(|_| ())?.ok_or(())
+        }) {
+            Ok(atom) => atom,
+            Err(()) => return Err(self.selected_record_definition_badarg()),
+        };
+        let Some(module_index) = ctx.atom_table.by_name(module_atom.as_str()) else {
+            return Err(self.selected_record_definition_badarg());
+        };
+        let activated = ctx
+            .module_table
+            .as_ref()
+            .and_then(|modules| modules.get(&module_index).cloned())
+            .or_else(|| {
+                ctx.code_server.as_deref().and_then(|server| {
+                    server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .acquire_current_for_dispatch(&module_atom)
+                })
+            });
+        let Some(activated) = activated else {
+            return Err(self.selected_record_definition_badarg());
+        };
+        let owner =
+            ExecutionModuleDispatchBorrow(ExecutionModuleOwner::activated(activated).record);
+        let Some(record_index) = owner.module().records.iter().position(|def| {
+            owner
+                .activated_module()
+                .atom(def.name)
+                .is_some_and(|name| name.atom() == &name_atom)
+        }) else {
+            return Err(self.selected_record_definition_badarg());
+        };
+        if !ready_replay {
+            trace_call_ext_intercept(site.is_tail(), "records", "get_definition", dest_arity);
+        }
+        match self.process.prepare_module_info(
+            owner,
+            module_atom,
+            ModuleInfoKey::RecordDefinition { record_index },
             false,
             self.process.ip,
             site.into(),

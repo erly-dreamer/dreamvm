@@ -433,6 +433,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_bif_traits::ExceptionSpec::ExitBadarg => ("badarg", 0, false),
             dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0, false),
             dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
+            dreamvm_bif_traits::ExceptionSpec::Badrecord => ("badrecord", 20, false),
+            dreamvm_bif_traits::ExceptionSpec::Badfield => ("badfield", 21, false),
             dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
         };
         let case_role = value.map(|pin| {
@@ -487,6 +489,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else if is_socket_invalid {
                 let state = builder.atom(erly_symbols::Atom::known("state"))?;
                 builder.tuple(&[tag, state])?
+            } else if spec == dreamvm_bif_traits::ExceptionSpec::Badfield {
+                let (mod_atom_name, name_atom_name) =
+                    dreamvm_bif_traits::take_pending_badfield_record()
+                        .unwrap_or_else(|| (module.clone(), function.clone()));
+                let role = case_role.expect("badfield pins offending field");
+                let mod_atom = builder.atom(mod_atom_name)?;
+                let name_atom = builder.atom(name_atom_name)?;
+                let target = builder.tuple(&[mod_atom, name_atom])?;
+                let value = selected_existing_build_root(builder, roots, role)?;
+                let detail = builder.tuple(&[target, value])?;
+                builder.tuple(&[tag, detail])?
             } else {
                 match case_role {
                     Some(role) => {
