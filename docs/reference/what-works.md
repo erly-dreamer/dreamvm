@@ -335,8 +335,8 @@ messages also copy their qualified reason graphs independently. On-heap fit
 uses the complete copied quantity, and GC-info reports their allocated words
 in the contiguous heap or message buffer as appropriate. Internal PIDs and
 Ports remain zero-word immediate identities, including independently obtained
-values compared with `erts_debug:same/2`. Other cold leaves and unqualified literal graphs
-retain their [parity gaps](otp-parity-gaps.md).
+values compared with `erts_debug:same/2`. Other cold leaves and unqualified
+literal graphs retain their [parity gaps](otp-parity-gaps.md).
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary

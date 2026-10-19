@@ -46,10 +46,10 @@ A binding and its installed origins share one publication cell. It contains
 one immutable complete-area selection and a one-way Published-to-Retired
 state, with no term or user destructor. Reading eligibility under a heap or
 directory loan therefore cannot last-drop a value. The additional allocation
-per compound binding contributes to the table's retained-byte estimate. Physical
-Fragment counts remain truthful, while independent admission also checks
-logical aliases of the binding owner. Weak and Arc lifetime never select
-eligibility, collection age or binary credit.
+per compound binding contributes to the table's retained-byte estimate.
+Physical Fragment counts remain truthful, while independent admission also
+checks logical aliases of the binding owner. Weak and Arc lifetime never
+select eligibility, collection age or binary credit.
 
 Standalone Rust tables have no process-release queue. Successful mutations
 still retire eligibility and return removed owners for off-lock cleanup.
