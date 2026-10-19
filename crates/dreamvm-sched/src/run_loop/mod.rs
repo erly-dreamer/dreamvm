@@ -7714,7 +7714,13 @@ impl Scheduler {
                                             task.interp.charge_resident_yielding_reductions(1);
                                         }
                                     }
-                                    if task.interp.fcalls > 0 && !surrender_slot_per_yielded_slice()
+                                    // A refused heap reservation is a collection request:
+                                    // end the slot so the boundary collector runs. Resuming
+                                    // would refuse the same request again, once per slice
+                                    // until the reduction budget ran out.
+                                    if task.interp.fcalls > 0
+                                        && !surrender_slot_per_yielded_slice()
+                                        && !dreamvm_gc::young_alloc_pressure()
                                     {
                                         // One bounded slice is done, not the slot:
                                         // a yielding BIF traps only when it runs
