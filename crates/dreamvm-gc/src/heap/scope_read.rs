@@ -721,6 +721,21 @@ impl ProcessTermScope<'_> {
         self.heap.observation()
     }
 
+    /// Capture GC-info counters with the original qualified word quantities.
+    ///
+    /// This reads boxed integer age and placement from the same source slots
+    /// used by collection admission; it neither builds terms nor changes them.
+    /// Other cold-family semantic quantities remain unqualified.
+    ///
+    /// # Panics
+    /// Panics if the published owner or its integer records are invalid.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gc_info_observation(&self) -> ProcessHeapObservation {
+        self.observation()
+            .with_heap_words(self.collection_heap_words())
+    }
+
     /// Scan qualified semantic words at a stopped collection or checked-build
     /// interval's original capacity admission.
     ///

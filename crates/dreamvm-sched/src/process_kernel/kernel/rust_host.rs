@@ -2550,7 +2550,7 @@ impl ProcessKernel {
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
-                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+                        heap_scope.gc_info_observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);

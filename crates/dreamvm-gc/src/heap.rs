@@ -271,6 +271,23 @@ pub struct ProcessHeapObservation {
     pub max_heap_old_limit: usize,
 }
 
+impl ProcessHeapObservation {
+    /// Project already-qualified semantic generation and placement quantities.
+    ///
+    /// The ordinary header observation remains unchanged. GC-info and trace
+    /// consumers use the original stopped word observation, including boxed
+    /// integer slots, without introducing another census or retained cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_heap_words(mut self, words: dreamvm_term::RegionSetHeapWordObservation) -> Self {
+        self.young_len = words.young_words;
+        self.young_contiguous_len = words.contiguous_young_words();
+        self.young_survivor_len = words.young_survivor_words;
+        self.old_len = words.old_words;
+        self
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ProvidedStacktraceFrame {
     Modern(usize),

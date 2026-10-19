@@ -10528,9 +10528,13 @@ impl Scheduler {
                         || gc_snapshot.minor_escalates
                         || minor_old_space_exhausted;
 
+                    let trace_heap_before = stopped_heap_words
+                        .map_or(selected_heap_observation, |words| {
+                            selected_heap_observation.with_heap_words(words)
+                        });
                     let start_info = retained_start_info.unwrap_or_else(|| {
                         selected_gc_trace_info(
-                            selected_heap_observation,
+                            trace_heap_before,
                             task.interp.stack_words,
                             heap_capacity_request.map_or(0, |request| request.reserved_words()),
                         )
@@ -10952,8 +10956,8 @@ impl Scheduler {
                     // decision, so the pair is always minor/minor or major/major.
 
                     if gc_did_run && let Some(mut event) = gc_trace {
-                        let after = heap_scope.observation();
-                        let reclaimed = selected_heap_observation
+                        let after = heap_scope.gc_info_observation();
+                        let reclaimed = trace_heap_before
                             .young_len
                             .saturating_add(selected_heap_observation.old_len)
                             .saturating_sub(after.young_len.saturating_add(after.old_len));
@@ -13706,7 +13710,7 @@ mod suspended_signal_service_tests {
             lease
                 .with_active_beam(|scope| {
                     let (task, heap, _store, resident) = scope.into_parts();
-                    let before = heap.observation();
+                    let before = heap.gc_info_observation();
                     let process = resident.process();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let start_info = selected_gc_trace_info(before, task.interp.stack_words, 0);

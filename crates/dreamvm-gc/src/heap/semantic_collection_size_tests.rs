@@ -50,6 +50,57 @@ fn collect(
 }
 
 #[test]
+fn gc_info_uses_original_integer_age_and_placement_quantities() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let big = builder.bigint((1_u128 << 80).into())?;
+        let pair = builder.tuple(&[big, big])?;
+        builder.select_result(pair)
+    })
+    .unwrap();
+    let mut root = build(&mut heap, &lease, plan);
+    assert_eq!(heap.observation().young_len, 3);
+    let snapshot =
+        |heap: &mut ProcessHeap| heap.with_term_scope(|scope| scope.gc_info_observation());
+    let fresh = snapshot(&mut heap);
+    assert_eq!(
+        (
+            fresh.young_len,
+            fresh.young_contiguous_len,
+            fresh.young_survivor_len,
+            fresh.old_len
+        ),
+        (6, 6, 0, 0)
+    );
+    for (kind, expected) in [
+        (RegionSetCollectionKind::Minor, (6, 6, 6, 0)),
+        (RegionSetCollectionKind::Minor, (0, 0, 0, 6)),
+        (RegionSetCollectionKind::Full, (6, 6, 6, 0)),
+    ] {
+        collect(&mut heap, &lease, kind, Some(&mut root));
+        let after = snapshot(&mut heap);
+        assert_eq!(
+            (
+                after.young_len,
+                after.young_contiguous_len,
+                after.young_survivor_len,
+                after.old_len
+            ),
+            expected
+        );
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(root, |term| {
+                    assert_eq!(term.flat_copy_words(), Ok(9));
+                })
+                .unwrap()
+        });
+    }
+}
+
+#[test]
 fn observation_distinguishes_the_mature_prefix_from_fresh_young_words() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

@@ -1990,7 +1990,7 @@ impl ProcessKernel {
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
-                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+                        heap_scope.gc_info_observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -2234,7 +2234,7 @@ impl ProcessKernel {
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
-                        heap_scope.observation(), &observed_status, selected_process_info_fields(&parsed),
+                        heap_scope.gc_info_observation(), &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -2535,12 +2535,13 @@ impl ProcessKernel {
                     if process.flags.gc_request.is_none() || !process.has_pending_system_gc() {
                         return None;
                     }
-                    let before = heap.observation();
+                    let heap_words = heap.collection_heap_words();
+                    let before = heap.observation().with_heap_words(heap_words);
                     let kind = match mode {
                         dreamvm_process::GcRequest::Minor
                             if !before.minor_escalates
                                 && !dreamvm_gc::minor_collection_exceeds_old_space(
-                                    heap.collection_heap_words(),
+                                    heap_words,
                                     before.max_heap_old_limit,
                                 ) =>
                         {
@@ -2798,15 +2799,14 @@ impl ProcessKernel {
                             let reductions =
                                 u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {
+                                let after = heap.gc_info_observation();
                                 trace.finish_collection(crate::run_loop::selected_gc_trace_info(
-                                    heap.observation(),
+                                    after,
                                     task.interp.stack_words,
                                     pending.start_info.values[7]
                                         .saturating_add(pending.start_info.values[6])
                                         .saturating_sub(
-                                            heap.observation()
-                                                .young_len
-                                                .saturating_add(heap.observation().old_len),
+                                            after.young_len.saturating_add(after.old_len),
                                         ),
                                 ));
                             }

@@ -159,7 +159,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
         let mut process_snapshot = self.process().selected_process_info_snapshot_fields_at(
-            heap_scope.observation(),
+            heap_scope.gc_info_observation(),
             &observed_status,
             selected_process_info_fields(&parsed),
         );
