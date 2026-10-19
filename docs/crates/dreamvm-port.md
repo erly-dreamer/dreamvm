@@ -1083,17 +1083,30 @@ after the table loan ends. A contained commit receipt preserves actual queue
 acceptance and retained observer incidents; compatibility commit wrappers do
 not replace the scheduler's postlease source-retirement handoff.
 
-### Closing name routing
+### Closing routing and flush lifetime
 
 The original global Port index row transitions from Live to Closing at canonical
-withdrawal. The original close retirement token owns that Closing row until
-exact name cleanup finishes; no second routing index or reconstructed Home
-exists. Only name transactions may read its original Home. Ordinary Live,
-count, link and identity observations exclude Closing rows. Resource admission
-still charges their retained seats until token withdrawal. Observer notification
-does not retire that route. Accepted Home tracing moves the same token into its
-existing cold header, while physical shutdown keeps it with its original
-retirement sources. All route withdrawal and source destruction follow loans.
+withdrawal. Its sole retirement token retains that row through exact name
+cleanup and, for a still-flushing classic driver, accepted output completion.
+Name transactions and Info may read its original Home; command and graph
+admission remain Live-only. Node-wide count and identity observations retain
+Closing rows until the same token retires. Resource admission still charges
+that retained seat. Observer notification does not retire the route.
+
+After close callbacks finish, both fast consumers and the accepted cold header
+hand the same classic Resource and token back to the original Home table while
+output remains. The value stays available for scheduled metadata and queue
+queries, without restoring links or command grants. The final output debit or
+cohort clear takes the existing Home notification under the history loan and
+publishes it after guards end. The Home removes one completed seat per turn and
+retires its value and token off-loan. No second table or source owner is added.
+
+Table shutdown and abandoned accepted close headers revoke the original output
+cohort before final value retirement. Real blocked-write and mutex-waiter laws
+retain the Tokio runtime and Resource aliases through this teardown. A poisoned
+Resource value moves through the original poison-recovering take; revocation
+and value destruction are independently contained after resource guards end.
+Ordinary graceful close keeps its accepted cohort until it drains.
 
 The selected control-callback observer qualifies the original Port and borrows
 its actual installed classic, inet or IP driver seat. RECEIVE preparation uses
@@ -1230,13 +1243,12 @@ The original real linger control requires the full accepted output after
 wrapper close and verifies both overwritten and current donor survival.
 Native Resource abortive closure keeps its existing kernel-based disposition.
 
-The owned queued-output `kill` versus literal `killed` control exposes a
-separate Closing visibility obligation. After the original monitor DOWN and
-before its peer drains, OTP still returns `port_info` for the literal `killed`
-Port while it flushes accepted output; DREAM currently returns `undefined`.
-An actual `kill` already returns `undefined` on both. This remains current
-lifecycle work, independently of preserving the original cause for queue
-retirement. Monitor DOWN does not prove that flushing has completed.
+The original owned literal-`killed` Closing control now agrees with pinned OTP:
+after EXIT and monitor DOWN, the same Port remains listed and supplies its
+original name, connected owner, empty links and exact pending queue. New
+commands fail. Complete accepted output and peer EOF precede final listing
+and info absence. Monitor DOWN alone does not prove that flushing has completed.
+Other Closing entry and trace combinations remain unqualified.
 
 Selected close callbacks now borrow the original reason retained by the same
 committed exit alongside its rewritten publication reason. Natural close
@@ -1245,5 +1257,4 @@ replaced source to the driver, while original link/monitor and socket-monitor
 fanout continues to use `killed`. Refusal still returns the original reason
 without calling a driver; callback and source retirement retain their existing
 postlease containment. No additional cause flag or close owner is stored.
-The physical `kill` versus literal `killed` control agrees with pinned OTP;
-this does not resolve the Closing visibility gap above.
+The physical `kill` versus literal `killed` control agrees with pinned OTP.

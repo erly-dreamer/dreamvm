@@ -180,6 +180,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   fanout receive `killed`. Supplying literal `killed` does not bypass it.
   The driver disposition must retain the original cause separately from the
   visible reason; DOWN still precedes completion of ordinary flushing.
+  The Closing Port remains in `ports/0` and answers scheduled `port_info`
+  while that queue is pending, although new commands fail. Scheduler EXITING
+  forces the query onto its original Port task; the callback can read Closing
+  until actual termination removes the descriptor.
 - **Mitigation:** retain actual selected events across replacement and dispatch
   their callbacks through the current driver state. Do not reinterpret a
   successful callback by adding a peername check. A queued TCP write alone is
@@ -191,6 +195,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `tcp_desc_close`, `erl_inet_close`, `inet_set_opts`'s LINGER option,
   `tcp_inet_copy`, and `tcp_inet_flush`; `io.c`'s `erts_deliver_port_exit`
   retains original `kill` for its flush/terminate decision after fanout.
+  `erl_port_task.h` includes scheduler EXITING in forced operation scheduling,
+  and `io.c::port_sig_info` retains the scheduled Closing observation.
 - **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
   stream write and varies only whether its peer drains it. A fresh IPv4
   CONNECT on the same Port times out with the old event unready, but returns
@@ -209,6 +215,9 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   The owned `kill_flush/0` control compares original `kill` and literal
   `killed`, requiring physical-prefix versus full-output EOF while both link
   and monitor reasons remain `killed`.
+  Its `closing_flush/0` control checks pending listing, metadata and exact
+  queue size after those messages, command refusal, then complete accepted
+  output and peer EOF before final listing and info absence.
 
 ## Modern socket counters
 

@@ -342,6 +342,14 @@ reports true. Destructors run inside `catch_unwind` on explicit close and
 natural drop so a panicking `Drop` implementation cannot unwind into the GC or
 `Arc` machinery.
 
+The hidden typed retirement take shares the original explicit-close transition:
+remove the owner registration, take the value even on poison, then end both
+guards before returning it to its original retirement owner. It provides no
+normal access to poisoned state. Canonical TCP Closing teardown uses this
+boundary to revoke work retaining inner capabilities, then independently retire
+the value. Ordinary `close` still contains the destructor after the same take;
+external aliases remain closed tombstones without waiting for final Arc drop.
+
 That typed refusal is the second half of this crate's answer to mutex
 poisoning; `resilience.md` ("Mutex poisoning") states the rule. `Resource<T>`
 runs caller-supplied code inside its critical section, so a poisoned value lock

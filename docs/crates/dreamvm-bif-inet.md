@@ -2402,3 +2402,12 @@ The original owned queued-output control requires exact physical-prefix EOF
 for `kill` and full accepted-output EOF for literal `killed`, with the same
 visible link and monitor reasons. Closing visibility and other kill/state or
 sendfile interactions remain separate current obligations.
+
+The canonical Closing callback keeps the same SocketState value while its
+accepted ordinary output remains. SocketInner is already closed and the Port
+graph is withdrawn; the retained value serves original metadata and queue
+queries, not new IO admission. Final retirement explicitly closes that value
+even if ResourceRef aliases survive. If its mutex is poisoned, the original
+Resource close take transfers the value offguard so existing cohort revocation
+and state destruction can complete independently. Native Resource close and
+canonical immediate no-output close keep their existing boundaries.

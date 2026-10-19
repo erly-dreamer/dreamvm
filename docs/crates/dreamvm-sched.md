@@ -6244,6 +6244,15 @@ and the original terminal notifications. A callback retry retains that source;
 cancellation cleans the exact original name before retiring its route. The
 retained canonical name-registry handle is not a new registration authority.
 
+A still-flushing classic close returns its same Resource and sole Closing token
+to the original Home table after callbacks, in both fast and cold-header paths.
+Graph notifications and Live withdrawal remain committed; only name and Info
+queries use the retained Home. Final queue debit or revocation nominates that
+Home after its history loan ends. One completed source retires off-loan per
+turn. Runtime stop and abandoned accepted headers revoke the original cohort
+before final value retirement, without replaying callbacks or waiting for an
+externally retained Tokio runtime to stop.
+
 Physical halt and owner shutdown fallback preadmit each actual Port's trace
 association retirement before destructive withdrawal. The trace guard spans
 canonical table and Live removal, then allocation-free association transfer.

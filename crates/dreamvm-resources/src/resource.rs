@@ -107,8 +107,8 @@ impl<T: ResourceState> ResourceInner<T> {
 impl<T: ResourceState> ErasedResource for ResourceInner<T> {
     fn is_closed(&self) -> bool {
         // Mutex::lock can only fail if the lock is poisoned; treat poisoning
-        // as closed (the value was lost when the thread holding the lock
-        // panicked). This is conservative but correct: the value may no longer
+        // as closed because normal access cannot trust the retained value.
+        // This is conservative but correct: the value may no longer
         // be in a valid state. This keeps the observable state consistent with
         // the access path: `with_value` on a poisoned resource returns
         // `ResourceError::Poisoned`, and `is_closed()` reports it closed.
