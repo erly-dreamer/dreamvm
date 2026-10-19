@@ -196,13 +196,17 @@ fn address<'build>(
     if address.family == libc::AF_INET6 && bytes.len() >= std::mem::size_of::<libc::sockaddr_in6>()
     {
         let ip_offset = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
-        let mut parts = Vec::new();
-        parts
-            .try_reserve_exact(8)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for pair in bytes[ip_offset..ip_offset + 16].chunks_exact(2) {
-            parts.push(builder.small(i64::from(u16::from_be_bytes([pair[0], pair[1]])))?);
-        }
+        let ip_bytes = &bytes[ip_offset..ip_offset + 16];
+        let parts = [
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[0], ip_bytes[1]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[2], ip_bytes[3]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[4], ip_bytes[5]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[6], ip_bytes[7]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[8], ip_bytes[9]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[10], ip_bytes[11]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[12], ip_bytes[13]])))?,
+            builder.small(i64::from(u16::from_be_bytes([ip_bytes[14], ip_bytes[15]])))?,
+        ];
         let ip = builder.tuple(&parts)?;
         let port_offset = std::mem::offset_of!(libc::sockaddr_in6, sin6_port);
         let port = builder.small(i64::from(u16::from_be_bytes(

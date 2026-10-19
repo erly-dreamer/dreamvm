@@ -228,7 +228,7 @@ fn collect_interfaces() -> Result<Vec<Iface>, CollectFailure> {
         return Err(CollectFailure::Io);
     }
     let list = IfaddrsList(head);
-    let mut positions: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut positions: HashMap<&[u8], usize> = HashMap::new();
     let mut interfaces: Vec<Iface> = Vec::new();
     let mut cur = list.0;
     while !cur.is_null() {
@@ -251,12 +251,11 @@ fn collect_interfaces() -> Result<Vec<Iface>, CollectFailure> {
                 .try_reserve(1)
                 .map_err(|_| CollectFailure::Storage)?;
             let index = interfaces.len();
-            let key = copy_bytes(name)?;
-            let name = copy_bytes(name)?;
+            let owned_name = copy_bytes(name)?;
             let flags = decode_flags(entry.ifa_flags)?;
-            positions.insert(key, index);
+            positions.insert(name, index);
             interfaces.push(Iface {
-                name,
+                name: owned_name,
                 flags,
                 addr_opts: Vec::new(),
                 hwaddrs: Vec::new(),

@@ -170,10 +170,14 @@ impl InetMonitorRegistry {
         match disposition {
             Some((true, socket_key)) => {
                 state.by_ref.remove(mref);
-                if let Some(refs) = state.by_socket.get_mut(&socket_key) {
-                    refs.retain(|stored| stored != mref);
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    state.by_socket.entry(socket_key)
+                {
+                    entry.get_mut().retain(|stored| stored != mref);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
                 }
-                state.by_socket.retain(|_, refs| !refs.is_empty());
             }
             Some((false, _)) => {
                 if let Some(monitor) = state.by_ref.get_mut(mref) {
@@ -246,11 +250,15 @@ impl InetMonitorRegistry {
             .collect::<Vec<_>>();
         for (mref, socket_key) in dead_refs {
             state.by_ref.remove(&mref);
-            if let Some(refs) = state.by_socket.get_mut(&socket_key) {
-                refs.retain(|stored| stored != &mref);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                state.by_socket.entry(socket_key)
+            {
+                entry.get_mut().retain(|stored| stored != &mref);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
             }
         }
-        state.by_socket.retain(|_, refs| !refs.is_empty());
     }
 }
 

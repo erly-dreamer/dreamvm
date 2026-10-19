@@ -154,8 +154,8 @@ fn classify_arg(value: TermRef<'_>) -> Result<ArgShape, AddressFailure> {
 pub(crate) fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
     // Fields in source order. OTP accumulates them reversed; the arms below
     // name them the way `ipv4_addr/1`'s clause heads do after un-reversing.
-    let fields = ipv4_fields(s.as_bytes())?;
-    match fields[..] {
+    let (fields, count) = ipv4_fields(s.as_bytes())?;
+    match fields[..count] {
         // `[D] when D < (1 bsl 32)` -- one field fills all four octets.
         [d] if d < (1 << 32) => Some(Ipv4Addr::from((d as u32).to_be_bytes())),
         // `[D,D1] when D < (1 bsl 24), D1 < 256`
@@ -178,27 +178,29 @@ pub(crate) fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
 
 /// Split an IPv4 literal into its dot-separated numeric fields, in source
 /// order. Mirrors `inet_parse:ipv4_addr/2`.
-fn ipv4_fields(mut cs: &[u8]) -> Option<Vec<i64>> {
-    let mut fields: Vec<i64> = Vec::with_capacity(4);
+fn ipv4_fields(mut cs: &[u8]) -> Option<([i64; 4], usize)> {
+    let mut fields = [0i64; 4];
+    let mut count = 0;
     loop {
         // `ipv4_addr([_|_], [_,_,_,_])` -- the early bailout for a fifth field.
-        if !cs.is_empty() && fields.len() == 4 {
+        if !cs.is_empty() && count == 4 {
             return None;
         }
         // The base prefixes, in OTP's clause order: `0x` / `0X`, then a bare
         // leading `0`, then plain decimal. `strip0/1` drops the leading zeros
         // that would otherwise eat the digit budget.
-        let (rest, seed, base, budget) = if let Some(rest) = strip_hex_prefix(cs) {
-            (strip0(rest), Vec::new(), 16, 8)
+        let (rest, seed_len, base, budget) = if let Some(rest) = strip_hex_prefix(cs) {
+            (strip0(rest), 0, 16, 8)
         } else if let Some(rest) = cs.strip_prefix(b"0") {
-            (strip0(rest), vec![b'0'], 8, 11)
+            (strip0(rest), 1, 8, 11)
         } else {
-            (cs, Vec::new(), 10, 10)
+            (cs, 0, 10, 10)
         };
-        let (value, tail) = ipv4_field(rest, budget, seed, base)?;
-        fields.push(value);
+        let (value, tail) = ipv4_field(rest, budget, seed_len, base)?;
+        fields[count] = value;
+        count += 1;
         match tail {
-            [] => return Some(fields),
+            [] => return Some((fields, count)),
             // `{D,[$.|[_|_]=Cs]}` -- a dot must be followed by another field.
             [b'.', more @ ..] if !more.is_empty() => cs = more,
             _ => return None,
@@ -210,27 +212,29 @@ fn ipv4_fields(mut cs: &[u8]) -> Option<Vec<i64>> {
 ///
 /// `budget` is OTP's `N`, the cap on how many characters one field may
 /// contribute, which is what keeps `"012345678901"` and other over-long fields
-/// out. `seed` carries the `[$0]` the octal clause pre-loads.
-fn ipv4_field(
-    cs: &[u8],
-    mut budget: usize,
-    mut digits: Vec<u8>,
-    base: u32,
-) -> Option<(i64, &[u8])> {
+/// out. `seed_len` indicates whether the octal clause pre-loads `b'0'`.
+fn ipv4_field(cs: &[u8], mut budget: usize, seed_len: usize, base: u32) -> Option<(i64, &[u8])> {
+    let mut digits = [0u8; 12];
+    let mut digits_len = 0;
+    if seed_len > 0 {
+        digits[0] = b'0';
+        digits_len = 1;
+    }
     let mut i = 0;
     loop {
         if i == cs.len() || cs[i] == b'.' {
-            return Some((list_to_integer(&digits, base)?, &cs[i..]));
+            return Some((list_to_integer(&digits[..digits_len], base)?, &cs[i..]));
         }
         // `ipv4_field("0"++_, _, [], _)` -- a leading zero survived `strip0`,
         // which only happens for `"0x0"` and friends.
-        if cs[i] == b'0' && digits.is_empty() {
+        if cs[i] == b'0' && digits_len == 0 {
             return None;
         }
-        if budget == 0 {
+        if budget == 0 || digits_len >= digits.len() {
             return None;
         }
-        digits.push(cs[i]);
+        digits[digits_len] = cs[i];
+        digits_len += 1;
         budget -= 1;
         i += 1;
     }
@@ -379,23 +383,7 @@ fn build_ip<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     address: IpAddr,
 ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut fields = Vec::new();
-    fields
-        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    match address {
-        IpAddr::V4(address) => {
-            for octet in address.octets() {
-                fields.push(builder.small(i64::from(octet))?);
-            }
-        }
-        IpAddr::V6(address) => {
-            for segment in address.segments() {
-                fields.push(builder.small(i64::from(segment))?);
-            }
-        }
-    }
-    builder.tuple(&fields)
+    crate::selected_build::ip(builder, address)
 }
 
 fn parse_terminal<'call>(

@@ -993,7 +993,7 @@ fn parse_services_line(line: &str, table: &mut HashMap<String, u16>) {
 
     // First token: service name.
     let service = match parts.next() {
-        Some(s) => s.to_ascii_lowercase(),
+        Some(s) => s,
         None => return,
     };
 
@@ -1008,7 +1008,7 @@ fn parse_services_line(line: &str, table: &mut HashMap<String, u16>) {
     };
 
     // Primary name: first occurrence wins.
-    table.entry(service).or_insert(port);
+    table.entry(service.to_ascii_lowercase()).or_insert(port);
 
     // Aliases: same rule -- first occurrence wins for each alias.
     for alias in parts {
@@ -1092,15 +1092,18 @@ impl ConnectKernelOpt {
                 // Linux zeroes SO_PRIORITY when IP_TOS changes. OTP saves and
                 // restores it (`setopt_prio_tos_trick`, inet_drv.c:6773-6820).
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                let priority = crate::raw_sockopt::raw_getsockopt_buffer_ordinal(
-                    fd.0,
-                    libc::SOL_SOCKET,
-                    libc::SO_PRIORITY,
-                    vec![0; 4],
-                )
-                .ok()
-                .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                .map(i32::from_ne_bytes);
+                let priority = {
+                    let mut bytes = [0u8; 4];
+                    crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                        fd.0,
+                        libc::SOL_SOCKET,
+                        libc::SO_PRIORITY,
+                        &mut bytes,
+                    )
+                    .ok()
+                    .filter(|written| *written >= 4)
+                    .map(|_| i32::from_ne_bytes(bytes))
+                };
                 fd.write_integer_option(libc::IPPROTO_IP, libc::IP_TOS, *v as i32)?;
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if let Some(priority) = priority {
@@ -2270,6 +2273,26 @@ fn selected_tcp_accept_resume(
     Box::new(SelectedTcpAcceptResume { meta, io })
 }
 
+struct SelectedTcpErrorResume {
+    reason: erly_symbols::Atom,
+}
+
+impl ResumeRecipe for SelectedTcpErrorResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            crate::selected_build::error_result(builder, self.reason)
+        })
+    }
+}
+
+fn selected_tcp_cancelled_resume(reason: erly_symbols::Atom) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedTcpErrorResume { reason })
+}
+
 fn selected_tcp_accept_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2368,7 +2391,10 @@ fn selected_tcp_accept<'call>(
         accounting,
         handle,
     };
-    let dead_meta = meta.clone();
+    let cancel_reason = classic_error_atom(&std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "accept cancelled",
+    ));
     let task_meta = meta.clone();
     match trap_io_build(
         async move {
@@ -2392,15 +2418,7 @@ fn selected_tcp_accept<'call>(
             ))
         },
         move |io| selected_tcp_accept_resume(task_meta, io),
-        move || {
-            selected_tcp_accept_resume(
-                dead_meta,
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "accept cancelled",
-                )),
-            )
-        },
+        move || selected_tcp_cancelled_resume(cancel_reason),
     ) {
         Ok(InetTrapAdmission::Immediate(io)) => selected_tcp_accept_terminal(call, args, meta, io),
         Ok(InetTrapAdmission::Trap(future)) => {
@@ -2638,7 +2656,10 @@ fn selected_tcp_connect_ready<'call>(
         accounting: dreamvm_resources::io_accounting::current_or_standalone(),
         handle,
     };
-    let dead_meta = meta.clone();
+    let cancel_reason = classic_error_atom(&std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "connect cancelled",
+    ));
     let task_meta = meta.clone();
     match trap_io_build(
         async move {
@@ -2661,15 +2682,7 @@ fn selected_tcp_connect_ready<'call>(
             )))
         },
         move |io| selected_tcp_connect_resume(task_meta, io),
-        move || {
-            selected_tcp_connect_resume(
-                dead_meta,
-                Err(ConnectError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "connect cancelled",
-                ))),
-            )
-        },
+        move || selected_tcp_cancelled_resume(cancel_reason),
     ) {
         Ok(InetTrapAdmission::Immediate(io)) => selected_tcp_connect_terminal(call, args, meta, io),
         Ok(InetTrapAdmission::Trap(future)) => {
@@ -5567,23 +5580,7 @@ fn selected_tcp_endpoint_value<'build>(
         }
         (SelectedTcpEndpointShape::Port, Endpoint::Unix(path)) => builder.binary(path)?,
         (shape, Endpoint::Inet(address)) => {
-            let mut fields = Vec::new();
-            fields
-                .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
-            match address.ip() {
-                IpAddr::V4(ip) => {
-                    for byte in ip.octets() {
-                        fields.push(builder.small(i64::from(byte))?);
-                    }
-                }
-                IpAddr::V6(ip) => {
-                    for segment in ip.segments() {
-                        fields.push(builder.small(i64::from(segment))?);
-                    }
-                }
-            }
-            let ip = builder.tuple(&fields)?;
+            let ip = crate::selected_build::ip(builder, address.ip())?;
             let port = builder.small(i64::from(address.port()))?;
             let endpoint = builder.tuple(&[ip, port])?;
             if matches!(shape, SelectedTcpEndpointShape::List) {

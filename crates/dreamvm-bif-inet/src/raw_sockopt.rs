@@ -784,16 +784,16 @@ pub(crate) fn raw_setsockopt_ordinal(
 /// Read an arbitrary `getsockopt(2)` value into a caller-supplied buffer,
 /// returning how many bytes the kernel actually wrote.
 ///
-/// Unlike [`raw_getsockopt`], the buffer's initial contents are handed to the
-/// kernel as well. Association-scoped SCTP options are read that way: the
-/// caller seeds the value with the `assoc_id` selecting which association to
-/// report on, and the kernel overwrites the rest.
+/// The buffer's initial contents are handed to the kernel as well.
+/// Association-scoped SCTP options are read that way: the caller seeds the
+/// value with the `assoc_id` selecting which association to report on, and the
+/// kernel overwrites the rest.
 ///
 /// Returns `Err(io::Error::last_os_error())` on failure.
 ///
 /// # Safety contract (isolated here)
 ///
-/// Identical to [`raw_getsockopt`]; see its documentation.
+/// Identical to [`raw_setsockopt`]; see its documentation.
 pub fn raw_getsockopt_into(
     fd: impl AsFd,
     level: i32,
@@ -998,37 +998,6 @@ pub(crate) fn sendfile_ordinal(
         let _ = (output, input, count, native_offset);
         failure(io::Error::from(io::ErrorKind::Unsupported))
     }
-}
-
-/// Read an arbitrary `getsockopt(2)` value from `fd` into a `Vec<u8>` of
-/// exactly `size` bytes.
-///
-/// `level` is the socket option level, `optname` is the option name, and
-/// `size` is the requested buffer size. On success the vector contains the
-/// bytes the kernel wrote (which may be shorter than `size` if the kernel
-/// truncated).
-///
-/// Returns `Ok(Vec<u8>)` on success, `Err(io::Error::last_os_error())` on failure.
-pub fn raw_getsockopt(fd: impl AsFd, level: i32, optname: i32, size: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(size)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    buf.resize(size, 0);
-    raw_getsockopt_buffer(fd, level, optname, buf)
-}
-
-/// Read a raw query using its supplied initialization bytes.
-///
-/// The caller retains the canonical descriptor and owns the initialized buffer.
-/// # Errors
-/// Returns the host query error or an invalid buffer length.
-pub(crate) fn raw_getsockopt_buffer(
-    fd: impl AsFd,
-    level: i32,
-    optname: i32,
-    buf: Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    raw_getsockopt_buffer_ordinal(fd.as_fd().as_raw_fd(), level, optname, buf)
 }
 
 /// Read a supplied raw query buffer without borrowing or adopting an external

@@ -395,35 +395,28 @@ pub(super) fn selected_plain_get<'call>(
     let Some(option) = selected_plain_option(level, number) else {
         return selected_structured_get(call, args, slot, level, number);
     };
-    let size = match option.shape {
-        OptShape::Str {
-            max,
-            strip_nul: false,
-        } => max + 1,
-        OptShape::Str { max, .. } => max,
-        _ => std::mem::size_of::<libc::c_int>(),
-    };
-    let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(size).is_err() {
-        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
-    }
-    bytes.resize(size, 0);
-    let state = slot.state.lock().expect("socket slot poisoned");
-    if matches!(&*state, SockState::Closed) {
-        return selected_open_result(call, args, "error", "closed");
-    }
-    let length = match crate::raw_sockopt::raw_getsockopt_into_ordinal(
-        slot.primary_fd,
-        level,
-        number,
-        &mut bytes,
-    ) {
-        Ok(length) => length,
-        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
-    };
-    drop(state);
     let value = match option.shape {
-        OptShape::Str { strip_nul, .. } => {
+        OptShape::Str { max, strip_nul } => {
+            let size = if strip_nul { max } else { max + 1 };
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(size).is_err() {
+                return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+            }
+            bytes.resize(size, 0);
+            let state = slot.state.lock().expect("socket slot poisoned");
+            if matches!(&*state, SockState::Closed) {
+                return selected_open_result(call, args, "error", "closed");
+            }
+            let length = match crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                level,
+                number,
+                &mut bytes,
+            ) {
+                Ok(length) => length,
+                Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+            };
+            drop(state);
             bytes.truncate(length);
             if strip_nul && bytes.last() == Some(&0) {
                 bytes.pop();
@@ -434,9 +427,20 @@ pub(super) fn selected_plain_get<'call>(
             // OTP's scalar helpers initialize a full C int to zero and read
             // it even when the kernel reports fewer bytes (IPv6 ancillary
             // toggles can return an empty value). Keep the initialized tail.
-            let Ok(bytes) = <[u8; 4]>::try_from(bytes.as_slice()) else {
-                return selected_socket_raise(call, ExceptionSpec::RustPanic);
-            };
+            let mut bytes = [0u8; std::mem::size_of::<libc::c_int>()];
+            let state = slot.state.lock().expect("socket slot poisoned");
+            if matches!(&*state, SockState::Closed) {
+                return selected_open_result(call, args, "error", "closed");
+            }
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                level,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            drop(state);
             match option.shape {
                 OptShape::Bool => SelectedOptionValue::Bool(i32::from_ne_bytes(bytes) != 0),
                 OptShape::Uint => {
@@ -902,14 +906,7 @@ impl<'build> AncillaryBuilder<'build> for dreamvm_term::TermBuilder<'build> {
     ) -> Result<Self::Value, RegionSetTermBuildRejection> {
         match value {
             SocketEndpoint::Inet(SocketAddr::V4(value)) => {
-                let octets = value.ip().octets();
-                let parts = [
-                    self.small(i64::from(octets[0]))?,
-                    self.small(i64::from(octets[1]))?,
-                    self.small(i64::from(octets[2]))?,
-                    self.small(i64::from(octets[3]))?,
-                ];
-                let address = self.tuple(&parts)?;
+                let address = crate::selected_build::ip(self, std::net::IpAddr::V4(*value.ip()))?;
                 let family = self.atom(Atom::known("inet"))?;
                 let port = self.small(i64::from(value.port()))?;
                 self.ordered_atom_map(&[
@@ -919,14 +916,7 @@ impl<'build> AncillaryBuilder<'build> for dreamvm_term::TermBuilder<'build> {
                 ])
             }
             SocketEndpoint::Inet(SocketAddr::V6(value)) => {
-                let mut parts = Vec::new();
-                parts
-                    .try_reserve_exact(8)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for segment in value.ip().segments() {
-                    parts.push(self.small(i64::from(segment))?);
-                }
-                let address = self.tuple(&parts)?;
+                let address = crate::selected_build::ip(self, std::net::IpAddr::V6(*value.ip()))?;
                 let family = self.atom(Atom::known("inet6"))?;
                 let port = self.small(i64::from(value.port()))?;
                 let flow = self.small(i64::from(value.flowinfo()))?;
@@ -1023,14 +1013,16 @@ pub(super) fn selected_pktoption_value<'build, B: AncillaryBuilder<'build>>(
             ])?
         }
         (libc::IPPROTO_IPV6, Some("pktinfo")) if data.len() >= 20 => {
-            let mut segments = Vec::new();
-            segments
-                .try_reserve_exact(8)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for segment in data[..16].chunks_exact(2) {
-                segments
-                    .push(builder.small(i64::from(u16::from_be_bytes([segment[0], segment[1]])))?);
-            }
+            let segments = [
+                builder.small(i64::from(u16::from_be_bytes([data[0], data[1]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[2], data[3]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[4], data[5]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[6], data[7]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[8], data[9]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[10], data[11]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[12], data[13]])))?,
+                builder.small(i64::from(u16::from_be_bytes([data[14], data[15]])))?,
+            ];
             let addr = builder.tuple(&segments)?;
             let ifindex = builder.signed_integer(i64::from(u32::from_ne_bytes(
                 data[16..20].try_into().expect("checked pktinfo"),
@@ -1970,9 +1962,75 @@ pub(super) fn selected_plain_set<'call>(
     if matches!(&*state, SockState::Closed) {
         return selected_open_result(call, args, "error", "closed");
     }
-    let payload = match args.with_term_ref(3, |value| selected_option_payload(value, option.shape))
-    {
-        Ok(Ok(Some(payload))) => payload,
+    let operation = match args.with_term_ref(3, |value| match option.shape {
+        OptShape::Str { max, .. } => {
+            let payload = selected_option_string(value, max)?;
+            Ok(
+                payload.map(|payload| socket_setopt_host_selected::HostSetOption::Raw {
+                    level,
+                    number,
+                    payload,
+                }),
+            )
+        }
+        OptShape::Bool => {
+            let atom = value
+                .as_atom()
+                .map_err(selected_option_projection_failure)?;
+            let value = match atom {
+                Some(atom) if atom.as_str() == "true" => 1,
+                Some(atom) if atom.as_str() == "false" => 0,
+                _ => return Ok(None),
+            };
+            Ok(Some(socket_setopt_host_selected::HostSetOption::Integer {
+                level,
+                number,
+                value,
+            }))
+        }
+        OptShape::Int => {
+            let integer = match value
+                .integer_sign_magnitude()
+                .map_err(selected_option_projection_failure)?
+            {
+                RegionSetIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+                RegionSetIntegerSignMagnitude::Negative(value) => {
+                    i64::try_from(value).ok().and_then(i64::checked_neg)
+                }
+                _ => None,
+            };
+            let Some(value) = integer.and_then(|i| i32::try_from(i).ok()) else {
+                return Ok(None);
+            };
+            Ok(Some(socket_setopt_host_selected::HostSetOption::Integer {
+                level,
+                number,
+                value,
+            }))
+        }
+        OptShape::Uint => {
+            let integer = match value
+                .integer_sign_magnitude()
+                .map_err(selected_option_projection_failure)?
+            {
+                RegionSetIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+                RegionSetIntegerSignMagnitude::Negative(value) => {
+                    i64::try_from(value).ok().and_then(i64::checked_neg)
+                }
+                _ => None,
+            };
+            let Some(integer) = integer.and_then(|i| u32::try_from(i).ok()) else {
+                return Ok(None);
+            };
+            let value = i32::from_ne_bytes(integer.to_ne_bytes());
+            Ok(Some(socket_setopt_host_selected::HostSetOption::Integer {
+                level,
+                number,
+                value,
+            }))
+        }
+    }) {
+        Ok(Ok(Some(operation))) => operation,
         Ok(Ok(None)) => return selected_open_result(call, args, "invalid", "value"),
         Ok(Err(exception)) => return selected_socket_raise(call, exception),
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
@@ -1981,14 +2039,7 @@ pub(super) fn selected_plain_set<'call>(
         Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
     };
     drop(state);
-    socket_setopt_host_selected::start(
-        slot,
-        socket_setopt_host_selected::HostSetOption::Raw {
-            level,
-            number,
-            payload,
-        },
-    )
+    socket_setopt_host_selected::start(slot, operation)
 }
 
 /// The OTP wrapper passes the descriptor-local `rcvbuf` option as level

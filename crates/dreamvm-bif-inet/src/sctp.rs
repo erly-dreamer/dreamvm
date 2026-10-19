@@ -797,9 +797,9 @@ fn selected_sctp_uint_field(
     value: TermRef<'_>,
     bits: u32,
     field: usize,
-) -> Result<(), SelectedSctpInfoFailure> {
+) -> Result<u64, SelectedSctpInfoFailure> {
     if selected_sctp_is_undefined(value)? {
-        return Ok(());
+        return Ok(0);
     }
     if selected_projection(value.class()).map_err(SelectedSctpInfoFailure::Exception)?
         != dreamvm_term::LexicalTermClass::Integer
@@ -808,7 +808,9 @@ fn selected_sctp_uint_field(
         return Err(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarith));
     }
     match value.as_small() {
-        Some(number) if number >= 0 && (number as u64) <= ((1_u64 << bits) - 1) => Ok(()),
+        Some(number) if number >= 0 && (number as u64) <= ((1_u64 << bits) - 1) => {
+            Ok(number as u64)
+        }
         _ => Err(SelectedSctpInfoFailure::RecordField(field)),
     }
 }
@@ -824,18 +826,36 @@ fn selected_sctp_ignored_field(
     }
 }
 
-fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<(), SelectedSctpInfoFailure> {
+fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<u16, SelectedSctpInfoFailure> {
     if selected_sctp_is_undefined(value)? {
-        return Ok(());
+        return Ok(0);
     }
+    let mut flags = 0_u16;
     let mut invalid = false;
     let mut projection_failure = None;
     let visit = selected_projection(value.visit_list(65_536, |item| match item {
         TermRefListItem::Element(flag) => {
             let valid = match selected_projection(flag.as_atom()) {
-                Ok(atom) => atom.as_ref().is_some_and(|atom| {
-                    matches!(atom.as_str(), "unordered" | "addr_over" | "abort" | "eof")
-                }),
+                Ok(Some(atom)) => match atom.as_str() {
+                    "unordered" => {
+                        flags |= sys::SCTP_UNORDERED;
+                        true
+                    }
+                    "addr_over" => {
+                        flags |= sys::SCTP_ADDR_OVER;
+                        true
+                    }
+                    "abort" => {
+                        flags |= sys::SCTP_ABORT;
+                        true
+                    }
+                    "eof" => {
+                        flags |= sys::SCTP_EOF;
+                        true
+                    }
+                    _ => false,
+                },
+                Ok(None) => false,
                 Err(exception) => {
                     projection_failure = Some(exception);
                     false
@@ -854,7 +874,7 @@ fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<(), SelectedSctpInfoF
         return Err(SelectedSctpInfoFailure::RecordField(4));
     }
     match visit {
-        RegionSetListVisit::Proper { .. } => Ok(()),
+        RegionSetListVisit::Proper { .. } => Ok(flags),
         RegionSetListVisit::Limit { .. } => Err(SelectedSctpInfoFailure::Exception(
             ExceptionSpec::SystemLimit,
         )),
@@ -882,16 +902,36 @@ fn selected_sctp_send_info(
     if tag.as_str() != "sctp_sndrcvinfo" {
         return Err(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarg));
     }
-    selected_sctp_info_field(record, 1, |value| selected_sctp_uint_field(value, 16, 2))?;
+    let stream =
+        selected_sctp_info_field(record, 1, |value| selected_sctp_uint_field(value, 16, 2))? as u16;
     selected_sctp_info_field(record, 2, |value| selected_sctp_ignored_field(value, 3))?;
-    selected_sctp_info_field(record, 3, selected_sctp_flags_field)?;
-    selected_sctp_info_field(record, 4, |value| selected_sctp_uint_field(value, 32, 5))?;
-    selected_sctp_info_field(record, 5, |value| selected_sctp_uint_field(value, 32, 6))?;
-    selected_sctp_info_field(record, 6, |value| selected_sctp_uint_field(value, 32, 7))?;
+    let flags = selected_sctp_info_field(record, 3, selected_sctp_flags_field)?;
+    let ppid =
+        (selected_sctp_info_field(record, 4, |value| selected_sctp_uint_field(value, 32, 5))?
+            as u32)
+            .to_be();
+    let context =
+        selected_sctp_info_field(record, 5, |value| selected_sctp_uint_field(value, 32, 6))? as u32;
+    let timetolive =
+        selected_sctp_info_field(record, 6, |value| selected_sctp_uint_field(value, 32, 7))? as u32;
     selected_sctp_info_field(record, 7, |value| selected_sctp_ignored_field(value, 8))?;
     selected_sctp_info_field(record, 8, |value| selected_sctp_ignored_field(value, 9))?;
-    selected_sctp_info_field(record, 9, |value| selected_sctp_uint_field(value, 32, 10))?;
-    selected_sndrcvinfo(record).map_err(SelectedSctpInfoFailure::Exception)
+    let assoc_id = selected_sctp_info_field(record, 9, |value| {
+        selected_sctp_uint_field(value, 32, 10)
+    })? as u32 as i32;
+
+    Ok(sys::SndRcvInfo {
+        stream,
+        ssn: 0,
+        flags,
+        pad: 0,
+        ppid,
+        context,
+        timetolive,
+        tsn: 0,
+        cumtsn: 0,
+        assoc_id,
+    })
 }
 
 /// Collect iodata under the lexical argument root before admitting a host

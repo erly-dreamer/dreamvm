@@ -680,10 +680,12 @@ fn build_sockaddr<'build>(
 
     match address {
         SockAddrOwned::V4 { port, octets } => {
-            let mut octet_terms = Vec::with_capacity(octets.len());
-            for octet in octets {
-                octet_terms.push(builder.small(i64::from(octet))?);
-            }
+            let octet_terms = [
+                builder.small(i64::from(octets[0]))?,
+                builder.small(i64::from(octets[1]))?,
+                builder.small(i64::from(octets[2]))?,
+                builder.small(i64::from(octets[3]))?,
+            ];
             let addr = tuple(builder, &octet_terms)?;
             let family = builder.atom(Atom::known("inet"))?;
             let port = builder.small(i64::from(port))?;
@@ -699,10 +701,16 @@ fn build_sockaddr<'build>(
             flowinfo,
             scope_id,
         } => {
-            let mut segment_terms = Vec::with_capacity(segs.len());
-            for segment in segs {
-                segment_terms.push(builder.small(i64::from(segment))?);
-            }
+            let segment_terms = [
+                builder.small(i64::from(segs[0]))?,
+                builder.small(i64::from(segs[1]))?,
+                builder.small(i64::from(segs[2]))?,
+                builder.small(i64::from(segs[3]))?,
+                builder.small(i64::from(segs[4]))?,
+                builder.small(i64::from(segs[5]))?,
+                builder.small(i64::from(segs[6]))?,
+                builder.small(i64::from(segs[7]))?,
+            ];
             let addr = tuple(builder, &segment_terms)?;
             let family = builder.atom(Atom::known("inet6"))?;
             let flowinfo = builder.unsigned_integer(u64::from(flowinfo))?;

@@ -297,7 +297,6 @@ pub(super) fn adopted_socket_state(
         return Ok(SockState::Raw(socket));
     }
     if listening {
-        socket.set_nonblocking(true)?;
         let listener = match domain {
             SockDomain::Inet | SockDomain::Inet6 => {
                 ModernListener::Tcp(TcpListener::from_std(socket.into())?)
@@ -309,7 +308,6 @@ pub(super) fn adopted_socket_state(
     if socket.peer_addr().is_err() {
         return Ok(SockState::Raw(socket));
     }
-    socket.set_nonblocking(true)?;
     Ok(match domain {
         SockDomain::Inet | SockDomain::Inet6 => {
             make_stream_state(TcpStream::from_std(socket.into())?)
@@ -324,14 +322,7 @@ pub(super) fn selected_endpoint_map<'build>(
 ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
     match endpoint {
         SocketEndpoint::Inet(SocketAddr::V4(address)) => {
-            let mut octets = Vec::new();
-            octets
-                .try_reserve_exact(4)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for octet in address.ip().octets() {
-                octets.push(builder.small(i64::from(octet))?);
-            }
-            let addr = builder.tuple(&octets)?;
+            let addr = crate::selected_build::ip(builder, std::net::IpAddr::V4(*address.ip()))?;
             let family = builder.atom(Atom::known("inet"))?;
             let port = builder.small(i64::from(address.port()))?;
             builder.ordered_atom_map(&[
@@ -341,14 +332,7 @@ pub(super) fn selected_endpoint_map<'build>(
             ])
         }
         SocketEndpoint::Inet(SocketAddr::V6(address)) => {
-            let mut segments = Vec::new();
-            segments
-                .try_reserve_exact(8)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for segment in address.ip().segments() {
-                segments.push(builder.small(i64::from(segment))?);
-            }
-            let addr = builder.tuple(&segments)?;
+            let addr = crate::selected_build::ip(builder, std::net::IpAddr::V6(*address.ip()))?;
             let family = builder.atom(Atom::known("inet6"))?;
             let flowinfo = builder.small(i64::from(address.flowinfo()))?;
             let port = builder.small(i64::from(address.port()))?;

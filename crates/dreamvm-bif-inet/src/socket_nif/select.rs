@@ -240,19 +240,13 @@ pub(super) fn admit_operation_ref_with_sendfile(
         } else {
             // A process owns at most one request in a class. An early retry
             // replaces its queued handle just as a current-owner retry does.
-            let replaced: Vec<RefKey> = queue
-                .waiting
-                .iter()
-                .filter_map(|key| {
-                    pending
-                        .get(key)
-                        .is_some_and(|registration| registration.owner == owner)
-                        .then_some(*key)
-                })
-                .collect();
-            queue.waiting.retain(|key| !replaced.contains(key));
-            for key in replaced {
-                if let Some(previous) = pending.remove(&key) {
+            while let Some(index) = queue.waiting.iter().position(|key| {
+                pending
+                    .get(key)
+                    .is_some_and(|registration| registration.owner == owner)
+            }) {
+                let replaced = queue.waiting.remove(index).expect("valid index");
+                if let Some(previous) = pending.remove(&replaced) {
                     cancel_select_registration(&previous);
                 }
             }

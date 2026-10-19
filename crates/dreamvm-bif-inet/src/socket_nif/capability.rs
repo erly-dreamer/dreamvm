@@ -457,7 +457,11 @@ pub fn bif_ps_is_supported_1_selected<'call>(
 }
 
 pub(super) fn is_supported_option_name(level: &str, name: &str) -> bool {
-    supported_option_names(level).contains(&name)
+    find_plain_option(level, name).is_some_and(|opt| opt.advertised)
+        || STRUCTURED_OPTIONS
+            .iter()
+            .find(|(candidate, _)| *candidate == level)
+            .is_some_and(|(_, options)| options.contains(&name))
 }
 
 /// `prim_socket:is_supported(Key, Capability) -> boolean()`.

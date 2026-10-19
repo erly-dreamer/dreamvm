@@ -630,10 +630,12 @@ impl YieldingBifContinuation for Query {
                 } = &mut self.keys[self.prepared]
                     && bytes.len() < *size
                 {
+                    if bytes.is_empty() {
+                        bytes
+                            .try_reserve_exact(*size)
+                            .map_err(|_| YieldingResumeFailure::Build)?;
+                    }
                     let len = (*size - bytes.len()).min((64 - work) as usize);
-                    bytes
-                        .try_reserve_exact(len)
-                        .map_err(|_| YieldingResumeFailure::Build)?;
                     let mut chunk = [0; 64];
                     if let Some(root) = *source
                         && !context.copy_binary_window(root, bytes.len(), &mut chunk[..len])?

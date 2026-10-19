@@ -77,7 +77,6 @@ impl PreparedClassicSetopts {
         })
     }
     fn execute(&mut self) -> Result<Option<crate::ClassicTcpSetoptsInput>, erly_symbols::Atom> {
-        let einval = erly_symbols::Atom::known("einval");
         let callback = match &self.original_source {
             crate::classic_port::ClassicResource::Connected(socket) => socket
                 .with_value(|state| Arc::clone(&state.inner().option_callback))
@@ -105,7 +104,7 @@ impl PreparedClassicSetopts {
                 O::Action(A::Soft(S::HighMsgqWatermark(limit) | S::LowMsgqWatermark(limit)))
                     if *limit == 0 || *limit == usize::MAX =>
                 {
-                    return Err(einval);
+                    return Err(crate::atoms::atom_einval());
                 }
                 // inet_set_opts ignores these stream-only local fields on UDP.
                 O::Action(A::SendTimeout(_) | A::SendTimeoutClose(_))
@@ -120,7 +119,7 @@ impl PreparedClassicSetopts {
                     // The driver validates read_packets only for datagrams.
                     if self.datagram {
                         if *count as i32 <= 0 {
-                            return Err(einval);
+                            return Err(crate::atoms::atom_einval());
                         }
                         crate::udp::apply_original_udp_setopt_with_passive(
                             match &self.original_source {
@@ -178,7 +177,7 @@ impl PreparedClassicSetopts {
             }
         }
         if self.malformed {
-            return Err(einval);
+            return Err(crate::atoms::atom_einval());
         }
         crate::tcp::finish_original_tcp_active_callback(
             &self.original_source,
@@ -471,22 +470,21 @@ fn apply_stream_multicast(
     original: &crate::classic_port::ClassicResource,
     option: &crate::udp::SelectedUdpSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
-    let einval = erly_symbols::Atom::known("einval");
     if let crate::classic_port::ClassicResource::Connected(socket) = original {
         let inner = socket
             .with_value(|state| state.clone_inner())
-            .map_err(|_| einval)?;
+            .map_err(|_| crate::atoms::atom_einval())?;
         return inner
             .socket_fd
             .with_descriptor(|descriptor| apply_multicast_external(descriptor, option));
     }
     let crate::classic_port::ClassicResource::Listener(listener) = original else {
-        return Err(einval);
+        return Err(crate::atoms::atom_einval());
     };
     let inner = listener
         .with_value(|state| state.clone_inner())
-        .map_err(|_| einval.clone())?;
-    let fd = inner.kind().ok_or(einval)?;
+        .map_err(|_| crate::atoms::atom_einval())?;
+    let fd = inner.kind().ok_or_else(crate::atoms::atom_einval)?;
     apply_multicast_fd(fd.owned_fd(), option)
 }
 pub(crate) fn apply_multicast_external(
@@ -494,7 +492,6 @@ pub(crate) fn apply_multicast_external(
     option: &crate::udp::SelectedUdpSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
     use crate::udp::{SelectedUdpMembership as Membership, SelectedUdpSetOpt as Option};
-    let einval = erly_symbols::Atom::known("einval");
     let write = |level, option, bytes: &[u8]| {
         let _ = crate::raw_sockopt::raw_setsockopt_ordinal(fd.0, level, option, bytes);
     };
@@ -508,7 +505,7 @@ pub(crate) fn apply_multicast_external(
             &[u8::from(*value)],
         ),
         Option::MulticastIf(encoded) => {
-            let address = fd.address(false).map_err(|_| einval.clone())?;
+            let address = fd.address(false).map_err(|_| crate::atoms::atom_einval())?;
             if address.is_ipv4() {
                 write(
                     libc::IPPROTO_IP,
@@ -522,11 +519,11 @@ pub(crate) fn apply_multicast_external(
                     &encoded.to_be().to_ne_bytes(),
                 );
             } else {
-                return Err(einval);
+                return Err(crate::atoms::atom_einval());
             }
         }
         Option::Membership { join, membership } => {
-            let address = fd.address(false).map_err(|_| einval.clone())?;
+            let address = fd.address(false).map_err(|_| crate::atoms::atom_einval())?;
             match membership {
                 Membership::V4 {
                     group,
@@ -543,7 +540,7 @@ pub(crate) fn apply_multicast_external(
                     bytes[8..].copy_from_slice(&(*index as i32).to_ne_bytes());
                     #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     if *index != 0 {
-                        return Err(einval);
+                        return Err(crate::atoms::atom_einval());
                     }
                     write(
                         libc::IPPROTO_IP,
@@ -569,7 +566,7 @@ pub(crate) fn apply_multicast_external(
                         &bytes,
                     );
                 }
-                _ => return Err(einval),
+                _ => return Err(crate::atoms::atom_einval()),
             }
         }
     }

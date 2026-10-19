@@ -68,11 +68,12 @@ pub(crate) struct KernelOptSnapshot {
 /// `ENOPROTOOPT` on the wrong socket family) to `None` so the caller omits the
 /// name -- matching OTP's `getopts`, which drops a name the driver cannot read.
 pub(super) fn read_int_opt(fd: &impl AsFd, level: i32, optname: i32) -> Option<i32> {
-    let bytes = crate::raw_sockopt::raw_getsockopt(fd, level, optname, 4).ok()?;
-    if bytes.len() < 4 {
+    let mut bytes = [0u8; 4];
+    let written = crate::raw_sockopt::raw_getsockopt_into(fd, level, optname, &mut bytes).ok()?;
+    if written < 4 {
         return None;
     }
-    Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    Some(i32::from_ne_bytes(bytes))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -205,15 +206,14 @@ pub(crate) fn read_requested_kernel_opts(fd: impl AsFd, mask: KernelOptMask) -> 
         multicast_if: if mask.requests(KernelOptField::MulticastIf) {
             match sock.local_addr() {
                 Ok(address) if address.is_ipv4() => {
-                    match crate::raw_sockopt::raw_getsockopt(
+                    let mut bytes = [0u8; 4];
+                    match crate::raw_sockopt::raw_getsockopt_into(
                         &fd,
                         libc::IPPROTO_IP,
                         libc::IP_MULTICAST_IF,
-                        4,
+                        &mut bytes,
                     ) {
-                        Ok(bytes) if bytes.len() == 4 => {
-                            MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
-                        }
+                        Ok(4) => MulticastInterface::Ipv4(bytes),
                         _ => MulticastInterface::Unavailable,
                     }
                 }
@@ -396,15 +396,14 @@ pub(crate) fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
         // defaults (TTL 1, loop on) the inet driver reports.
         multicast_if: match sock.local_addr() {
             Ok(address) if address.is_ipv4() => {
-                match crate::raw_sockopt::raw_getsockopt(
+                let mut bytes = [0u8; 4];
+                match crate::raw_sockopt::raw_getsockopt_into(
                     &fd,
                     libc::IPPROTO_IP,
                     libc::IP_MULTICAST_IF,
-                    4,
+                    &mut bytes,
                 ) {
-                    Ok(bytes) if bytes.len() == 4 => {
-                        MulticastInterface::Ipv4([bytes[0], bytes[1], bytes[2], bytes[3]])
-                    }
+                    Ok(4) => MulticastInterface::Ipv4(bytes),
                     _ => MulticastInterface::Unavailable,
                 }
             }

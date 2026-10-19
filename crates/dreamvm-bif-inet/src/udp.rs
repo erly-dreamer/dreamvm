@@ -3048,33 +3048,42 @@ async fn udp_send_ancillary(
         let iov = [IoSlice::new(data)];
         match destination {
             SocketAddr::V4(address) => {
+                let dummy = 0_i32;
                 let ttl = ancillary.ttl.map(i32::from);
-                let mut controls = Vec::with_capacity(2);
+                let mut controls =
+                    std::array::from_fn::<_, 2, _>(|_| ControlMessage::Ipv4Ttl(&dummy));
+                let mut count = 0;
                 if let Some(value) = ttl.as_ref() {
-                    controls.push(ControlMessage::Ipv4Ttl(value));
+                    controls[count] = ControlMessage::Ipv4Ttl(value);
+                    count += 1;
                 }
                 if let Some(value) = ancillary.tos.as_ref() {
-                    controls.push(ControlMessage::Ipv4Tos(value));
+                    controls[count] = ControlMessage::Ipv4Tos(value);
+                    count += 1;
                 }
                 sendmsg(
                     socket.as_raw_fd(),
                     &iov,
-                    &controls,
+                    &controls[..count],
                     MsgFlags::empty(),
                     Some(&SockaddrIn::from(address)),
                 )
                 .map_err(nix_io_error)
             }
             SocketAddr::V6(address) => {
+                let dummy = 0_i32;
                 let tclass = ancillary.tclass.map(i32::from);
-                let mut controls = Vec::with_capacity(1);
+                let mut controls =
+                    std::array::from_fn::<_, 1, _>(|_| ControlMessage::Ipv6TClass(&dummy));
+                let mut count = 0;
                 if let Some(value) = tclass.as_ref() {
-                    controls.push(ControlMessage::Ipv6TClass(value));
+                    controls[count] = ControlMessage::Ipv6TClass(value);
+                    count += 1;
                 }
                 sendmsg(
                     socket.as_raw_fd(),
                     &iov,
-                    &controls,
+                    &controls[..count],
                     MsgFlags::empty(),
                     Some(&SockaddrIn6::from(address)),
                 )
@@ -3553,23 +3562,7 @@ fn build_udp_recv_native_ip<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     address: IpAddr,
 ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut fields = Vec::new();
-    fields
-        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    match address {
-        IpAddr::V4(address) => {
-            for octet in address.octets() {
-                fields.push(builder.small(i64::from(octet))?);
-            }
-        }
-        IpAddr::V6(address) => {
-            for segment in address.segments() {
-                fields.push(builder.small(i64::from(segment))?);
-            }
-        }
-    }
-    builder.tuple(&fields)
+    crate::selected_build::ip(builder, address)
 }
 
 /// Off-slot completion uses the same output shape as the destination resume
@@ -4931,23 +4924,7 @@ fn selected_hostent_terminal<'call>(
                 let length = builder.small(if want_v6 { 16 } else { 4 })?;
                 let mut address_list = builder.nil()?;
                 for address in addresses.into_iter().rev() {
-                    let mut fields = Vec::new();
-                    fields
-                        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    match address {
-                        IpAddr::V4(address) => {
-                            for octet in address.octets() {
-                                fields.push(builder.small(i64::from(octet))?);
-                            }
-                        }
-                        IpAddr::V6(address) => {
-                            for segment in address.segments() {
-                                fields.push(builder.small(i64::from(segment))?);
-                            }
-                        }
-                    }
-                    let address = builder.tuple(&fields)?;
+                    let address = crate::selected_build::ip(builder, address)?;
                     address_list = builder.cons(address, address_list)?;
                 }
                 let hostent =
@@ -5133,23 +5110,7 @@ fn selected_inet_ip_terminal<'call>(
         UdpTrapReply::Error(reason) => selected_udp_error_terminal(call, args, reason),
         UdpTrapReply::Ip(address) => call
             .return_built(args, &[], move |builder| {
-                let mut fields = Vec::new();
-                fields
-                    .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                match address {
-                    IpAddr::V4(address) => {
-                        for octet in address.octets() {
-                            fields.push(builder.small(i64::from(octet))?);
-                        }
-                    }
-                    IpAddr::V6(address) => {
-                        for segment in address.segments() {
-                            fields.push(builder.small(i64::from(segment))?);
-                        }
-                    }
-                }
-                let address = builder.tuple(&fields)?;
+                let address = crate::selected_build::ip(builder, address)?;
                 let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
                 let result = builder.tuple(&[ok, address])?;
                 builder.select(result)

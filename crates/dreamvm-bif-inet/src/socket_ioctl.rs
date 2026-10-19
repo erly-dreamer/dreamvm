@@ -386,7 +386,7 @@ fn ioctl_int(fd: std::os::fd::RawFd, request: libc::c_ulong) -> io::Result<libc:
 /// `Vec` that outlives the call and is at least `len` bytes long; the kernel
 /// writes whole `struct ifreq` records into it and reports how many bytes it
 /// used.
-fn ioctl_ifconf(fd: std::os::fd::RawFd) -> io::Result<Vec<IfReq>> {
+fn ioctl_ifconf(fd: std::os::fd::RawFd) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
     let record = size_of::<IfReq>();
     let mut buflen = 100 * record;
     let mut filled = 0usize;
@@ -414,16 +414,19 @@ fn ioctl_ifconf(fd: std::os::fd::RawFd) -> io::Result<Vec<IfReq>> {
         }
         buflen += 10 * record;
     }
-    let mut out = Vec::with_capacity(filled / record);
+    let mut out = Vec::new();
+    out.try_reserve_exact(filled / record)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     for chunk in buffer[..filled.min(buffer.len())].chunks_exact(record) {
-        let mut req = IfReq {
-            name: [0; IF_NAME_SIZE],
-            data: [0; IF_REQ_UNION_SIZE],
-        };
-        req.name.copy_from_slice(&chunk[..IF_NAME_SIZE]);
-        req.data
-            .copy_from_slice(&chunk[IF_NAME_SIZE..IF_NAME_SIZE + IF_REQ_UNION_SIZE]);
-        out.push(req);
+        let name_bytes = &chunk[..IF_NAME_SIZE];
+        let end = name_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(IF_NAME_SIZE);
+        let name = name_bytes[..end].to_vec();
+        let mut sockaddr = [0u8; 16];
+        sockaddr.copy_from_slice(&chunk[IF_NAME_SIZE..IF_NAME_SIZE + 16]);
+        out.push((name, sockaddr));
     }
     Ok(out)
 }
@@ -435,14 +438,7 @@ pub(crate) fn selected_ioctl_nullary_ordinal(
 ) -> io::Result<SelectedIoctlRead> {
     if name == "gifconf" {
         let entries = ioctl_ifconf(fd)?;
-        let mut copied = Vec::new();
-        copied
-            .try_reserve_exact(entries.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        for entry in entries {
-            copied.push((entry.name_string(), entry.sockaddr()));
-        }
-        return Ok(SelectedIoctlRead::Interfaces(copied));
+        return Ok(SelectedIoctlRead::Interfaces(entries));
     }
     let value = ioctl_int(fd, request)?;
     if name == "atmark" {

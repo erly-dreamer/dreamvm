@@ -125,23 +125,32 @@ pub(crate) fn ip<'build, B: TermSink<'build>>(
     builder: &mut B,
     address: IpAddr,
 ) -> Result<B::Value, RegionSetTermBuildRejection> {
-    let mut fields = Vec::new();
-    fields
-        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     match address {
         IpAddr::V4(address) => {
-            for octet in address.octets() {
-                fields.push(builder.small(i64::from(octet))?);
-            }
+            let octets = address.octets();
+            let fields = [
+                builder.small(i64::from(octets[0]))?,
+                builder.small(i64::from(octets[1]))?,
+                builder.small(i64::from(octets[2]))?,
+                builder.small(i64::from(octets[3]))?,
+            ];
+            builder.tuple(&fields)
         }
         IpAddr::V6(address) => {
-            for segment in address.segments() {
-                fields.push(builder.small(i64::from(segment))?);
-            }
+            let segments = address.segments();
+            let fields = [
+                builder.small(i64::from(segments[0]))?,
+                builder.small(i64::from(segments[1]))?,
+                builder.small(i64::from(segments[2]))?,
+                builder.small(i64::from(segments[3]))?,
+                builder.small(i64::from(segments[4]))?,
+                builder.small(i64::from(segments[5]))?,
+                builder.small(i64::from(segments[6]))?,
+                builder.small(i64::from(segments[7]))?,
+            ];
+            builder.tuple(&fields)
         }
     }
-    builder.tuple(&fields)
 }
 
 pub(crate) type BuildResult = Result<(), RegionSetTermBuildRejection>;

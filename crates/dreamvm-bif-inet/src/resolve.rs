@@ -74,14 +74,12 @@ fn build_addrs_result(
     let value = if first_only {
         crate::selected_build::ip(builder, addrs[0])?
     } else {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(addrs.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for address in addrs {
-            values.push(crate::selected_build::ip(builder, address)?);
+        let mut list = builder.nil()?;
+        for address in addrs.iter().rev() {
+            let item = crate::selected_build::ip(builder, *address)?;
+            list = builder.cons(item, list)?;
         }
-        crate::selected_build::list(builder, &values)?
+        list
     };
     let result = crate::selected_build::ok_value(builder, value)?;
     builder.select_result(result)
@@ -91,35 +89,7 @@ fn native_ip<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     ip: IpAddr,
 ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let (parts, len) = match ip {
-        IpAddr::V4(ip) => {
-            let mut parts = [0i64; 8];
-            for (index, byte) in ip.octets().into_iter().enumerate() {
-                parts[index] = i64::from(byte);
-            }
-            (parts, 4)
-        }
-        IpAddr::V6(ip) => (ip.segments().map(i64::from), 8),
-    };
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for part in parts.into_iter().take(len) {
-        values.push(builder.small(part)?);
-    }
-    builder.tuple(&values)
-}
-
-fn native_list<'build>(
-    builder: &mut NativeBuild<'_, 'build>,
-    values: &[NativeBuilt<'build>],
-) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-    let mut list = builder.nil()?;
-    for value in values.iter().rev() {
-        list = builder.cons(*value, list)?;
-    }
-    Ok(list)
+    crate::selected_build::ip(builder, ip)
 }
 
 fn native_error(
@@ -143,14 +113,12 @@ fn native_addrs_result(
     let value = if first_only {
         native_ip(builder, addrs[0])?
     } else {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(addrs.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for address in addrs {
-            values.push(native_ip(builder, address)?);
+        let mut list = builder.nil()?;
+        for address in addrs.iter().rev() {
+            let item = native_ip(builder, *address)?;
+            list = builder.cons(item, list)?;
         }
-        native_list(builder, &values)?
+        list
     };
     let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
     let result = builder.tuple(&[ok, value])?;
@@ -755,14 +723,7 @@ fn native_reverse_result(
         return native_error(builder, atom_nxdomain());
     };
     let tag = builder.atom(erly_symbols::Atom::known("hostent"))?;
-    let mut chars = Vec::new();
-    chars
-        .try_reserve_exact(name.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for byte in name.bytes() {
-        chars.push(builder.small(i64::from(byte))?);
-    }
-    let name = native_list(builder, &chars)?;
+    let name = crate::selected_build::charlist(builder, name.as_bytes())?;
     let aliases = builder.nil()?;
     let address_type = builder.atom(if ip.is_ipv6() {
         atom_inet6()
@@ -771,7 +732,8 @@ fn native_reverse_result(
     })?;
     let address_length = builder.small(if ip.is_ipv6() { 16 } else { 4 })?;
     let address = native_ip(builder, ip)?;
-    let address_list = native_list(builder, &[address])?;
+    let nil = builder.nil()?;
+    let address_list = builder.cons(address, nil)?;
     let hostent = builder.tuple(&[
         tag,
         name,
@@ -1080,12 +1042,12 @@ fn resolv_conf_domain(path: &Path) -> Option<String> {
     let mut domain = None;
     for line in text.lines() {
         let body = line.split('#').next().unwrap_or_default();
-        let tokens: Vec<&str> = body.split([' ', '\t']).filter(|t| !t.is_empty()).collect();
-        if let ["domain", value] = tokens.as_slice() {
-            domain = Some((*value).to_owned());
+        let mut tokens = body.split([' ', '\t']).filter(|t| !t.is_empty());
+        if let (Some("domain"), Some(value), None) = (tokens.next(), tokens.next(), tokens.next()) {
+            domain = Some(value);
         }
     }
-    domain
+    domain.map(str::to_owned)
 }
 
 /// `getaddrinfo(3)`'s canonical name for `host`, or `None` off Unix where the

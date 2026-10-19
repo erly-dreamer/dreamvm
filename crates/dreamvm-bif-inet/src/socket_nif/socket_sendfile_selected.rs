@@ -130,11 +130,8 @@ impl ResumeRecipe for SendfileRecipe {
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
         let terminal = self.terminal;
-        let retry = Box::new(Self {
-            reservation: Arc::clone(&self.reservation),
-            terminal,
-        });
-        let disposition = context.return_term_or_retry(retry, move |builder, roots| {
+        let reservation = Arc::clone(&self.reservation);
+        let disposition = context.return_term_or_retry(self, move |builder, roots| {
             debug_assert!(roots.is_empty());
             let result = match terminal {
                 Terminal::Complete(bytes) | Terminal::Select(bytes) => {
@@ -162,29 +159,27 @@ impl ResumeRecipe for SendfileRecipe {
         })?;
         if disposition.returned() {
             if matches!(terminal, Terminal::Select(_)) {
-                let queue = self
-                    .reservation
+                let queue = reservation
                     .slot
                     .write_queue
                     .lock()
                     .expect("write queue poisoned");
-                let pending = self
-                    .reservation
+                let pending = reservation
                     .slot
                     .pending_send
                     .lock()
                     .expect("pending send poisoned");
-                if self.reservation.current(&queue, &pending) {
-                    self.reservation.retained.store(true, Ordering::Release);
-                    self.reservation
+                if reservation.current(&queue, &pending) {
+                    reservation.retained.store(true, Ordering::Release);
+                    reservation
                         .slot
                         .write_selected
                         .store(true, Ordering::Release);
                     drop(pending);
                     drop(queue);
                     arm_queued_sendto_ready_ref(
-                        &self.reservation.slot,
-                        Arc::clone(&self.reservation.registration),
+                        &reservation.slot,
+                        Arc::clone(&reservation.registration),
                     );
                 }
             } else {
@@ -193,7 +188,7 @@ impl ResumeRecipe for SendfileRecipe {
                     Terminal::InvalidFile => Some("einval"),
                     _ => None,
                 };
-                self.reservation.release(failure);
+                reservation.release(failure);
             }
         }
         Ok(disposition)
