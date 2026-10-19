@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([closing_flush/0,kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -1030,3 +1030,36 @@ kill_flush(Reason) ->
     ok=timeout_owned_eof(A,<<>>,Expected),
     io:format("KILL_BYTES_~p=true~n",[Reason]),
     gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(P).
+
+closing_flush() ->
+    Old=process_flag(trap_exit,true),
+    Total=1048576,
+    P=filename:join(filename:dirname(code:which(?MODULE)),"closing-flush"),
+    {L,W,A,_F}=linger_pair(P,Total),
+    ok=prim_inet:setopts(W,[{sndbuf,1024},{linger,{false,0}}]),
+    R=make_ref(),T=term_to_binary(R,[local]),
+    true=erlang:port_command(W,[<<(byte_size(T)):16,T/binary>>,binary:copy(<<113>>,Total)],[nosuspend]),
+    ok=receive {inet_reply,W,V,R}->V after 3000->missing end,
+    {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+    Physical=Total-Q,true=(Physical>0),
+    M=monitor(port,W),true=exit(W,killed),
+    killed=receive {'EXIT',W,ER}->ER after 3000->missing end,
+    killed=receive {'DOWN',M,port,W,DR}->DR after 3000->missing end,
+    Listed=lists:member(W,erlang:ports()),
+    Info=erlang:port_info(W),
+    Metadata=case Info of
+        I when is_list(I) ->
+            proplists:get_value(name,I)=:="tcp_inet" andalso
+            proplists:get_value(connected,I)=:=self() andalso
+            proplists:get_value(links,I)=:=[];
+        _ -> false
+    end,
+    Queue=erlang:port_info(W,queue_size)=:={queue_size,Q},
+    Withdrawn=try erlang:port_command(W,<<>>,[nosuspend]),false
+        catch error:badarg -> true end,
+    io:format("CLOSING_PENDING=~0p~n",[{Listed,Metadata,Queue,Withdrawn}]),
+    ok=timeout_owned_eof(A,<<>>,Total),
+    io:format("CLOSING_DRAINED=~0p~n",[{not lists:member(W,erlang:ports()),
+        erlang:port_info(W)=:=undefined}]),
+    gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(P),
+    process_flag(trap_exit,Old),ok.

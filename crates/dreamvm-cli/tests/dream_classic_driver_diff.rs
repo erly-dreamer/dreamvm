@@ -1085,3 +1085,18 @@ fn classic_tcp_original_kill_discards_output_without_conflating_killed() {
     );
     assert_eq!(verdict(&run_descriptor_fixture("kill_flush", true)), stock);
 }
+
+/// A withdrawn Port remains queryable until its accepted output drains.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_closing_port_keeps_query_lifetime_until_output_drains() {
+    let stock = verdict(&run_descriptor_fixture("closing_flush", false));
+    assert_eq!(
+        stock,
+        "CLOSING_PENDING={true,true,true,true}\nCLOSING_DRAINED={true,true}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("closing_flush", true)),
+        stock
+    );
+}
