@@ -480,6 +480,17 @@ pub(crate) fn prepare_selected_process_display_plan(
 }
 
 #[cfg(feature = "beam")]
+pub(crate) fn selected_process_info_requires_heap_inventory(
+    parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
+) -> bool {
+    parsed.keys.iter().any(|key| {
+        matches!(key,
+            dreamvm_interp::SelectedIntrospectParsedKey::Atom(name)
+                if matches!(name.as_str(), "garbage_collection_info" | "memory"))
+    })
+}
+
+#[cfg(feature = "beam")]
 pub(crate) fn selected_process_info_heap_observation(
     scope: &dreamvm_gc::ProcessTermScope<'_>,
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,

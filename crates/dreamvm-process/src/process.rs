@@ -5565,6 +5565,7 @@ impl Process {
             memory_bytes: heap
                 .young_limit
                 .saturating_add(heap.old_limit)
+                .saturating_add(heap.fragment_words)
                 .saturating_mul(core::mem::size_of::<usize>())
                 .saturating_add(self.inbox.message_len().saturating_mul(8)),
             minor_gcs: heap.minor_gcs,
