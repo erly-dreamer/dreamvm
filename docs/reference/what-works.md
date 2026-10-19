@@ -306,13 +306,19 @@ collection-kind tags as pinned OTP. Map updates such as `maps:remove/2`
 complete across scheduler yields without repeating the call or charging its
 entry again. The `recent_size` field in GC traces and
 `process_info(Pid, garbage_collection_info)` reports the mature young prefix,
-excluding fresh appends, in the same direct-word units as `heap_size`.
-Installed direct message-fragment words appear in `mbuf_size` until collection
+excluding fresh appends. Boxed-integer headers and magnitude limbs are included
+in the corresponding young, old and message-buffer quantities.
+Installed message-fragment words appear in `mbuf_size` until collection
 incorporates them into the contiguous `heap_size`. The stack reading includes
 saved continuation words. Remote `process_info/2` replies are built outside the
 target heap, so constructing the response does not add words to the target or
-trigger its garbage collection. Boxed-cold and literal geometry remain tracked in the
+trigger its garbage collection. Other boxed-cold and literal geometry remain tracked in the
 [parity gaps](otp-parity-gaps.md).
+
+Repeated nonliteral boxed integers in an ordinary message or a Port monitor
+DOWN reason copy independently, including when a generated message wraps the
+reason. On-heap fit uses the complete copied quantity, and GC-info reports the
+copied integer words in the contiguous heap or message buffer as appropriate.
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary

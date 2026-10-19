@@ -252,7 +252,6 @@ fn remote_introspection_reply_does_not_pressure_the_target_heap() {
 }
 
 #[test]
-#[ignore = "ordinary cold Message edges retain source aliases and miss proven on-heap fit"]
 fn ordinary_cold_message_edges_match_otp() {
     compare_entry(
         "cold_message_edges",
@@ -261,13 +260,11 @@ fn ordinary_cold_message_edges_match_otp() {
 }
 
 #[test]
-#[ignore = "generated port DOWN Message imports retain repeated cold reason aliases"]
 fn generated_port_down_copies_cold_reason_edges() {
     compare_entry("cold_port_monitor_reason", "{true,false,9}");
 }
 
 #[test]
-#[ignore = "cold Message numeric occupancy awaits the original copy and snapshot join"]
 fn ordinary_cold_message_numeric_rows_match_otp() {
     compare_entry(
         "cold_message_edges_raw",

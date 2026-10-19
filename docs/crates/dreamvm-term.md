@@ -1803,8 +1803,18 @@ dropped preparation leaves both owners unchanged. Independently backed Message
 roles use the same retained-source nonmoving core before complete-root
 admission, with occurrence expansion independent of the optional fit. A miss
 retains the original source Vec for guarded installation. Literal, zero-word
-tuple, identity and other cold graphs still use their original delivery
+tuple, identity and remaining cold graphs still use their original delivery
 fallback; their complete message-purpose fit and copying remain unfinished.
+
+Nonliteral boxed integers use the original fallible numeric constructor for
+each Message occurrence, with normalized header and limb words in the copied
+quantity independently of physical direct storage. Generated Message recipes
+expand repeated source roles and recipe nodes through the original node copier
+and canonical builder before the same imported-role writer. Checked occurrence
+extents reject overflow before a destination loan. An absent on-heap fit stays
+Message purpose; Ordinary construction retains its original aliases. The real
+ordinary tuple and Port monitor-DOWN controls qualify repeated dynamic 80-bit
+integer edges. Other cold families and literal copy geometry remain open.
 
 Message copies of opaque Store maps select the original ordered key/value
 roots and cached routes, then append their compound fields to that same

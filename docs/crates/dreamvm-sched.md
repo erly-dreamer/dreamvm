@@ -7467,3 +7467,18 @@ registry. Neither ordinary registration nor a generic BootExecutor call
 assigns this identity. Minimal application-only schedulers do not start init
 implicitly. A pre-boot closure keeps its original domain anchor and projects
 the later admitted identity through fun metadata and ETF output.
+
+## Generated Message edge copying
+
+Generated mailbox Message recipes retain their original source holders while
+preparing each recipe-node and owned-role occurrence through the canonical term
+builder and importer. Repeated dynamic integer edges copy independently in the
+real Port monitor-DOWN reason and ordinary message controls. The optional
+on-heap fit does not select Message purpose. Generic construction retains its
+original aliases; source refusal leaves the original caller-owned recipe and
+roles available to retry.
+
+Selected process-info snapshots request boxed-integer age and placement words
+only for GC-info. Collection traces use the same quantities, including original
+message buffers when calculating reclaimed words. Other cold and literal
+message shapes retain their explicit parity obligations.

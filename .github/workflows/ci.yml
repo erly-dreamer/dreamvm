@@ -238,6 +238,7 @@ jobs:
             execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_uses_repeated_edges_and_strict_fit
             execution_word::region_set::storage::tests::term_builder::lexical_peer_message_copy_refuses_flattened_overflow_without_mutation
             execution_word::region_set::storage::tests::imported_build::incoming_owned_message_copies_each_child_and_role_occurrence
+            execution_word::region_set::storage::tests::imported_build::incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit
             execution_word::region_set::storage::tests::imported_build::copied_store_map_reuses_its_original_binary_shell
             execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement
             execution_word::region_set::storage::tests::b5_families::b5_miri_fragment_binary_copy_alias_fault_relocation_and_retirement
