@@ -1960,7 +1960,7 @@ impl ProcessKernel {
         let transaction = lease.with_taskless_gc_scope(
                 |process,
                  mut heap_scope,
-                 _store_roots|
+                 store_roots|
                  -> Result<
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,
@@ -1995,8 +1995,25 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
+                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let plan = RootCountPlan::taskless(process);
+                        let roots = RootScope::split_taskless(process,
+                            TasklessResidentRootAuthorities { state: state.gc_root_authorities(), store: store_roots },
+                            TasklessNativeOwnerAuthority { absence: absence.reborrow() });
+                        let mut zero = None;
+                        let observation = heap_scope.observe_heap_with_root_inventory(term_lease, |admission| {
+                            let inventory = RootInventory::admit(roots, plan, admission)?;
+                            let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
+                            zero = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))
+                        });
+                        drop(zero);
+                        observation.map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?
+                    } else { selected_process_info_heap_observation(&heap_scope, &parsed) };
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
-                        selected_process_info_heap_observation(&heap_scope, &parsed), &observed_status, selected_process_info_fields(&parsed),
+                        heap_observation, &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -2239,8 +2256,28 @@ impl ProcessKernel {
                         .interp
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    let heap_observation = if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(&parsed) {
+                        let off_heap = resident.process().flags.message_queue_data_off_heap;
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let plan = RootCountPlan::running(resident.process(), &task.interp,
+                            x_extent, y_extent, task.parked_apply_task());
+                        let mut task_roots = task.split_gc_roots();
+                        let roots = RootScope::split_running(resident.process_mut(), &mut task_roots,
+                            TaskNativeOwnerAuthority { absence: absence.reborrow() }, x_extent, y_extent,
+                            BeamResidentRootAuthorities { state: state.gc_root_authorities(), store: store_roots.reborrow() });
+                        let mut zero = None;
+                        let observation = heap_scope.observe_heap_with_root_inventory(term_lease, |admission| {
+                            let inventory = RootInventory::admit(roots, plan, admission)?;
+                            let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
+                            zero = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))
+                        });
+                        drop(zero);
+                        observation.map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?
+                    } else { selected_process_info_heap_observation(&heap_scope, &parsed) };
                     let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
-                        selected_process_info_heap_observation(&heap_scope, &parsed), &observed_status, selected_process_info_fields(&parsed),
+                        heap_observation, &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);

@@ -158,8 +158,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .interp
             .parse_selected_introspect_request(heap_scope, &items)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+        let heap_observation =
+            if crate::process_kernel::introspect::selected_process_info_requires_heap_inventory(
+                &parsed,
+            ) {
+                let off_heap = self.process().flags.message_queue_data_off_heap;
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let plan = RootCountPlan::running(
+                    self.process(),
+                    &task.interp,
+                    x_extent,
+                    y_extent,
+                    task.parked_apply_task(),
+                );
+                self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    plan,
+                    |lease, inventory| {
+                        let mut zero = None;
+                        let observation =
+                            heap_scope.observe_heap_with_root_inventory(lease, |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded =
+                                    off_heap.then(|| inventory.selected_mailbox_root_range());
+                                let (roots, zero_roots, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, excluded,
+                                ))
+                            });
+                        drop(zero);
+                        observation.map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)
+                    },
+                )
+                .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)??
+            } else {
+                selected_process_info_heap_observation(heap_scope, &parsed)
+            };
         let mut process_snapshot = self.process().selected_process_info_snapshot_fields_at(
-            selected_process_info_heap_observation(heap_scope, &parsed),
+            heap_observation,
             &observed_status,
             selected_process_info_fields(&parsed),
         );
