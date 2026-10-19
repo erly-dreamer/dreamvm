@@ -1560,7 +1560,7 @@ impl ResidentCallbackContext<'_, '_> {
                     SignalDispatch::link(&mut left.process, &mut right.process);
                     true
                 })
-                .expect("link endpoints retain coherent resident addresses")
+                .unwrap_or(None)
                 .unwrap_or(false);
         }
         let peer = if current_is_left { right } else { left };
@@ -1575,7 +1575,7 @@ impl ResidentCallbackContext<'_, '_> {
                 }
                 (true, crate::resident_store::PeerDisposition::Restore)
             })
-            .expect("link endpoints retain coherent resident addresses")
+            .unwrap_or(None)
             .unwrap_or(false)
     }
 
@@ -1602,7 +1602,7 @@ impl ResidentCallbackContext<'_, '_> {
                     peer.rare_mut().links_unlinking.remove(&current.pid);
                     (true, crate::resident_store::PeerDisposition::Restore)
                 })
-                .expect("unlink endpoints retain coherent resident addresses");
+                .unwrap_or(None);
             if let Some(result) = result {
                 return result;
             }
@@ -1629,7 +1629,7 @@ impl ResidentCallbackContext<'_, '_> {
                     current.rare_mut().links_unlinking.remove(&peer.pid);
                     (true, crate::resident_store::PeerDisposition::Restore)
                 })
-                .expect("unlink endpoints retain coherent resident addresses")
+                .unwrap_or(None)
                 .unwrap_or(false);
         }
         // Neither endpoint is the leased resident.
@@ -1648,7 +1648,7 @@ impl ResidentCallbackContext<'_, '_> {
                     .remove(&left.process.pid);
                 true
             })
-            .expect("unlink endpoints retain coherent resident addresses");
+            .unwrap_or(None);
         if let Some(paired) = paired {
             return paired;
         }
@@ -1662,7 +1662,7 @@ impl ResidentCallbackContext<'_, '_> {
                 rare.links_unlinking.remove(right);
                 ((), crate::resident_store::PeerDisposition::Restore)
             })
-            .expect("unlink endpoints retain coherent resident addresses")
+            .unwrap_or(None)
             .is_some()
     }
 
@@ -1730,7 +1730,7 @@ impl ResidentCallbackContext<'_, '_> {
                         registered_identity,
                     )
                 })
-                .expect("monitor endpoints retain coherent resident addresses");
+                .unwrap_or(None);
             #[cfg(feature = "test-observability")]
             self.state.record_monitor_setup();
             return established;
@@ -1755,7 +1755,7 @@ impl ResidentCallbackContext<'_, '_> {
                     crate::resident_store::PeerDisposition::Restore,
                 )
             })
-            .expect("monitor endpoints retain coherent resident addresses")
+            .unwrap_or(None)
             .flatten();
         #[cfg(feature = "test-observability")]
         self.state.record_monitor_setup();

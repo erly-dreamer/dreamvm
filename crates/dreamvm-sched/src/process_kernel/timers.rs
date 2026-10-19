@@ -1056,7 +1056,11 @@ impl ProcessKernel {
                 }
             }
             if let Some(incident) = first_incident {
-                std::panic::resume_unwind(incident);
+                crate::host_attachment::retire_panic_contained(incident);
+                tracing::error!(
+                    "VM clock correction notification delivery incident contained: offset change error"
+                );
+                return Err(());
             }
             Ok(())
         })

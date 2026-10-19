@@ -11635,3 +11635,37 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
     }
 }
+
+#[test]
+fn retire_panic_contained_catches_unwind_and_drop_panic() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("panic during drop");
+        }
+    }
+    let payload: Box<dyn std::any::Any + Send + 'static> = Box::new(PanicOnDrop);
+    // retire_panic_contained must not panic even if payload drop panics
+    crate::host_attachment::retire_panic_contained(payload);
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn owner_route_is_moving_and_host_relationship_retention() {
+    let mut kernel = claimed_kernel();
+    let from = kernel.spawn_resident(SpawnOpts::default());
+    let to = kernel.spawn_resident(SpawnOpts::default());
+
+    assert!(!kernel.owner_route_is_moving(&to));
+
+    // Retaining host unlink or link populates pending_selected_host_relationship
+    kernel.retain_pending_host_unlink(from.clone(), to.clone(), None);
+    let op = kernel.take_pending_host_relationship();
+    assert!(matches!(op, Some(HostOp::Unlink { .. })));
+    assert!(kernel.take_pending_host_relationship().is_none());
+
+    kernel.retain_pending_host_link(from.clone(), to.clone());
+    let op = kernel.take_pending_host_relationship();
+    assert!(matches!(op, Some(HostOp::CommitLink { .. })));
+    assert!(kernel.take_pending_host_relationship().is_none());
+}

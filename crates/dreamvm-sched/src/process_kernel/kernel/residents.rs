@@ -271,6 +271,20 @@ impl ProcessKernel {
             || self.state.coordination_owner_home(target) == self.state.cross_sched_home()
     }
 
+    /// Whether `target` is currently migrating to another scheduler.
+    pub(crate) fn owner_route_is_moving(&self, target: &DreamPid) -> bool {
+        if target.local_parts(self.state.identity_domain()).is_none() {
+            return false;
+        }
+        match self.state.pid_directory_handle().resolve_route(target) {
+            Ok(route) => matches!(
+                route.state(),
+                dreamvm_process::ResolvedPidRouteState::Moving { .. }
+            ),
+            Err(_) => false,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Delivery and distribution boundaries
     //

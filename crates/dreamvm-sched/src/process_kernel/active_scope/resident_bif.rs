@@ -3376,53 +3376,66 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
 
             if request.target() == dreamvm_interp::ResidentBifTarget::SystemLoggerSwap {
-                use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
+                use dreamvm_bif_erlang::vm_registries::{
+                    CommitSystemLoggerError, SystemLoggerDestination,
+                };
 
                 let next = task.interp.prepared_system_logger_next(target)?;
                 let vm = self
                     .vm_registries
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let mut retirement_incident_report = false;
-                let settled = vm
-                    .system_flags
-                    .commit_system_logger_after(next, |previous| {
-                        let previous = previous.clone();
-                        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                            if !roots.is_empty() {
-                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                            }
-                            let value = match &previous {
-                                SystemLoggerDestination::Registered => {
-                                    builder.atom(erly_symbols::Atom::known("logger"))?
-                                }
-                                SystemLoggerDestination::Disabled => {
-                                    builder.atom(erly_symbols::Atom::known("undefined"))?
-                                }
-                                SystemLoggerDestination::Pid(pid) => builder.pid(pid.clone())?,
-                            };
-                            builder.select_result(value)
-                        })
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let RunningResidentStatelessBuild {
-                            built,
-                            retirement_incident,
-                        } = self.build_running_resident_stateless_term(
-                            task,
-                            heap_scope,
-                            plan,
-                            Vec::new(),
-                        )?;
-                        retirement_incident_report = retirement_incident;
-                        region_published = true;
-
-                        task.interp
-                            .finish_resident_stateless_bif_return_build(target, built)
-                    });
+                loop {
+                    let outcome =
+                        vm.system_flags
+                            .commit_system_logger_after(next.clone(), |previous| {
+                                let plan =
+                                    PreparedTermBuildPlan::build(0, move |builder, roots| {
+                                        if !roots.is_empty() {
+                                            return Err(
+                                                RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                            );
+                                        }
+                                        let value = match previous {
+                                            SystemLoggerDestination::Registered => {
+                                                builder.atom(erly_symbols::Atom::known("logger"))?
+                                            }
+                                            SystemLoggerDestination::Disabled => builder
+                                                .atom(erly_symbols::Atom::known("undefined"))?,
+                                            SystemLoggerDestination::Pid(pid) => {
+                                                builder.pid(pid)?
+                                            }
+                                        };
+                                        builder.select_result(value)
+                                    })
+                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                                let RunningResidentStatelessBuild {
+                                    built,
+                                    retirement_incident,
+                                } = self.build_running_resident_stateless_term(
+                                    task,
+                                    heap_scope,
+                                    plan,
+                                    Vec::new(),
+                                )?;
+                                region_published = true;
+                                retirement_incident_report |= retirement_incident;
+                                Ok(built)
+                            });
+                    match outcome {
+                        Ok(built) => {
+                            task.interp
+                                .finish_resident_stateless_bif_return_build(target, built)?;
+                            break;
+                        }
+                        Err(CommitSystemLoggerError::Interrupted { .. }) => continue,
+                        Err(CommitSystemLoggerError::Render(error)) => return Err(error),
+                    }
+                }
                 report_running_resident_stateless_build_retirement(
                     retirement_incident_report,
                     "system-logger-prior-value",
                 );
-                settled?;
                 return Ok(());
             }
 

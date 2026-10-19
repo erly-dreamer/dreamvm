@@ -106,10 +106,9 @@ pub fn session_pattern_count_delta(delta: i64) {
 ///
 /// # Panics
 ///
-/// Panics if the trace registry lock is poisoned or its publication generation
-/// is exhausted.
+/// Panics if its publication generation is exhausted.
 pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries, id: u64) -> bool {
-    let mut sessions = vm.trace.write().unwrap();
+    let mut sessions = trace_sessions_write(vm);
     let Some(registry) = retire_selected_trace_session_locked(vm, &mut sessions, id) else {
         return false;
     };
@@ -698,7 +697,7 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
     let vm = trace_vm();
-    let mut sessions = vm.trace.write().unwrap();
+    let mut sessions = trace_sessions_write(&vm);
     let (id, name, weak_id, weak) = match argument {
         SelectedSessionArgument::Strong { id, name, weak_id } => (id, name, weak_id, false),
         SelectedSessionArgument::Weak { name, weak_id } => {
@@ -780,6 +779,18 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
 /// `Arc`s, never the same lock.
 fn trace_vm() -> std::sync::Arc<crate::vm_registries::VmRegistries> {
     crate::vm_registries::current_or_fallback()
+}
+
+fn trace_sessions_write(
+    vm: &crate::vm_registries::VmRegistries,
+) -> std::sync::RwLockWriteGuard<'_, SessionMap> {
+    vm.trace_write()
+}
+
+fn trace_sessions_read(
+    vm: &crate::vm_registries::VmRegistries,
+) -> std::sync::RwLockReadGuard<'_, SessionMap> {
+    vm.trace_read()
 }
 
 // ---------------------------------------------------------------------------
@@ -879,7 +890,7 @@ pub fn apply_selected_silent<R, E>(
     commit: impl FnOnce(Option<u32>) -> Result<R, E>,
 ) -> Result<(R, Option<u32>), SelectedSilentTraceFailure<E>> {
     use SelectedSilentTraceFailure as Failure;
-    let mut sessions = vm.trace.write().unwrap();
+    let mut sessions = trace_sessions_write(vm);
     if selected_trace_pattern_generation(vm) != expected_generation {
         return Err(Failure::Generation);
     }
@@ -3199,7 +3210,7 @@ pub fn selected_match_trace_start(
         None => None,
     };
     let (session_pin, destination, session_has_tracer) = {
-        let sessions = vm.trace.read().unwrap();
+        let sessions = trace_sessions_read(vm);
         if selected_trace_pattern_generation(vm) != expected_generation {
             // The source service treats this framework refusal as typed
             // publication failure, never as a semantic body EXIT.
@@ -6030,7 +6041,7 @@ pub fn bif_erts_internal_system_monitor_1_selected<'call>(
     };
     let vm = trace_vm();
     let snapshot = {
-        let sessions = vm.trace.read().unwrap();
+        let sessions = trace_sessions_read(&vm);
         let resolved = match selected_retained_monitor_session(call, &sessions, specifier) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -6076,7 +6087,7 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
     };
     let vm = trace_vm();
     let (session_id, handle) = {
-        let sessions = vm.trace.read().unwrap();
+        let sessions = trace_sessions_read(&vm);
         let resolved = match selected_retained_monitor_session(call, &sessions, specifier) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -6182,14 +6193,10 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
 /// # Errors
 ///
 /// Returns an allocation failure if the complete session snapshot cannot be reserved.
-///
-/// # Panics
-///
-/// Panics if the trace registry lock is poisoned.
 pub fn system_monitor_sessions_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> Result<Vec<(u64, SystemMonitorSnapshot)>, SystemMonitorSnapshotAllocationFailure> {
-    let sessions = vm.trace.read().unwrap();
+    let sessions = trace_sessions_read(vm);
     let mut active = Vec::new();
     active
         .try_reserve(sessions.sessions.len())
@@ -6210,14 +6217,8 @@ pub struct SystemMonitorSnapshotAllocationFailure;
 
 /// Whether any trace session has a live message-queue watermark, including a
 /// session whose receiver has exited. The latter still owns its edge state.
-///
-/// # Panics
-///
-/// Panics if the trace registry lock is poisoned.
 pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> bool {
-    vm.trace
-        .read()
-        .unwrap()
+    trace_sessions_read(vm)
         .sessions
         .values()
         .any(|session| session.system_monitor.long_msgq_on > 0)
@@ -6226,15 +6227,11 @@ pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> 
 /// Retire an exiting process as a monitor receiver in every trace session.
 /// OTP clears only the receiver, leaving the configured limits and each
 /// session's message-queue edge state in place.
-///
-/// # Panics
-///
-/// Panics if the trace registry lock is poisoned.
 pub fn retire_system_monitor_receiver_on(
     vm: &crate::vm_registries::VmRegistries,
     exiting: &DreamPid,
 ) {
-    let mut sessions = vm.trace.write().unwrap();
+    let mut sessions = trace_sessions_write(vm);
     let mut changed = false;
     for session in sessions.sessions.values_mut() {
         if session.system_monitor.pid.as_ref() == Some(exiting) {
@@ -7134,5 +7131,51 @@ mod selected_profile_tests {
         assert!(registry.call_time_cursors.is_empty());
         assert!(registry.call_memories.is_empty());
         assert!(registry.call_memory_cursors.is_empty());
+    }
+
+    #[test]
+    fn apply_selected_silent_recovers_from_poisoned_trace_lock() {
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePublication,
+        };
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(3, 0).unwrap();
+        let tracer = domain.mint_pid(2, 0).unwrap();
+        let vm = crate::vm_registries::VmRegistries::new().unwrap();
+
+        // Establish an admitted tracee in SESSION_DEFAULT.
+        {
+            let mut sessions = vm.trace_write();
+            sessions.get_or_default_mut(SESSION_DEFAULT);
+            let reservation = sessions
+                .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                .unwrap();
+            sessions
+                .publish_selected_tracee(
+                    &reservation,
+                    pid.clone(),
+                    SelectedTraceePublication::Set {
+                        flags: 0,
+                        association: SelectedTraceeAssociation::Direct(
+                            SelectedTraceDestination::Process(tracer),
+                        ),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Deliberately poison the vm.trace lock via an unwound panic while holding the write guard.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = vm.trace.write().unwrap();
+            panic!("poisoning trace lock for regression test");
+        }));
+        assert!(vm.trace.is_poisoned());
+
+        // apply_selected_silent must recover from the poisoned lock without panicking.
+        let generation = selected_trace_pattern_generation(&vm);
+        let result = apply_selected_silent(&vm, SESSION_DEFAULT, generation, &pid, true, |_| {
+            Ok::<_, ()>(42)
+        });
+        assert!(result.is_ok());
     }
 }

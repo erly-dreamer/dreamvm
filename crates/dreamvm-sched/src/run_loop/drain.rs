@@ -8709,6 +8709,11 @@ impl Scheduler {
             HostOp::CommitLink { from, to } => self.commit_process_link(&from, &to),
 
             HostOp::Unlink { from, to, ack } => {
+                if self.kernel.owner_route_is_moving(&to) {
+                    self.kernel.retain_pending_host_unlink(from, to, ack);
+                    self.arm_selected_native_continuation_retry();
+                    return;
+                }
                 let outcome = self.apply_process_unlink(&from, &to);
                 if let Some(ack) = ack {
                     ack.complete(outcome);
@@ -11338,6 +11343,15 @@ impl Scheduler {
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
+            if self.kernel.owner_route_is_moving(target) {
+                self.kernel.retain_pending_host_monitor(HostOp::CommitMonitor {
+                    from: watcher.clone(),
+                    target: HostMonitorTarget::Pid(target.clone()),
+                    ref_,
+                });
+                self.arm_selected_native_continuation_retry();
+                return Ok(ProcessEffectOutcome::Done);
+            }
             let routed_monitor = CrossSchedSignal::Monitor {
                 target: target.clone(),
                 from: watcher.clone(),
@@ -11438,6 +11452,12 @@ impl Scheduler {
             if !self.kernel.resident_is_alive_observed(to) {
                 return Err(ProcessEffectError::NoProcess);
             }
+            if self.kernel.owner_route_is_moving(to) {
+                self.kernel
+                    .retain_pending_host_link(from.clone(), to.clone());
+                self.arm_selected_native_continuation_retry();
+                return Ok(ProcessEffectOutcome::Done);
+            }
             let routed_link = CrossSchedSignal::Link {
                 target: to.clone(),
                 from: from.clone(),
@@ -11525,6 +11545,12 @@ impl Scheduler {
 
     /// Publish a validated link without another fallible acknowledgement.
     fn commit_process_link(&mut self, from: &DreamPid, to: &DreamPid) {
+        if self.kernel.owner_route_is_moving(to) {
+            self.kernel
+                .retain_pending_host_link(from.clone(), to.clone());
+            self.arm_selected_native_continuation_retry();
+            return;
+        }
         // An earlier selected exit may still own destination staging. Fold
         // that exact local owner's signals before observing liveness, just as
         // the target handles an ordered link after its older exit in OTP.
@@ -11632,6 +11658,12 @@ impl Scheduler {
             .local_parts(self.kernel.state().identity_domain())
             .is_some()
         {
+            if self.kernel.owner_route_is_moving(to) {
+                self.kernel
+                    .retain_pending_host_unlink(from.clone(), to.clone(), None);
+                self.arm_selected_native_continuation_retry();
+                return Ok(ProcessEffectOutcome::Done);
+            }
             let (linked, unlinking) = self
                 .kernel
                 .with_resident(from_key, |process| {
@@ -11735,6 +11767,10 @@ impl Scheduler {
         let HostMonitorTarget::Pid(target_pid) = target else {
             return false;
         };
+        if self.kernel.owner_route_is_moving(target_pid) {
+            self.arm_selected_native_continuation_retry();
+            return true;
+        }
         if !self.kernel.home_is_local(target_pid) || !self.kernel.contains_resident(target_pid) {
             return false;
         }
@@ -19925,7 +19961,7 @@ mod resident_locality_tests {
         let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
         {
             let vm = scheduler.vm_registries();
-            let mut sessions = vm.trace.write().unwrap();
+            let mut sessions = vm.trace_write();
             let reservation = sessions
                 .reserve_selected_tracee(SESSION_DEFAULT, 1)
                 .unwrap();

@@ -13961,7 +13961,7 @@ mod suspended_signal_service_tests {
         .unwrap();
         assert!(!incident);
         {
-            let mut registry = sched.env.vm_registries.trace.write().unwrap();
+            let mut registry = sched.env.vm_registries.trace_write();
             let reservation = registry.reserve_selected_tracee(0, 1).unwrap();
             registry
                 .publish_selected_tracee(

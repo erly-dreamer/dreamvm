@@ -163,6 +163,24 @@ pub enum SystemLoggerDestination {
     Pid(dreamvm_term::Pid),
 }
 
+/// Outcome of attempting to commit a system logger destination update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommitSystemLoggerError<E> {
+    /// The user render closure failed with an error.
+    Render(E),
+    /// Another thread changed the system logger destination while the render was running.
+    Interrupted {
+        /// The destination observed when the commit check failed.
+        current: SystemLoggerDestination,
+    },
+}
+
+impl<E> From<E> for CommitSystemLoggerError<E> {
+    fn from(error: E) -> Self {
+        Self::Render(error)
+    }
+}
+
 /// Mutable `erlang:system_flag/2` values that belong to one VM.
 ///
 /// The system logger retains only a rootless scalar or PID identity. The
@@ -210,22 +228,32 @@ impl SystemFlagState {
     }
 
     /// Render and install the prior value before publishing `next`.
-    /// A rejected result leaves the flag unchanged, and the lock orders
-    /// concurrent setters by their exact previous values.
+    /// The render callback executes outside the system logger lock.
+    /// If an intervening writer changed the destination while rendering,
+    /// returns [`CommitSystemLoggerError::Interrupted`] without changing
+    /// the destination.
     ///
     /// # Errors
     ///
-    /// Returns the render callback's error without changing the destination.
-    ///
+    /// Returns [`CommitSystemLoggerError::Render`] on callback error, or
+    /// [`CommitSystemLoggerError::Interrupted`] if the destination changed
+    /// concurrently.
     pub fn commit_system_logger_after<R, E>(
         &self,
         next: SystemLoggerDestination,
-        render: impl FnOnce(&SystemLoggerDestination) -> Result<R, E>,
-    ) -> Result<R, E> {
+        render: impl FnOnce(SystemLoggerDestination) -> Result<R, E>,
+    ) -> Result<R, CommitSystemLoggerError<E>> {
+        let previous = self.lock_system_logger().clone();
+        let result = render(previous.clone())?;
         let mut current = self.lock_system_logger();
-        let result = render(&current)?;
-        *current = next;
-        Ok(result)
+        if *current == previous {
+            *current = next;
+            Ok(result)
+        } else {
+            Err(CommitSystemLoggerError::Interrupted {
+                current: current.clone(),
+            })
+        }
     }
 
     /// Atomically replace the destination for the emulator's dead-PID reset.
@@ -1360,6 +1388,22 @@ impl VmRegistries {
             .contains(&tag)
     }
 
+    /// Acquire the trace registry read lock, recovering from poison if another
+    /// scheduler thread panicked while holding it.
+    pub fn trace_read(&self) -> std::sync::RwLockReadGuard<'_, SessionMap> {
+        self.trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Acquire the trace registry write lock, recovering from poison if another
+    /// scheduler thread panicked while holding it.
+    pub fn trace_write(&self) -> std::sync::RwLockWriteGuard<'_, SessionMap> {
+        self.trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Observe the registered live PID under the sole registry read lock.
     #[doc(hidden)]
     pub fn selected_debugger_whereis<T, E>(
@@ -2057,6 +2101,27 @@ mod selected_system_flag_tests {
         );
         let previous = flags.swap_system_logger_destination(SystemLoggerDestination::Disabled);
         assert_eq!(previous, SystemLoggerDestination::Registered);
+    }
+
+    #[test]
+    fn concurrent_system_logger_swap_detects_interruption() {
+        let domain = VmIdentityDomain::new();
+        let pid = domain.mint_pid(1, 0).unwrap();
+        let flags = SystemFlagState::new(domain);
+        let result = flags.commit_system_logger_after(SystemLoggerDestination::Disabled, |_| {
+            flags.swap_system_logger_destination(SystemLoggerDestination::Pid(pid.clone()));
+            Ok::<_, ()>(())
+        });
+        assert!(matches!(
+            result,
+            Err(super::CommitSystemLoggerError::Interrupted {
+                current: SystemLoggerDestination::Pid(_)
+            })
+        ));
+        assert_eq!(
+            flags.system_logger_destination(),
+            SystemLoggerDestination::Pid(pid)
+        );
     }
 
     #[test]

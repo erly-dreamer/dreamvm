@@ -581,6 +581,20 @@ impl ProcessKernel {
         );
     }
 
+    /// Retain the exact unlink operation until its migrating target settles.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retain_pending_host_unlink(
+        &mut self,
+        from: DreamPid,
+        to: DreamPid,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::Unlink { from, to, ack })),
+        );
+    }
+
     /// Settle one selected native relationship HostOp at its original FIFO
     /// position. Preparation refusal retains the whole operation, including
     /// its acknowledgement, ahead of every later trusted or bounded HostOp.

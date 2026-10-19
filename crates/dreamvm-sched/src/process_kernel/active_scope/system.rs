@@ -3011,7 +3011,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 if let Some(incident) = first_incident {
-                    std::panic::resume_unwind(incident);
+                    crate::host_attachment::retire_panic_contained(incident);
+                    tracing::error!("time-offset monitor delivery incident contained");
                 }
                 return Ok(RunningSelectedProcessBifSettlement::Continue);
             }

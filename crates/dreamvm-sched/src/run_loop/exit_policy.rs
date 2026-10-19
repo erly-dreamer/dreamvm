@@ -1668,7 +1668,7 @@ mod selected_port_owner_close_retry_tests {
         let tracer = scheduler.test_admit_resident(SpawnOpts::default());
         {
             let vm = scheduler.vm_registries();
-            let mut sessions = vm.trace.write().unwrap();
+            let mut sessions = vm.trace_write();
             let reservation = sessions.reserve_selected_tracee(0, 1).unwrap();
             drop(
                 sessions

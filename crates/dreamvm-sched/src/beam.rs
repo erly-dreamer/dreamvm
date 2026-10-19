@@ -8002,7 +8002,7 @@ mod tests {
                 dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
                     .expect("original connect Port identity");
             let displaced = {
-                let mut sessions = registries.trace.write().unwrap();
+                let mut sessions = registries.trace_write();
                 let reservation = sessions
                     .reserve_selected_port_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
                     .unwrap();
@@ -8191,7 +8191,7 @@ mod tests {
                     .expect("same VM Port source");
             {
                 let registries = sched.vm_registries();
-                let mut sessions = registries.trace.write().unwrap();
+                let mut sessions = registries.trace_write();
                 assert!(sched.io.port_table.is_port_open(&line_port).unwrap());
                 let reservation = sessions
                     .reserve_selected_port_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
@@ -8410,7 +8410,7 @@ mod tests {
             let owner = Arc::clone(owners.get(&name).unwrap());
             let registries = sched.vm_registries();
             {
-                let mut sessions = registries.trace.write().unwrap();
+                let mut sessions = registries.trace_write();
                 let reservation = sessions
                     .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
                     .unwrap();
@@ -8476,7 +8476,7 @@ mod tests {
                     .unwrap();
                     assert!(!incident);
                     let displaced = {
-                        let mut sessions = registries.trace.write().unwrap();
+                        let mut sessions = registries.trace_write();
                         let reservation = sessions
                             .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
                             .unwrap();
@@ -8703,7 +8703,7 @@ mod tests {
                 }
             }
             let removed = {
-                let mut sessions = registries.trace.write().unwrap();
+                let mut sessions = registries.trace_write();
                 let reservation = sessions
                     .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 0)
                     .unwrap();
@@ -10453,7 +10453,7 @@ mod tests {
 
                 let environment = sched.arc_environment();
                 {
-                    let mut sessions = environment.vm_registries.trace.write().unwrap();
+                    let mut sessions = environment.vm_registries.trace_write();
                     let reservation = sessions
                         .reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1)
                         .expect("reserve the running tracee");

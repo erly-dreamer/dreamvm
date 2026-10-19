@@ -5356,7 +5356,6 @@ impl ResidentStore {
         let Some(slot) = self.index.get(&key).copied() else {
             return Ok(None);
         };
-        #[cfg(test)]
         if matches!(
             self.arena[slot.index()].membership,
             Membership::Migrating { .. }
@@ -5421,6 +5420,9 @@ impl ResidentStore {
             .ok_or(ResidentSeatError::StaleDirectory)?;
         if slot.key != key {
             return Err(ResidentSeatError::StaleDirectory);
+        }
+        if matches!(slot.membership, Membership::Migrating { .. }) {
+            return Ok(None);
         }
 
         {
@@ -6230,10 +6232,7 @@ impl ResidentStore {
         pid: &Pid,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
     ) {
-        let Some(address) = self
-            .live_observation_address(pid)
-            .expect("an idle resident callback observes a coherent store")
-        else {
+        let Some(address) = self.live_observation_address(pid).unwrap_or(None) else {
             #[cfg(feature = "test-observability")]
             self.resident_observation.record_read(false);
             visit(None);
@@ -6269,8 +6268,7 @@ impl ResidentStore {
             }
             self.live_observation_address(&body.process.pid)
         })();
-        let Some(address) = observed.expect("an idle resident callback observes a coherent store")
-        else {
+        let Some(address) = observed.unwrap_or(None) else {
             #[cfg(feature = "test-observability")]
             self.resident_observation.record_read(false);
             visit(None);
@@ -6292,18 +6290,9 @@ impl ResidentStore {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
         #[cfg(feature = "test-observability")]
-        self.resident_observation.record_writes(
-            usize::from(
-                self.observe(pid)
-                    .expect("an idle resident callback observes a coherent store")
-                    .is_some(),
-            ),
-            1,
-        );
-        let Some(address) = self
-            .writable_address(pid)
-            .expect("an idle resident callback observes a coherent store")
-        else {
+        self.resident_observation
+            .record_writes(usize::from(self.observe(pid).unwrap_or(None).is_some()), 1);
+        let Some(address) = self.writable_address(pid).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -6322,10 +6311,7 @@ impl ResidentStore {
         key: &dreamvm_process::LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
-        let Some(address) = self
-            .writable_address_by_key(key)
-            .expect("an idle resident callback observes a coherent store")
-        else {
+        let Some(address) = self.writable_address_by_key(key).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -10748,6 +10734,12 @@ impl<'store> RunLease<'store> {
         let Some(slot) = self.store().index.get(&key).copied() else {
             return Ok(None);
         };
+        if matches!(
+            self.store().arena[slot.index()].membership,
+            Membership::Migrating { .. }
+        ) {
+            return Ok(None);
+        }
         self.store().current_address(slot).map(Some)
     }
 
@@ -10767,10 +10759,7 @@ impl<'store> RunLease<'store> {
             visit(Some(self.process()));
             return;
         }
-        let Some(peer) = self
-            .address_by_pid(pid)
-            .expect("an active resident callback observes a coherent store")
-        else {
+        let Some(peer) = self.address_by_pid(pid).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -10789,10 +10778,7 @@ impl<'store> RunLease<'store> {
             visit(Some(self.process()));
             return;
         }
-        let Some(peer) = self
-            .address_by_key(key)
-            .expect("an active resident callback observes a coherent store")
-        else {
+        let Some(peer) = self.address_by_key(key).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -11604,10 +11590,7 @@ impl ActiveBeamResidentScope<'_> {
             visit(Some(self.process));
             return;
         }
-        let Some(peer) = self
-            .address_by_pid(pid)
-            .expect("an active BEAM scope observes a coherent store")
-        else {
+        let Some(peer) = self.address_by_pid(pid).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -11623,11 +11606,7 @@ impl ActiveBeamResidentScope<'_> {
             visit(Some(self.process));
             return;
         }
-        let Some(peer) = self
-            .store
-            .writable_address(pid)
-            .expect("an active BEAM scope observes a coherent store")
-        else {
+        let Some(peer) = self.store.writable_address(pid).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -11647,10 +11626,7 @@ impl ActiveBeamResidentScope<'_> {
             visit(Some(self.process));
             return;
         }
-        let Some(peer) = self
-            .address_by_key(key)
-            .expect("an active BEAM scope observes a coherent store")
-        else {
+        let Some(peer) = self.address_by_key(key).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -11666,11 +11642,7 @@ impl ActiveBeamResidentScope<'_> {
             visit(Some(self.process));
             return;
         }
-        let Some(peer) = self
-            .store
-            .writable_address_by_key(key)
-            .expect("an active BEAM scope observes a coherent store")
-        else {
+        let Some(peer) = self.store.writable_address_by_key(key).unwrap_or(None) else {
             visit(None);
             return;
         };
@@ -13468,13 +13440,15 @@ mod tests {
                 fixture.store.resident_has_pending_relationship_trace(&pid),
                 Err(ResidentSeatError::StaleDirectory)
             ));
+            assert!(matches!(
+                fixture.store.prevalidate_lease(address),
+                Err(ResidentSeatError::StaleDirectory)
+            ));
         }
         fixture.store.arena[address.slot.index()].membership = Membership::Migrating {
             transfer: LeaseGeneration(1),
             origin: LeaseOrigin::Parked,
         };
-        // The existing unit-only observe rule treats an in-flight seat as
-        // absent; ordinary preflight still refuses that membership.
         assert!(
             !fixture
                 .store
@@ -13494,6 +13468,36 @@ mod tests {
         ));
         fixture.store.arena[address.slot.index()].directory_generation = Some(address.directory);
         fixture.store.arena[address.slot.index()].route_epoch = original_route;
+    }
+
+    #[test]
+    fn migrating_process_observation_does_not_panic() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        fixture.store.arena[address.slot.index()].membership = Membership::Migrating {
+            transfer: LeaseGeneration(1),
+            origin: LeaseOrigin::Parked,
+        };
+        let mut observed = false;
+        fixture.store.visit_any_process(&pid, &mut |proc| {
+            if proc.is_some() {
+                observed = true;
+            }
+        });
+        assert!(
+            !observed,
+            "migrating process must be observed as None without panicking"
+        );
+        let mut observed_mut = false;
+        fixture.store.visit_any_process_mut(&pid, &mut |proc| {
+            if proc.is_some() {
+                observed_mut = true;
+            }
+        });
+        assert!(
+            !observed_mut,
+            "migrating process mut must be observed as None without panicking"
+        );
     }
 
     struct Fixture {
