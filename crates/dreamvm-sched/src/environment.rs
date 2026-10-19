@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
@@ -511,12 +512,17 @@ impl NativeEntryCatalog {
                 Some(entry_ip),
                 "a native catalog entry retains its exact function entry"
             );
-            assert!(
-                by_mfa
-                    .insert(mfa.clone(), NativeEntry { module, entry_ip })
-                    .is_none(),
-                "the canonical native inventory contains conflicting entry {mfa}"
-            );
+            match by_mfa.entry(mfa) {
+                Entry::Vacant(entry) => {
+                    entry.insert(NativeEntry { module, entry_ip });
+                }
+                Entry::Occupied(entry) => {
+                    panic!(
+                        "the canonical native inventory contains conflicting entry {}",
+                        entry.key()
+                    );
+                }
+            }
         }
         Self { entries: by_mfa }
     }

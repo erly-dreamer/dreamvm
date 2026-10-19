@@ -468,12 +468,11 @@ impl ChildReadyClaim {
         );
         let mut first = None;
         if let Some(release) = self.published_release.take() {
-            let sender = self
+            let sender = &self
                 .published_cleanup
                 .as_ref()
                 .expect("published cleanup")
-                .sender
-                .clone();
+                .sender;
             if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Err(rejected) = sender.send(release.into_request()) {
                     // The first enqueue was admitted before publication. A
@@ -577,7 +576,7 @@ impl ChildReadyClaim {
     /// Returns [`ChildReadyError::StartupTerminated`] when failure,
     /// cancellation, or close selected the shared startup terminal first.
     pub fn consume(self) -> Result<Pid, ChildReadyError> {
-        self.consume_with_link_witness().map(|(pid, _)| pid)
+        self.consume_terminal().map(|(pid, _)| pid)
     }
 
     /// Accept the child and retain its non-owning spawn-link witness.
@@ -587,20 +586,24 @@ impl ChildReadyClaim {
     /// Returns [`ChildReadyError::StartupTerminated`] when failure,
     /// cancellation, or close selected the shared startup terminal first.
     #[doc(hidden)]
-    pub fn consume_with_link_witness(
-        mut self,
-    ) -> Result<(Pid, ProcessLinkWitness), ChildReadyError> {
+    pub fn consume_with_link_witness(self) -> Result<(Pid, ProcessLinkWitness), ChildReadyError> {
+        let (pid, generation) = self.consume_terminal()?;
+        let witness = ProcessLinkWitness {
+            pid: pid.clone(),
+            generation,
+        };
+        Ok((pid, witness))
+    }
+
+    fn consume_terminal(mut self) -> Result<(Pid, DirectoryGeneration), ChildReadyError> {
         if self.selected_release_prepared {
             self.try_publish_selected_with(|| {})?;
             let pid = self.pid.take().expect("one original ready PID");
-            let witness = ProcessLinkWitness {
-                pid: pid.clone(),
-                generation: self.generation,
-            };
+            let generation = self.generation;
             if let Err(incident) = self.retire_selected_publication() {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            return Ok((pid, witness));
+            return Ok((pid, generation));
         }
         if !self.runtime_slot.accept_ready() {
             self.armed = false;
@@ -612,11 +615,8 @@ impl ChildReadyClaim {
             .pid
             .take()
             .expect("a ready claim can be consumed only once");
-        let witness = ProcessLinkWitness {
-            pid: pid.clone(),
-            generation: self.generation,
-        };
-        Ok((pid, witness))
+        let generation = self.generation;
+        Ok((pid, generation))
     }
 
     fn disarm_for_immediate_close(&mut self) -> Option<OwnerChildClose> {
@@ -1854,10 +1854,9 @@ fn establish_link(
     }
     match parent.observed {
         ExactRequesterObservation::Routed(route) => {
-            let parent_pid = route.key().pid().clone();
-            if kernel.contains_resident(&parent_pid) {
+            if kernel.contains_resident(route.key().pid()) {
                 return kernel
-                    .with_resident_ops(|residents| residents.link(child, &parent_pid))
+                    .with_resident_ops(|residents| residents.link(child, route.key().pid()))
                     .then_some(())
                     .ok_or(ChildAdmissionError::LinkFailed);
             }
@@ -2258,13 +2257,13 @@ impl<'a> ChildAdmission<'a> {
         if self.seated.is_some() {
             return Err(());
         }
-        let identity_domain = Self::kernel_mut_of(self.scheduler)
-            .state()
-            .identity_domain()
-            .clone();
-        let mut source =
-            dreamvm_node_substrate::SelectedHostSendSource::from_etf(reason, &identity_domain)
-                .map_err(|_| ())?;
+        let mut source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+            reason,
+            Self::kernel_mut_of(self.scheduler)
+                .state()
+                .identity_domain(),
+        )
+        .map_err(|_| ())?;
         let (owned, plan) = match source.prepare() {
             SelectedHostSendPreparation::Ready {
                 owned,
@@ -2305,7 +2304,7 @@ impl<'a> ChildAdmission<'a> {
             ..
         } = self;
         let kernel = Self::kernel_mut_of(scheduler);
-        let atom_table = kernel.state().arc_atom_table();
+        let atom_table = kernel.state().atom_table();
         let term_lease = kernel.state().term_domain_lease();
         let reserved = reserved.as_mut().ok_or(())?;
         let mut owned = Some(owned);
@@ -2461,20 +2460,16 @@ impl<'a> ChildAdmission<'a> {
         pid: &Pid,
         registration: Option<&Atom>,
     ) -> Result<(), ChildAdmissionError> {
-        if let Some(name) = registration {
-            let requested = name.clone();
-            let name = self
+        if let Some(requested) = registration {
+            let interned = self
                 .scheduler
                 .atom_table()
-                .intern(name.as_str())
+                .intern(requested.as_str())
                 .map_err(|_| ChildAdmissionError::AtomLimit)?;
-            if let Err(failure) = self
-                .kernel_mut()
-                .register_child_name(name.clone(), pid.clone())
-            {
+            if let Err(failure) = self.kernel_mut().register_child_name(interned, pid.clone()) {
                 let (reason, existing) = failure.into_parts();
                 return Err(ChildAdmissionError::Name {
-                    name: requested,
+                    name: (*requested).clone(),
                     reason,
                     existing,
                 });
@@ -2559,7 +2554,7 @@ impl<'a> ChildAdmission<'a> {
         let abort_reason = staged.abort_reason;
         let receipt = ChildReceipt {
             core: Some(ChildReceiptCore {
-                pid: Some(staged.pid.clone()),
+                pid: Some(staged.pid),
                 generation: staged.generation,
                 unbound_cleanup: Some(cleanup_request),
                 ready_link: self.ready_link.take(),
@@ -2674,14 +2669,8 @@ impl<'a> ChildAdmission<'a> {
                 crate::process_kernel::PreparedResidentAttachment::NativeFiber(Box::new(prepared)),
             )
         };
-        let (pid, generation) = self.publish_pending(
-            None,
-            execution,
-            prepared_attachment,
-            &config,
-            kind,
-            gate.clone(),
-        )?;
+        let (pid, generation) =
+            self.publish_pending(None, execution, prepared_attachment, &config, kind, gate)?;
         let resource_owner = self
             .scheduler
             .capture_resource_owner(&pid)
@@ -3813,7 +3802,6 @@ impl ChildCleanupRequest {
     }
 
     fn close_with_reason(mut self, reason: ChildCloseReason) {
-        let ticket = Arc::clone(&self.ticket);
         let retired_release = self.retired_release.take();
         let request =
             SpawnChildRequest::close(self.pid, self.generation, self.kind, reason, self.ticket)
@@ -3827,7 +3815,8 @@ impl ChildCleanupRequest {
             // ProcessKernel drops its resident Store before its request
             // receiver. A disconnected receiver therefore means teardown has
             // already completed the resident cleanup this ticket observes.
-            let SpawnChildRequest(SpawnChildRequestKind::Close { reason, .. }) = rejected else {
+            let SpawnChildRequest(SpawnChildRequestKind::Close { reason, ticket, .. }) = rejected
+            else {
                 unreachable!("a rejected child close returns the same request")
             };
             settle_disconnected_child_close(reason, ticket);
@@ -3875,9 +3864,8 @@ impl ResidentRuntimeInstallation {
                 runtime,
                 drive_gate,
             } if drive_gate.same_gate(expected_gate) => {
-                let release_gate = drive_gate.clone();
                 slot.phase = ResidentRuntimePhase::Released { runtime };
-                release_gate.release();
+                drive_gate.release();
                 self.armed = false;
                 self.slot.changed.notify_one();
                 self.slot.blocked.notify_all();
@@ -4716,8 +4704,8 @@ impl ResidentRuntimeReceiver {
     /// Returns [`ChildReadyError::ActivationFailed`] when the exact child
     /// closes before its activation claim releases the sealed runtime.
     pub async fn wait_active(mut self) -> Result<Arc<ResidentRuntime>, ChildReadyError> {
+        let slot = Arc::clone(&self.slot);
         loop {
-            let slot = Arc::clone(&self.slot);
             let notified = slot.changed.notified();
             if let Some(runtime) = self.take_if_active() {
                 return Ok(runtime);
@@ -5164,12 +5152,12 @@ impl ActiveChildReceipt {
             .as_mut()
             .expect("an active receipt can be finished only once");
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        let runtime_slot = Arc::clone(
-            core.runtime_slot
-                .as_ref()
-                .ok_or(ChildReadyError::AdmissionIncomplete)?,
-        );
-        runtime_slot.send_finish_ready(core.ready_link.take(), ChildReadyReply::Async(reply))?;
+        let ready_link = core.ready_link.take();
+        let runtime_slot = core
+            .runtime_slot
+            .as_ref()
+            .ok_or(ChildReadyError::AdmissionIncomplete)?;
+        runtime_slot.send_finish_ready(ready_link, ChildReadyReply::Async(reply))?;
         let result = receiver.await.map_err(|_| ChildReadyError::SchedulerGone)?;
         if result.is_ok() {
             let core = self
@@ -5191,12 +5179,12 @@ impl ActiveChildReceipt {
             .as_mut()
             .expect("an active receipt can be finished only once");
         let (reply, receiver) = std::sync::mpsc::channel();
-        let runtime_slot = Arc::clone(
-            core.runtime_slot
-                .as_ref()
-                .ok_or(ChildReadyError::AdmissionIncomplete)?,
-        );
-        runtime_slot.send_finish_ready(core.ready_link.take(), ChildReadyReply::Blocking(reply))?;
+        let ready_link = core.ready_link.take();
+        let runtime_slot = core
+            .runtime_slot
+            .as_ref()
+            .ok_or(ChildReadyError::AdmissionIncomplete)?;
+        runtime_slot.send_finish_ready(ready_link, ChildReadyReply::Blocking(reply))?;
         let result = receiver
             .recv()
             .map_err(|_| ChildReadyError::SchedulerGone)?;

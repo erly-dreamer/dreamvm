@@ -1705,9 +1705,9 @@ impl ProcessKernel {
                         pending.take_custom_trace_event(scheduler_id)
                     }
                     Some(crate::task::PendingResidentMaterialization::ExceptionFrom(pending)) => {
-                        pending.take_custom_trace_event(scheduler_id).map(|event| {
-                            crate::task::SelectedCallTraceCallback::Event(Box::new(event))
-                        })
+                        pending
+                            .take_custom_trace_event(scheduler_id)
+                            .map(crate::task::SelectedCallTraceCallback::Event)
                     }
                     _ => None,
                 }
@@ -1810,7 +1810,7 @@ impl ProcessKernel {
                     } else {
                         pending
                             .restore_custom_trace_event(match event.take().expect("one callback event") {
-                                crate::task::SelectedCallTraceCallback::Event(event) => *event,
+                                crate::task::SelectedCallTraceCallback::Event(event) => event,
                                 crate::task::SelectedCallTraceCallback::MetaEmission(_) => unreachable!("exception emission retains an ordinary callback"),
                             });
                     }

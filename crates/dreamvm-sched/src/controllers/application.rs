@@ -191,7 +191,7 @@ pub fn load_app_keys_from_bytes(
 
     let env = app
         .env
-        .iter()
+        .into_iter()
         .map(|(key, value)| {
             let key = Term::Atom(
                 atoms
@@ -200,19 +200,17 @@ pub fn load_app_keys_from_bytes(
                     .atom()
                     .clone(),
             );
-            let value = value.clone();
             Ok((key, value))
         })
         .collect::<Result<Vec<_>, AppKeysLoadError>>()?;
 
     let callback = app
         .mod_callback
-        .as_ref()
         .map(|callback| {
             let module = atoms
                 .intern(callback.module.as_str())
                 .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
-            let start_args = callback.args.clone();
+            let start_args = callback.args;
             Ok(AppCallback { module, start_args })
         })
         .transpose()?;
@@ -220,10 +218,10 @@ pub fn load_app_keys_from_bytes(
     Ok((
         app.name.as_str().to_owned(),
         AppKeys {
-            description: app.description.clone(),
-            id: app.id.clone(),
-            vsn: match &app.vsn {
-                Some(erly_app_resource::Vsn::Literal(value)) => Some(value.clone()),
+            description: app.description,
+            id: app.id,
+            vsn: match app.vsn {
+                Some(erly_app_resource::Vsn::Literal(value)) => Some(value),
                 _ => None,
             },
             modules: atom_names(&app.modules),

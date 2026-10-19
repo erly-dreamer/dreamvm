@@ -270,38 +270,26 @@ impl AutoloadCoordinator {
         &mut self,
         context: &mut std::task::Context<'_>,
     ) -> Vec<(AtomIndex, FlightId, PreparedModule)> {
-        let ready = self
-            .flights
+        self.flights
             .iter_mut()
-            .filter_map(|(module, flight)| match &mut flight.phase {
-                FlightPhase::ActivationRetry { retry, .. } => retry
-                    .as_mut()
-                    .poll(context)
-                    .is_ready()
-                    .then(|| module.clone()),
-                FlightPhase::PublicationRetry { .. }
-                | FlightPhase::Loading
-                | FlightPhase::CoordinatorAdmission
-                | FlightPhase::CoordinatorRunning => None,
+            .filter_map(|(module, flight)| {
+                let FlightPhase::ActivationRetry { retry, .. } = &mut flight.phase else {
+                    return None;
+                };
+                if retry.as_mut().poll(context).is_pending() {
+                    return None;
+                }
+                let phase = std::mem::replace(&mut flight.phase, FlightPhase::Loading);
+                let FlightPhase::ActivationRetry {
+                    prepared: candidate,
+                    ..
+                } = phase
+                else {
+                    unreachable!("ready activation retry retains its prepared candidate")
+                };
+                Some((module.clone(), flight.id, candidate))
             })
-            .collect::<Vec<_>>();
-        let mut prepared = Vec::with_capacity(ready.len());
-        for module in ready {
-            let flight = self
-                .flights
-                .get_mut(&module)
-                .expect("ready autoload retry flight remains indexed");
-            let phase = std::mem::replace(&mut flight.phase, FlightPhase::Loading);
-            let FlightPhase::ActivationRetry {
-                prepared: candidate,
-                ..
-            } = phase
-            else {
-                unreachable!("ready activation retry retains its prepared candidate")
-            };
-            prepared.push((module, flight.id, candidate));
-        }
-        prepared
+            .collect()
     }
 
     pub(crate) fn coordinator_candidate(

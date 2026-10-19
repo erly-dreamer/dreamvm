@@ -759,12 +759,13 @@ fn apply_path_directives(
     // (`init.erl::get_boot_vars/2`). Assemble it as owned strings so erly's
     // resolver closure can hand back `&str` bindings: `$ROOT` from the
     // boot-file-derived root, the rest from the `-boot_var` registry.
-    let mut vars: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut vars: std::collections::HashMap<&str, std::borrow::Cow<'_, str>> =
+        std::collections::HashMap::new();
     if let Some(root) = root_dir {
-        vars.insert("ROOT", root.to_string_lossy().into_owned());
+        vars.insert("ROOT", root.to_string_lossy());
     }
     for (name, dir) in boot_vars {
-        vars.insert(name.as_str(), dir.to_string_lossy().into_owned());
+        vars.insert(name.as_str(), dir.to_string_lossy());
     }
 
     // Delegate `$ROOT` / `$<Var>` expansion to erly's `resolve_path` (OTP
@@ -772,7 +773,7 @@ fn apply_path_directives(
     // rather than re-rolling the substitution here. An unresolvable placeholder
     // stops resolution; DREAM skips the whole boot-script path seed and lets the
     // module that needs the dir fail at primLoad with a useful diagnostic.
-    let dirs = match script.resolved_path_dirs(|v| vars.get(v).map(String::as_str)) {
+    let dirs = match script.resolved_path_dirs(|v| vars.get(v).map(|s| s.as_ref())) {
         Ok(dirs) => dirs,
         Err(e) => {
             tracing::debug!(
@@ -805,7 +806,8 @@ fn build_script_etf(
     init_status: InitStatusLifecycle,
 ) -> erly_etf::Term {
     let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
-    let mut items = Vec::with_capacity(script.instructions.len());
+    let extra_status = usize::from(!matches!(init_status, InitStatusLifecycle::Unpublished));
+    let mut items = Vec::with_capacity(script.instructions.len() + extra_status);
     let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
     let mut prim_load = true;
     match init_status {

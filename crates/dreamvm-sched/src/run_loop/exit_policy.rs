@@ -727,11 +727,13 @@ impl Scheduler {
                 Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !preserve_transient_route {
-                    if let Some(key) = self.apply_result_route_key(&pid) {
-                        self.io.apply_result_routes.remove(&key);
-                    }
-                    self.io.eval_runners.retain(|_, runner| runner != &pid);
+                if !preserve_transient_route
+                    && let Some(key) = self.apply_result_route_key(&pid)
+                    && let Some(crate::io::ApplyResultRoute::EvalAlias { alias }) =
+                        self.io.apply_result_routes.remove(&key)
+                    && let Some(parts) = alias.local_parts(self.kernel.state().identity_domain())
+                {
+                    self.io.eval_runners.remove(parts);
                 }
                 self.cleanup_owned_ets_tables(&pid);
                 self.cleanup_owned_resources(&pid);
@@ -906,11 +908,13 @@ impl Scheduler {
                 Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !preserve_transient_route {
-                    if let Some(key) = self.apply_result_route_key(&pid) {
-                        self.io.apply_result_routes.remove(&key);
-                    }
-                    self.io.eval_runners.retain(|_, runner| runner != &pid);
+                if !preserve_transient_route
+                    && let Some(key) = self.apply_result_route_key(&pid)
+                    && let Some(crate::io::ApplyResultRoute::EvalAlias { alias }) =
+                        self.io.apply_result_routes.remove(&key)
+                    && let Some(parts) = alias.local_parts(self.kernel.state().identity_domain())
+                {
+                    self.io.eval_runners.remove(parts);
                 }
                 self.cleanup_owned_ets_tables(&pid);
                 self.cleanup_owned_resources(&pid);

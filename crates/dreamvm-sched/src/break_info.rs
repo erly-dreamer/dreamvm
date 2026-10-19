@@ -343,9 +343,11 @@ impl Scheduler {
                 .resident_pids()
                 .into_iter()
                 .filter_map(|pid| {
-                    residents
-                        .resident_pid(&pid)
-                        .map(|resident| (format!("{pid}"), resident))
+                    if residents.is_alive(&pid) {
+                        Some((format!("{pid}"), pid))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             (pids, residents.process_snapshots())

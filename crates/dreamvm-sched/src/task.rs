@@ -1437,7 +1437,7 @@ pub(crate) enum PendingResidentExceptionFromEvent {
         parts: dreamvm_process::inbox::ResidentTracePortParts,
         flags: u32,
     },
-    ModuleEvent(crate::selected_tracer_event::SelectedTracerEvent),
+    ModuleEvent(Box<crate::selected_tracer_event::SelectedTracerEvent>),
     CallbackInFlight,
     Completed,
 }
@@ -1530,20 +1530,20 @@ impl PendingResidentExceptionFromSequence {
     pub(crate) fn take_custom_trace_event(
         &mut self,
         scheduler_id: u32,
-    ) -> Option<crate::selected_tracer_event::SelectedTracerEvent> {
+    ) -> Option<Box<crate::selected_tracer_event::SelectedTracerEvent>> {
         let event = match self.current.take()? {
             PendingResidentExceptionFromEvent::CustomRecipe {
                 module,
                 state,
                 parts,
                 flags,
-            } => crate::selected_tracer_event::SelectedTracerEvent::new(
+            } => Box::new(crate::selected_tracer_event::SelectedTracerEvent::new(
                 module,
                 state,
                 parts,
                 flags,
                 scheduler_id,
-            ),
+            )),
             PendingResidentExceptionFromEvent::ModuleEvent(event) => event,
             state => {
                 self.current = Some(state);
@@ -1556,7 +1556,7 @@ impl PendingResidentExceptionFromSequence {
 
     pub(crate) fn restore_custom_trace_event(
         &mut self,
-        event: crate::selected_tracer_event::SelectedTracerEvent,
+        event: Box<crate::selected_tracer_event::SelectedTracerEvent>,
     ) {
         assert!(matches!(
             self.current,
@@ -2832,11 +2832,12 @@ impl PendingResidentCallTrace {
                     flags,
                     scheduler_id,
                 );
-                if let Some(row) = self.request.meta_probe_row() {
+                let event = if let Some(row) = self.request.meta_probe_row() {
                     event.into_meta_probe(row)
                 } else {
                     event
-                }
+                };
+                Box::new(event)
             }
             PendingResidentCustomCallTrace::Event(event) => event,
             PendingResidentCustomCallTrace::MetaEmission(emission) => {
@@ -2849,7 +2850,7 @@ impl PendingResidentCallTrace {
             }
         };
         self.custom = Some(PendingResidentCustomCallTrace::CallbackInFlight);
-        Some(SelectedCallTraceCallback::Event(Box::new(event)))
+        Some(SelectedCallTraceCallback::Event(event))
     }
 
     pub(crate) fn restore_custom_trace_event(&mut self, event: SelectedCallTraceCallback) {
@@ -2859,7 +2860,7 @@ impl PendingResidentCallTrace {
         ));
         self.custom = Some(match event {
             SelectedCallTraceCallback::Event(event) => {
-                PendingResidentCustomCallTrace::Event(*event)
+                PendingResidentCustomCallTrace::Event(event)
             }
             SelectedCallTraceCallback::MetaEmission(emission) => {
                 PendingResidentCustomCallTrace::MetaEmission(emission)
@@ -2884,7 +2885,7 @@ pub(crate) enum PendingResidentCustomCallTrace {
         parts: dreamvm_process::inbox::ResidentTracePortParts,
         flags: u32,
     },
-    Event(crate::selected_tracer_event::SelectedTracerEvent),
+    Event(Box<crate::selected_tracer_event::SelectedTracerEvent>),
     MetaEmission(PendingResidentMetaCallEmission),
     CallbackInFlight,
     Completed,
@@ -3081,7 +3082,6 @@ impl PendingRoutedPortTrace {
                 payload.truncate(prefix);
                 payload.extend_from_slice(&suffix[..length]);
             }
-            let port = frame.port.clone();
             let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.sender
                     .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceFrame(
@@ -3096,7 +3096,7 @@ impl PendingRoutedPortTrace {
                     else {
                         unreachable!("same original trace frame refused");
                     };
-                    if table.selected_port_home(&port).ok().flatten().is_some() {
+                    if table.selected_port_home(&frame.port).ok().flatten().is_some() {
                         self.frame = Some(frame);
                         return false;
                     }

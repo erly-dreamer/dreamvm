@@ -245,7 +245,7 @@ pub fn spawn_fiber_with_opts(
     });
     pid.local_parts(sched.vm_identity_domain())
         .expect("fiber process must belong to this VM");
-    sched.track_pending_fiber_bootstrap(pid.clone(), token);
+    sched.track_pending_fiber_bootstrap(&pid, token);
     pid
 }
 
@@ -321,7 +321,7 @@ impl Scheduler {
         }
         directory_activation.publish();
         lease.finish_parked();
-        self.track_pending_fiber_bootstrap(pid.clone(), token);
+        self.track_pending_fiber_bootstrap(pid, token);
         Ok(())
     }
 
@@ -387,7 +387,7 @@ impl Scheduler {
         released
     }
 
-    fn track_pending_fiber_bootstrap(&mut self, pid: dreamvm_term::Pid, token: i64) {
+    fn track_pending_fiber_bootstrap(&mut self, pid: &dreamvm_term::Pid, token: i64) {
         let key = pid
             .local_parts(self.vm_identity_domain())
             .expect("a pending fiber bootstrap belongs to this VM");

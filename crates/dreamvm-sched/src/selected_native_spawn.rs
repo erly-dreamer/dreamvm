@@ -7,6 +7,7 @@ use crate::{
 use dreamvm_process::DirectoryGeneration;
 use dreamvm_term::OwnedTerm;
 use futures_util::FutureExt;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(crate) enum NativeSpawnFailure {
@@ -219,15 +220,11 @@ pub(crate) fn prepare_native_spawn_output<'source>(
         native_ready_failure_output(error)
     } else {
         match outcome {
-            Ok(claim) => NativeSpawnOutput::Success(claim.pid().clone()),
+            Ok(claim) => NativeSpawnOutput::Success(claim.pid()),
             Err(NativeSpawnFailure::Unavailable(_)) => NativeSpawnOutput::FailureAtom("notsup"),
             Err(NativeSpawnFailure::AlreadyStarted { owner, .. }) => match owner {
-                dreamvm_process::RegName::Pid(pid) => {
-                    NativeSpawnOutput::AlreadyStarted(pid.clone())
-                }
-                dreamvm_process::RegName::Port(port) => {
-                    NativeSpawnOutput::AlreadyStartedPort(port.clone())
-                }
+                dreamvm_process::RegName::Pid(pid) => NativeSpawnOutput::AlreadyStarted(pid),
+                dreamvm_process::RegName::Port(port) => NativeSpawnOutput::AlreadyStartedPort(port),
             },
             Err(NativeSpawnFailure::Factory(failure)) => match &failure.kind {
                 crate::SelectedNativeChildFactoryRefusalKind::UnknownType { known } => {
@@ -247,16 +244,16 @@ pub(crate) fn prepare_native_spawn_output<'source>(
                 }
             },
             Err(NativeSpawnFailure::Child(ChildFailure::Reason(reason))) => {
-                NativeSpawnOutput::FailureReason(reason.clone())
+                NativeSpawnOutput::FailureReason(reason)
             }
             Err(NativeSpawnFailure::Child(ChildFailure::Admission(error))) => {
                 native_admission_failure_output(error)
             }
             Err(NativeSpawnFailure::Child(ChildFailure::FactoryPanicked(message))) => {
-                NativeSpawnOutput::PanicReason(message.clone())
+                NativeSpawnOutput::PanicReason(message.as_str())
             }
             Err(NativeSpawnFailure::Child(ChildFailure::InitializationInterrupted(message))) => {
-                NativeSpawnOutput::FailureText((*message).to_owned())
+                NativeSpawnOutput::FailureText(Cow::Borrowed(*message))
             }
             Err(NativeSpawnFailure::Child(ChildFailure::Interrupted)) => {
                 NativeSpawnOutput::FailureAtom("shutdown")
@@ -285,7 +282,7 @@ fn native_ready_failure_output(error: &crate::ChildReadyError) -> NativeSpawnOut
     })
 }
 
-fn native_admission_failure_output(error: &crate::ChildSpawnError) -> NativeSpawnOutput<'static> {
+fn native_admission_failure_output(error: &crate::ChildSpawnError) -> NativeSpawnOutput<'_> {
     use crate::ChildAdmissionError as Admission;
     match error.downcast_ref::<Admission>() {
         Some(Admission::ProcessLimit | Admission::AtomLimit) => {
@@ -295,12 +292,12 @@ fn native_admission_failure_output(error: &crate::ChildSpawnError) -> NativeSpaw
             reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
             existing: Some(dreamvm_process::RegName::Pid(pid)),
             ..
-        }) => NativeSpawnOutput::AlreadyStarted(pid.clone()),
+        }) => NativeSpawnOutput::AlreadyStarted(pid),
         Some(Admission::Name {
             reason: dreamvm_process::NameRegError::NameAlreadyRegistered,
             existing: Some(dreamvm_process::RegName::Port(port)),
             ..
-        }) => NativeSpawnOutput::AlreadyStartedPort(port.clone()),
+        }) => NativeSpawnOutput::AlreadyStartedPort(port),
         Some(Admission::RequesterGone | Admission::LinkFailed) => {
             NativeSpawnOutput::FailureAtom("noproc")
         }
@@ -308,18 +305,18 @@ fn native_admission_failure_output(error: &crate::ChildSpawnError) -> NativeSpaw
             NativeSpawnOutput::FailureAtom("shutdown")
         }
         Some(Admission::UnboundLink) => NativeSpawnOutput::FailureAtom("badarg"),
-        _ => NativeSpawnOutput::FailureText(error.to_string()),
+        _ => NativeSpawnOutput::FailureText(Cow::Owned(error.to_string())),
     }
 }
 
 pub(crate) enum NativeSpawnOutput<'source> {
-    Success(dreamvm_term::Pid),
+    Success(&'source dreamvm_term::Pid),
     FailureAtom(&'static str),
-    FailureReason(OwnedTerm),
-    FailureText(String),
-    PanicReason(String),
-    AlreadyStarted(dreamvm_term::Pid),
-    AlreadyStartedPort(dreamvm_term::Port),
+    FailureReason(&'source OwnedTerm),
+    FailureText(Cow<'source, str>),
+    PanicReason(&'source str),
+    AlreadyStarted(&'source dreamvm_term::Pid),
+    AlreadyStartedPort(&'source dreamvm_term::Port),
     UnknownType {
         type_name: &'source erly_symbols::Atom,
         known: &'source [erly_symbols::Atom],

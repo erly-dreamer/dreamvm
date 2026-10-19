@@ -54,8 +54,15 @@ impl ModuleEntrySet {
         self.len
     }
 
-    fn iter(&self) -> impl Iterator<Item = &ExportEntry> {
-        self.buckets
+    fn iter_module<'a>(&'a self, module: Option<&Atom>) -> impl Iterator<Item = &'a ExportEntry> {
+        let buckets = match module {
+            Some(m) => {
+                let shard = entry_shard(m);
+                &self.buckets[shard..=shard]
+            }
+            None => &self.buckets[..],
+        };
+        buckets
             .iter()
             .filter_map(Option::as_deref)
             .flat_map(|bucket| bucket.iter())
@@ -98,7 +105,16 @@ impl ModuleEntrySet {
             }
         }
 
-        let mut next = self.clone();
+        let mut next = ModuleEntrySet {
+            buckets: std::array::from_fn(|shard| {
+                if changed[shard] {
+                    None
+                } else {
+                    self.buckets[shard].clone()
+                }
+            }),
+            len: self.len,
+        };
         for shard in 0..MODULE_ENTRY_SHARD_COUNT {
             if !changed[shard] {
                 continue;
@@ -442,12 +458,12 @@ impl ExportLookup for ModuleRegistryExportLookup {
                 .len()
                 .saturating_mul(2usize.saturating_add(core::mem::size_of::<ExportEntry>())),
         );
-        let count = entries.iter().filter(matches).count();
+        let count = entries.iter_module(module).filter(matches).count();
         let mut result = Vec::new();
         result
             .try_reserve_exact(count)
             .map_err(|_| dreamvm_bif_traits::TraceFunctionSnapshotRejection::Allocation)?;
-        result.extend(entries.iter().filter(matches).cloned());
+        result.extend(entries.iter_module(module).filter(matches).cloned());
         Ok(result)
     }
 
@@ -465,7 +481,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
             &current.exports
         };
         entries
-            .iter()
+            .iter_module(module)
             .filter(|(candidate_module, candidate_function, candidate_arity)| {
                 module.is_none_or(|wanted| candidate_module == wanted)
                     && function.is_none_or(|wanted| candidate_function == wanted)
@@ -837,15 +853,17 @@ impl ModuleRegistry {
             if !current.dispatch.contains_key(module) {
                 return false;
             }
-            let mut next = (*current).clone();
-            next.etf_active = current
-                .etf_active
-                .try_update(&[], &[], &[&current.etf_staged], None)
-                .unwrap_or_else(|_| panic!("ETF delete-promotion storage allocation failed"));
-            next.etf_staged = ModuleEntrySet::default();
-            next.dispatch = Arc::new(current.dispatch.without_module(module));
-            next.exports = current.exports.without_module(module.atom());
-            next.all_functions = current.all_functions.without_module(module.atom());
+            let next = ModulePublicationSnapshot {
+                generation: current.generation,
+                etf_active: current
+                    .etf_active
+                    .try_update(&[], &[], &[&current.etf_staged], None)
+                    .unwrap_or_else(|_| panic!("ETF delete-promotion storage allocation failed")),
+                etf_staged: ModuleEntrySet::default(),
+                dispatch: Arc::new(current.dispatch.without_module(module)),
+                exports: current.exports.without_module(module.atom()),
+                all_functions: current.all_functions.without_module(module.atom()),
+            };
             self.owner.publish_code(next);
             true
         })

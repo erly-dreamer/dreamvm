@@ -99,56 +99,72 @@ static USER_IO_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new()
 static DIST_AC_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static NET_KERNEL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 
-fn native_apply_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(NATIVE_APPLY_REPR.get_or_init(|| {
-        Arc::new(dreamvm_loader::parse_beam(include_bytes!("../../fixtures/dreamvm_native_apply.beam"))
-            .expect("dreamvm_native_apply.beam: committed fixture failed to parse"))
-    }))
+fn native_apply_repr() -> &'static dreamvm_loader::ModuleRepr {
+    NATIVE_APPLY_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(include_bytes!(
+                    "../../fixtures/dreamvm_native_apply.beam"
+                ))
+                .expect("dreamvm_native_apply.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
-fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(BOOT_DRIVER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(BOOT_DRIVER_BEAM)
-                .expect("dreamvm_boot_driver.beam: committed fixture failed to parse"),
-        )
-    }))
+fn boot_driver_repr() -> &'static dreamvm_loader::ModuleRepr {
+    BOOT_DRIVER_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(BOOT_DRIVER_BEAM)
+                    .expect("dreamvm_boot_driver.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
-fn dist_ac_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(DIST_AC_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(DIST_AC_BEAM)
-                .expect("dreamvm_dist_ac.beam: committed fixture failed to parse"),
-        )
-    }))
+fn dist_ac_repr() -> &'static dreamvm_loader::ModuleRepr {
+    DIST_AC_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(DIST_AC_BEAM)
+                    .expect("dreamvm_dist_ac.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
-pub(crate) fn net_kernel_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(NET_KERNEL_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(NET_KERNEL_BEAM)
-                .expect("dreamvm_net_kernel.beam: committed fixture failed to parse"),
-        )
-    }))
+pub(crate) fn net_kernel_repr() -> &'static dreamvm_loader::ModuleRepr {
+    NET_KERNEL_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(NET_KERNEL_BEAM)
+                    .expect("dreamvm_net_kernel.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
-fn dreamvm_log_handler_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(DREAM_LOG_HANDLER_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM)
-                .expect("dreamvm_log_handler.beam: committed fixture failed to parse"),
-        )
-    }))
+fn dreamvm_log_handler_repr() -> &'static dreamvm_loader::ModuleRepr {
+    DREAM_LOG_HANDLER_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(dreamvm_logging::DREAMVM_LOG_HANDLER_BEAM)
+                    .expect("dreamvm_log_handler.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
-fn user_io_repr() -> Arc<dreamvm_loader::ModuleRepr> {
-    Arc::clone(USER_IO_REPR.get_or_init(|| {
-        Arc::new(
-            dreamvm_loader::parse_beam(USER_IO_BEAM)
-                .expect("dreamvm_user_io.beam: committed fixture failed to parse"),
-        )
-    }))
+fn user_io_repr() -> &'static dreamvm_loader::ModuleRepr {
+    USER_IO_REPR
+        .get_or_init(|| {
+            Arc::new(
+                dreamvm_loader::parse_beam(USER_IO_BEAM)
+                    .expect("dreamvm_user_io.beam: committed fixture failed to parse"),
+            )
+        })
+        .as_ref()
 }
 
 /// Lower every DREAM-shipped boot fixture into a portable module owner.
@@ -199,7 +215,7 @@ pub fn preload_dream_fixtures(bif_table: &BifTable) -> Vec<Arc<DreamModule>> {
 }
 
 fn preload_embedded_modules(
-    modules: &[(&'static str, Arc<dreamvm_loader::ModuleRepr>)],
+    modules: &[(&'static str, &'static dreamvm_loader::ModuleRepr)],
     bif_table: &BifTable,
 ) -> Vec<Arc<DreamModule>> {
     let mut lowered = Vec::with_capacity(modules.len());

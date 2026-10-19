@@ -1417,7 +1417,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let monitor_ref = monitor.and(request_ref.clone());
+        let monitor_ref = monitor.and_then(|_| request_ref.clone());
         let observer = self.process().pid.clone();
         let mut trace_sessions = self.vm_registries.map(|vm| {
             vm.trace

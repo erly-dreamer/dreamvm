@@ -1815,7 +1815,7 @@ struct ProcessSnapshotRow {
     listed_pid: dreamvm_term::Pid,
     resident_pid: Option<dreamvm_term::Pid>,
     name: Option<String>,
-    status: String,
+    status: &'static str,
     mailbox_len: usize,
     messages: Vec<String>,
     initial_call: Option<(String, String, u32)>,
@@ -3980,10 +3980,10 @@ impl Scheduler {
         let _ = prepared_callable.commit_and_seal();
         for pending_owner in &pending {
             let current = server
-                .acquire_current_for_dispatch(pending_owner.module().module_name())
+                .current_module(pending_owner.module().module_name())
                 .expect("the joined CodeServer commit installs every staged portable owner");
             assert!(
-                Arc::ptr_eq(pending_owner, &current),
+                std::ptr::eq(pending_owner.as_ref(), current),
                 "the callable and dispatch publications retain one exact owner",
             );
         }
@@ -4310,7 +4310,6 @@ impl Scheduler {
             return Some(exported);
         }
 
-        let module_atom = erly_symbols::Atom::from_utf8(module.as_bytes()).ok()?;
         self.code_server().is_loaded(&module_atom).then_some(false)
     }
 
@@ -4406,10 +4405,10 @@ impl Scheduler {
 
                     let (status, mailbox_len, messages, initial_call) =
                         summary.as_ref().map_or_else(
-                            || ("<gone>".to_string(), 0, Vec::<String>::new(), None),
+                            || ("<gone>", 0, Vec::<String>::new(), None),
                             |snapshot| {
                                 (
-                                    wedge_status_name(snapshot.status).to_owned(),
+                                    wedge_status_name(snapshot.status),
                                     snapshot.message_queue_len,
                                     Vec::new(),
                                     snapshot.initial_call.as_ref().map(
@@ -4441,7 +4440,7 @@ impl Scheduler {
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         snapshots.sort_by_key(|row| row.listed_pid.id());
-        let runtime_helper_pid = self.runtime_helper_pid.clone();
+        let runtime_helper_pid = &self.runtime_helper_pid;
         for ProcessSnapshotRow {
             listed_pid: pid,
             resident_pid,
@@ -4506,7 +4505,7 @@ impl Scheduler {
                     match owner {
                         ExecutionOwner::NativeHost => (label, 0, "native"),
                         ExecutionOwner::Fiber => (label, 0, "fiber"),
-                        ExecutionOwner::Beam if pid == runtime_helper_pid => {
+                        ExecutionOwner::Beam if pid == *runtime_helper_pid => {
                             ("<internal-placeholder>".to_string(), 0, "placeholder")
                         }
                         ExecutionOwner::Beam => (label, 0, "task"),
@@ -7203,8 +7202,8 @@ impl Scheduler {
             // publication snapshot and never acquires executable owners.
             let observations = self.env.modules.metadata_observations();
             for observation in observations {
-                let name = observation.name.as_str().to_owned();
-                if !covered.contains(&name) {
+                if !covered.contains(observation.name.as_str()) {
+                    let name = observation.name.as_str().to_owned();
                     let size_bytes =
                         (observation.instruction_count * std::mem::size_of::<usize>()) as u64;
                     modules.push(ModuleInfo {

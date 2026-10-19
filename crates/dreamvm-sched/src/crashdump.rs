@@ -201,8 +201,8 @@ impl CrashDumpHandle {
             snapshot.modules_captured = true;
             let observations = self.inner.env.modules.metadata_observations();
             for observation in observations {
-                let name = observation.name.as_str().to_owned();
-                if covered.insert(name.clone()) {
+                if !covered.contains(observation.name.as_str()) {
+                    let name = observation.name.as_str().to_owned();
                     snapshot.modules.push(ModuleInfo {
                         name,
                         current_size_bytes: Some(
@@ -410,11 +410,11 @@ impl Scheduler {
         let (resident_pids, process_snapshots) = self.kernel.with_resident_ops(|residents| {
             (residents.resident_pids(), residents.process_snapshots())
         });
-        let current_functions = self.crashdump_current_functions(&resident_pids);
+        let mut current_functions = self.crashdump_current_functions(&resident_pids);
         let processes = process_snapshots
             .into_iter()
             .map(|snapshot| {
-                let current_function = current_functions.get(&snapshot.pid).cloned();
+                let current_function = current_functions.remove(&snapshot.pid);
                 ProcessInfo {
                     pid: snapshot.pid,
                     registered_name: snapshot.registered_name,

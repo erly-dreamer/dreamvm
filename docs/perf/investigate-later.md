@@ -482,6 +482,137 @@ the duplicate parse trades early fail-fast ordering against memory/time, or
 requires caching derived `(module_name, raw_sha256)` metadata from the first
 parse without retaining the full container representation tree in memory.
 
+## Code-service waiting queue rotation and single-module query narrowing
+
+Three `dreamvm-sched` code-service leads in `crates/dreamvm-sched/src/code_service.rs`
+trade queue rotation or targeted lookups against queue and metadata overhead:
+
+- **Concurrent query queue partitioning (`code_service.rs:163`):**
+  `claim_concurrent_queries` removes accepted entries from `self.waiting` by index
+  (`remove(index)`), shifting trailing queue elements on every accepted query and
+  causing $O(N^2)$ element moves when queries and loading mutations interleave.
+  Partitioning the queue in a single bounded pass (popping up to the initial
+  length, appending accepted queries to claimed, and pushing retained items back
+  to `waiting`) bounds queue movement to at most one rotation per retained entry.
+  Compare all-miss, all-query, and interleaved mutation workloads to verify that
+  rotation overhead does not exceed shifting on short queues.
+- **Observed code cancellation queue rotation (`code_service.rs:252`):**
+  when test observability is enabled, `cancel_caller` allocates a second
+  `VecDeque` with `self.waiting.len()` capacity, drains `waiting` to record
+  cancelled terminals, and replaces the queue with retained survivors. Rotating
+  `self.waiting` in place with `pop_front` and pushing survivors onto the back
+  preserves already allocated capacity and avoids allocating a second queue
+  during cancellation bursts. Verify spare capacity retention against peak memory
+  on bursty code query cancellation.
+- **Single-module status query narrowing (`code_service.rs:1300, 1459-1470`):**
+  `code:module_status(Module)` currently builds a full status snapshot `HashMap`
+  covering every loaded and preloaded module, cloning names and `LoadedFilename`
+  metadata across the entire VM before extracting the single requested entry.
+  Narrowing `ModuleStatusRequest::One` to query `CodeServer::entry` directly and
+  checking preloaded fallback only when absent avoids full-registry enumeration
+  and filename clones for point queries. Verify loaded-before-preloaded precedence
+  and exact reduction charging across current, old, preloaded, and absent modules.
+
+## Scheduler arena scanning, virtual clock work, and system-event FIFO leads
+
+Four `dreamvm-sched` scheduler leads in `crates/dreamvm-sched/src/beam.rs` trade
+arena traversal, clock census, or FIFO storage against inspection cost:
+
+- **Bounded system-event FIFO ring buffer (`beam.rs:885-890, 1132-1134`):**
+  the scheduler's bounded system-event FIFO stores up to 12 events in a boxed
+  fixed-capacity array and shifts all remaining entries left on every `pop`. A
+  burst of $M$ events performs $M(M-1)/2$ element moves. Replacing the shifting
+  array with a `VecDeque` or head/tail ring-buffer index eliminates element
+  shifting on pops. Verify scheduler field size and cache footprint on
+  uncontended single-event paths before changing representation.
+- **Trap existence short-circuit predicate (`beam.rs:4646`):**
+  `has_pending_traps` accumulates `parked |= ...` via `visit_residents`, walking
+  every allocated arena slot up to the high-water mark even when the very first
+  resident has an outstanding trap. Providing a short-circuiting predicate (`any`)
+  over resident bodies allows early termination on the first matching trap,
+  reducing idle trap-wait drive overhead on large resident arenas. Compare dense,
+  sparse, and no-trap arenas to ensure no early termination on non-trap or
+  pollable states.
+- **Virtual timer query real-clock census skipping (`beam.rs:4692`):**
+  `time_until_next_timer` eagerly calls `has_beam_tasks` and conditionally locks
+  `clock_monitors` to compute real-clock correction work, only to discard the
+  result when `virtual_clock.is_enabled` is true. Deferring the real-clock work
+  census inside the `!virtual_clock.is_enabled` branch eliminates the arena scan
+  and monitor lock acquisition whenever virtual time is active. Verify timer
+  calculation and clock-correction behavior across virtual time freeze/unfreeze
+  transitions.
+- **Process snapshot rendering keyed owner lookup (`beam.rs:4389, 4462-4470`):**
+  `render_process_snapshot` collects vectors of all native-host and fiber PIDs and
+  performs linear `Vec::contains` scans for each of $N$ resident rows ($N \times (H
+  + F)$ comparisons). Replacing linear scans with direct lookups against the
+  existing `HostAttachmentStore` resident map and fiber PID map preserves
+  native-before-fiber precedence while eliminating intermediate PID snapshot
+  vectors. Measure rendering latency on large resident populations with mixed
+  native, fiber, and BEAM processes.
+
+## Process kernel statistics staging, binding broadcast channels, and setter lock scope
+
+Four `dreamvm-sched` kernel leads in `crates/dreamvm-sched/src/process_kernel.rs`
+optimize introspection, affinity fanout, and configuration transactions:
+
+- **Queue statistics direct reduction and list consing (`process_kernel.rs:46216, 46326-46353`):**
+  `RunQueue` and `TotalRunQueueLengths` scalar queries capture a run-queue snapshot,
+  allocate and fill an intermediate `Vec<u64>`, and then sum the vector. Similarly,
+  list queries stage values into a `Vec<BuiltTerm>` before converting them to a cons
+  list. Folding the scalar sum directly from the snapshot and dirty counts, and
+  building cons cells directly while traversing the lengths in reverse, avoids
+  intermediate vector allocations for scalar and list statistics. Verify
+  saturating arithmetic and exact reduction charges before removing intermediate
+  staging.
+- **Fire-and-forget scheduler binding broadcast channels (`process_kernel.rs:46673`):**
+  broadcasting a scheduler binding change allocates a Tokio oneshot channel for
+  each scheduler, but the broadcaster discards every receiver without waiting for
+  replies. Making the reply channel optional (`Option<QueryReply>`) on
+  `SchedulerBindChange` allows fire-and-forget broadcasts to send `None`,
+  eliminating $O(S)$ channel allocations per binding policy change while
+  preserving reply channels for callers that require explicit acknowledgement.
+  Verify affinity enforcement and error reporting across multi-scheduler
+  topologies.
+- **Scalar system flag preliminary setter lock scope (`process_kernel.rs:46901, 47231-47254`):**
+  setting any system flag acquires the selected setter lock for a preliminary
+  invalid-variant check, but the check returns `false` for all variants except
+  `MaxHeapSize`, `DirtyCpuSchedulersOnline`, `SchedulersOnline`, and
+  `SequentialTracer(Some)`. Unrelated flags immediately drop the lock and reacquire
+  it in the subsequent revision loop. Narrowing the preliminary lock and
+  validation exclusively to the four variants that use it avoids an unnecessary
+  lock/unlock cycle for common scalar system flags.
+- **Unordered node-monitor removal with `swap_remove` (`process_kernel.rs:55592, 66908`):**
+  disabling a `monitor_node` subscription and committing nodedown cleanup locate
+  the target node in `node_monitors` and call `Vec::remove`, shifting all trailing
+  subscription rows. Because node-down notification filters subscriptions by
+  matching node name and emits identical owner PID events regardless of relative
+  position, substituting `swap_remove` avoids shifting suffixes during monitor
+  cleanup. Verify duplicate subscription multiplicity and event delivery order
+  across multi-node topologies before adopting.
+
+## Port scheduling receive trace snapshot and crashdump status label lifetime
+
+Two `dreamvm-sched` trace and diagnostics leads reduce snapshot allocation and
+string copying:
+
+- **Message-free Port scheduling RECEIVE trace snapshot elimination (`process_kernel.rs:84733, 84286-84292, 84863-84868`):**
+  `prepare_port_command_input` unconditionally snapshots RECEIVE trace routes even
+  when the command has no RECEIVE message. Read readiness immediately retires the
+  unused snapshot, and non-bang connects skip the receive phase entirely when
+  `message.is_none()`. Allowing the private event route builder to accept an
+  optional event class and skipping the RECEIVE route snapshot when `message` is
+  `None` eliminates route vector allocations, pin reservations, and owner
+  retention on message-free driver commands. Verify trace event delivery and
+  timestamp ordering across active port trace sessions.
+- **Crashdump process status label lifetime (`process_kernel.rs:6437, 96662`, `dreamvm-process/src/table.rs:287`):**
+  `ProcessSnapshot` constructors map process lifecycle states to fixed static
+  strings and allocate owned `String`s for each row, which
+  `logging::crashdump::ProcessInfo` then receives and retains. Carrying
+  `Cow<'static, str>` through `ProcessSnapshot` and crashdump DTOs allows static
+  lifecycle labels to remain borrowed while retaining owned string support for
+  dynamic or deserialized status text. Measure memory allocations during whole-VM
+  crashdump generation on systems with high process counts.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed

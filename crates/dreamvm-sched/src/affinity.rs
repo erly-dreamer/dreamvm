@@ -349,6 +349,10 @@ pub(crate) fn prepare_bindings(
     result
         .try_reserve_exact(count)
         .map_err(|_| BindingApplyFailure::Owner)?;
+    if policy == "unbound" {
+        result.resize(count, None);
+        return Ok(result);
+    }
     let ordered = topology
         .try_spread_order(policy)
         .map_err(|_| BindingApplyFailure::Owner)?;
@@ -357,11 +361,7 @@ pub(crate) fn prepare_bindings(
             .into_iter()
             .filter(|cpu| mask.is_some_and(|mask| mask.contains(cpu)));
         for _ in 0..count {
-            result.push(if policy == "unbound" {
-                None
-            } else {
-                next.next()
-            });
+            result.push(next.next());
         }
     });
     Ok(result)

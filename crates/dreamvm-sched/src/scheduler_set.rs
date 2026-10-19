@@ -392,21 +392,6 @@ fn wire_scheduler_refs(
     for (scheduler, grant) in scheds.iter_mut().zip(trace_owners) {
         scheduler.install_trace_lifecycle_owner(grant);
     }
-    // Collect every endpoint before installation because each scheduler needs
-    // the complete vector to address its siblings.
-    let senders: Vec<CrossSchedSender<CrossSchedSignal>> = scheds
-        .iter()
-        .map(|s| s.cross_sched_inbox_sender())
-        .collect();
-    let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> =
-        scheds.iter().map(|s| s.routed_pid_inbox_sender()).collect();
-
-    let arrival_senders: Vec<CrossSchedSender<dreamvm_process::ArrivalWakeNotice>> =
-        scheds.iter().map(|s| s.arrival_inbox_sender()).collect();
-    let dist_routes: Vec<_> = scheds
-        .iter()
-        .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
-        .collect();
     let notifies: Vec<Arc<tokio::sync::Notify>> =
         scheds.iter().map(|s| s.scheduler_inbox_notify()).collect();
 
@@ -438,17 +423,11 @@ fn wire_scheduler_refs(
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
         .collect();
-    let host_op_senders: Vec<_> = scheds.iter().map(|s| s.raw_host_op_sender()).collect();
-    let quiescence_wakes: Vec<_> = scheds
-        .iter()
-        .map(|scheduler| scheduler.quiescence_wake_handle())
-        .collect();
     let crashdump_targets: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.crashdump_target())
         .collect();
     scheds[0].install_crashdump_targets(crashdump_targets);
-    let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
     let migration_homes = crate::offline_evacuation::MigrationHome::topology(&notifies);
     let online_transitions = crate::offline_evacuation::SchedulerOnlineTransitions::new(
         scheds[0].vm_registries(),
@@ -484,6 +463,25 @@ fn wire_scheduler_refs(
             .install_dist_spawn_cleanup_registry(Arc::clone(&dist_spawn_cleanup));
     }
     if scheds.len() > 1 {
+        let senders: Vec<CrossSchedSender<CrossSchedSignal>> = scheds
+            .iter()
+            .map(|s| s.cross_sched_inbox_sender())
+            .collect();
+        let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> =
+            scheds.iter().map(|s| s.routed_pid_inbox_sender()).collect();
+        let arrival_senders: Vec<CrossSchedSender<dreamvm_process::ArrivalWakeNotice>> =
+            scheds.iter().map(|s| s.arrival_inbox_sender()).collect();
+        let dist_routes: Vec<_> = scheds
+            .iter()
+            .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
+            .collect();
+        let host_op_senders: Vec<_> = scheds.iter().map(|s| s.raw_host_op_sender()).collect();
+        let quiescence_wakes: Vec<_> = scheds
+            .iter()
+            .map(|scheduler| scheduler.quiescence_wake_handle())
+            .collect();
+        let cross_sched_activity = Arc::new(dreamvm_resources::CrossSchedulerActivity::new(n));
+
         let pid_directory = scheds[0].process_state().pid_directory_handle();
         let inbox_directory = pid_directory.enable_inbox_routes();
         let dist_routes = Arc::new(dist_routes);

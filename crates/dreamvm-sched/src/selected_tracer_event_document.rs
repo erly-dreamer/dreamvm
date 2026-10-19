@@ -346,6 +346,7 @@ impl SelectedTracerEventDocumentSession {
             Arc::clone(&trace[2]),
         ];
         self.arguments = Some((enabled, trace));
+        self.plans = None;
         Ok(SelectedTracerEventDocumentProgress::Ready {
             work: budget - remaining + 1,
         })

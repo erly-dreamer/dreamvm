@@ -4050,10 +4050,12 @@ impl ResidentStore {
             &mut self.pending_service,
             &mut self.pending_action,
         ] {
-            for address in &mut pending.order {
-                if address.slot == source.address.slot {
-                    address.route = epoch;
-                }
+            if let Some(address) = pending
+                .order
+                .iter_mut()
+                .find(|a| a.slot == source.address.slot)
+            {
+                address.route = epoch;
             }
         }
     }
@@ -4664,7 +4666,7 @@ impl ResidentStore {
             return SelectedBeamBirthReply::Refused(source);
         }
         arguments.extend(source.arguments.iter().cloned());
-        let table = state.arc_atom_table();
+        let table = state.atom_table();
         let Ok(module) = table.intern(source.request.module.as_str()) else {
             return SelectedBeamBirthReply::Refused(source);
         };
@@ -4695,7 +4697,10 @@ impl ResidentStore {
             .into_runtime_admission()
             .expect("a fresh selected birth has no standalone table binding");
         let parent = source.requester.key().pid().clone();
-        let monitor_ref = source.request.monitor.and(source.request_ref.clone());
+        let monitor_ref = source
+            .request
+            .monitor
+            .and_then(|_| source.request_ref.clone());
         if candidate
             .prepare_selected_local_spawn_child(
                 parent,
@@ -4981,11 +4986,10 @@ impl ResidentStore {
             None
         };
         let phase = candidate.phase();
-        let pid = candidate.pid().clone();
         let generation = candidate.directory_generation();
         let route_epoch = candidate.route_epoch();
         let seat = self.prepare_seat_inner(
-            &pid,
+            candidate.pid(),
             generation,
             route_epoch,
             candidate.pid(),

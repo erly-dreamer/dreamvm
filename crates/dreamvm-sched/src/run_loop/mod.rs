@@ -1780,7 +1780,7 @@ struct SelectedNativeCrashReportEncode {
     group_leader: DreamPid,
     initial_call: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     ancestors: OwnedTerm,
-    class: erly_symbols::Atom,
+    class: ExceptionClass,
     reason: OwnedTerm,
     stacktrace: OwnedTerm,
     timestamp_us: i64,
@@ -1820,10 +1820,18 @@ impl SelectedNativeCrashReportEncode {
         let mut ancestors = OwnedTerm::portable_nil();
         for &(key, value) in task.interp.process_dictionary_for_home() {
             let name = heap
-                .with_term_ref(key, |term| term.as_atom())
+                .with_term_ref(key, |term| {
+                    let Some(index) = term.atom_registry_index() else {
+                        return Ok(None);
+                    };
+                    let entry = dreamvm_term::atom_registry::resolve(index).ok_or(
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                    )?;
+                    Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(Some(entry.name()))
+                })
                 .map_err(|_| ())?
                 .map_err(|_| ())?;
-            match name.as_ref().map(erly_symbols::Atom::as_str) {
+            match name {
                 Some("$initial_call") => {
                     initial_call = heap
                         .with_term_ref(value, |term| {
@@ -1877,11 +1885,7 @@ impl SelectedNativeCrashReportEncode {
                 .unwrap_or_else(|| process.pid.clone()),
             initial_call,
             ancestors,
-            class: erly_symbols::Atom::known(match class {
-                ExceptionClass::Error => "error",
-                ExceptionClass::Exit => "exit",
-                ExceptionClass::Throw => "throw",
-            }),
+            class,
             reason,
             stacktrace,
             timestamp_us,
@@ -1915,7 +1919,7 @@ impl Encode for SelectedNativeCrashReportEncode {
         let source = context.pid(self.source.clone())?;
         let gl = context.pid(self.group_leader.clone())?;
         let ancestors = context.owned_role(self.ancestors.clone())?;
-        let class = context.atom(self.class.clone())?;
+        let class = context.atom(erly_symbols::Atom::known(self.class.as_str()))?;
         let reason = context.owned_role(self.reason.clone())?;
         let stacktrace = context.owned_role(self.stacktrace.clone())?;
         let error_info = context.tuple(&[class, reason, stacktrace])?;
@@ -2062,8 +2066,8 @@ impl PendingEmulatorErrorReport {
             .clone()
             .unwrap_or_else(|| process.pid.clone());
         let recipe = match SelectedEncodeRecipe::try_from_owned(SelectedEmulatorErrorReportEncode {
-            source: source.clone(),
-            group_leader: group_leader.clone(),
+            source,
+            group_leader,
             reason,
             distributed,
             timestamp_us,
@@ -2167,7 +2171,7 @@ impl PendingActiveBeamCompletion {
             group_leader: self.pid.clone(),
             initial_call: None,
             ancestors: OwnedTerm::portable_nil(),
-            class: erly_symbols::Atom::known("error"),
+            class: ExceptionClass::Error,
             reason: OwnedTerm::portable_nil(),
             stacktrace: OwnedTerm::portable_nil(),
             timestamp_us: 0,
@@ -3721,32 +3725,31 @@ impl BeamSlotDriver<'_> {
         kernel: &mut crate::process_kernel::ProcessKernel,
         pid: &DreamPid,
     ) {
-        let term_pid = pid.clone();
         let incident = shutdown_retire_ports(
             &mut self.io.port_table,
             &self.env.vm_registries,
             &kernel.services,
-            Some(&term_pid),
+            Some(pid),
         );
         if let Some(incident) = incident {
             crate::host_attachment::retire_panic_contained(incident);
         }
-        self.env.migration_override.remove(&term_pid);
-        self.env.inet_monitor_registry.remove_watcher(&term_pid);
+        self.env.migration_override.remove(pid);
+        self.env.inet_monitor_registry.remove_watcher(pid);
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
         dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
             &self.env.tcp_registry,
             &self.env.inet_monitor_registry,
-            &term_pid,
+            pid,
             &normal,
         );
         dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
             &self.env.udp_registry,
             &self.env.inet_monitor_registry,
-            &term_pid,
+            pid,
             &normal,
         );
-        self.env.prim_socket_registry.close_owned_by(&term_pid);
+        self.env.prim_socket_registry.close_owned_by(pid);
     }
 
     /// Close VM-owned external sources after the halting execution lease ends.
@@ -4186,7 +4189,7 @@ impl Scheduler {
                 (Some(_), None) => false,
                 (Some(local), Some(port)) => port.sequence < local.sequence,
             };
-            let event = if port_first {
+            let port_event = port_first.then(|| {
                 let edge = port_edge.expect("one selected port profile front was observed");
                 dreamvm_bif_erlang::system_profile::SelectedProfileEvent {
                     kind: dreamvm_bif_erlang::system_profile::SelectedProfileKind::RunnablePort {
@@ -4196,20 +4199,21 @@ impl Scheduler {
                     sequence: edge.sequence,
                     timestamp: edge.timestamp,
                 }
-            } else {
-                self.pending_profile_events
-                    .front()
-                    .cloned()
-                    .expect("one selected slot profile front was observed")
-            };
+            });
+            let event = port_event
+                .as_ref()
+                .or_else(|| self.pending_profile_events.front())
+                .expect("one selected profile front was observed");
+            let sequence = event.sequence;
             if !self
                 .env
                 .vm_registries
-                .selected_system_profile_may_deliver(event.sequence)
+                .selected_system_profile_may_deliver(sequence)
             {
                 return false;
             }
             let Some(receiver) = event.receiver(&self.env.vm_registries) else {
+                drop(port_event);
                 if port_first {
                     self.io.port_table.selected_port_profile_pop();
                 } else {
@@ -4217,7 +4221,7 @@ impl Scheduler {
                 }
                 self.env
                     .vm_registries
-                    .commit_selected_system_profile_delivery(event.sequence);
+                    .commit_selected_system_profile_delivery(sequence);
                 continue;
             };
             match receiver {
@@ -4259,6 +4263,7 @@ impl Scheduler {
                     batch.commit(&mut self.io.port_table);
                 }
             }
+            drop(port_event);
             if port_first {
                 self.io.port_table.selected_port_profile_pop();
             } else {
@@ -4266,7 +4271,7 @@ impl Scheduler {
             }
             self.env
                 .vm_registries
-                .commit_selected_system_profile_delivery(event.sequence);
+                .commit_selected_system_profile_delivery(sequence);
         }
         true
     }
@@ -4431,7 +4436,7 @@ impl Scheduler {
         arguments
             .try_reserve_exact(args.len())
             .map_err(|_| DirectSpawnError::SystemLimit)?;
-        let atom_table = self.kernel.state().arc_atom_table();
+        let atom_table = self.kernel.state().atom_table();
         for argument in args {
             let recipe = SelectedEtfTermBuildRecipe::from_structurally_validated(
                 argument,
@@ -4824,19 +4829,17 @@ impl Scheduler {
         let module_name =
             module
                 .atom(portable.name)
-                .cloned()
                 .ok_or_else(|| DirectSpawnError::ForeignModule {
                     module: portable.module_name().clone(),
                 })?;
         let entry_ip = portable
             .resolve_function(function.atom(), ARITY)
             .ok_or_else(|| DirectSpawnError::UndefinedFunction {
-                module: module_name,
+                module: module_name.clone(),
                 function: function.clone(),
                 arity: ARITY,
             })?;
 
-        let identity_domain = kernel.state().identity_domain().clone();
         let admission_home = kernel.state().cross_sched_home();
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(DirectAdmissionFailpoint::BeforeProcessReservation, None) {
@@ -4855,8 +4858,11 @@ impl Scheduler {
         }
 
         let placement = if let Some(home) = admission_home
-            && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
-                != Some(home)
+            && crate::scheduler_set::home_index(
+                &pid,
+                kernel.state().identity_domain(),
+                scheduler_count,
+            ) != Some(home)
         {
             Some(
                 placement_directory
@@ -4933,20 +4939,18 @@ impl Scheduler {
         let module_name =
             module
                 .atom(portable.name)
-                .cloned()
                 .ok_or_else(|| DirectSpawnError::ForeignModule {
                     module: portable.module_name().clone(),
                 })?;
-        let initial_module = module_name.clone();
         let entry_ip = portable
             .resolve_function(function.atom(), arity)
             .ok_or_else(|| DirectSpawnError::UndefinedFunction {
-                module: module_name,
+                module: module_name.clone(),
                 function: function.clone(),
                 arity,
             })?;
+        let initial_module = module_name.clone();
 
-        let identity_domain = kernel.state().identity_domain().clone();
         let admission_home = kernel.state().cross_sched_home();
         #[cfg(all(test, feature = "fault-inject"))]
         if direct_admission_failpoint(DirectAdmissionFailpoint::BeforeProcessReservation, None) {
@@ -4966,8 +4970,11 @@ impl Scheduler {
         }
 
         let placement = if let Some(home) = admission_home
-            && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
-                != Some(home)
+            && crate::scheduler_set::home_index(
+                &pid,
+                kernel.state().identity_domain(),
+                scheduler_count,
+            ) != Some(home)
         {
             Some(
                 placement_directory
@@ -4996,7 +5003,7 @@ impl Scheduler {
             .ok_or(DirectSpawnError::SystemLimit)?;
         let mut arguments = Some(args);
         if argument_count != 0 {
-            let atom_table = kernel.state().arc_atom_table();
+            let atom_table = kernel.state().atom_table();
             let lease = kernel.state().term_domain_lease();
             let import = process.with_selected_direct_entry_term_scope(|mut scope, roots| {
                 interp
@@ -5052,7 +5059,7 @@ impl Scheduler {
                 let _scope = accounting
                     .as_ref()
                     .map(dreamvm_alloc::AccountingContext::enter);
-                Task::new(pid.clone(), interp, module)
+                Task::new(pid, interp, module)
             },
         );
         Ok(ReservedBeamProcess {
@@ -5109,14 +5116,12 @@ impl Scheduler {
                 payload,
             );
         };
-        let module_idx = AtomIndex::pack(module.clone(), 0, 0);
-        let function_idx = AtomIndex::pack(function.clone(), 0, 0);
-        let activated = if let Some((module, _entry_ip)) =
-            self.env
-                .native_entry(module_idx.atom(), function_idx.atom(), arity)
+        let (activated, entry_ip) = if let Some((module, entry_ip)) =
+            self.env.native_entry(&module, &function, arity)
         {
-            module
+            (module, entry_ip)
         } else {
+            let module_idx = AtomIndex::pack(module.clone(), 0, 0);
             let Some(module_owner) = self.acquire_current_dispatch_module(&module_idx) else {
                 return SelectedFiberEvalJoinedAdmission::Unavailable(
                     crate::task::PreparedResidentFiberEval {
@@ -5128,11 +5133,7 @@ impl Scheduler {
                     payload,
                 );
             };
-            if module_owner
-                .module()
-                .resolve_function(function_idx.atom(), arity)
-                .is_none()
-            {
+            let Some(entry_ip) = module_owner.module().resolve_function(&function, arity) else {
                 return SelectedFiberEvalJoinedAdmission::Unavailable(
                     crate::task::PreparedResidentFiberEval {
                         module,
@@ -5142,29 +5143,14 @@ impl Scheduler {
                     },
                     payload,
                 );
-            }
-            module_owner
+            };
+            (module_owner, entry_ip)
         };
         if !activated.belongs_to_vm(self.kernel.state().identity_domain()) {
             drop(arguments);
             return SelectedFiberEvalJoinedAdmission::Fatal(payload);
         }
-        let Some(entry_ip) = activated
-            .module()
-            .resolve_function(function_idx.atom(), arity)
-        else {
-            return SelectedFiberEvalJoinedAdmission::Unavailable(
-                crate::task::PreparedResidentFiberEval {
-                    module,
-                    function,
-                    deadline_ms,
-                    arguments,
-                },
-                payload,
-            );
-        };
 
-        let identity_domain = self.kernel.state().identity_domain().clone();
         let admission_home = self.kernel.state().cross_sched_home();
         let mut process = match self.kernel.reserve_direct_process(SpawnOpts::default()) {
             Ok(process) => process,
@@ -5184,7 +5170,7 @@ impl Scheduler {
         // Use the same canonical registered leader as direct boot admission,
         // before the private runner becomes visible. A missing I/O bootstrap
         // retains the ordinary self-leader behavior.
-        let atom_table = self.kernel.state().arc_atom_table();
+        let atom_table = self.kernel.state().atom_table();
         let resolve = |name: &str| {
             atom_table.intern(name).ok().and_then(|name| {
                 match self.kernel.services.whereis_name(&name) {
@@ -5199,7 +5185,7 @@ impl Scheduler {
         let placement = if let Some(home) = admission_home
             && crate::scheduler_set::home_index(
                 &pid,
-                &identity_domain,
+                self.kernel.state().identity_domain(),
                 self.scheduler_count() as usize,
             ) != Some(home)
         {
@@ -5226,7 +5212,7 @@ impl Scheduler {
         });
         let mut arguments = Some(arguments);
         if argument_count != 0 {
-            let atom_table = self.kernel.state().arc_atom_table();
+            let atom_table = self.kernel.state().atom_table();
             let lease = self.kernel.state().term_domain_lease();
             let import = process.with_selected_fiber_eval_term_scope(|mut scope, roots| {
                 interp
@@ -5303,7 +5289,7 @@ impl Scheduler {
                     let _scope = accounting
                         .as_ref()
                         .map(dreamvm_alloc::AccountingContext::enter);
-                    Task::new(pid.clone(), interp, activated)
+                    Task::new(pid, interp, activated)
                 },
             ),
         };
@@ -5312,7 +5298,12 @@ impl Scheduler {
                 // The child is queued on this same exclusively borrowed
                 // scheduler. Its pre-reserved result route is installed before
                 // this call returns or another local dispatch can run it.
-                join(&mut self.io, &pid, &identity_domain, payload);
+                join(
+                    &mut self.io,
+                    &pid,
+                    self.kernel.state().identity_domain(),
+                    payload,
+                );
                 SelectedFiberEvalJoinedAdmission::Ready(pid)
             }
             Err(_error) => SelectedFiberEvalJoinedAdmission::Fatal(payload),

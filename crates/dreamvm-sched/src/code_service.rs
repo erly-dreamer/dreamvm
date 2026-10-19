@@ -950,10 +950,10 @@ fn repeated_modules<'a>(modules: impl IntoIterator<Item = &'a Atom>) -> Vec<Atom
     let mut seen = Vec::new();
     let mut repeated = Vec::new();
     for module in modules {
-        if seen.contains(module) {
+        if seen.contains(&module) {
             repeated.push(module.clone());
         } else {
-            seen.push(module.clone());
+            seen.push(module);
         }
     }
     repeated
@@ -1546,6 +1546,7 @@ fn prepare_query(
         CodeServiceOperation::ModuleStatus(request) => {
             let server = code_server_lock!(code_server, observation, observation_kind);
             let records = status_records(&server);
+            drop(server);
             let mut reductions = 0u32;
             let status = |module: &Atom, reductions: &mut u32| {
                 *reductions = reductions.saturating_add(1);
@@ -1581,6 +1582,7 @@ fn prepare_query(
         CodeServiceOperation::ModifiedModules => {
             let server = code_server_lock!(code_server, observation, observation_kind);
             let records = status_records(&server);
+            drop(server);
             let mut reductions = 0u32;
             let modified = records
                 .values()
@@ -1588,10 +1590,9 @@ fn prepare_query(
                     reductions = reductions.saturating_add(1);
                     module_status(Some(record), path) == "modified"
                 })
-                .cloned()
+                .map(|record| record.module.clone())
                 .collect::<Vec<_>>();
-            let result =
-                atom_list_value(modified.into_iter().map(|record| record.module).collect());
+            let result = atom_list_value(modified);
             Some(PreparedCodeOperation::Reply(code_reply(
                 Ok(result),
                 reductions,
@@ -1757,7 +1758,7 @@ fn prepare_query(
                     server
                         .source_path(&module)
                         .cloned()
-                        .unwrap_or(LoadedFilename::Atom("preloaded".to_owned()))
+                        .unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned()))
                 })
             };
             let result = match loaded {
@@ -2005,13 +2006,12 @@ fn prepare_atomic_inputs(
             AtomicLoadInput::Module(module) => module,
             AtomicLoadInput::Binary { module, .. } => module,
         })
-        .cloned()
         .collect::<Vec<_>>();
     names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     let mut duplicates = Vec::new();
-    for pair in names.windows(2) {
+    for pair in names.windows(2).rev() {
         if pair[0] == pair[1] {
-            duplicates.insert(0, (pair[0].clone(), "duplicated"));
+            duplicates.push((pair[0].clone(), "duplicated"));
         }
     }
     let mut reductions = 0u32;
@@ -2631,6 +2631,13 @@ impl Scheduler {
                             ModuleActivationBatchReservationFailure::CodeServerClosed
                             | ModuleActivationBatchReservationFailure::ActivationStorage => None,
                         };
+                        if let Some(retry) = retry {
+                            drop(server);
+                            drop(rejection);
+                            return ModuleActivationAttempt::Retry(
+                                module_activation_retry_future(retry),
+                            );
+                        }
                         let errors = match rejection.failure() {
                             ModuleActivationBatchReservationFailure::CodeServerClosed => {
                                 vec![StageModuleError::CodeServerClosed]
@@ -2644,12 +2651,7 @@ impl Scheduler {
                         };
                         drop(server);
                         drop(rejection);
-                        return match retry {
-                            Some(retry) => ModuleActivationAttempt::Retry(
-                                module_activation_retry_future(retry),
-                            ),
-                            None => ModuleActivationAttempt::Rejected(errors),
-                        };
+                        return ModuleActivationAttempt::Rejected(errors);
                     }
                 }
             };
@@ -3730,10 +3732,10 @@ impl Scheduler {
             }
         };
         let current = server
-            .acquire_current_for_dispatch(&module)
+            .current_module(&module)
             .expect("the exact pending on-load commit installs current dispatch authority");
         assert!(
-            Arc::ptr_eq(&current, &activated[0]),
+            std::ptr::eq(current, activated[0].as_ref()),
             "prepared pending owner becomes current"
         );
         self.env

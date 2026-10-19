@@ -4052,13 +4052,13 @@ impl Scheduler {
                         Err(payload) => {
                             admission.abort();
                             drop(admission);
-                            let message = payload
+                            let raw = payload
                                 .downcast_ref::<&str>()
-                                .map(|s| (*s).to_owned())
-                                .or_else(|| payload.downcast_ref::<String>().cloned())
-                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("non-string panic payload");
                             let message =
-                                dreamvm_resources::truncate_panic_message(&message).to_owned();
+                                dreamvm_resources::truncate_panic_message(raw).to_owned();
                             Err(Box::new(crate::ChildFactoryPanic::new(message))
                                 as crate::ChildSpawnError)
                         }
@@ -4109,7 +4109,7 @@ impl Scheduler {
                         }
                         crate::spawn_child::ChildCloseReason::Source(source) => {
                             self.kernel.accept_selected_native_exit_source(
-                                pid.clone(),
+                                pid,
                                 generation,
                                 source,
                                 Some((Some(kind), Arc::clone(&ticket))),
@@ -4633,8 +4633,9 @@ impl Scheduler {
             Err(()) => return Err(restore(prepared.withdraw_original_reason())),
         };
         let mut deliveries = Some(deliveries);
-        let vm = Arc::clone(&self.env.vm_registries);
-        let mut sessions = vm
+        let mut sessions = self
+            .env
+            .vm_registries
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5056,19 +5057,21 @@ impl Scheduler {
         use dreamvm_process::name_registry::{
             SelectedNameRegistryOperation as Operation, SelectedNameRegistryRejection as Rejection,
         };
-        let original = request.port.clone();
-        let matches_source = original
+        let matches_source = request
+            .port
             .local_parts(request.completion.identity_domain())
             .is_some()
             && match &request.operation {
-                Operation::Register { target, .. } => target == &RegName::Port(original.clone()),
+                Operation::Register { target, .. } => {
+                    matches!(target, RegName::Port(port) if port == &request.port)
+                }
                 Operation::Unregister { .. } => true,
             };
         if !matches_source
             || !self
                 .io
                 .port_table
-                .selected_port_name_home(&original)
+                .selected_port_name_home(&request.port)
                 .is_ok_and(|home| {
                     home.is_none_or(|home| home == self.io.port_table.original_home())
                 })
@@ -5078,8 +5081,9 @@ impl Scheduler {
             }
             panic!("admitted name source must retain its exact original Port Home");
         }
-        let vm = Arc::clone(&self.env.vm_registries);
-        let sessions = vm
+        let sessions = self
+            .env
+            .vm_registries
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5087,14 +5091,14 @@ impl Scheduler {
         let mut registry = registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let alive = self.io.port_table.is_port_open(&original).unwrap_or(false);
+        let alive = self.io.port_table.is_port_open(&request.port).unwrap_or(false);
         let (name, registered) = match &request.operation {
-            Operation::Register { name, .. } => (name.atom().clone(), true),
-            Operation::Unregister { name } => (name.atom().clone(), false),
+            Operation::Register { name, .. } => (name.atom(), true),
+            Operation::Unregister { name } => (name.atom(), false),
         };
         let domain = self.io.port_table.identity_domain().clone();
         let identity =
-            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain);
+            dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&request.port, &domain);
         let mut trace = None;
         let mut refused = false;
         let mut changed = false;
@@ -5107,7 +5111,7 @@ impl Scheduler {
                     return false;
                 }
             };
-            if target != RegName::Port(original.clone()) {
+            if !matches!(target, RegName::Port(ref port) if port == &request.port) {
                 changed = true;
                 return false;
             }
@@ -5117,9 +5121,9 @@ impl Scheduler {
                 match self.kernel.prepare_port_name_trace(
                     &mut self.io.port_table,
                     &sessions,
-                    &original,
+                    &request.port,
                     &Atom::known(if registered { "register" } else { "unregister" }),
-                    &name,
+                    name,
                     self.id.0,
                 ) {
                     Ok(source) => trace = Some(source),
@@ -5275,8 +5279,9 @@ impl Scheduler {
                         ));
                     }
                 };
-                let vm = Arc::clone(&self.env.vm_registries);
-                let sessions = vm
+                let sessions = self
+                    .env
+                    .vm_registries
                     .trace
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5352,8 +5357,8 @@ impl Scheduler {
                 if let Some(trace) = trace {
                     self.kernel.retain_selected_port_connect_trace(
                         trace,
-                        original.clone(),
-                        new_owner.clone(),
+                        original,
+                        new_owner,
                     );
                 }
                 Call::ConnectAwait {
@@ -5408,8 +5413,9 @@ impl Scheduler {
                     Err(dreamvm_port::PortIdentityError::Storage) => return Err(restore()),
                     Err(_) => return Ok((terminal(), None, None)),
                 };
-                let vm = Arc::clone(&self.env.vm_registries);
-                let sessions = vm
+                let sessions = self
+                    .env
+                    .vm_registries
                     .trace
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5805,12 +5811,6 @@ impl Scheduler {
             }
         }
         if operation == 0x03f1_a306 || operation == 0x03f1_a31b {
-            // The fixed reply representation bounds every host errno encoding.
-            // Destination storage exists before the one-shot host callback.
-            let mut reply = Vec::new();
-            if reply.try_reserve_exact(32).is_err() {
-                return Err(data);
-            }
             let parsed_bind = if operation == 0x03f1_a306 {
                 match self.io.port_table.prepare_inet_bind_request(port, &data) {
                     Ok(parsed) => parsed,
@@ -5830,6 +5830,12 @@ impl Scheduler {
                 None
             };
             if parsed_bind.is_some() || parsed_listen.is_some() {
+                // The fixed reply representation bounds every host errno encoding.
+                // Destination storage exists before the one-shot host callback.
+                let mut reply = Vec::new();
+                if reply.try_reserve_exact(32).is_err() {
+                    return Err(data);
+                }
                 let activity = match self
                     .io
                     .port_table
@@ -6278,8 +6284,9 @@ impl Scheduler {
                     }
                 }
                 let normal = OwnedTerm::portable_atom(Atom::known("normal"));
-                let vm = Arc::clone(&self.env.vm_registries);
-                let mut sessions = vm
+                let mut sessions = self
+                    .env
+                    .vm_registries
                     .trace
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6827,8 +6834,9 @@ impl Scheduler {
                         let needs_input = (preparation.flat_receive_command_bytes().is_some()
                             || preparation.outputv_receive_command().is_some())
                             && {
-                                let vm = Arc::clone(&self.env.vm_registries);
-                                let sessions = vm
+                                let sessions = self
+                                    .env
+                                    .vm_registries
                                     .trace
                                     .read()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7042,8 +7050,9 @@ impl Scheduler {
                 Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
                 Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
             };
-            let vm = Arc::clone(&self.env.vm_registries);
-            let sessions = vm
+            let sessions = self
+                .env
+                .vm_registries
                 .trace
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7110,8 +7119,9 @@ impl Scheduler {
                 Err(dreamvm_port::PortIdentityError::Storage) => return Err(call),
                 Err(_) => return Ok((ResultSource::Call(Err(Error::Badarg)), None, None)),
             };
-            let vm = Arc::clone(&self.env.vm_registries);
-            let sessions = vm
+            let sessions = self
+                .env
+                .vm_registries
                 .trace
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7507,12 +7517,12 @@ impl Scheduler {
             SelectedPortHomeCall as Call, SelectedPortHomeDestination,
         };
         use dreamvm_port::{ResidentPortBang as Bang, ResidentPortCall};
-        enum Input {
+        enum Input<'a> {
             Close,
             Connect(DreamPid),
             Control(u32, Vec<u8>),
             FlatCommand(Vec<u8>),
-            VectorCommand(Vec<dreamvm_term::RetainedBinaryRange>),
+            VectorCommand(&'a [dreamvm_term::RetainedBinaryRange]),
         }
         if request
             .port
@@ -7529,14 +7539,15 @@ impl Scheduler {
         {
             return Ok(None);
         }
-        let vm = Arc::clone(&self.env.vm_registries);
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
             &request.port,
             self.io.port_table.identity_domain(),
         )
         .ok_or(None)?;
         let has_trace = {
-            let sessions = vm
+            let sessions = self
+                .env
+                .vm_registries
                 .trace
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7640,12 +7651,9 @@ impl Scheduler {
             }
             Call::DatagramPreparing { preparation, .. } => {
                 if let Some((_bytes, windows)) = preparation.outputv_receive_command() {
-                    let mut vector = Vec::new();
-                    vector.try_reserve_exact(windows.len()).map_err(|_| None)?;
-                    vector.extend(windows.iter().cloned());
                     (
                         request.completion.pid().clone(),
-                        Input::VectorCommand(vector),
+                        Input::VectorCommand(windows),
                     )
                 } else {
                     let Some(bytes) = preparation.flat_receive_command_bytes() else {
@@ -7691,8 +7699,8 @@ impl Scheduler {
                 Input::VectorCommand(vector) => {
                     let tag = builder.atom(Atom::known("command"))?;
                     let mut list = builder.nil()?;
-                    for range in vector.into_iter().rev() {
-                        let part = builder.retained_binary_range(&range)?;
+                    for range in vector.iter().rev() {
+                        let part = builder.retained_binary_range(range)?;
                         list = builder.cons(part, list)?;
                     }
                     builder.tuple(&[tag, list])?
@@ -7714,7 +7722,7 @@ impl Scheduler {
             builder.select_result(message)
         })
         .map_err(|_| None)?;
-        let atoms = self.kernel.state().arc_atom_table();
+        let atoms = self.kernel.state().atom_table();
         let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
             self.kernel.state().term_domain_lease(),
             Vec::new(),
@@ -9048,11 +9056,10 @@ impl Scheduler {
             }
         };
         let module_idx = AtomIndex::pack(request.module.clone(), 0, 0);
-        let function_idx = AtomIndex::pack(request.function.clone(), 0, 0);
         if allow_autoload
             && !self
                 .env
-                .contains_native_entry(module_idx.atom(), function_idx.atom(), arity)
+                .contains_native_entry(module_idx.atom(), &request.function, arity)
             && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
             && !self.env.modules.contains(&module_idx)
         {
@@ -9086,8 +9093,8 @@ impl Scheduler {
         }
 
         let eval = crate::task::PreparedResidentFiberEval {
-            module: request.module.clone(),
-            function: request.function.clone(),
+            module: request.module,
+            function: request.function,
             deadline_ms: u64::MAX,
             arguments: request.arguments,
         };
@@ -9192,10 +9199,10 @@ impl Scheduler {
         let _ = self.kernel.state_mut().take_channel_alias(&alias);
         self.kernel.cancel_pending_eval(&alias);
         self.cancel_pending_eval_autoload(&alias);
-        let alias_key = self
-            .local_ref_registry_key(&alias)
+        let alias_parts = alias
+            .local_parts(self.kernel.state().identity_domain())
             .expect("a cancellable eval alias belongs to this VM");
-        if let Some(runner) = self.io.eval_runners.remove(&alias_key) {
+        if let Some(runner) = self.io.eval_runners.remove(alias_parts) {
             // Drop the runner's result route first so its teardown cannot try to
             // deliver a (now-unregistered) reply, then reclaim the slot with an
             // untrappable kill (`ExitReason::Kill` -> `killed`).
@@ -10072,7 +10079,6 @@ impl Scheduler {
                     self.fail_selected_apply_result_route(route);
                     return;
                 }
-                let module_index = AtomIndex::pack(module.clone(), 0, 0);
                 let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
                     drop(values);
                     self.io.pending_selected_native_apply_fun =
@@ -11164,8 +11170,8 @@ impl Scheduler {
         alias: DreamRef,
         completion: dreamvm_process::SelectedEvalCompletion,
     ) {
-        if let Some(alias_key) = self.local_ref_registry_key(&alias) {
-            self.io.eval_runners.remove(&alias_key);
+        if let Some(alias_parts) = alias.local_parts(self.kernel.state().identity_domain()) {
+            self.io.eval_runners.remove(alias_parts);
         }
         if let Some(sender) = self.kernel.state_mut().take_channel_alias(&alias) {
             sender.complete_eval(completion);
@@ -11420,7 +11426,7 @@ impl Scheduler {
                 .monitors_out
                 .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
         });
-        NodeName::parse(target.node_atom().as_str())
+        NodeName::from_atom(target.node_atom())
             .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
         self.kernel
             .state_mut()
@@ -11489,7 +11495,7 @@ impl Scheduler {
             rare.links_unlinking.remove(to);
         });
         self.kernel.state_mut().queue_dist_link(PendingDistLink {
-            target_node: NodeName::parse(to.node_atom().as_str())
+            target_node: NodeName::from_atom(to.node_atom())
                 .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
             local: from.clone(),
             remote: to.clone(),
@@ -11726,7 +11732,7 @@ impl Scheduler {
         self.kernel
             .state_mut()
             .queue_dist_unlink(PendingDistUnlink {
-                target_node: NodeName::parse(to.node_atom().as_str())
+                target_node: NodeName::from_atom(to.node_atom())
                     .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
                 id,
                 local: from.clone(),
@@ -12397,14 +12403,20 @@ impl Scheduler {
                 ref_,
                 by,
             } => {
-                let name_atom = erly_symbols::Atom::from_utf8(name.as_bytes())
-                    .expect("distribution monitor names are validated atoms");
-                let target = self.env.atom_table.by_name(name).and_then(|name| {
-                    match self.kernel.services.whereis_name(&name) {
-                        Some(dreamvm_process::RegName::Pid(target)) => Some(target),
-                        _ => None,
+                let (name_atom, target) = match self.env.atom_table.by_name(name) {
+                    Some(packed) => {
+                        let target = match self.kernel.services.whereis_name(&packed) {
+                            Some(dreamvm_process::RegName::Pid(target)) => Some(target),
+                            _ => None,
+                        };
+                        (packed.into(), target)
                     }
-                });
+                    None => (
+                        erly_symbols::Atom::from_utf8(name.as_bytes())
+                            .expect("distribution monitor names are validated atoms"),
+                        None,
+                    ),
+                };
                 match self
                     .kernel
                     .publish_selected_dist_name_monitor(peer_node, name_atom, target, by, ref_)
@@ -14338,7 +14350,7 @@ impl Scheduler {
             pending.state = Some(PendingSelectedOsSignalState::Source {
                 delivery,
                 source: SelectedOsSignalMessage {
-                    signal: signal.atom().clone(),
+                    signal: signal.into(),
                 },
             });
             self.io.pending_selected_os_signal = Some(pending);
@@ -15493,8 +15505,9 @@ impl Scheduler {
             }
         }
         let reason = failure.unwrap_or_else(|| OwnedTerm::portable_atom(Atom::known("normal")));
-        let vm = Arc::clone(&self.env.vm_registries);
-        let mut sessions = vm
+        let mut sessions = self
+            .env
+            .vm_registries
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -17619,17 +17632,14 @@ impl Scheduler {
                     Ok(activation) => activation,
                     Err(_) => return,
                 };
-            let placement_directory = Arc::clone(&self.env.migration_override);
+            let mut placement_failed = false;
             let placement = if let Some(home) = static_placement {
                 #[cfg(test)]
-                let prepared = if pending_placement_capacity_failure_is_forced() {
-                    Err(dreamvm_resources::cross_sched::MigrationOverrideReservationError::Capacity)
-                } else {
-                    placement_directory.prepare_fresh_set(&pid, home)
-                };
-                #[cfg(not(test))]
-                let prepared = placement_directory.prepare_fresh_set(&pid, home);
-                match prepared {
+                if pending_placement_capacity_failure_is_forced() {
+                    return;
+                }
+                let outcome = self.env.migration_override.prepare_fresh_set(&pid, home);
+                match outcome {
                     Ok(placement) => Some(placement),
                     Err(
                         dreamvm_resources::cross_sched::MigrationOverrideReservationError::Capacity,
@@ -17638,16 +17648,19 @@ impl Scheduler {
                         dreamvm_resources::cross_sched::MigrationOverrideReservationError::ForeignPid
                         | dreamvm_resources::cross_sched::MigrationOverrideReservationError::AlreadyPresent,
                     ) => {
-                        // The terminal closes this PID's live-set shard, which
-                        // the activation guard holds write-locked.
-                        drop(directory_activation);
-                        self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
-                        continue;
+                        placement_failed = true;
+                        None
                     }
                 }
             } else {
                 None
             };
+            if placement_failed {
+                drop(placement);
+                drop(directory_activation);
+                self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                continue;
+            }
             match self.kernel.activate_selected_pending_beam(
                 &pid,
                 intent_module,

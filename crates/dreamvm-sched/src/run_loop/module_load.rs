@@ -261,17 +261,18 @@ impl Scheduler {
             };
             assert_eq!(retained_pid, pid);
             assert_eq!(retained_module, module);
-            let Some(completion) = completion.clone() else {
+            let Some(completion) = completion.as_ref() else {
                 return SpawnIntentAutoload::Parked;
             };
-            self.io.spawn_module_load_intents.remove(&key);
-            self.io.module_load_intents.remove(&intent);
-            return match completion {
+            let outcome = match completion {
                 AutoloadCompletion::Loaded => SpawnIntentAutoload::Ready,
                 AutoloadCompletion::NoFile | AutoloadCompletion::Failed(_) => {
                     SpawnIntentAutoload::Failed
                 }
             };
+            self.io.spawn_module_load_intents.remove(&key);
+            self.io.module_load_intents.remove(&intent);
+            return outcome;
         }
 
         let intent = self.next_module_load_intent_id();

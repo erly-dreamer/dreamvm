@@ -36,6 +36,7 @@ struct Request {
     wake_batch: Option<PreparedOwnedBatch<CrossSchedSignal>>,
     identity: SchedulerOnlineOperationIdentity,
     acknowledged: Box<[bool]>,
+    remaining: usize,
 }
 
 struct ActiveRequest {
@@ -142,6 +143,7 @@ impl SchedulerOnlineTransitions {
         let identity = SchedulerOnlineOperationIdentity::new();
         let (wake_home, wake_sender, wake_batch) =
             state.prepare_scheduler_online_completion(requester, identity.clone())?;
+        let remaining = acknowledged.len();
         let request = Request {
             target,
             reply: Some(reply),
@@ -150,6 +152,7 @@ impl SchedulerOnlineTransitions {
             wake_batch: Some(wake_batch),
             identity: identity.clone(),
             acknowledged: acknowledged.into_boxed_slice(),
+            remaining,
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         let needed = requests.reserved.checked_add(1).ok_or(())?;
@@ -175,8 +178,7 @@ impl SchedulerOnlineTransitions {
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         let active = requests.active.as_ref()?;
         if *active.request.acknowledged.get(home)?
-            && !(active.request.acknowledged.iter().all(|ack| *ack)
-                && home == active.request.wake_home)
+            && !(active.request.remaining == 0 && home == active.request.wake_home)
         {
             return None;
         }
@@ -212,8 +214,11 @@ impl SchedulerOnlineTransitions {
         let Some(acknowledged) = active.request.acknowledged.get_mut(home) else {
             return Err(observation);
         };
-        *acknowledged = true;
-        if !active.request.acknowledged.iter().all(|ack| *ack) {
+        if !*acknowledged {
+            *acknowledged = true;
+            active.request.remaining -= 1;
+        }
+        if active.request.remaining != 0 {
             return Ok(());
         }
         // Publish the original result before its exact control becomes visible.

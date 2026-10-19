@@ -441,7 +441,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         if let (Some(timer_ref), Some(deadline)) =
-            (completion.timeout_ref.clone(), completion.timeout_deadline)
+            (completion.timeout_ref.take(), completion.timeout_deadline)
         {
             let timer = self
                 .context
@@ -450,7 +450,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .commit_selected_resident_deadline(
                     timer_ref,
                     deadline,
-                    caller.clone(),
+                    caller,
                     dreamvm_timer::DeliveryKind::AwaitTimeout,
                 );
             assert!(
