@@ -1,4 +1,4 @@
-%% A message holding pids, references, floats, bignums and binaries arrives at the size and placement OTP
+%% A message holding pids, references, floats, bignums, binaries and maps arrives at the size and placement OTP
 %% gives it. Pids are immediates in OTP and refs are boxed, so the flat size a
 %% sender counts and the heap a receiver ends up with are the observable
 %% record of how each identity occurrence was copied. Each shape is sent to a
@@ -26,7 +26,13 @@ run() ->
         <<"abc">>,
         {binary:copy(<<"x">>, 60), binary:copy(<<"x">>, 60)},
         [binary:copy(<<"y">>, 33), P, 1.5, <<>>],
-        binary:copy(<<"z">>, 200)
+        binary:copy(<<"z">>, 200),
+        #{a => 1, b => P, c => 1.5},
+        {#{k => v}, #{k => v}},
+        #{x => #{y => [R, P]}, z => <<"m">>},
+        lists:duplicate(20, #{id => R, who => P}),
+        maps:from_list([{I, I} || I <- lists:seq(1, 32)]),
+        #{}
     ],
     [probe(Index, Mode, Shape)
      || {Index, Shape} <- lists:zip(lists:seq(1, length(Shapes)), Shapes),

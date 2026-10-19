@@ -384,6 +384,18 @@ fn expand_message_graph(
                             .ok_or_else(invalid)?;
                         TermBuildNode::BigInt { sign, limbs }
                     }
+                    DescriptorRecordKind::ResidentFlatMap => {
+                        match super::message_flat_map::expand_flat_map(
+                            reader,
+                            word,
+                            &allocator,
+                            &mut values,
+                            &mut work,
+                        )? {
+                            Some(node) => node,
+                            None => return Ok(MessageExpansion::Unsupported),
+                        }
+                    }
                     _ => return Ok(MessageExpansion::Unsupported),
                 }
             }
