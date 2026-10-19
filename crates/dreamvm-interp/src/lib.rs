@@ -10463,6 +10463,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// does NOT propagate signals (OTP's `erts_halt` bypasses
     /// `erts_do_exit_process`).
     fn finalize_step(&mut self, step: DispatchStep) -> Result<ProcessWord, InterpError> {
+        if std::env::var_os("DREAM_DIAG_WAIT_X").is_some()
+            && matches!(
+                step,
+                DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. }
+            )
+            && let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
+        {
+            for (index, word) in self.process.x_regs.iter().copied().enumerate() {
+                let _ = terms.with_term_ref(word, &mut |term| {
+                    if term.tuple_arity().ok().flatten() == Some(2) {
+                        let first = term.with_tuple_element(0, |first| first.as_atom());
+                        eprintln!(
+                            "wait root diagnostic pid={:?} X{index} word={word:?} first={first:?}",
+                            self.process.pid,
+                        );
+                    }
+                });
+            }
+        }
         match step {
             DispatchStep::Continue => {
                 unreachable!("finalize_step called with Continue")
