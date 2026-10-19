@@ -1,3 +1,5 @@
+//! Fixed-work direct classifier rows for the complete-role-preflight candidate.
+
 use std::{convert::Infallible, env, hint::black_box};
 
 use dreamvm_gc::{ProcessHeap, Rootset};
