@@ -367,3 +367,21 @@ fn persistent_binding_release_copies_retained_values_before_later_gc_charge() {
          {erase,{{0,0},{0,0},{0,0},{128,0},{true,true,true,1024}}}]",
     );
 }
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_write_copies_literal_edges_and_preserves_runtime_aliases() {
+    compare_entry(
+        "persistent_literal_copy_origins",
+        "{{true,false},{true,true},{true,false,false},true,true}",
+    );
+}
+
+#[test]
+#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
+fn persistent_qualified_lookup_and_snapshot_keep_value_identity() {
+    compare_entry(
+        "persistent_qualified_binary_origins",
+        "{{true,true,true},{false,false,false,false,true,true},{128,0},true,1024}",
+    );
+}

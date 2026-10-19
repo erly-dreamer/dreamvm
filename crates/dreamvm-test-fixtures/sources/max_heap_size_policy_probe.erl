@@ -24,7 +24,8 @@
          float_message_edges/0, float_message_edges_raw/0,
          float_port_monitor_reason/0,
          identity_message_edges_raw/0, identity_immediate_roundtrips/0,
-         identity_roundtrip_target/2, identity_independent_immediates/0, persistent_literal_release/0]).
+         identity_roundtrip_target/2, identity_independent_immediates/0, persistent_literal_release/0,
+         persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1105,3 +1106,87 @@ persistent_release_remaining(Deadline) ->
         Remaining when Remaining > 0 -> Remaining;
         _ -> error(literal_release_timeout)
     end.
+
+%% OTP copy_literals keeps runtime sharing and flat-copies actual module or
+%% persistent literal edges. unique_integer keeps the runtime DAG off the
+%% compiler literal pool; the source literal comes from compiled BEAM bytes.
+persistent_literal_copy_origins() ->
+    Literal = persistent_copy_literal_leaf(),
+    Runtime = persistent_copy_runtime_aliases(erlang:unique_integer([positive])),
+    Wrapped = {Literal, Literal, Runtime, Runtime},
+    Key = {?MODULE, literal_copy},
+    ok = persistent_term:put(Key, Wrapped),
+    {First, Second, RuntimeFirst, RuntimeSecond} = persistent_term:get(Key),
+    {RuntimeLeafA, RuntimeLeafB} = RuntimeFirst,
+    Binary = binary:copy(<<90>>, 1024),
+    Shared = {Binary, Binary},
+    OldKey = {?MODULE, old_copy},
+    NewKey = {?MODULE, new_copy},
+    ok = persistent_term:put(OldKey, Shared),
+    OldA = persistent_term:get(OldKey),
+    OldB = persistent_term:get(OldKey),
+    ok = persistent_term:put(NewKey, {OldA, OldB}),
+    {NewA, NewB} = persistent_term:get(NewKey),
+    {NewBinaryA, NewBinaryB} = NewA,
+    ok = persistent_term:put(Literal, 17),
+    MixedRoles = persistent_term:get(Literal) =:= 17,
+    Complete = First =:= Literal andalso Second =:= Literal
+        andalso RuntimeFirst =:= Runtime andalso RuntimeSecond =:= Runtime
+        andalso NewA =:= Shared andalso NewB =:= Shared
+        andalso NewBinaryA =:= Binary andalso NewBinaryB =:= Binary,
+    Result = {{erts_debug:same(Literal, Literal), erts_debug:same(First, Second)},
+              {erts_debug:same(RuntimeFirst, RuntimeSecond),
+               erts_debug:same(RuntimeLeafA, RuntimeLeafB)},
+              {erts_debug:same(OldA, OldB), erts_debug:same(NewA, NewB),
+               erts_debug:same(NewBinaryA, NewBinaryB)}, MixedRoles, Complete},
+    true = persistent_term:erase(Key),
+    true = persistent_term:erase(OldKey),
+    true = persistent_term:erase(NewKey),
+    true = persistent_term:erase(Literal),
+    Result.
+
+persistent_copy_literal_leaf() -> {persistent_copy_literal_leaf, 31}.
+persistent_copy_runtime_aliases(Value) ->
+    Leaf = {Value},
+    {Leaf, Leaf}.
+
+persistent_qualified_binary_origins() ->
+    Key = {?MODULE, qualified_snapshot, binary:copy(<<9>>, 1024)},
+    Binary = binary:copy(<<91>>, 1024),
+    ok = persistent_term:put(Key, {Binary, Binary}),
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        A = persistent_term:get(Key),
+        B = persistent_term:get(Key),
+        {BA, BB} = A,
+        {garbage_collection_info, Info} = process_info(self(), garbage_collection_info),
+        Counters = {proplists:get_value(bin_vheap_size, Info),
+                    proplists:get_value(bin_old_vheap_size, Info)},
+        First = persistent_term:get(),
+        Second = persistent_term:get(),
+        PairA = persistent_qualified_snapshot_pair(First),
+        PairB = persistent_qualified_snapshot_pair(Second),
+        {KeyA = {_, _, KeyBinaryA}, ValueA} = PairA,
+        {KeyB = {_, _, KeyBinaryB}, ValueB} = PairB,
+        Complete = A =:= B andalso A =:= ValueA andalso A =:= ValueB
+            andalso BA =:= binary:copy(<<91>>, 1024)
+            andalso BB =:= BA andalso length(First) =:= length(Second)
+            andalso KeyBinaryA =:= binary:copy(<<9>>, 1024)
+            andalso KeyBinaryB =:= KeyBinaryA,
+        Parent ! {qualified, self(),
+            {{erts_debug:same(A, B), erts_debug:same(BA, BB),
+              erts_debug:same(A, ValueA)},
+             {erts_debug:same(First, Second), erts_debug:same(PairA, PairB),
+              erts_debug:same(KeyA, KeyB), erts_debug:same(KeyBinaryA, KeyBinaryB),
+              erts_debug:same(ValueA, ValueB),
+              erts_debug:same(A, ValueB)}, Counters, Complete, byte_size(BA)}}
+    end),
+    Result = receive {qualified, Pid, R} -> R
+             after 5000 -> error(qualified_report_timeout) end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(qualified_down_timeout) end,
+    true = persistent_term:erase(Key),
+    Result.
+
+persistent_qualified_snapshot_pair([{{?MODULE, qualified_snapshot, _}, _} = Pair | _]) -> Pair;
+persistent_qualified_snapshot_pair([_ | Rest]) -> persistent_qualified_snapshot_pair(Rest).

@@ -1132,3 +1132,21 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   replace Small qualification with arbitrary integer conversion.
 - **Test:** `debugger_breakpoint_narrowed_line_preserves_original_error_term`
   uses the existing instrumented fixture and pinned OTP with `+D`.
+
+## Persistent writes copy literal occurrences separately
+
+- **Mechanism:** OTP 29.0.5 `erl_bif_persistent.c` selects `copy_literals=1`
+  for the new key/value area. In `copy.c`, `copy_shared_calculate` excludes
+  literal edges from its shared-object table and adds their flat size per
+  occurrence. `copy_shared_perform` uses `copy_struct_x` on each such edge.
+  Runtime objects keep their original sharing. A fresh binding can therefore
+  contain distinct copies of two fields that referred to the same literal.
+- **Test:** a compiled function returning a tuple literal supplies an
+  actual module literal; an input obtained from `unique_integer/1` supplies a
+  runtime DAG. The committed persistent-write control checks both, plus a
+  repeated value obtained from `persistent_term:get/1`. Its binary headers
+  copy separately while retaining the complete original payload.
+- **Mitigation:** keep the copy purpose on the original traversal. Do not
+  infer the result from a globally unique source-locus count or an `erl_eval`
+  expression whose values are runtime-built. The observed behavior is the
+  source-backed copy contract, not an OTP defect.
