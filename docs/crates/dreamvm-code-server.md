@@ -346,6 +346,11 @@ candidate's typed MFA. The pending candidate owns one exact callable-generation
 record. Every `PendingOnLoadExecutionLease`, successful publication, and failed
 purge transition retains or moves that same record. The previous generation
 stays current for the entire hook; a failed first load remains unavailable.
+While a first load with an `on_load` hook is awaiting its result, concurrent
+callers can acquire a wakeable retry handle via `first_load_on_load_retry`.
+Staging attaches a `CallablePurgeControl` to `PendingModule`; committing the
+staged candidate or recording its failure completes this control, unparking
+callers that suspended on the pending first load.
 The scheduler-owned coordinator runs the hook through the public module-keyed
 protocol. Its true arm commits through the receipt-backed publication
 transaction. Its false arm marks `FailedAwaitingPurge`, then the interpreter's

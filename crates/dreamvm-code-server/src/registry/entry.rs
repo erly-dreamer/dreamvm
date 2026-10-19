@@ -15,6 +15,34 @@ use super::*;
 // PendingModule
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default)]
+pub(super) struct OnLoadWaitGuard(Option<Arc<CallablePurgeControl>>);
+
+impl OnLoadWaitGuard {
+    pub(super) fn new(control: Option<Arc<CallablePurgeControl>>) -> Self {
+        Self(control)
+    }
+
+    pub(super) fn complete(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.complete();
+        }
+    }
+
+    pub(super) fn retry(&self) -> Option<CallableGenerationRetry> {
+        self.0.as_ref().map(|control| CallableGenerationRetry {
+            resolution: control.resolution.subscribe(),
+            control: Arc::clone(control),
+        })
+    }
+}
+
+impl Drop for OnLoadWaitGuard {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
 /// A module generation staged for `on_load` validation but not yet callable.
 ///
 /// The executable module, durable loader metadata, and loaded filename stay in
@@ -38,6 +66,7 @@ pub struct PendingModule {
     pub(super) nif: Option<ModuleNifBinding>,
     pub(super) generation: NonZeroU64,
     pub(super) on_load: Option<PendingOnLoadState>,
+    pub(super) on_load_wait: OnLoadWaitGuard,
 }
 
 /// Registry state retained while a staged generation exposes an `on_load`
@@ -129,6 +158,10 @@ impl PendingModule {
     #[must_use]
     pub fn on_load_state(&self) -> Option<PendingOnLoadState> {
         self.on_load
+    }
+
+    pub(super) fn complete_on_load_wait(&mut self) {
+        self.on_load_wait.complete();
     }
 }
 
@@ -462,7 +495,9 @@ impl OldGeneration {
             nif,
             generation,
             on_load,
+            mut on_load_wait,
         } = pending;
+        on_load_wait.complete();
         debug_assert_eq!(on_load, Some(PendingOnLoadState::FailedAwaitingPurge));
         debug_assert_eq!(callable.identity.generation, generation);
         debug_assert!(Arc::ptr_eq(&callable.module, &module));
@@ -506,6 +541,7 @@ impl OldGeneration {
             source_path,
             nif,
             on_load: Some(PendingOnLoadState::FailedAwaitingPurge),
+            on_load_wait: OnLoadWaitGuard::default(),
         }
     }
 

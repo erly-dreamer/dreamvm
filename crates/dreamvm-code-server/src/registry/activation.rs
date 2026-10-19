@@ -1009,6 +1009,10 @@ impl CodeServer {
             nif: None,
             generation: candidate.generation,
             on_load,
+            on_load_wait: OnLoadWaitGuard::new(
+                matches!(on_load, Some(PendingOnLoadState::AwaitingResult))
+                    .then(|| Arc::new(CallablePurgeControl::new())),
+            ),
         });
         let reservation = entry
             .activation_reservation
@@ -1150,6 +1154,10 @@ impl CodeServer {
                 nif: None,
                 generation: candidate.generation,
                 on_load,
+                on_load_wait: OnLoadWaitGuard::new(
+                    matches!(on_load, Some(PendingOnLoadState::AwaitingResult))
+                        .then(|| Arc::new(CallablePurgeControl::new())),
+                ),
             });
         }
         for candidate in &mut batch.candidates {

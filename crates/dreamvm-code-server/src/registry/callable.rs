@@ -237,6 +237,12 @@ impl CallableGenerationRetry {
         *self.resolution.borrow()
     }
 
+    /// Whether the purge attempt or on-load validation has reached a terminal resolution.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.current_resolution().is_some()
+    }
+
     /// Wake `notify` when this exact purge attempt becomes terminal.
     #[doc(hidden)]
     pub fn notify_on_resolution(&self, notify: Arc<tokio::sync::Notify>) {
@@ -465,6 +471,10 @@ impl CallablePurgeControl {
             CALLABLE_PURGE_COMPLETED => Some(CallablePurgeResolution::Completed),
             _ => unreachable!("the private callable purge state is closed"),
         }
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.resolve(CallablePurgeResolution::Completed)
     }
 
     pub(super) fn resolve(&self, resolution: CallablePurgeResolution) -> bool {

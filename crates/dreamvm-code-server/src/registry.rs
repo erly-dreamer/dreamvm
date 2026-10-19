@@ -116,7 +116,7 @@ pub use entry::{
     ModuleEntry, ModuleNifLoadAttempt, ModuleNifLoadCompletion, PendingModule,
     PendingOnLoadExecutionLease, PendingOnLoadState, StagedModuleToken,
 };
-use entry::{ModuleNifBinding, OldGeneration};
+use entry::{ModuleNifBinding, OldGeneration, OnLoadWaitGuard};
 
 mod activation;
 pub(crate) use activation::ModuleActivationBindingAuthority;
@@ -595,6 +595,7 @@ impl CodeServer {
         }
         debug_assert_eq!(pending.generation, token.generation);
         pending.on_load = Some(PendingOnLoadState::FailedAwaitingPurge);
+        pending.complete_on_load_wait();
         Ok(())
     }
 
@@ -738,6 +739,26 @@ impl CodeServer {
     /// pending candidate is not callable and does not make `is_loaded` true.
     pub fn pending_module(&self, name: &Atom) -> Option<&PendingModule> {
         self.modules.get(name)?.pending.as_ref()
+    }
+
+    /// Return a retry handle if the module is currently undergoing its first-load `on_load` execution.
+    ///
+    /// Concurrent callers park on this handle until the candidate either commits (becoming current)
+    /// or fails/aborts (raising undef).
+    #[must_use]
+    pub fn first_load_on_load_retry(&self, name: &Atom) -> Option<CallableGenerationRetry> {
+        if self.is_preloaded(name) {
+            return None;
+        }
+        let entry = self.modules.get(name)?;
+        if entry.curr.is_some() {
+            return None;
+        }
+        let pending = entry.pending.as_ref()?;
+        if !matches!(pending.on_load, Some(PendingOnLoadState::AwaitingResult)) {
+            return None;
+        }
+        pending.on_load_wait.retry()
     }
 
     /// Commit the token's staged candidate as one atomic generation transition.

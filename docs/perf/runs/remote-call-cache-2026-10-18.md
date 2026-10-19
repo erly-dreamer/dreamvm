@@ -90,6 +90,6 @@ separate them.
   `selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc` and
   `nested_apply_3_callable_purge_restores_all_outer_inputs` (sched).
 - A first load whose `on_load` hook is still running makes OTP suspend a calling
-  process until the hook decides; DREAM answers `undef` at once. It is recorded
-  in the backlog and pinned only for the upgrade form in
-  `dream_remote_call_code_change_diff.rs`.
+  process until the hook decides; DREAM now parks concurrent callers on the
+  candidate's retry control and unparks them on commit or failure, matching
+  OTP behavior as verified in `dream_remote_call_code_change_diff.rs`.

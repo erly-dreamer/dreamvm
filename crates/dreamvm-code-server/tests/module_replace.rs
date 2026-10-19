@@ -326,3 +326,60 @@ fn rollback_restores_the_old_generation_source_path_and_identity() {
     ));
     assert!(!cs.has_old_code(&name));
 }
+
+#[test]
+fn first_load_on_load_retry_lifecycle() {
+    let mut cs = support::code_server();
+    let name_str = "on_load_first_probe";
+    let (dm, mut info) = make_versioned_module(name_str, 1);
+    let name = support::atom(name_str);
+    info.on_load = Some(erly_symbols::Mfa {
+        module: name.clone(),
+        function: support::atom("init"),
+        arity: 0,
+    });
+
+    // Before staging: no retry handle.
+    assert!(cs.first_load_on_load_retry(&name).is_none());
+
+    // Stage candidate with on_load.
+    let token = support::stage_module(&mut cs, dm, info, None).expect("candidate stages");
+
+    // While pending and awaiting result on first load: retry handle is available and not ready.
+    let retry = cs
+        .first_load_on_load_retry(&name)
+        .expect("retry available during first-load on_load");
+    assert!(!retry.is_ready());
+
+    // When candidate commits:
+    support::commit_fixture_module(&mut cs, token).expect("publishes");
+    assert!(retry.is_ready());
+    // Once published as current: no longer returns first_load_on_load_retry.
+    assert!(cs.first_load_on_load_retry(&name).is_none());
+}
+
+#[test]
+fn first_load_on_load_retry_completes_on_failure() {
+    let mut cs = support::code_server();
+    let name_str = "on_load_fail_probe";
+    let (dm, mut info) = make_versioned_module(name_str, 1);
+    let name = support::atom(name_str);
+    info.on_load = Some(erly_symbols::Mfa {
+        module: name.clone(),
+        function: support::atom("init"),
+        arity: 0,
+    });
+
+    let _token = support::stage_module(&mut cs, dm, info, None).expect("candidate stages");
+
+    let retry = cs
+        .first_load_on_load_retry(&name)
+        .expect("retry available during first-load on_load");
+    assert!(!retry.is_ready());
+
+    // When hook fails:
+    cs.mark_pending_on_load_failed(&name)
+        .expect("failure recorded");
+    assert!(retry.is_ready());
+    assert!(cs.first_load_on_load_retry(&name).is_none());
+}

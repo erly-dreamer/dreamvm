@@ -2300,6 +2300,13 @@ impl ExecutionModuleOwner {
         )
     }
 
+    fn pending_on_load_lease(&self) -> Option<&PendingOnLoadExecutionLease> {
+        match &self.record.kind {
+            ExecutionModuleOwnerKind::PendingOnLoad(lease) => Some(lease),
+            ExecutionModuleOwnerKind::Activated(_) | ExecutionModuleOwnerKind::Callable(_) => None,
+        }
+    }
+
     fn references_scan_identity(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
         self.record.matches_old_code(old)
     }
@@ -11374,6 +11381,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// discards the calling function's CP, so the eventual `undef` must omit
     /// the live raise-site frame to match OTP's `build_stacktrace`. See
     /// [`Exception::omit_raise_site_frame`].
+    fn is_running_pending_on_load_for(&self, module: &Atom) -> bool {
+        self.process.on_load_coordinator().is_some_and(|state| {
+            state.module() == module && state.phase() == OnLoadCoordinatorPhase::CallingHook
+        }) || self
+            .cur_module
+            .owner()
+            .pending_on_load_lease()
+            .is_some_and(|lease| lease.module().module().module_name() == module)
+            || self.process.call_stack.iter().any(|frame| {
+                frame
+                    .return_module
+                    .as_ref()
+                    .and_then(ExecutionModuleOwner::pending_on_load_lease)
+                    .is_some_and(|lease| lease.module().module().module_name() == module)
+            })
+    }
+
+    fn first_load_on_load_retry(
+        &self,
+        module: &Atom,
+    ) -> Option<dreamvm_code_server::CallableGenerationRetry> {
+        let code_server = self.proc_ctx.as_ref()?.code_server.as_deref()?;
+        let guard = code_server.lock().unwrap_or_else(|e| e.into_inner());
+        guard.first_load_on_load_retry(module)
+    }
+
+    fn is_self_pending_first_load_on_load(&self, module: &Atom) -> bool {
+        self.is_running_pending_on_load_for(module)
+            && self.first_load_on_load_retry(module).is_some()
+    }
+
+    /// Autoload entry point after an absent module miss during direct dispatch.
+    ///
+    /// `is_tail` indicates whether the dispatch took place from a tail-call site
+    /// (`call_ext_only` / `call_fun_last` / an `apply`-last form): a tail call
+    /// discards the calling function's CP, so the eventual `undef` must omit
+    /// the live raise-site frame to match OTP's `build_stacktrace`. See
+    /// [`Exception::omit_raise_site_frame`].
     #[allow(clippy::too_many_arguments)]
     fn signal_autoload(
         &mut self,
@@ -11415,7 +11460,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             UndefinedFunctionHandlerDisposition::StockDefault => {}
         }
-        if !autoload_possible || self.process.autoload_already_failed(&target_module) {
+        if !autoload_possible
+            || self.process.autoload_already_failed(&target_module)
+            || self.is_self_pending_first_load_on_load(target_module.atom())
+        {
             trace_dispatch(
                 site,
                 target_module.atom().as_str(),
@@ -11450,6 +11498,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         function_atom: AtomIndex,
         arity: u32,
     ) -> Result<DispatchStep, InterpError> {
+        if !self.is_running_pending_on_load_for(target_module.atom())
+            && let Some(retry) = self.first_load_on_load_retry(target_module.atom())
+        {
+            self.process.park_direct_callable_admission(retry);
+            self.save_dispatch_module();
+            return Err(InterpError::CallablePurgePending {
+                resume_ip: self.process.ip,
+            });
+        }
         trace_dispatch(
             site,
             target_module.atom().as_str(),
@@ -11484,6 +11541,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         function_atom: AtomIndex,
         arity: u32,
     ) -> Result<DispatchStep, InterpError> {
+        if !self.is_running_pending_on_load_for(target_module.atom())
+            && let Some(retry) = self.first_load_on_load_retry(target_module.atom())
+        {
+            self.process.park_direct_callable_admission(retry);
+            self.save_dispatch_module();
+            return Err(InterpError::CallablePurgePending {
+                resume_ip: self.process.ip,
+            });
+        }
         trace_dispatch(
             site,
             target_module.atom().as_str(),
@@ -21452,7 +21518,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             LocalFunGeneration::NoModule => {
                 let autoload_possible = self.proc_ctx.is_some()
-                    && !self.process.autoload_already_failed(&metadata.module);
+                    && !self.process.autoload_already_failed(&metadata.module)
+                    && !self.is_self_pending_first_load_on_load(metadata.module.atom());
                 if autoload_possible {
                     return self.signal_local_fun_autoload(
                         label,
@@ -21902,7 +21969,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             UndefinedFunctionHandlerDisposition::CustomDispatched => true,
                             UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
                             UndefinedFunctionHandlerDisposition::StockDefault => {
-                                if can_autoload && !self.process.autoload_already_failed(&mod_idx) {
+                                if can_autoload
+                                    && !self.process.autoload_already_failed(&mod_idx)
+                                    && !self.is_self_pending_first_load_on_load(mod_idx.atom())
+                                {
                                     return self.signal_stock_autoload(
                                         "ApplyLast",
                                         mod_idx,

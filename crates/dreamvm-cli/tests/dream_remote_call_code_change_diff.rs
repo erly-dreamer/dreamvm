@@ -23,9 +23,8 @@
 //! * `autoload`: a module reachable on the code path loads again after delete
 //!   and purge.
 //! * `on_load`: a second process calling in while a hook runs, then after it
-//!   succeeds and after it fails, for an upgrade. (The first-load form, where
-//!   OTP suspends the caller until the hook decides, is a known divergence
-//!   tracked in the backlog.)
+//!   succeeds and after it fails, both for a first load (where OTP suspends the
+//!   caller until the hook decides) and for an upgrade.
 //! * `trace`: call tracing switched on and off at a warmed site.
 //!
 //! The modules under test are loaded from bytes with `code:load_binary/3`, off
@@ -200,6 +199,12 @@ scenario(autoload, Dir) ->
     line("after_delete_purge", site_auto()),
     line("loaded_again", code:is_loaded(rc_auto) =/= false),
     _ = Dir;
+
+scenario(on_load_first, Dir) ->
+    unload(rc_onl),
+    on_load_case(Dir, "onl_ok", none),
+    unload(rc_onl),
+    on_load_case(Dir, "onl_fail", none);
 
 scenario(on_load_upgrade, Dir) ->
     unload(rc_onl),
@@ -436,6 +441,19 @@ fn a_call_during_an_upgrade_on_load_hook_matches_otp() {
         &[
             "onl_ok_upgrade_during -> old",
             "onl_fail_upgrade_during -> old",
+        ],
+    );
+}
+
+#[test]
+fn a_call_during_a_first_load_on_load_hook_matches_otp() {
+    assert_matches_otp(
+        "on_load_first",
+        &[
+            "onl_ok_first_during -> no_answer_yet",
+            "onl_ok_first_during_late -> new",
+            "onl_fail_first_during -> no_answer_yet",
+            "onl_fail_first_during_late -> {error,undef,[{rc_onl,g,[]}]}",
         ],
     );
 }

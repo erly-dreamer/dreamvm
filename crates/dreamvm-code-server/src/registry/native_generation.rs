@@ -610,7 +610,16 @@ impl CodeServer {
                 pending.generation, token.generation,
                 "a prepared staged commit retains its exact candidate"
             );
-            let candidate = entry.pending.take().expect("candidate was just observed");
+            let PendingModule {
+                module,
+                callable,
+                info,
+                source_path,
+                nif,
+                generation: _,
+                on_load: _,
+                mut on_load_wait,
+            } = entry.pending.take().expect("candidate was just observed");
 
             let result = if entry.curr.is_some() {
                 entry.demote_current();
@@ -618,20 +627,21 @@ impl CodeServer {
             } else {
                 LoadResult::Loaded
             };
-            debug_assert_eq!(candidate.callable.identity.code_server, code_server);
-            debug_assert_eq!(candidate.callable.identity.generation, generation);
-            debug_assert!(Arc::ptr_eq(&candidate.callable.module, &candidate.module));
-            entry.set_callable(Some(candidate.callable));
-            entry.curr = Some(candidate.module);
-            entry.info = Some(candidate.info);
-            entry.source_path = candidate.source_path;
-            entry.nif = candidate.nif;
+            debug_assert_eq!(callable.identity.code_server, code_server);
+            debug_assert_eq!(callable.identity.generation, generation);
+            debug_assert!(Arc::ptr_eq(&callable.module, &module));
+            entry.set_callable(Some(callable));
+            entry.curr = Some(module);
+            entry.info = Some(info);
+            entry.source_path = source_path;
+            entry.nif = nif;
             entry.native_generation_record = native_record.map(Arc::clone);
             debug_assert!(
                 entry.native_generation.is_none(),
                 "a newly committed current generation is unsealed until postcommit"
             );
             entry.debug_assert_callable_pairing();
+            on_load_wait.complete();
             result
         };
 

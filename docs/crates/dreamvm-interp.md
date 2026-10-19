@@ -1548,7 +1548,15 @@ handler runs without loading the target. A configured custom module whose
 callback is unavailable raises the exact target-MFA `undef`; it does not fall
 through to stock policy. Only the stock `error_handler` may autoload an absent
 target and, after a loaded export miss, consult the target module's
-`'$handle_undefined_function'/2` before the exact MFA terminal. Tail calls
+`'$handle_undefined_function'/2` before the exact MFA terminal. When an absent
+target module is undergoing its first load with an active `on_load` hook,
+concurrent callers under the stock `error_handler` park on the candidate's retry
+control (`CallablePurgePending`) instead of immediately failing autoload with
+`undef`. Once the hook commits, resumed callers dispatch into the newly published
+generation; if the hook fails, the retried call resolves to `undef`. The hook
+runner itself avoids self-call deadlock by raising `undef` immediately without
+parking, while a process with a configured custom `error_handler` executes that
+handler immediately without parking. Tail calls
 enter either callable handler without pushing a return frame and deallocate
 their Y frame only after the reroute is fully prepared. Dynamic
 `erlang:apply(Fun, Args)` keeps local closures on the separate
