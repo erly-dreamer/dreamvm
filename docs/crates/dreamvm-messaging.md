@@ -61,23 +61,15 @@ when their `KernelMask` bit is enabled. Pg deliveries preserve the subscription
 ref, group owner, and member pids. Process-monitor `DOWN` preserves the
 original target form and exact fourth-element reason.
 
-The direct default-off `selected-envelope-role-scratch-reuse` feature is a
-private implementation comparison for reusing envelope role-path storage
-across incomplete header probes. It preserves the original header request and
-reference-publication order; candidate storage is admitted before a reference
-probe that can publish recovery edges. It does not change message vocabulary
-or source-retirement behavior and is not forwarded by a facade. The maintained
-consumer is the native typed-service section of `dreamvm`'s
-`gen_server_ping_pong` benchmark: `Node::call_blocking` sends typed requests
-through the ordinary typed gen-call route, while `cast_blocking` and
-`send_blocking` cover typed casts and foreign cast/info fallback. The call route
-uses an ordinary request reference; this consumer covers the common envelope
-draft path, not the nested selected-plan MagicRef publication retry. Its fixed-
-work rows include one fresh-service call, steady call batches, a typed-cast
-batch, and foreign-message controls. A final typed stop call returns exact
-counters after earlier messages and verifies normal service termination before
-the scheduler's drained shutdown. The measurement includes runtime/service
-setup and teardown rather than timing envelope parsing alone.
+The maintained `dreamvm` `gen_server_ping_pong` consumer exercises typed
+native gen_server calls through `Node::call_blocking`, typed casts through
+`cast_blocking`, and foreign cast/info fallback through `cast_blocking` and
+`send_blocking`. Its fixed-work rows are `call-1`, `call-64`, `call-4096`,
+`cast-64`, `foreign-cast-64`, and `foreign-info-64`. Each row creates a fresh
+VM and service, sends its fixed operation count, then issues a typed stop call
+that checks the final counters and normal service termination before drained
+scheduler shutdown. The measurement includes runtime and service setup and
+teardown rather than timing envelope parsing alone.
 
 ## OTP wire and reply routing
 

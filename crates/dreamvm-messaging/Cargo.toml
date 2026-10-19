@@ -6,10 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
-[features]
-# Private direct candidate for reusing envelope role-path capacity across
-# missing-header retries. It is not forwarded by a facade.
-selected-envelope-role-scratch-reuse = []
 [dependencies]
 # Terms, identity wrappers, and canonical mailbox ownership.
 dreamvm-term = { path = "../dreamvm-term" }
