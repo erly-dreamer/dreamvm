@@ -91,6 +91,14 @@ one-way eligibility change. The finite per-target release consumer and late
 admission cutoff are still unfinished; queue custody alone does not migrate
 resident objects or change their charges.
 
+The retired queue captures one live-address cohort after that eligibility
+change. Its target cursor stays with the original source under the same table
+lock. Carrier refusal leaves the current target selected; actual ingress
+publication advances it before wake handling can fail. Completed fanout returns
+the table's source for retirement outside the lock, while accepted target
+requests retain their own original source custody. Target release execution and
+its late-admission fence remain unfinished.
+
 The target operations have distinct copy purposes. `handle_cla` in
 `erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
 and copies their retained literal objects into each message's own heap

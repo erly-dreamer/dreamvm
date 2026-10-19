@@ -178,9 +178,19 @@ fn retirement_storage_rejection() -> ResidentPersistentTermRejection {
 /// replacement retires the binding; retaining or dropping this entry does not.
 #[doc(hidden)]
 #[must_use = "a retired persistent value retains its original source until release"]
+#[derive(Clone)]
 pub struct ResidentPersistentTermRelease {
     key: PersistentRoot,
     source: Arc<PersistentTermValueSource>,
+}
+
+impl core::fmt::Debug for ResidentPersistentTermRelease {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentPersistentTermRelease")
+            .field("published", &self.is_published())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResidentPersistentTermRelease {

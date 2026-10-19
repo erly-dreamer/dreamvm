@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{
-    OwnedTerm, OwnedTermCohort, ResidentPersistentTermCohortMutationFailure,
+    OwnedTerm, OwnedTermCohort, Pid, ResidentPersistentTermCohortMutationFailure,
     ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
@@ -36,7 +36,38 @@ pub struct PersistentTermTable {
 
 struct PersistentTermState {
     version: ResidentPersistentTermStoreVersion,
-    releases: VecDeque<ResidentPersistentTermRelease>,
+    releases: VecDeque<PendingLiteralRelease>,
+}
+
+struct PendingLiteralRelease {
+    source: ResidentPersistentTermRelease,
+    targets: Option<LiteralReleaseTargets>,
+}
+
+struct LiteralReleaseTargets {
+    pids: Vec<Pid>,
+    next: usize,
+}
+
+/// One step of the original retired-value fanout.
+#[doc(hidden)]
+pub enum PersistentTermReleaseFanout<R> {
+    /// No removed binding is waiting for release.
+    Empty,
+    /// One original target was attempted; its cursor advances only on commit.
+    Target(R),
+    /// Every original target has accepted its source or ceased to exist.
+    /// The caller retires this original source outside the table loan.
+    Complete(ResidentPersistentTermRelease),
+}
+
+impl From<ResidentPersistentTermRelease> for PendingLiteralRelease {
+    fn from(source: ResidentPersistentTermRelease) -> Self {
+        Self {
+            source,
+            targets: None,
+        }
+    }
 }
 
 impl PersistentTermState {
@@ -55,7 +86,7 @@ impl PersistentTermState {
     ) {
         if let Some(release) = release {
             release.retire();
-            self.releases.push_back(release);
+            self.releases.push_back(release.into());
         }
         self.version = replacement;
     }
@@ -307,13 +338,62 @@ impl PersistentTermTable {
         Ok(removed)
     }
 
-    /// Take the oldest actually retired source for its finite release pass.
+    #[cfg(test)]
+    fn take_retired_value(&self) -> Option<ResidentPersistentTermRelease> {
+        self.write()
+            .releases
+            .pop_front()
+            .map(|release| release.source)
+    }
+
+    /// Lend one target of the oldest retired binding under its publication lock.
     ///
-    /// The caller owns the original entry after this move. It must retain it
-    /// until every selected target has completed or terminated.
+    /// The live-address snapshot is captured once, after retirement. The
+    /// publisher calls `commit` only after the original ingress accepts the
+    /// request, or after proving that exact target absent. Refusal leaves the
+    /// same target selected. The commit must run in the publication tail, so a
+    /// later wake or reconciliation incident cannot replay an accepted request.
+    /// Neither callback may reenter this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot storage refusal without changing the cursor or source.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the publisher commits the same original target twice.
     #[doc(hidden)]
-    pub fn take_retired_value(&self) -> Option<ResidentPersistentTermRelease> {
-        self.write().releases.pop_front()
+    pub fn with_next_retired_value_target<R>(
+        &self,
+        snapshot: impl FnOnce() -> Result<Vec<Pid>, std::collections::TryReserveError>,
+        publish: impl FnOnce(&Pid, ResidentPersistentTermRelease, &mut dyn FnMut()) -> R,
+    ) -> Result<PersistentTermReleaseFanout<R>, std::collections::TryReserveError> {
+        let mut current = self.write();
+        let Some(release) = current.releases.front_mut() else {
+            return Ok(PersistentTermReleaseFanout::Empty);
+        };
+        if release.targets.is_none() {
+            release.targets = Some(LiteralReleaseTargets {
+                pids: snapshot()?,
+                next: 0,
+            });
+        }
+        let targets = release.targets.as_mut().expect("the snapshot was admitted");
+        let Some(pid) = targets.pids.get(targets.next) else {
+            let release = current
+                .releases
+                .pop_front()
+                .expect("the source is retained");
+            return Ok(PersistentTermReleaseFanout::Complete(release.source));
+        };
+        let mut committed = false;
+        let mut commit = || {
+            assert!(!committed, "one original release target commits once");
+            targets.next += 1;
+            committed = true;
+        };
+        let result = publish(pid, release.source.clone(), &mut commit);
+        Ok(PersistentTermReleaseFanout::Target(result))
     }
 
     /// Atomically replace the current table with one empty same-VM version.
@@ -331,7 +411,7 @@ impl PersistentTermTable {
         })?;
         for release in releases {
             release.retire();
-            current.releases.push_back(release);
+            current.releases.push_back(release.into());
         }
         current.version = ResidentPersistentTermStoreVersion::new(self.vm.clone());
         Ok(())
@@ -408,6 +488,7 @@ mod tests {
                 .unwrap()
         };
 
+        let pids = [vm.mint_pid(17, 0).unwrap(), vm.mint_pid(18, 0).unwrap()];
         let table = PersistentTermTable::new_in_domain(vm);
         table.put(small(1), tuple(7)).unwrap();
         let old = table.lookup(small(1)).unwrap().unwrap();
@@ -450,9 +531,57 @@ mod tests {
 
         table.erase_all().unwrap();
         assert_eq!(new.persistent_value_is_published(), Some(false));
-        assert!(
-            new.has_same_retained_root(&table.take_retired_value().unwrap().original_roots().1)
+        let snapshot_refusal = table.with_next_retired_value_target(
+            || {
+                let mut capacity = Vec::<Pid>::new();
+                capacity.try_reserve_exact(usize::MAX)?;
+                Ok(capacity)
+            },
+            |_, _, _| panic!("snapshot refusal keeps the source unpublished"),
         );
+        assert!(snapshot_refusal.is_err());
+        let first = table.with_next_retired_value_target(
+            || Ok(pids.to_vec()),
+            |pid, source, _commit| {
+                assert_eq!(pid, &pids[0]);
+                assert!(new.has_same_retained_root(&source.original_roots().1));
+                // Carrier refusal keeps this exact target selected.
+            },
+        );
+        assert!(matches!(first, Ok(PersistentTermReleaseFanout::Target(()))));
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = table.with_next_retired_value_target(
+                || panic!("the original snapshot survives retry"),
+                |pid, _source, commit| {
+                    assert_eq!(pid, &pids[0]);
+                    commit();
+                    panic!("post-publication wake incident");
+                },
+            );
+        }));
+        assert!(incident.is_err());
+        let second = table.with_next_retired_value_target(
+            || panic!("no replacement snapshot after an accepted prefix"),
+            |pid, source, commit| {
+                assert_eq!(pid, &pids[1]);
+                assert!(new.has_same_retained_root(&source.original_roots().1));
+                commit();
+            },
+        );
+        assert!(matches!(
+            second,
+            Ok(PersistentTermReleaseFanout::Target(()))
+        ));
+        let complete = table
+            .with_next_retired_value_target(
+                || panic!("completion retains the original snapshot"),
+                |_, _, _| panic!("each target is selected once"),
+            )
+            .unwrap();
+        let PersistentTermReleaseFanout::Complete(source) = complete else {
+            panic!("the completed fanout returns its original source off-loan");
+        };
+        assert!(new.has_same_retained_root(&source.original_roots().1));
         assert!(table.take_retired_value().is_none());
         assert_eq!(table.info().unwrap().0, 0);
     }

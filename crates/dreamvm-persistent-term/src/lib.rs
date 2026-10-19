@@ -29,4 +29,4 @@ pub mod dispatch;
 mod store;
 
 pub use dispatch::{BIF_REGISTRY, BifFn};
-pub use store::{PersistentTermTable, ResidentPutNewOutcome};
+pub use store::{PersistentTermReleaseFanout, PersistentTermTable, ResidentPutNewOutcome};
