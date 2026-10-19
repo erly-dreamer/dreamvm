@@ -252,12 +252,10 @@ impl EmbeddedArchive {
         root: impl Into<Arc<str>>,
         sha256: [u8; 32],
     ) -> Self {
-        let archive = Self::from_zip_bytes(bytes, root);
-        archive
-            .sha256
-            .set(sha256)
-            .expect("a fresh archive has no digest yet");
-        archive
+        Self {
+            sha256: Arc::new(OnceLock::from(sha256)),
+            ..Self::from_zip_bytes(bytes, root)
+        }
     }
 
     /// The virtual root this archive answers to.
