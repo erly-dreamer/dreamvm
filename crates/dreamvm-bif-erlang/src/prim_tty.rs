@@ -444,7 +444,7 @@ pub fn bif_prim_tty_tty_create_selected<'call>(
     let state = ShellState::on_std(StdStream::In, output).into_resource_ref();
     match call.return_built(args, &[], move |builder| {
         let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-        let resource = builder.resource(state)?;
+        let resource = builder.resource_magic_reference(state)?;
         let result = builder.tuple(&[ok, resource])?;
         builder.select(result)
     }) {

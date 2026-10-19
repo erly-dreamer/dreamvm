@@ -300,12 +300,10 @@ where
             } {
                 continue;
             }
-            let value = source.object_field_value(
-                map,
-                pair_count
-                    .checked_add(index)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            )?;
+            let value_slot_index = pair_count
+                .checked_add(index)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let value = source.object_field_value(map, value_slot_index)?;
             match (role, value) {
                 (0, SemanticValue::Scalar(SemanticScalar::CanonicalIdentity(identity))) => {
                     result.owner_matches =
@@ -325,11 +323,19 @@ where
                     result.resource_present = true;
                     if let SemanticValue::Scalar(SemanticScalar::Resource(resource)) = value {
                         resource_identity = Some(resource);
+                    } else if let Some(resource) =
+                        source.object_field_magic_resource(map, value_slot_index)?
+                    {
+                        resource_identity = Some(resource);
                     }
                 }
                 (2, value) => {
                     result.buffer_present = true;
                     if let SemanticValue::Scalar(SemanticScalar::Resource(resource)) = value {
+                        buffer_identity = Some(resource);
+                    } else if let Some(resource) =
+                        source.object_field_magic_resource(map, value_slot_index)?
+                    {
                         buffer_identity = Some(resource);
                     }
                 }

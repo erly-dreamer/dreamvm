@@ -297,7 +297,7 @@ pub fn bif_zlib_open_nif_selected<'call>(
     let stream = ZlibStreamResource::new(owner);
     let resource = stream.into_resource_ref();
     match call.return_built(args, &[], move |builder| {
-        let value = builder.resource(resource)?;
+        let value = builder.resource_magic_reference(resource)?;
         builder.select(value)
     }) {
         Ok(outcome) => outcome,

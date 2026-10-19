@@ -174,6 +174,30 @@ impl ResourceRef {
         Arc::as_ptr(&self.inner) as *const ()
     }
 
+    /// Return the raw pointer address of the underlying resource allocation as `usize`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn raw_ptr_address(&self) -> usize {
+        self.as_ptr() as usize
+    }
+
+    /// Create an erased weak reference to the underlying resource allocation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn downgrade_erased(&self) -> std::sync::Weak<dyn ErasedResource> {
+        Arc::downgrade(&self.inner)
+    }
+
+    /// Reconstruct a `ResourceRef` from an erased weak reference if still alive.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_weak_erased(
+        weak: &std::sync::Weak<dyn ErasedResource>,
+        type_name: &'static str,
+    ) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner, type_name })
+    }
+
     /// Return the inner `ErasedResource` as `&dyn Any` for typed downcast.
     ///
     /// Delegates to `ErasedResource::as_any`. BIF implementations use this to
@@ -306,5 +330,19 @@ mod tests {
     fn type_name_is_preserved() {
         let a = make_ref(0);
         assert_eq!(a.type_name(), "test::TestResource");
+    }
+
+    #[test]
+    fn weak_erased_and_raw_ptr_round_trip() {
+        let a = make_ref(123);
+        assert_eq!(a.raw_ptr_address(), a.as_ptr() as usize);
+        let weak = a.downgrade_erased();
+        let upgraded =
+            ResourceRef::from_weak_erased(&weak, a.type_name()).expect("upgrades while alive");
+        assert!(a.ptr_eq(&upgraded));
+
+        drop(a);
+        drop(upgraded);
+        assert!(ResourceRef::from_weak_erased(&weak, "test::TestResource").is_none());
     }
 }

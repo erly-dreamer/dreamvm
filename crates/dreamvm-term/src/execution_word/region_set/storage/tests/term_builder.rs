@@ -3508,3 +3508,139 @@ fn lexical_peer_message_copy_carries_inline_binaries() {
         receiver.close();
     }
 }
+
+#[test]
+fn resource_magic_reference_produces_reference_class_and_recovers_same_vm() {
+    let domain = Domain::new();
+    let (resource, _close_calls, _drops) = resource_fixture(None);
+
+    let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let stale = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+
+    let res_clone1 = resource.clone();
+    let res_clone2 = resource.clone();
+    let plan = PreparedTermBuildPlan::build(1, move |builder, _roots| {
+        let r1 = builder.resource_magic_reference(res_clone1)?;
+        let r2 = builder.resource_magic_reference(res_clone2)?;
+        let tuple = builder.tuple(&[r1, r2])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([stale]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: 0,
+                old_binary_words: 0,
+            },
+            plan,
+        )
+        .unwrap();
+
+    let root = commit.exported_root;
+    let mut field1 = ExecutionWord::nil();
+    let mut field2 = ExecutionWord::nil();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(root, 0, &mut field1)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .project_owner_tuple_element_into(root, 1, &mut field2)
+            .unwrap()
+    );
+
+    // Both fields must classify as LexicalTermClass::Reference
+    let class1 = owner
+        .with_term_ref(&domain.lease, field1, |term| term.class().unwrap())
+        .unwrap();
+    assert_eq!(class1, LexicalTermClass::Reference);
+
+    let class2 = owner
+        .with_term_ref(&domain.lease, field2, |term| term.class().unwrap())
+        .unwrap();
+    assert_eq!(class2, LexicalTermClass::Reference);
+
+    // Both fields project back to the same ResourceRef via as_resource_ref
+    let recovered_ref1 = owner
+        .with_term_ref(&domain.lease, field1, |term| {
+            term.as_resource_ref()
+                .unwrap()
+                .expect("must project as ResourceRef")
+        })
+        .unwrap();
+    assert!(resource.ptr_eq(&recovered_ref1));
+
+    let recovered_ref2 = owner
+        .with_term_ref(&domain.lease, field2, |term| {
+            term.as_resource_ref()
+                .unwrap()
+                .expect("must project as ResourceRef")
+        })
+        .unwrap();
+    assert!(resource.ptr_eq(&recovered_ref2));
+
+    // with_resource_view works
+    let viewed_type = owner
+        .with_term_ref(&domain.lease, field1, |term| {
+            term.with_resource_view(|type_name, _any| type_name)
+                .unwrap()
+                .expect("must project resource view")
+        })
+        .unwrap();
+    assert_eq!(viewed_type, resource.type_name());
+
+    // Both fields reuse the same magic reference identity (R1 == R2)
+    let id1 = owner
+        .with_term_ref(&domain.lease, field1, |term| {
+            term.with_magic_ref(|reference, _payload| reference.clone())
+                .unwrap()
+                .expect("must be magic ref")
+        })
+        .unwrap();
+    let id2 = owner
+        .with_term_ref(&domain.lease, field2, |term| {
+            term.with_magic_ref(|reference, _payload| reference.clone())
+                .unwrap()
+                .expect("must be magic ref")
+        })
+        .unwrap();
+    assert_eq!(id1, id2);
+    assert_eq!(id1.words(), id2.words());
+
+    // Display string formats as #Ref<...>
+    let display = format!("{id1}");
+    assert!(
+        display.starts_with("#Ref<"),
+        "expected #Ref<...>, got {display}"
+    );
+
+    // Same-VM recovery via domain.vm.recover_magic_reference returns the payload
+    let recovered_payload = domain
+        .vm
+        .recover_magic_reference(&id1)
+        .expect("recovers magic ref");
+    let inner_res = recovered_payload
+        .downcast_ref::<ResourceRef>()
+        .expect("downcast to ResourceRef");
+    assert!(resource.ptr_eq(inner_res));
+
+    drop(resource);
+    drop(recovered_ref1);
+    drop(recovered_ref2);
+    drop(recovered_payload);
+    owner.close();
+
+    // After all strong handles to the resource allocation drop, recovery fails
+    assert!(domain.vm.recover_magic_reference(&id1).is_none());
+}

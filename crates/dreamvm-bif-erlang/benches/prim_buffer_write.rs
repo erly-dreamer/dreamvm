@@ -60,7 +60,7 @@ mod linux {
         owned(
             scheduler,
             PreparedTermBuildPlan::build(0, move |builder, _| {
-                let buffer = builder.resource(resource)?;
+                let buffer = builder.resource_magic_reference(resource)?;
                 let mut binaries = builder.nil()?;
                 for index in (0..count).rev() {
                     let byte = byte.wrapping_add(index as u8);

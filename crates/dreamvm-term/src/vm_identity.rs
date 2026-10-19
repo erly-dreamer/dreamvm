@@ -1565,12 +1565,19 @@ fn next_local_ext_seed() -> u32 {
     LOCAL_EXT_PROCESS_SECRET.wrapping_add(ordinal.wrapping_mul(0x9e37_79b9))
 }
 
+#[derive(Default)]
+struct BuiltinResourceMagicTable {
+    by_ref: HashMap<[u32; 3], (std::sync::Weak<dyn crate::ErasedResource>, &'static str)>,
+    by_ptr: HashMap<usize, ([u32; 3], std::sync::Weak<dyn crate::ErasedResource>)>,
+}
+
 struct VmIdentityState {
     boot_init_pid: OnceLock<(u32, u32)>,
     lifecycle: ArcSwap<VmIdentityLifecycle>,
     transition: Mutex<()>,
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
+    builtin_resource_magic: Mutex<BuiltinResourceMagicTable>,
     local_ext_seed: u32,
     fragment_generation: Mutex<FragmentGenerationCursor>,
     node_entries: Arc<VmNodeEntryDirectory>,
@@ -1682,6 +1689,7 @@ impl VmIdentityDomain {
                 }),
             }),
             magic_reference_recovery: Mutex::new(Vec::new()),
+            builtin_resource_magic: Mutex::new(BuiltinResourceMagicTable::default()),
             local_ext_seed: next_local_ext_seed(),
             fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
                 std::num::NonZeroU64::MIN,
@@ -1775,6 +1783,38 @@ impl VmIdentityDomain {
         bound.push(recovery);
     }
 
+    /// Mint a fresh magic reference for a built-in resource or reuse the
+    /// active reference identity already minted for this allocation.
+    #[doc(hidden)]
+    pub fn mint_or_reuse_builtin_resource_magic_ref(
+        &self,
+        candidate_words: [u32; 3],
+        resource: &crate::ResourceRef,
+    ) -> Result<Ref, VmIdentityError> {
+        let mut table = lock_unpoisoned(&self.0.builtin_resource_magic);
+        if table.by_ref.len() >= 64 {
+            table.by_ref.retain(|_, (weak, _)| weak.strong_count() > 0);
+            table.by_ptr.retain(|_, (_, weak)| weak.strong_count() > 0);
+        }
+        let ptr_addr = resource.raw_ptr_address();
+        if let Some((words, weak)) = table.by_ptr.get(&ptr_addr) {
+            if weak.strong_count() > 0 {
+                return self.mint_magic_ref(*words);
+            }
+            let expired_words = *words;
+            table.by_ref.remove(&expired_words);
+        }
+        let reference = self.mint_magic_ref(candidate_words)?;
+        table
+            .by_ptr
+            .insert(ptr_addr, (candidate_words, resource.downgrade_erased()));
+        table.by_ref.insert(
+            candidate_words,
+            (resource.downgrade_erased(), resource.type_name()),
+        );
+        Ok(reference)
+    }
+
     /// Recover a live payload for one canonical three-word magic reference.
     ///
     /// Missing, expired, foreign, ordinary, and pid-reference identities all
@@ -1783,9 +1823,8 @@ impl VmIdentityDomain {
     pub fn recover_magic_reference(&self, reference: &Ref) -> Option<MagicPayload> {
         const PID_MARKER: u32 = 1 << 16;
         const MAGIC_MARKER: u32 = 1 << 17;
-        let [_, marker, _] = reference.local_parts(self)? else {
-            return None;
-        };
+        let words: [u32; 3] = reference.local_parts(self)?.try_into().ok()?;
+        let [_, marker, _] = words;
         if marker & MAGIC_MARKER == 0 || marker & PID_MARKER != 0 {
             return None;
         }
@@ -1798,9 +1837,22 @@ impl VmIdentityDomain {
             bound.retain(|service| service.strong_count() != 0);
             bound.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
         };
-        recovery
+        if let Some(payload) = recovery
             .into_iter()
             .find_map(|service| service.recover_magic_reference(reference))
+        {
+            return Some(payload);
+        }
+
+        let mut table = lock_unpoisoned(&self.0.builtin_resource_magic);
+        if let Some((weak, type_name)) = table.by_ref.get(&words) {
+            if let Some(resource_ref) = crate::ResourceRef::from_weak_erased(weak, type_name) {
+                return Some(MagicPayload::new(Arc::new(resource_ref)));
+            } else {
+                table.by_ref.remove(&words);
+            }
+        }
+        None
     }
 
     /// Read the current node and creation as one consistent snapshot.

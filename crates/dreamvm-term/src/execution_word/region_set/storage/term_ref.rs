@@ -2634,11 +2634,13 @@ impl<'owner> RegionSetTermRef<'owner> {
     pub fn as_resource_ref(&self) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
         Ok(match self.external_descriptor()? {
             Some(ResidentDescriptorView::Resource(descriptor)) => Some(descriptor.resource.clone()),
+            Some(ResidentDescriptorView::MagicRef(descriptor)) => {
+                descriptor.payload.downcast_ref::<ResourceRef>().cloned()
+            }
             Some(
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
-                | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)
@@ -2669,11 +2671,14 @@ impl<'owner> RegionSetTermRef<'owner> {
                 descriptor.resource.type_name(),
                 descriptor.resource.as_erased_any(),
             )),
+            Some(ResidentDescriptorView::MagicRef(descriptor)) => descriptor
+                .payload
+                .downcast_ref::<ResourceRef>()
+                .map(|resource| read(resource.type_name(), resource.as_erased_any())),
             Some(
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
-                | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::FlatMap(_)

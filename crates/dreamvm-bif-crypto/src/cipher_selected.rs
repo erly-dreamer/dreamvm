@@ -2122,7 +2122,7 @@ fn installed_resource<'call>(
 ) -> NativeOutcome<'call> {
     let resource = state.into_resource_ref();
     match call.return_built(args, &[], move |builder| {
-        let result = builder.resource(resource)?;
+        let result = builder.resource_magic_reference(resource)?;
         builder.select(result)
     }) {
         Ok(outcome) => outcome,
@@ -3314,7 +3314,7 @@ pub fn bif_aead_cipher_init_nif_4_selected<'call>(
     })
     .into_resource_ref();
     match call.return_built(args, &[], move |builder| {
-        let result = builder.resource(resource)?;
+        let result = builder.resource_magic_reference(resource)?;
         builder.select(result)
     }) {
         Ok(outcome) => outcome,

@@ -2395,6 +2395,14 @@ pub(super) trait ExactMapKeySemanticSource {
         object: Self::Object,
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
+
+    fn object_field_magic_resource(
+        &self,
+        _object: Self::Object,
+        _index: usize,
+    ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
+        Ok(None)
+    }
 }
 
 impl<Source> ExactMapKeySemanticSource for &Source
@@ -2432,6 +2440,14 @@ where
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         Source::object_field_value(self, object, index)
+    }
+
+    fn object_field_magic_resource(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
+        Source::object_field_magic_resource(self, object, index)
     }
 }
 

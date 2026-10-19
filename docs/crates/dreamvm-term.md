@@ -1044,7 +1044,9 @@ loses nested Fragment-map qualification.
   the destination resolves the plan.
 - `ResourceRef`, `MagicPayload`, native resource binary leases, and the
   external manifest retain typed payloads without granting an execution-word
-  projection to a higher layer.
+  projection to a higher layer. Built-in OTP resource emulations use `MagicPayload`-backed
+  references to present full reference semantics (`is_reference/1 == true`, `#Ref<0.x.y.z>`)
+  and weak same-VM recovery while preserving the underlying `ResourceRef` allocation.
 - `BifRef`, `BifResolver`, and `BifSymbolizer` carry the IR's stable BIF
   operand identity. `FunKind` is the shared lexical local/external fun kind.
 

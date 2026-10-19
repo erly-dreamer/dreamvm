@@ -217,7 +217,7 @@ impl ResumeRecipe for FileResumeRecipe {
                 buffer,
                 read_ahead,
             } => context.return_owned_term_build(read_ahead, move |builder, roots| {
-                let handle = builder.resource(handle)?;
+                let handle = builder.resource_magic_reference(handle)?;
                 let owner = builder.pid(owner)?;
                 let data = if let Some(buffer) = buffer {
                     let ahead = builder.existing(
@@ -225,7 +225,7 @@ impl ResumeRecipe for FileResumeRecipe {
                             .get(0)
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                    let buffer = builder.resource(buffer)?;
+                    let buffer = builder.resource_magic_reference(buffer)?;
                     builder.ordered_atom_map(&[
                         (Atom::known("handle"), handle),
                         (Atom::known("owner"), owner),

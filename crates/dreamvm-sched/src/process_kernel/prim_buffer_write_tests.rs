@@ -178,7 +178,7 @@ fn actual_prim_buffer_write_retries_destination_refusal_before_one_commit() {
     let arguments = argument(
         &scheduler,
         PreparedTermBuildPlan::build(0, move |builder, _| {
-            let buffer = builder.resource(resource)?;
+            let buffer = builder.resource_magic_reference(resource)?;
             let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(input))?;
             let nil = builder.nil()?;
             let chunk = builder.cons(binary, nil)?;

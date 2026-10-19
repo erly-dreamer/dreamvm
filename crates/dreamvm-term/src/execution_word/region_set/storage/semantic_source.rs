@@ -1073,6 +1073,34 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
             }
         }
     }
+
+    fn object_field_magic_resource(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
+        match object {
+            LiveSemanticObject::Resident(object) => {
+                let word = self.resident_field_word(object, index)?;
+                match word
+                    .decode()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+                {
+                    DecodedExecutionWord::External(reference) => {
+                        let (_, projected) = self.qualified_descriptor_view(reference)?;
+                        if let Ok(ResidentDescriptorView::MagicRef(value)) = projected
+                            && let Some(resource) = value.payload.downcast_ref::<ResourceRef>()
+                        {
+                            return Ok(Some(SemanticResourceIdentity::Borrowed(resource)));
+                        }
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
@@ -1305,6 +1333,19 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
                     }
                 })
             }
+        }
+    }
+
+    fn object_field_magic_resource(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
+        match object {
+            SocketMessageObject::Live(object) => {
+                self.live.object_field_magic_resource(object, index)
+            }
+            SocketMessageObject::Persistent(_) => Ok(None),
         }
     }
 }

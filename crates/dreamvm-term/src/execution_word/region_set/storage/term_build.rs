@@ -270,6 +270,44 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
+    /// Stage one opaque resource handle as a magic-reference term.
+    ///
+    /// Built-in OTP resource emulations (`prim_buffer`, `prim_file`, `prim_socket`,
+    /// `prim_tty`, `zlib`, and `crypto` cipher/streaming state) format and classify
+    /// as BEAM references (`is_reference/1 == true`, `#Ref<0.x.y.z>`), while retaining
+    /// their underlying `ResourceRef` payload across local VM references.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact node or value storage cannot be
+    /// allocated.
+    pub fn resource_magic_reference(
+        &mut self,
+        resource: ResourceRef,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let candidate_words = self
+            .nodes
+            .iter()
+            .find_map(|node| match node {
+                TermBuildNode::MagicRef {
+                    descriptor: Some(desc),
+                } => {
+                    let descriptor = desc.get();
+                    let existing = descriptor.payload.downcast_ref::<ResourceRef>()?;
+                    existing
+                        .ptr_eq(&resource)
+                        .then(|| descriptor.identity.words())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                crate::identity::magic_ref_counter_words(crate::identity::next_ref_counter())
+            });
+        let identity = Ref::placeholder_for_resource(candidate_words);
+        let payload = MagicPayload::new(std::sync::Arc::new(resource));
+        self.magic_reference(identity, payload)
+    }
+
     /// Stage one typed process identity in the resident PID descriptor family.
     ///
     /// External identities retain their exact node-incarnation lease. A local

@@ -339,7 +339,7 @@ fn build_value<'build>(
     match value {
         ZstdValue::Atom(name) => builder.atom(Atom::known(name)),
         ZstdValue::Unsigned(value) => builder.unsigned_integer(value),
-        ZstdValue::Resource(resource) => builder.resource(resource),
+        ZstdValue::Resource(resource) => builder.resource_magic_reference(resource),
         ZstdValue::Param(ParamGet::Int(value)) => builder.signed_integer(value),
         ZstdValue::Param(ParamGet::Bool(value)) => {
             builder.atom(Atom::known(if value { "true" } else { "false" }))

@@ -314,7 +314,11 @@ scheduler policy, or replace the current local-only residency policy.
 
 `Resource<T>` wraps a `T: Send + Sync + 'static` in a reference-counted system
 allocation. `ResourceRef`, defined by `dreamvm-term` and re-exported here, is
-the type-erased handle stored in a BEAM term.
+the type-erased handle stored in a BEAM term. Built-in OTP resource emulations
+(`prim_buffer`, `prim_file`, `prim_socket`, `prim_tty`, `zlib`, `crypto`) wrap
+`ResourceRef` in a `MagicPayload`-backed reference term (`is_reference/1 == true`,
+formatting as `#Ref<0.x.y.z>`), matching OTP's magic reference semantics and
+enabling same-VM ETF serialization and recovery while retaining the typed resource handle.
 
 All typed and erased clones share one lifecycle:
 

@@ -16699,10 +16699,19 @@ fn retain_term_build_identities(
                     .as_mut()
                     .and_then(|descriptor| descriptor.0.as_mut())
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                descriptor.identity = descriptor
-                    .identity
-                    .retained_in(&vm)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if let Some(resource) = descriptor.payload.downcast_ref::<ResourceRef>() {
+                    descriptor.identity = vm
+                        .mint_or_reuse_builtin_resource_magic_ref(
+                            descriptor.identity.words(),
+                            resource,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                } else {
+                    descriptor.identity = descriptor
+                        .identity
+                        .retained_in(&vm)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                }
             }
             TermBuildNode::Port { identity } => {
                 *identity = identity
@@ -16734,6 +16743,14 @@ fn validate_term_build_identities(
                 let descriptor = descriptor
                     .as_ref()
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                if descriptor
+                    .get()
+                    .payload
+                    .downcast_ref::<ResourceRef>()
+                    .is_some()
+                {
+                    continue;
+                }
                 (
                     descriptor.get().identity.internal_domain(),
                     RegionSetTermBuildRejection::RefIdentity,

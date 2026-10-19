@@ -96,7 +96,7 @@ fn return_resource<'call>(
 ) -> NativeOutcome<'call> {
     let resource = HashStateResource::new(state).into_resource_ref();
     match call.return_built(args, &[], move |builder| {
-        let resource = builder.resource(resource)?;
+        let resource = builder.resource_magic_reference(resource)?;
         builder.select(resource)
     }) {
         Ok(outcome) => outcome,

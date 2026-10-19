@@ -1667,6 +1667,20 @@ impl<'build> NativeBuild<'_, 'build> {
             .map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one OTP-compatible magic reference holding an opaque native resource.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn resource_magic_reference(
+        &mut self,
+        resource: ResourceRef,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .resource_magic_reference(resource)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage canonical nil.
     ///
     /// # Errors

@@ -98,7 +98,7 @@ pub fn bif_prim_buffer_new_selected<'call>(
 ) -> NativeOutcome<'call> {
     let resource = PrimBufferResource::new().into_resource_ref();
     match call.return_built(args, &[], move |builder| {
-        let resource = builder.resource(resource)?;
+        let resource = builder.resource_magic_reference(resource)?;
         builder.select(resource)
     }) {
         Ok(outcome) => outcome,

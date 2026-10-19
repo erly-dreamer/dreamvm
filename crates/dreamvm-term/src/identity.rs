@@ -573,6 +573,30 @@ impl Ref {
         &self.ids[..usize::from(self.len)]
     }
 
+    /// Return the reference words as a fixed 3-word array (padded with zeros if shorter).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn words(&self) -> [u32; 3] {
+        let mut words = [0u32; 3];
+        let slice = self.ids();
+        let copy_len = slice.len().min(3);
+        words[..copy_len].copy_from_slice(&slice[..copy_len]);
+        words
+    }
+
+    /// Create a candidate reference for built-in resource magic references before domain retention.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn placeholder_for_resource(candidate_words: [u32; 3]) -> Self {
+        let erly = erly_symbols::Ref::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            &candidate_words,
+        )
+        .expect("valid candidate reference words");
+        Self::external(erly)
+    }
+
     /// Project the current canonical BEAM value.
     ///
     /// # Panics
