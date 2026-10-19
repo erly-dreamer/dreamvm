@@ -292,10 +292,13 @@ impl RegionSetOwner {
         decoded: DecodedExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
-        let source = if matches!(
-            decoded,
-            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
-        ) {
+        // A segment's source is cheap to build and carries the domain pin, so
+        // even an immediate is classified under it without opening anything.
+        let source = if geometry.is_some()
+            || matches!(
+                decoded,
+                DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+            ) {
             Some(
                 LiveB5Source::open_detach_in(self, geometry)
                     .map_err(map_root_storage_rejection)

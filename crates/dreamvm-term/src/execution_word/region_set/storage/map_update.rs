@@ -1043,7 +1043,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             let source = open_source
                 .as_ref()
                 .expect("the Direct role opened its reader");
-            source.marker().validate_domain_liveness().map_err(|_| {
+            source.ensure_domain_live().map_err(|_| {
                 map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
             let (space, start, kind) = source
@@ -2155,8 +2155,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     owner,
                     source: LiveRegionSemanticStorage::Borrowed(opened),
                     root: parent_word,
-                    local_node: identity.0.clone(),
-                    local_creation: identity.1,
+                    wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
                 };
                 let project_parent = || {
                     let (parent_value, hybrid_descriptor) = source
@@ -2477,8 +2476,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                     owner,
                                     source: LiveRegionSemanticStorage::Borrowed(opened),
                                     root: sibling_parent_word,
-                                    local_node: identity.0.clone(),
-                                    local_creation: identity.1,
+                                    wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
                                 };
                                 let (parent, _) =
                                     sibling_source.root_value_with_hybrid_descriptor().ok()?;

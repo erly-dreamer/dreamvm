@@ -123,12 +123,12 @@ fn assert_within(function: &str, cost: [f64; 5], ceilings: [f64; 4]) {
 
 #[test]
 fn a_ring_hop_stays_within_its_storage_bounds() {
-    assert_within("hop", per_unit("hop", 50, 150), [48.0, 8.0, 4.0, 0.0]);
+    assert_within("hop", per_unit("hop", 50, 150), [48.0, 2.0, 2.0, 0.0]);
 }
 
 #[test]
 fn a_call_round_trip_stays_within_its_storage_bounds() {
-    assert_within("call", per_unit("call", 50, 150), [49.0, 9.0, 4.0, 0.0]);
+    assert_within("call", per_unit("call", 50, 150), [49.0, 2.0, 2.0, 0.0]);
 }
 
 /// The receive side of a selective receive: the cost of `selp` over the cost
@@ -141,7 +141,7 @@ fn a_skipped_message_stays_within_its_storage_bounds() {
     for (slot, (received, sent)) in skipped.iter_mut().zip(received.into_iter().zip(sent)) {
         *slot = received - sent;
     }
-    assert_within("selp - junk", skipped, [0.0, 1.0, 1.0, 0.0]);
+    assert_within("selp - junk", skipped, [0.0, 0.0, 0.0, 0.0]);
 }
 
 #[test]

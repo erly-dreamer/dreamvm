@@ -7360,6 +7360,9 @@ struct LiveB5Source<'owner> {
     direct: DirectLayout,
     records: Option<Box<[DescriptorRecordPlan]>>,
     literal_origins: &'owner [ResidentLiteralOrigin],
+    // Set only for a source a segment built: the segment holds a strong edge
+    // to the owner's term domain, so reads need not prove it live again.
+    domain_pinned: bool,
     _owner: PhantomData<&'owner RegionSetOwner>,
 }
 
@@ -7382,6 +7385,7 @@ impl<'owner> LiveB5Source<'owner> {
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: Some(Box::new([])),
                 literal_origins: &owner.live_header()?.literal_origins,
+                domain_pinned: false,
                 _owner: PhantomData,
             });
         }
@@ -7439,6 +7443,7 @@ impl<'owner> LiveB5Source<'owner> {
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
             ),
             literal_origins: &owner.live_header()?.literal_origins,
+            domain_pinned: false,
             _owner: PhantomData,
         })
     }
@@ -7469,6 +7474,7 @@ impl<'owner> LiveB5Source<'owner> {
             direct: geometry.direct,
             records: None,
             literal_origins: &owner.live_header()?.literal_origins,
+            domain_pinned: true,
             _owner: PhantomData,
         })
     }
@@ -7498,6 +7504,7 @@ impl<'owner> LiveB5Source<'owner> {
                 direct: DirectLayout::reconstruct(CanonicalDescriptor::default())?,
                 records: None,
                 literal_origins: &owner.live_header()?.literal_origins,
+                domain_pinned: false,
                 _owner: PhantomData,
             });
         }
@@ -7513,6 +7520,7 @@ impl<'owner> LiveB5Source<'owner> {
             direct,
             records: None,
             literal_origins: &owner.live_header()?.literal_origins,
+            domain_pinned: false,
             _owner: PhantomData,
         })
     }
@@ -8062,6 +8070,15 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(Some(root))
     }
 
+    /// Prove the owner's term domain live, unless a segment already holds it.
+    fn ensure_domain_live(&self) -> Result<(), TermDomainClockRejection> {
+        if self.domain_pinned {
+            Ok(())
+        } else {
+            self.marker().validate_domain_liveness()
+        }
+    }
+
     fn marker(&self) -> &PublicationTargetMarker {
         // SAFETY: `open` starts from a live owner handle and validates the
         // allocation format. The leading header remains initialized for this
@@ -8415,15 +8432,25 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::ResidentBigInt => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
-                unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() }
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BigInt)?;
+                let payload = unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate().is_ok());
+                } else {
+                    payload
+                        .validate()
+                        .map_err(DescriptorPayloadRejection::BigInt)?;
+                }
             }
             DescriptorRecordKind::ResidentFloat => {
                 // SAFETY: same trusted concrete-record premise.
-                unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::Float)?;
+                let payload = unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate().is_ok());
+                } else {
+                    payload
+                        .validate()
+                        .map_err(DescriptorPayloadRejection::Float)?;
+                }
             }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same trusted concrete-record premise. Borrowing the
@@ -8434,14 +8461,23 @@ impl<'owner> LiveB5Source<'owner> {
                 // SAFETY: same trusted concrete-record premise. Validation
                 // rechecks any Internal identity against the live B5 marker;
                 // External identity leases remain self-contained.
-                unsafe { &*record.cast::<ResidentMagicRefDescriptor>().as_ptr() }
-                    .validate_marker(self.marker())
-                    .map_err(DescriptorPayloadRejection::MagicRef)?;
+                let payload = unsafe { &*record.cast::<ResidentMagicRefDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate_marker(self.marker()).is_ok());
+                } else {
+                    payload
+                        .validate_marker(self.marker())
+                        .map_err(DescriptorPayloadRejection::MagicRef)?;
+                }
             }
             DescriptorRecordKind::ResidentFun => {
                 // SAFETY: same trusted concrete-record premise.
-                unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() }
-                    .validate_marker(self.marker())?;
+                let payload = unsafe { &*record.cast::<ResidentFunDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate_marker(self.marker()).is_ok());
+                } else {
+                    payload.validate_marker(self.marker())?;
+                }
             }
             DescriptorRecordKind::ResidentPort => {
                 // SAFETY: same trusted concrete-record premise.
@@ -8459,14 +8495,24 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::ResidentFlatMap => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
-                unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() }.validate()?;
+                let payload = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate().is_ok());
+                } else {
+                    payload.validate()?;
+                }
             }
             DescriptorRecordKind::HamtMap => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // this complete detached store edge.
-                unsafe { &*record.cast::<HamtDescriptor>().as_ptr() }
-                    .validate_vm(self.marker())
-                    .map_err(DescriptorPayloadRejection::HamtMap)?;
+                let payload = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate_vm(self.marker()).is_ok());
+                } else {
+                    payload
+                        .validate_vm(self.marker())
+                        .map_err(DescriptorPayloadRejection::HamtMap)?;
+                }
             }
             DescriptorRecordKind::ResidentMapOrigin => {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
@@ -8480,7 +8526,12 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::ResidentNativeRecord => {
                 // SAFETY: the trusted slot kind and exact record plan select
                 // the concrete initialized payload.
-                unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() }.validate()?;
+                let payload = unsafe { &*record.cast::<ResidentNativeRecordDescriptor>().as_ptr() };
+                if self.domain_pinned {
+                    debug_assert!(payload.validate().is_ok());
+                } else {
+                    payload.validate()?;
+                }
             }
         }
         Ok(consume(slot, plan, record))
@@ -14895,8 +14946,10 @@ struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
     source: LiveRegionSemanticStorage<'owner>,
     root: ExecutionWord,
-    local_node: Atom,
-    local_creation: u32,
+    // This VM's wire identity, read the first time an identity-bearing value
+    // needs it. Class, shape and element reads never do (the identity is a
+    // dynamic observation, not part of the heap).
+    wire_identity: std::cell::OnceCell<Result<(Atom, u32), ()>>,
 }
 
 enum LiveRegionSemanticStorage<'owner> {

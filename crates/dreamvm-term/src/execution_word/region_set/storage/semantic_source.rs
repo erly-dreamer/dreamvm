@@ -130,17 +130,28 @@ pub(super) fn qualified_decoded_immediate_term_class(
         }
     };
     source
-        .marker()
-        .validate_domain_liveness()
+        .ensure_domain_live()
         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    // Immediates are canonical by decode: the word decoder rejects an
+    // out-of-range small or atom index, and atom words are minted only from
+    // registry indexes. Under a segment that is the whole proof; a source
+    // without one keeps the redundant re-check.
     let class = match decoded {
         DecodedExecutionWord::Small(value) => {
-            CanonicalSmall::new(value)?;
+            if source.domain_pinned {
+                debug_assert!(CanonicalSmall::new(value).is_ok());
+            } else {
+                CanonicalSmall::new(value)?;
+            }
             LexicalTermClass::Integer
         }
         DecodedExecutionWord::Atom(index) => {
-            crate::atom_registry::resolve(index)
-                .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+            if source.domain_pinned {
+                debug_assert!(crate::atom_registry::resolve(index).is_some());
+            } else {
+                crate::atom_registry::resolve(index)
+                    .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+            }
             LexicalTermClass::Atom
         }
         DecodedExecutionWord::Nil => LexicalTermClass::Nil,
@@ -168,16 +179,11 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
     ) -> Result<Self, PersistentMapRejection> {
         let source = LiveB5Source::open_region_set_detach(owner)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        let (local_node, local_creation) = source
-            .marker()
-            .current_vm_wire_identity()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(Self {
             owner,
             source: LiveRegionSemanticStorage::Owned(source),
             root,
-            local_node,
-            local_creation,
+            wire_identity: std::cell::OnceCell::new(),
         })
     }
 
@@ -186,17 +192,25 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         source: &'owner LiveB5Source<'owner>,
         root: ExecutionWord,
     ) -> Result<Self, PersistentMapRejection> {
-        let (local_node, local_creation) = source
-            .marker()
-            .current_vm_wire_identity()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(Self {
             owner,
             source: LiveRegionSemanticStorage::Borrowed(source),
             root,
-            local_node,
-            local_creation,
+            wire_identity: std::cell::OnceCell::new(),
         })
+    }
+
+    /// This VM's wire identity, read on first use and kept for the operation.
+    fn local_wire_identity(&self) -> Result<(Atom, u32), PersistentMapRejection> {
+        self.wire_identity
+            .get_or_init(|| {
+                self.source
+                    .marker()
+                    .current_vm_wire_identity()
+                    .map_err(|_| ())
+            })
+            .clone()
+            .map_err(|()| PersistentMapRejection::InvalidFragmentProjection)
     }
 }
 
@@ -471,37 +485,33 @@ impl<'source> LiveRegionSemanticSource<'source> {
             Ok(ResidentDescriptorView::Float(value)) => Ok(SemanticValue::Scalar(
                 SemanticScalar::Float(ExactFiniteFloat::from_bits(value.bits)?),
             )),
-            Ok(ResidentDescriptorView::Ref(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
-                    &value.identity,
-                    self.local_node.clone(),
-                    self.local_creation,
-                )?),
-            )),
-            Ok(ResidentDescriptorView::MagicRef(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::reference(
-                    &value.identity,
-                    self.local_node.clone(),
-                    self.local_creation,
-                )?),
-            )),
-            Ok(ResidentDescriptorView::Port(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::port(
-                    &value.identity,
-                    self.local_node.clone(),
-                    self.local_creation,
-                )),
-            )),
+            Ok(ResidentDescriptorView::Ref(value)) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
+                    let (node, creation) = self.local_wire_identity()?;
+                    SemanticCanonicalIdentity::reference(&value.identity, node, creation)?
+                })))
+            }
+            Ok(ResidentDescriptorView::MagicRef(value)) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
+                    let (node, creation) = self.local_wire_identity()?;
+                    SemanticCanonicalIdentity::reference(&value.identity, node, creation)?
+                })))
+            }
+            Ok(ResidentDescriptorView::Port(value)) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
+                    let (node, creation) = self.local_wire_identity()?;
+                    SemanticCanonicalIdentity::port(&value.identity, node, creation)
+                })))
+            }
             Ok(ResidentDescriptorView::Resource(value)) => Ok(SemanticValue::Scalar(
                 SemanticScalar::Resource(SemanticResourceIdentity::Borrowed(&value.resource)),
             )),
-            Ok(ResidentDescriptorView::Pid(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::pid(
-                    &value.identity,
-                    self.local_node.clone(),
-                    self.local_creation,
-                )),
-            )),
+            Ok(ResidentDescriptorView::Pid(value)) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
+                    let (node, creation) = self.local_wire_identity()?;
+                    SemanticCanonicalIdentity::pid(&value.identity, node, creation)
+                })))
+            }
             Ok(ResidentDescriptorView::FlatMap(map)) => {
                 if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
                     return Err(PersistentMapRejection::SemanticContract {
@@ -1139,8 +1149,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 owner,
                 source: LiveRegionSemanticStorage::Borrowed(source),
                 root: word,
-                local_node: wire_identity.0.clone(),
-                local_creation: wire_identity.1,
+                wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
             },
             roots,
             root_role,

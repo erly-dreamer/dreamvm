@@ -53,10 +53,12 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         &'loan self,
         decoded: DecodedExecutionWord,
     ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
-        if !matches!(
-            decoded,
-            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
-        ) {
+        if self.geometry.is_none()
+            && !matches!(
+                decoded,
+                DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+            )
+        {
             return Ok(None);
         }
         if self.source.get().is_none() {
@@ -918,7 +920,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             return Ok(class);
         }
         if let Some(source) = self.source {
-            source.marker().validate_domain_liveness().map_err(|_| {
+            source.ensure_domain_live().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
             if let Some(class) = self
@@ -1697,6 +1699,28 @@ impl<'owner> RegionSetTermRef<'owner> {
         arity: usize,
         tag: &AtomIndex,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
+        // A direct tuple is decided from its header and first field alone: no
+        // semantic source, no wire identity, no atom text.
+        if let Ok(DecodedExecutionWord::Direct(reference)) = self.word.decode() {
+            if reference.kind() != DirectKind::Boxed {
+                return Ok(false);
+            }
+            return self.with_published_source(|source| {
+                let Some((space, start, found)) = self.direct_tuple_in_source(source, reference)?
+                else {
+                    return Ok(false);
+                };
+                if found != arity || arity == 0 {
+                    return Ok(false);
+                }
+                let first = source
+                    .word(space, start + 1)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    .decode_execution()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                Ok(ExecutionWord::atom(tag.index()).is_ok_and(|expected| first == expected))
+            });
+        }
         let source = self
             .semantic_source()
             .map_err(map_live_semantic_rejection)?;
@@ -2224,7 +2248,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     &opened
                 }
             };
-            source.marker().validate_domain_liveness().map_err(|_| {
+            source.ensure_domain_live().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
             let qualified =
