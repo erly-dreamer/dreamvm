@@ -8622,7 +8622,7 @@ fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
     ]);
     let mut process = make_process();
 
-    dreamvm_gc::arm_alloc_pressure_cap(3, 0);
+    dreamvm_gc::arm_alloc_pressure_cap(5, 0);
     let first = test_dispatcher(&mut process, &module, &bif_table, None).run();
     let requested =
         dreamvm_gc::take_young_capacity_request().map(|request| request.reserved_words());
