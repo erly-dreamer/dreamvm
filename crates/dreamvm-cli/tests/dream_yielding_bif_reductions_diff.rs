@@ -92,6 +92,12 @@ const RESIDUALS: &[(&str, f64, i64, &str)] = &[
         "OTP's own figure for 1000 associations varies by about four percent between runs",
     ),
     (
+        "re_split",
+        0.05,
+        3,
+        "OTP's own figure varies by about three percent between runs",
+    ),
+    (
         "binary_split_all",
         0.2,
         3,
