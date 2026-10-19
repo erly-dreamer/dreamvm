@@ -426,7 +426,7 @@ fn tuple_first_nonnegative(term: &EtfTerm) -> Option<u32> {
 
 fn nonnegative_integer(term: &EtfTerm) -> Option<u64> {
     match term {
-        EtfTerm::SmallInteger(value) if *value >= 0 => Some(*value as u64),
+        EtfTerm::SmallInteger(value) => Some(u64::from(*value)),
         EtfTerm::Integer(value) if *value >= 0 => Some(*value as u64),
         _ => None,
     }
