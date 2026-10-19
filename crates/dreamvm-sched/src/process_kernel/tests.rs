@@ -7649,8 +7649,35 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             kernel.drain_selected_resident_staging(&pid, None),
             ResidentStagedDrainOutcome::SignalBoundary { .. }
         ));
+        kernel
+            .host_attachments
+            .install_pending_receive_recipe_for_test(
+                &pid,
+                tracer.clone(),
+                dreamvm_process::ResidentSeqTraceReceiveRecipe::new(
+                    OwnedTerm::portable_small(11).unwrap(),
+                    OwnedTerm::portable_small(1).unwrap(),
+                    9,
+                    10,
+                    None,
+                    pid.clone(),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ),
+            );
         let before = kernel.gc_accounting.totals();
         kernel.drain_native_process_signals_with_service(&pid, true, None, None, None);
+        assert_eq!(kernel.gc_accounting.totals(), before);
+        assert!(kernel.host_attachments.receive_trace_pending(&pid));
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process
+                .persistent_literal_release_native_phase()),
+            Some(Some(Phase::Major)),
+            "an in-flight native receive must settle before marking"
+        );
+        let (_, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
+        assert!(exits.is_empty());
+        assert!(!kernel.host_attachments.receive_trace_pending(&pid));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(
             kernel.with_resident(&pid, |process| process.has_selected_receive_trace_holder()),
             Some(false),
@@ -7662,7 +7689,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         ));
         assert_eq!(
             kernel.with_resident(&tracer, |process| process.inbox.message_len()),
-            Some(1)
+            Some(2)
         );
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
         assert!(kernel.gc_source_is_frozen(&pid));

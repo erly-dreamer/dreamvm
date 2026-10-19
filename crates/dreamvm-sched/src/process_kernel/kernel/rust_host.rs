@@ -3038,26 +3038,70 @@ impl ProcessKernel {
                 let source = process.ready_persistent_literal_release().unwrap().clone();
                 let phase = process.persistent_literal_release_native_phase().unwrap();
                 if phase == Phase::Major {
-                    match heap.contains_retired_persistent_literals(term_lease, &source) {
-                        Ok(false) => {
+                    // Unread messages retain Message copy semantics. A refused
+                    // later edge can still publish an earlier safe prefix, so
+                    // keep this same Major front until the whole pass succeeds.
+                    let mut count = 0usize;
+                    process.inbox.visit_message_root_cohorts(|_, _| count += 1);
+                    let mut messages = Vec::new();
+                    if messages.try_reserve_exact(count).is_err() {
+                        return (false, None, None, false, false);
+                    }
+                    process.inbox.visit_message_root_cohorts(|payload, label| {
+                        messages.push((payload, label));
+                    });
+                    let plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store: store.reborrow(),
+                    };
+                    let scope = RootScope::split_rust_host(
+                        process, authorities, native_owner.reborrow(),
+                    );
+                    let inventory = RustHostRootInventory::new(scope, plan);
+                    let mut zero_roots = None;
+                    let unread = heap.copy_retired_persistent_message_literals(
+                        term_lease,
+                        &source,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            inventory.qualify_message_root_cohorts(&mut messages)?;
+                            let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                            zero_roots = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots, post, messages,
+                            ))
+                        },
+                    );
+                    drop(zero_roots);
+                    match unread {
+                        Ok((commit, false)) => {
                             return (
                                 true,
-                                Some(
-                                    process
-                                        .take_ready_persistent_literal_release()
-                                        .unwrap()
-                                        .source,
-                                ),
+                                Some(process.take_ready_persistent_literal_release().unwrap().source),
                                 None,
                                 false,
-                                false,
+                                commit.retirement_incident,
                             );
                         }
-                        Ok(true) => {
+                        Ok((commit, true)) => {
                             process.request_gc(dreamvm_process::GcRequest::Major);
-                            return (false, None, None, true, false);
+                            return (false, None, None, true, commit.retirement_incident);
                         }
-                        Err(_) => return (false, None, None, false, false),
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
+                            return (false, None, None, false, failure.retirement_incident);
+                        }
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
+                            retirement_incident, ..
+                        }) => return (false, None, None, false, retirement_incident),
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )) => return (false, None, None, false, false),
+                        Err(failure) => panic!(
+                            "native unread release preserves its original complete root owner: {failure:?}"
+                        ),
                     }
                 }
                 let Phase::Copy { max_heap_reported } = phase else {
