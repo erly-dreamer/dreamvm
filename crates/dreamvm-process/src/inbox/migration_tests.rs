@@ -2018,6 +2018,79 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
 }
 
 #[test]
+fn signal_fold_reservation_discard_and_restore_preserve_nonzero_signal_floor() {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let from = domain.mint_pid(88, 0).expect("fixture pid");
+    let exit = || Signal::Exit {
+        from: from.clone(),
+        origin: ResidentSignalExitOrigin::LocalSource,
+        reason: ExitReason::Normal,
+        link_exit: false,
+        normal_kills: false,
+        trace_token: None,
+        priority: false,
+    };
+
+    let mut inbox = Inbox::new();
+    for value in 0..5 {
+        publish_reserved_message(&mut inbox, value, false);
+    }
+    inbox.push_signal(Signal::DeferredMessage { id: 88 });
+    assert!(matches!(
+        inbox.next_signal(),
+        Some(Signal::DeferredMessage { id: 88 })
+    ));
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "signal_floor must match message prefix"
+    );
+
+    inbox.push_signal(exit());
+    let generation = core::num::NonZeroU64::new(88).unwrap();
+    let source = inbox
+        .install_resident_signal_fold_placeholder(generation)
+        .expect("the real exit becomes the exact marker");
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "placeholder install must preserve signal_floor"
+    );
+
+    let reservation = inbox
+        .reserve_resident_signal_fold_publication(generation, false, 1, None)
+        .expect("reserving placeholder succeeds");
+    assert_eq!(reservation.index, 5, "reservation index matches position");
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "reservation must preserve signal_floor"
+    );
+
+    inbox
+        .cancel_resident_signal_fold_publication(reservation)
+        .unwrap();
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "cancellation must preserve signal_floor"
+    );
+    inbox
+        .restore_resident_signal_fold_placeholder(generation, source)
+        .expect("restoring placeholder succeeds");
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "restoring placeholder must preserve signal_floor"
+    );
+
+    let _source = inbox
+        .install_resident_signal_fold_placeholder(generation)
+        .expect("reinstalling placeholder succeeds");
+    assert_eq!(inbox.signal_floor, 5);
+    assert!(inbox.discard_resident_signal_fold_placeholder(generation));
+    assert_eq!(
+        inbox.signal_floor, 5,
+        "discarding placeholder must preserve signal_floor"
+    );
+}
+
+#[test]
 fn selected_signal_fold_priority_publication_preserves_exact_lane_order() {
     let mut inbox = Inbox::new();
     publish_reserved_message(&mut inbox, 10, false);

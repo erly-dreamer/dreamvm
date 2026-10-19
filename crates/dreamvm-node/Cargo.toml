@@ -55,6 +55,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # Concurrent multi-peer driving in `poll_all` (join_all over per-peer polls).
 futures-util = { workspace = true }
+pin-project-lite = { workspace = true }
 
 [dev-dependencies]
 dreamvm-gc = { path = "../dreamvm-gc" }

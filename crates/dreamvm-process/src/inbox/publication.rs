@@ -2637,10 +2637,11 @@ impl Inbox {
         if !(1..=2).contains(&root_count) {
             return Err(());
         }
-        let index = self.entries.iter().position(|entry| {
+        self.debug_assert_signal_floor();
+        let index = (self.signal_floor..self.entries.len()).find(|&index| {
             matches!(
-                entry,
-                InboxEntry::Signal(signal)
+                self.entries[index],
+                InboxEntry::Signal(ref signal)
                     if matches!(signal.as_ref(), Signal::ResidentSignalFold {
                         generation: installed
                     } if *installed == generation)
@@ -2795,10 +2796,11 @@ impl Inbox {
         &mut self,
         generation: core::num::NonZeroU64,
     ) -> bool {
-        let index = self.entries.iter().position(|entry| {
+        self.debug_assert_signal_floor();
+        let index = (self.signal_floor..self.entries.len()).find(|&index| {
             matches!(
-                entry,
-                InboxEntry::Signal(signal)
+                self.entries[index],
+                InboxEntry::Signal(ref signal)
                     if matches!(
                         signal.as_ref(),
                         Signal::ResidentSignalFold {

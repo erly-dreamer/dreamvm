@@ -15,21 +15,30 @@ use crate::{DreamNode, InboundAcceptor, NodeCoordError};
 type AcceptResult = Result<(NodeName, PeerConnection), NodeCoordError>;
 type AcceptJoin = Result<(InboundAcceptor, AcceptResult), JoinError>;
 
-/// Poll and retire one original future under its admitting VM context.
-///
-/// The boxed future remains pinned while a cancellation destructor runs under
-/// the same owner. No allocation scope survives a pending poll.
-pub(crate) struct AccountedNodeFuture<F> {
-    future: Option<Pin<Box<F>>>,
-    context: Option<AccountingContext>,
+pin_project_lite::pin_project! {
+    /// Poll and retire one original future under its admitting VM context.
+    ///
+    /// The future remains structurally pinned inline while a cancellation destructor
+    /// runs under the same owner. No allocation scope survives a pending poll.
+    pub(crate) struct AccountedNodeFuture<F> {
+        #[pin]
+        future: Option<F>,
+        context: Option<AccountingContext>,
+    }
+
+    impl<F> PinnedDrop for AccountedNodeFuture<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let mut this = this.project();
+            if this.future.is_some() {
+                let _scope = this.context.as_ref().map(AccountingContext::enter);
+                this.future.set(None);
+            }
+        }
+    }
 }
 
 impl<F> AccountedNodeFuture<F> {
     pub(crate) fn new(future: F, context: Option<AccountingContext>) -> Self {
-        let future = match context.as_ref() {
-            Some(context) => context.with_scope(|| Box::pin(future)),
-            None => Box::pin(future),
-        };
         Self {
             future: Some(future),
             context,
@@ -41,20 +50,16 @@ impl<F: Future> Future for AccountedNodeFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
+        let mut this = self.project();
         let _scope = this.context.as_ref().map(AccountingContext::enter);
-        this.future
-            .as_mut()
-            .expect("original distribution future remains until retirement")
-            .as_mut()
-            .poll(cx)
-    }
-}
-
-impl<F> Drop for AccountedNodeFuture<F> {
-    fn drop(&mut self) {
-        let _scope = self.context.as_ref().map(AccountingContext::enter);
-        drop(self.future.take());
+        let Some(future) = this.future.as_mut().as_pin_mut() else {
+            panic!("original distribution future polled after completion or retirement");
+        };
+        let res = future.poll(cx);
+        if res.is_ready() {
+            this.future.set(None);
+        }
+        res
     }
 }
 
@@ -292,5 +297,98 @@ impl Drop for InboundListenerTask {
         self.abort();
         let _scope = self.context.as_ref().map(AccountingContext::enter);
         drop(self.task.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_alloc::{AllocationCategory, VmAccounting, capture_context};
+    use std::marker::PhantomPinned;
+    use std::sync::{Arc, Mutex};
+
+    struct DropAccountingProbe {
+        context_during_drop: Arc<Mutex<Option<Option<AllocationCategory>>>>,
+        ready_immediately: bool,
+        _pinned: PhantomPinned,
+    }
+
+    impl Future for DropAccountingProbe {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.ready_immediately {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl Drop for DropAccountingProbe {
+        fn drop(&mut self) {
+            let mut guard = self.context_during_drop.lock().unwrap();
+            *guard = Some(capture_context().map(|c| c.category()));
+        }
+    }
+
+    #[tokio::test]
+    async fn accounted_node_future_drops_non_unpin_inner_on_completion() {
+        let vm = VmAccounting::new();
+        let context = vm.context(AllocationCategory::Processes);
+        let captured = Arc::new(Mutex::new(None));
+
+        let probe = DropAccountingProbe {
+            context_during_drop: captured.clone(),
+            ready_immediately: true,
+            _pinned: PhantomPinned,
+        };
+
+        let accounted = AccountedNodeFuture::new(probe, Some(context));
+        accounted.await;
+
+        let observed = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("drop must have run on completion");
+        assert_eq!(
+            observed,
+            Some(AllocationCategory::Processes),
+            "inner !Unpin future must be dropped inside the accounting context on completion"
+        );
+    }
+
+    #[test]
+    fn accounted_node_future_drops_non_unpin_inner_on_cancellation() {
+        let vm = VmAccounting::new();
+        let context = vm.context(AllocationCategory::Processes);
+        let captured = Arc::new(Mutex::new(None));
+
+        let probe = DropAccountingProbe {
+            context_during_drop: captured.clone(),
+            ready_immediately: false,
+            _pinned: PhantomPinned,
+        };
+
+        {
+            let accounted = AccountedNodeFuture::new(probe, Some(context));
+            let mut accounted = std::pin::pin!(accounted);
+
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(accounted.as_mut().poll(&mut cx).is_pending());
+        }
+
+        let observed = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("drop must have run on cancellation");
+        assert_eq!(
+            observed,
+            Some(AllocationCategory::Processes),
+            "inner !Unpin future must be dropped inside the accounting context on cancellation"
+        );
     }
 }

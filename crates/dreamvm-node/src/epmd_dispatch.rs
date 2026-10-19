@@ -41,6 +41,7 @@
 //! those exact shapes so a third-party `epmd_module` written against OTP sees
 //! identical arguments.
 
+use std::fmt::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use erly_etf::Term;
@@ -323,22 +324,40 @@ pub(crate) fn decode_port_please(t: &Term) -> Result<Option<u16>, String> {
     }
 }
 
+fn write_term(out: &mut String, t: &Term) {
+    match t {
+        Term::Atom(a) => out.push_str(a.as_str()),
+        Term::SmallInteger(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Term::Integer(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Term::Tuple(elems) => {
+            out.push('{');
+            for (i, elem) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_term(out, elem);
+            }
+            out.push('}');
+        }
+        Term::Nil => out.push_str("[]"),
+        Term::List { .. } => out.push_str("[..]"),
+        other => {
+            let _ = write!(out, "{other:?}");
+        }
+    }
+}
+
 /// A compact, human-readable rendering of an ETF term for error messages. Not a
 /// full pretty-printer -- just enough to name the shape a callback returned when
 /// it violated the contract.
 fn render_term(t: &Term) -> String {
-    match t {
-        Term::Atom(a) => a.as_str().to_owned(),
-        Term::SmallInteger(n) => n.to_string(),
-        Term::Integer(n) => n.to_string(),
-        Term::Tuple(elems) => {
-            let inner: Vec<String> = elems.iter().map(render_term).collect();
-            format!("{{{}}}", inner.join(", "))
-        }
-        Term::Nil => "[]".to_owned(),
-        Term::List { .. } => "[..]".to_owned(),
-        other => format!("{other:?}"),
-    }
+    let mut out = String::new();
+    write_term(&mut out, t);
+    out
 }
 
 // `AddressResolution` needs Debug only for the tests' panic formatting.
@@ -530,5 +549,22 @@ mod tests {
             decode_start_link(&err),
             StartLinkOutcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn render_term_nested_tuples_and_leaves() {
+        let term = Term::Tuple(vec![
+            a("error"),
+            Term::Tuple(vec![
+                a("nested"),
+                Term::SmallInteger(42),
+                Term::Nil,
+                Term::List {
+                    elements: vec![Term::SmallInteger(1)],
+                    tail: Box::new(Term::Nil),
+                },
+            ]),
+        ]);
+        assert_eq!(render_term(&term), "{error, {nested, 42, [], [..]}}");
     }
 }

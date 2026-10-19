@@ -43,7 +43,7 @@ use dreamvm_term::{
 use erly_erldist_tokio::MonitorTarget;
 
 use erly_etf::Term as EtfTerm;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 use futures_util::FutureExt;
 use futures_util::future::join_all;
 
@@ -97,6 +97,13 @@ pub(crate) const BUSY_POLL_READ_WINDOW: Duration = Duration::from_millis(1);
 fn parse_node_name(name: &str) -> Result<NodeName, NodeCoordError> {
     NodeName::parse(name).map_err(|error| NodeCoordError::InvalidNodeName {
         name: name.to_owned(),
+        reason: error.to_string(),
+    })
+}
+
+fn parse_node_atom(atom: &Atom) -> Result<NodeName, NodeCoordError> {
+    NodeName::from_atom(atom.clone()).map_err(|error| NodeCoordError::InvalidNodeName {
+        name: atom.as_str().to_owned(),
         reason: error.to_string(),
     })
 }
@@ -3230,7 +3237,7 @@ impl DreamNode {
         target: &DistMonitorTarget,
         ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let target_node = parse_node_name(target.node_atom().as_str())?;
+        let target_node = parse_node_atom(&target.node_atom())?;
         self.send_monitor_p_to_node(&target_node, watcher, target, ref_)
             .await
     }
@@ -3267,7 +3274,7 @@ impl DreamNode {
         target: &OffVmRemoteChannelTarget,
         ref_: DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let target_node = parse_node_name(target.node_atom().as_str())?;
+        let target_node = parse_node_atom(&target.node_atom())?;
         self.send_channel_monitor_p_to_node(&target_node, wire_watcher, target, ref_)
             .await
     }
@@ -3387,7 +3394,7 @@ impl DreamNode {
         target: &dreamvm_process::DistMonitorTarget,
         ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let target_node = parse_node_name(target.node_atom().as_str())?;
+        let target_node = parse_node_atom(&target.node_atom())?;
         if let Some(peer) = self.pool.get_mut(&target_node) {
             peer.conn
                 .send_demonitor_p_target(watcher, target, ref_)
@@ -4084,7 +4091,7 @@ impl DreamNode {
         local: &DreamPid,
         remote: &DreamPid,
     ) -> Result<bool, NodeCoordError> {
-        let peer_node = parse_node_name(remote.node_atom().as_str())?;
+        let peer_node = parse_node_atom(&remote.node_atom())?;
         let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
@@ -4107,7 +4114,7 @@ impl DreamNode {
         watcher: &DreamPid,
         ref_: &DreamRef,
     ) -> Result<bool, NodeCoordError> {
-        let peer_node = parse_node_name(watcher.node_atom().as_str())?;
+        let peer_node = parse_node_atom(&watcher.node_atom())?;
         let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
@@ -4568,11 +4575,13 @@ impl DreamNode {
 
     fn retry_peer_teardowns(&mut self, inbox: &DistInboxSender) -> Result<(), NodeCoordError> {
         let mut pending = Vec::new();
-        pending
-            .try_reserve_exact(self.pool.len())
-            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
         for (node, peer) in &self.pool {
             if let Some(cause) = peer.pending_teardown {
+                if pending.is_empty() {
+                    pending
+                        .try_reserve_exact(self.pool.len())
+                        .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+                }
                 pending.push((node.clone(), cause));
             }
         }

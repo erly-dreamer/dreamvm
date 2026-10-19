@@ -2666,7 +2666,7 @@ fn selected_dist_wire_target(
             node,
             priority,
         } => Some((
-            NodeName::parse(node.atom().as_str()).ok()?,
+            NodeName::from_atom(node.atom().clone()).ok()?,
             PreparedDistSendTarget::RegName {
                 name: name.atom().clone(),
                 priority: *priority,
@@ -3829,7 +3829,7 @@ pub(crate) async fn flush_dist_demonitor(
     inbox: &DistInboxSender,
 ) {
     let target_node = entry.target.node_atom();
-    let peer_node = NodeName::parse(target_node.as_str()).ok();
+    let peer_node = NodeName::from_atom(target_node.clone()).ok();
     match node
         .send_demonitor_p_target(&entry.watcher, &entry.target, &entry.ref_)
         .await

@@ -1806,6 +1806,7 @@ dependencies = [
  "erly-node-tokio",
  "erly-symbols",
  "futures-util",
+ "pin-project-lite",
  "thiserror",
  "tokio",
  "tracing",

@@ -1161,16 +1161,12 @@ fn connect_edge(
 fn await_full_mesh(
     members: &[(NodeName, DistributionControl)],
 ) -> Result<(), LocalClusterStartError> {
+    let mut sorted_members: Vec<&NodeName> = members.iter().map(|(peer, _)| peer).collect();
+    sorted_members.sort();
     let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
     loop {
         let mut incomplete = None;
         for (name, control) in members {
-            let mut expected = members
-                .iter()
-                .filter(|(peer, _)| peer != name)
-                .map(|(peer, _)| peer.clone())
-                .collect::<Vec<_>>();
-            expected.sort();
             let mut observed = match control.connected_nodes(TOPOLOGY_OPERATION_TIMEOUT) {
                 Ok(observed) => observed,
                 Err(DistributionControlError::Timeout) => {
@@ -1188,8 +1184,11 @@ fn await_full_mesh(
             };
             observed.retain(|peer| members.iter().any(|(member, _)| member == peer));
             observed.sort();
-            if observed != expected {
-                incomplete = Some((name.clone(), expected, observed));
+            if !observed
+                .iter()
+                .eq(sorted_members.iter().copied().filter(|&peer| peer != name))
+            {
+                incomplete = Some((name.clone(), observed));
                 break;
             }
         }
@@ -1197,7 +1196,13 @@ fn await_full_mesh(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let (node, expected, observed) = incomplete.expect("checked as incomplete");
+            let (node, observed) = incomplete.expect("checked as incomplete");
+            let expected = sorted_members
+                .iter()
+                .copied()
+                .filter(|&peer| peer != &node)
+                .cloned()
+                .collect();
             return Err(LocalClusterStartError::TopologyTimeout {
                 node,
                 expected,

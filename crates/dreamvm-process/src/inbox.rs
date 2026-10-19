@@ -3097,7 +3097,8 @@ impl Inbox {
         generation: core::num::NonZeroU64,
         signal: Signal,
     ) -> Result<(), Signal> {
-        let mut entries = self.entries.iter_mut();
+        self.debug_assert_signal_floor();
+        let mut entries = self.entries.iter_mut().skip(self.signal_floor);
         let Some(slot) = entries.find_map(|entry| match entry {
             InboxEntry::Signal(slot)
                 if matches!(
