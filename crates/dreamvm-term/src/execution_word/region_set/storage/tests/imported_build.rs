@@ -4298,7 +4298,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
     assert!(matches!(
-        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
         Err(RegionSetCollectionRejection::LiteralSourceNotReady)
     ));
     assert!(matches!(
@@ -4307,12 +4307,12 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     ));
     release.retire();
     assert_eq!(
-        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
         Ok(true)
     );
     let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
     assert_eq!(
-        empty.contains_retired_persistent_literals(&domain.lease, &release),
+        empty.contains_retired_persistent_literal_references(&domain.lease, &[], &release),
         Ok(false)
     );
     empty.close();
@@ -4392,7 +4392,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     }
     let physical = owner.scan_binary_vheap(&roots).unwrap();
     assert_eq!(
-        owner.contains_retired_persistent_literals(&domain.lease, &release),
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
         Ok(false)
     );
     assert_eq!(
@@ -4508,8 +4508,14 @@ fn prepared_persistent_message_rechecks_retirement_before_install() {
             incoming.is_none(),
             "Message occurrences copy while the ordinary import preserves aliases"
         );
+        let mut complete = previous.into_vec();
+        complete.extend_from_slice(&late.exported_roots);
         assert_eq!(
-            owner.contains_retired_persistent_literals(&domain.lease, &release),
+            owner.contains_retired_persistent_literal_references(
+                &domain.lease,
+                &complete,
+                &release
+            ),
             Ok(false)
         );
         for word in late.exported_roots {
@@ -6131,7 +6137,11 @@ fn imported_store_map_reuses_its_original_binary_shell(persistent: bool, borrowe
             assert_eq!(release.original_area_words(), Ok(None));
             release.retire();
             assert_eq!(
-                owner.contains_retired_persistent_literals(&domain.lease, &release),
+                owner.contains_retired_persistent_literal_references(
+                    &domain.lease,
+                    &roots,
+                    &release
+                ),
                 Ok(false)
             );
         }

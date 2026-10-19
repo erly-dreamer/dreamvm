@@ -244,21 +244,6 @@ impl ProcessTermScope<'_> {
         }))
     }
 
-    /// Inspect actual installed references before selecting a literal Major.
-    ///
-    /// # Errors
-    /// Returns a foreign, published or malformed original source.
-    #[doc(hidden)]
-    pub fn contains_retired_persistent_literals(
-        &self,
-        lease: &SchedulerTermLease,
-        source: &dreamvm_term::ResidentPersistentTermRelease,
-    ) -> Result<bool, RegionSetCollectionRejection> {
-        self.heap
-            .region_set
-            .contains_retired_persistent_literals(lease, source)
-    }
-
     /// Copy the retired source under the original complete root admission.
     ///
     /// The caller retains its completed ordinary Major and exclusive owner

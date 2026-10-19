@@ -7171,12 +7171,18 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
         .into_parts();
     let release = release.unwrap();
     release.retire();
+    // Only semantic immediate children remain. The actual residual predicate
+    // declines Major before any collection removes hidden literal backing.
+    assert_eq!(
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+        Ok(false),
+    );
     owner
         .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
         .unwrap();
     assert!(
         !owner
-            .contains_retired_persistent_literals(&domain.lease, &release)
+            .contains_retired_persistent_literal_references(&domain.lease, &roots, &release)
             .unwrap()
     );
     owner

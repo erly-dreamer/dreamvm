@@ -7830,13 +7830,9 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                             );
                         })
                         .unwrap();
-                        assert_eq!(
-                            heap.contains_retired_persistent_literals(
-                                kernel.state.term_domain_lease(),
-                                &source
-                            ),
-                            Ok(false)
-                        );
+                        // This law installs only the selected persistent source.
+                        // Its completed resident copy removes every such origin.
+                        assert!(!heap.has_persistent_literal_origins());
                         assert!(heap.observation().old_len > 0);
                     })
                     .unwrap();
