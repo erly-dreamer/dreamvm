@@ -8957,7 +8957,7 @@ fn selected_dynamic_mfa_requires_register_restore(
 fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>) -> bool {
     matches!(
         step,
-        Err(InterpError::ProcessBifSettlementReady { .. }
+        Err(InterpError::ProcessBifSettlementReady
             | InterpError::PersistentTermSettlementRequested { .. }
             | InterpError::EtsSettlementRequested { .. }
             | InterpError::LexicalSemanticWorkspaceRequested { .. }
@@ -10475,7 +10475,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.save_dispatch_module();
                     return Err(e);
                 }
-                Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady { .. })) => {
+                Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady)) => {
                     // The completed original call owns its destination and
                     // continuation; it never re-executes this source opcode.
                     *self.process.gates.paid_call_source_mut() = None;

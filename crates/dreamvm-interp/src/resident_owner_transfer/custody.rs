@@ -10329,7 +10329,7 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 InterpErrorOwnerForwardStorage::BinaryMatchConstructionRequested {},
                 InterpErrorOwnerInverseStorage::BinaryMatchConstructionRequested {},
             )),
-            InterpError::ProcessBifSettlementReady { .. } => Ok((
+            InterpError::ProcessBifSettlementReady => Ok((
                 InterpErrorOwnerForwardStorage::ProcessBifSettlementReady {},
                 InterpErrorOwnerInverseStorage::ProcessBifSettlementReady {},
             )),
