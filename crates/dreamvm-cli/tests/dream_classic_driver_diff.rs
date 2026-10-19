@@ -1053,3 +1053,18 @@ fn classic_tcp_owned_active_timeout_close_preserves_notice_and_reuse() {
         stock
     );
 }
+
+/// The driver linger flag survives FDOPEN independently of donor SO_LINGER.
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_fdopen_preserves_driver_linger_flush_policy() {
+    let stock = verdict(&run_descriptor_fixture("linger_flush", false));
+    assert_eq!(
+        stock,
+        "LINGER_QUEUE={true,true}\nLINGER_FLUSH={true,true,true}"
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("linger_flush", true)),
+        stock
+    );
+}

@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -966,3 +966,41 @@ timeout_owned_active(Exit) ->
             io:format("OWNED_ACTIVE_true=~0p~n",[{LinkedExit,Gone,OwnerUnlinked,true}])
     end,
     gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(Path).
+
+%% FDOPEN preserves the original driver linger flag, not the donor option.
+linger_flush() ->
+    Total=1048576,
+    P=filename:join(filename:dirname(code:which(?MODULE)),"linger"),
+    {L1,C1,A1,F1}=linger_pair(P++"1",Total),
+    {L2,C2,A2,F2}=linger_pair(P++"2",Total),
+    {ok,W}=prim_inet:fdopen(tcp,local,stream,F1),
+    ok=prim_inet:setopts(W,[{mode,binary},{active,false},{linger,{false,0}}]),
+    ok=prim_inet:setopts(C2,[{linger,{true,0}},{sndbuf,1024}]),
+    [1]=port_control(W,16#03f1a30d,<<5,1,F2:32,1:32>>),
+    {ok,[{linger,{true,0}}]}=prim_inet:getopts(W,[linger]),
+    R=make_ref(),T=term_to_binary(R,[local]),
+    true=erlang:port_command(W,[<<(byte_size(T)):16,T/binary>>,binary:copy(<<113>>,Total)],[nosuspend]),
+    ok=receive {inet_reply,W,V,R}->V after 3000->missing end,
+    {queue_size,Q}=erlang:port_info(W,queue_size),true=(Q>0 andalso Q<Total),
+    io:format("LINGER_QUEUE=~0p~n",[{Q>0,Total-Q>0}]),
+    M=monitor(port,W),ok=prim_inet:close(W),
+    receive {'DOWN',M,port,W,normal}->ok after 3000->error(close_missing) end,
+    ok=linger_bytes(A2,<<>>,Total,Total-Q),
+    ok=gen_tcp:send(C1,<<"old">>),{ok,<<"old">>}=gen_tcp:recv(A1,3,3000),
+    ok=gen_tcp:send(C2,<<"alive">>),{ok,<<"alive">>}=gen_tcp:recv(A2,5,3000),
+    io:format("LINGER_FLUSH={true,true,true}~n",[]),
+    clean(L1,C1,A1),clean(L2,C2,A2),ok=file:delete(P++"1"),ok=file:delete(P++"2").
+
+linger_pair(P,Total) ->
+    {ok,L}=gen_tcp:listen(0,[binary,{active,false},{buffer,Total},{ifaddr,{local,P}}]),
+    {ok,C}=gen_tcp:connect({local,P},0,[binary,{active,false}],3000),
+    {ok,A}=gen_tcp:accept(L,3000),{ok,F}=prim_inet:getfd(C),{L,C,A,F}.
+
+linger_bytes(_A,Acc,Total,_Physical) when byte_size(Acc)=:=Total ->
+    true=(Acc=:=binary:copy(<<113>>,Total)),ok;
+linger_bytes(A,Acc,Total,Physical) ->
+    case gen_tcp:recv(A,0,3000) of
+        {ok,B}->true=(byte_size(Acc)+byte_size(B)=<Total),
+            linger_bytes(A,<<Acc/binary,B/binary>>,Total,Physical);
+        Other->error({linger_flush,Other,byte_size(Acc),Total,Physical})
+    end.
