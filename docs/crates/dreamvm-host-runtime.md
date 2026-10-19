@@ -183,6 +183,15 @@ shuts it down, and assembly creates a fresh host after the new incarnation is
 active. This explicit recreation rule prevents stale local identities from
 being accepted after a node restart.
 
+The managed scope also serves the local `'$gen_call'` group-subscription form
+used by `Fiber::pg_monitor`. It admits only a live resident caller in this VM,
+reuses the scope registry's monitor and snapshot, and removes the subscription
+when that caller exits. This is a local group adapter, not a complete OTP
+`data_publisher` protocol implementation. Foreign or retired callers are
+refused with the adapter's `{error, {pg_error, host}}` reply when the original
+gen-call route can still deliver it; this managed-host error is not OTP's
+lexical `pg:monitor/2` error.
+
 ## Compile-time capabilities
 
 The crate has two additive feature levels:

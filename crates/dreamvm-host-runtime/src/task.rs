@@ -90,7 +90,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_etf::owned_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, SpawnOpts};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{ChildConfig, ChildPlan, SpawnChildRequest};
@@ -99,7 +99,7 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
 
 use erly_etf::Term as EtfTerm;
-use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
+use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, try_from_down_object};
 use erly_pg_host_core::{PgHost, PgHostError};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -272,7 +272,13 @@ pub(crate) async fn run(
                 // it as an end-of-life signal rather than spinning on a closed
                 // channel.
                 let Some(msg) = msg else { break };
-                service_inbound(&mut scopes, &subscribers, &event_tx, msg);
+                service_inbound(
+                    &mut scopes,
+                    &mut subscribers,
+                    &wiring.host_op_tx,
+                    &event_tx,
+                    msg,
+                );
             }
         }
     }
@@ -280,7 +286,7 @@ pub(crate) async fn run(
 
 /// Route one scope process's mailbox term.
 ///
-/// Three shapes arrive here, in the order they are tried:
+/// These shapes arrive here, in the order they are tried:
 ///
 /// 1. `{'DOWN', Ref, process, Object, Reason}` -- a member (or subscriber)
 ///    monitor firing. [`PgHost::handle_event`] removes the dead pid from every
@@ -289,15 +295,18 @@ pub(crate) async fn run(
 /// 2. `{Ref, join|leave, Group, Pids}` whose `Ref` is a known subscription --
 ///    one of this host's own notifications, addressed to the scope process and
 ///    routed on to its DREAM subscriber.
-/// 3. anything else -- an inbound peer protocol term
+/// 3. a local `'$gen_call'` for `{subscribe, {group, Group}}` -- the subset
+///    used by `Fiber::pg_monitor`; its reply keeps the original gen-call tag.
+/// 4. anything else -- an inbound peer protocol term
 ///    (`discover` / `local_data` / `update`). A non-protocol term is dropped
 ///    inside the registry, as OTP's `data_publisher` drops unrecognised info.
 ///
-/// A term that does not convert to ETF is dropped: it cannot be any of the
-/// three.
+/// A term that does not convert to ETF is dropped: it cannot be any of these
+/// four shapes.
 fn service_inbound(
     scopes: &mut HashMap<Atom, ScopeState>,
-    subscribers: &HashMap<ErlRef, (ErlPid, Atom)>,
+    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
+    host_op_tx: &HostOpSender,
     event_tx: &StdSender<HostEvent>,
     inbound: ScopeInbound,
 ) {
@@ -326,7 +335,87 @@ fn service_inbound(
         });
         return;
     }
+
+    if let Some(envelope) = GenCallEnvelope::try_from_term(&etf)
+        && is_subscribe_request(&envelope.request)
+    {
+        let group = subscription_group(&envelope.request);
+        let subscriber_is_live = host_op_tx.has_live_pid_directory_entry(&envelope.from_pid);
+        let scope_is_live = host_op_tx.has_live_pid_directory_entry(&state.pid.to_erly());
+
+        let reply = match (group, subscriber_is_live, scope_is_live) {
+            (Some(group), true, true) => {
+                match monitor_group(state, subscribers, envelope.from_pid.clone(), scope, group) {
+                    Ok((ref_, members)) => EtfTerm::Tuple(vec![
+                        EtfTerm::Reference(ref_),
+                        EtfTerm::List {
+                            elements: members.into_iter().map(EtfTerm::Pid).collect(),
+                            tail: Box::new(EtfTerm::Nil),
+                        },
+                    ]),
+                    Err(_) => managed_subscription_error(),
+                }
+            }
+            _ => managed_subscription_error(),
+        };
+        // The host owns no reply mailbox authority of its own. The substrate
+        // routes this through the caller's exact original Mref/alias tag.
+        let _ = state.tx.reply_gen_call(&envelope, reply);
+        return;
+    }
+
     let _ = state.pg.handle_peer_message(&mut state.tx, &etf);
+}
+
+fn is_subscribe_request(request: &EtfTerm) -> bool {
+    matches!(request, EtfTerm::Tuple(parts) if parts.len() == 2
+        && matches!(&parts[0], EtfTerm::Atom(name) if name.as_str() == "subscribe"))
+}
+
+fn subscription_group(request: &EtfTerm) -> Option<EtfTerm> {
+    let EtfTerm::Tuple(parts) = request else {
+        return None;
+    };
+    if parts.len() != 2 || !matches!(&parts[0], EtfTerm::Atom(name) if name.as_str() == "subscribe")
+    {
+        return None;
+    }
+    let EtfTerm::Tuple(subscription) = &parts[1] else {
+        return None;
+    };
+    if subscription.len() != 2
+        || !matches!(&subscription[0], EtfTerm::Atom(kind) if kind.as_str() == "group")
+    {
+        return None;
+    }
+    Some(subscription[1].clone())
+}
+
+fn managed_subscription_error() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("error")),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("pg_error")),
+            EtfTerm::Atom(Atom::known("host")),
+        ]),
+    ])
+}
+
+fn monitor_group(
+    state: &mut ScopeState,
+    subscribers: &mut HashMap<ErlRef, (ErlPid, Atom)>,
+    subscriber: ErlPid,
+    scope: Atom,
+    group: EtfTerm,
+) -> Result<(ErlRef, Vec<ErlPid>), HostRuntimeError> {
+    let sink = state.pg.self_pid().clone();
+    match state.pg.monitor(&mut state.tx, group, sink) {
+        Ok((ref_, members)) => {
+            subscribers.insert(ref_.clone(), (subscriber, scope));
+            Ok((ref_, members))
+        }
+        Err(error) => Err(map_host_error(error, &state.tx, &[])),
+    }
 }
 
 /// Service one inbound command against the host, routing it to the scope it
@@ -413,14 +502,7 @@ async fn service_command(
                 let _ = reply.send(Err(HostRuntimeError::HostGone));
                 return;
             };
-            let sink = state.pg.self_pid().clone();
-            let result = match state.pg.monitor(&mut state.tx, group, sink) {
-                Ok((ref_, members)) => {
-                    subscribers.insert(ref_.clone(), (subscriber, scope));
-                    Ok((ref_, members))
-                }
-                Err(e) => Err(map_host_error(e, &state.tx, &[])),
-            };
+            let result = monitor_group(state, subscribers, subscriber, scope, group);
             let _ = reply.send(result);
         }
         HostCommand::Demonitor { scope, ref_, reply } => {

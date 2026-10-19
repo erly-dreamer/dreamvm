@@ -32,7 +32,10 @@ use std::{
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_node_substrate::{HostOp, HostOpSender, QuiescenceAck, QuiescenceWaitOutcome};
+use dreamvm_node_substrate::{
+    HostOp, HostOpSender, QuiescenceAck, QuiescenceWaitOutcome, SelectedHostSendSource,
+    SelectedNativeExitSource, SendDest,
+};
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{
@@ -40,7 +43,7 @@ use dreamvm_term::{
     VmIdentityRuntimeOwner,
 };
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, NodeName, Pid as ErlPid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
 use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle};
@@ -120,6 +123,15 @@ enum PgTestCommand {
         reply: mpsc::SyncSender<Option<DreamPid>>,
     },
     TakeDistSenders(mpsc::SyncSender<Vec<DreamPid>>),
+    TakeMailboxMessage {
+        pid: DreamPid,
+        reply: mpsc::SyncSender<Option<EtfTerm>>,
+    },
+    InstallChannelAlias {
+        alias: DreamRef,
+        sender: dreamvm_process::CompletionSender,
+        reply: mpsc::SyncSender<bool>,
+    },
     Shutdown,
 }
 
@@ -191,6 +203,37 @@ impl PgTestVm {
         response
             .recv()
             .expect("pg test scheduler owner answers dist observation")
+    }
+
+    fn take_mailbox_message(&self, pid: &DreamPid) -> Option<EtfTerm> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(PgTestCommand::TakeMailboxMessage {
+                pid: pid.clone(),
+                reply,
+            })
+            .expect("pg test scheduler owner accepts mailbox observation");
+        response
+            .recv()
+            .expect("pg test scheduler owner answers mailbox observation")
+    }
+
+    fn install_channel_alias(
+        &self,
+        alias: DreamRef,
+        sender: dreamvm_process::CompletionSender,
+    ) -> bool {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(PgTestCommand::InstallChannelAlias {
+                alias,
+                sender,
+                reply,
+            })
+            .expect("pg test scheduler owner accepts alias installation");
+        response
+            .recv()
+            .expect("pg test scheduler owner answers alias installation")
     }
 }
 
@@ -309,6 +352,25 @@ fn serve_pg_test_command(command: PgTestCommand, scheduler: &mut Scheduler) -> b
             let _ = reply.send(senders);
             false
         }
+        PgTestCommand::TakeMailboxMessage { pid, reply } => {
+            let message = scheduler
+                .test_take_mailbox_message(&pid)
+                .expect("pg test scheduler reads resident mailbox")
+                .map(|message| {
+                    dreamvm_etf::owned_to_etf(message)
+                        .expect("pg test mailbox message is representable as ETF")
+                });
+            let _ = reply.send(message);
+            false
+        }
+        PgTestCommand::InstallChannelAlias {
+            alias,
+            sender,
+            reply,
+        } => {
+            let _ = reply.send(scheduler.test_insert_channel_alias(alias, sender));
+            false
+        }
         PgTestCommand::Shutdown => true,
     }
 }
@@ -332,6 +394,66 @@ fn spawn_host(vm: &PgTestVm, rt: &Runtime) -> (PgHostHandle, PgHostEvents) {
     )
     .expect("host task spawns");
     (handle, events)
+}
+
+fn send_group_subscription(
+    vm: &PgTestVm,
+    transport_from: &DreamPid,
+    subscriber: &DreamPid,
+    group: EtfTerm,
+    reference_id: u32,
+) -> ErlRef {
+    let call_ref = vm
+        .identity_domain()
+        .mint_ref([reference_id, 0, 0])
+        .expect("test call reference belongs to the active identity")
+        .to_erly();
+    send_group_subscription_with_tag(
+        vm,
+        transport_from,
+        subscriber,
+        group,
+        EtfTerm::Reference(call_ref.clone()),
+    );
+    call_ref
+}
+
+fn send_group_subscription_with_tag(
+    vm: &PgTestVm,
+    transport_from: &DreamPid,
+    subscriber: &DreamPid,
+    group: EtfTerm,
+    reply_tag: EtfTerm,
+) {
+    let request = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("subscribe")),
+        EtfTerm::Tuple(vec![EtfTerm::Atom(atom("group")), group]),
+    ]);
+    let envelope = EtfTerm::Tuple(vec![
+        EtfTerm::Atom(atom("$gen_call")),
+        EtfTerm::Tuple(vec![EtfTerm::Pid(subscriber.to_erly()), reply_tag]),
+        request,
+    ]);
+    let source = SelectedHostSendSource::from_etf(&envelope, vm.identity_domain())
+        .expect("test subscription envelope is a valid selected send source");
+    vm.wiring
+        .host_op_tx
+        .send(HostOp::OffVmSendSource {
+            from: transport_from.clone(),
+            dest: SendDest::LocalName(atom("pg")),
+            source,
+        })
+        .expect("scheduler accepts the raw pg subscription send");
+}
+
+fn await_mailbox_message(vm: &PgTestVm, pid: &DreamPid) -> EtfTerm {
+    for _ in 0..200 {
+        if let Some(message) = vm.take_mailbox_message(pid) {
+            return message;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("resident mailbox did not receive the expected subscription reply");
 }
 
 /// The module's scheduler pump really drains [`HostOp`]s queued from another
@@ -732,6 +854,199 @@ fn monitor_group_only_sees_its_own_group() {
     assert_eq!(action, "join");
     assert_eq!(g, group("alpha"));
     assert_eq!(pids, vec![watched.to_erly()]);
+
+    handle.shutdown();
+}
+
+#[test]
+fn raw_group_subscription_replies_routes_updates_and_rejects_retired_from() {
+    let vm = PgTestVm::start();
+    let rt = runtime();
+    let (handle, events) = spawn_host(&vm, &rt);
+
+    let subscriber = member_pid(&vm);
+    let existing = member_pid(&vm);
+    rt.block_on(handle.join(group("raw_group"), vec![existing.clone()]))
+        .expect("seed the subscription snapshot");
+
+    assert!(
+        vm.wiring
+            .host_op_tx
+            .has_live_pid_directory_entry(&subscriber.to_erly())
+    );
+    let call_ref = send_group_subscription(&vm, &subscriber, &subscriber, group("raw_group"), 101);
+    let reply = await_mailbox_message(&vm, &subscriber);
+    let EtfTerm::Tuple(reply) = &reply else {
+        panic!("gen-call reply is a tuple: {reply:?}");
+    };
+    assert_eq!(reply.len(), 2);
+    assert_eq!(reply[0], EtfTerm::Reference(call_ref));
+    let EtfTerm::Tuple(snapshot) = &reply[1] else {
+        panic!(
+            "subscription result contains ref and snapshot: {:?}",
+            reply[1]
+        );
+    };
+    assert_eq!(snapshot.len(), 2);
+    let EtfTerm::Reference(subscription_ref) = &snapshot[0] else {
+        panic!("subscription result starts with its ref: {:?}", snapshot[0]);
+    };
+    let EtfTerm::List { elements, tail } = &snapshot[1] else {
+        panic!("group snapshot is a proper list: {:?}", snapshot[1]);
+    };
+    assert_eq!(elements, &vec![EtfTerm::Pid(existing.to_erly())]);
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
+
+    let joined = member_pid(&vm);
+    rt.block_on(handle.join(group("raw_group"), vec![joined.clone()]))
+        .expect("join after group subscription");
+    rt.block_on(handle.leave(group("raw_group"), vec![joined.clone()]))
+        .expect("leave after group subscription");
+    let notifications = await_events(&events, 50);
+    assert_eq!(notifications.len(), 2, "join and leave are both routed");
+    let (action, joined_group, pids) = decode(&notifications[0].notification);
+    assert_eq!(action, "join");
+    assert_eq!(joined_group, group("raw_group"));
+    assert_eq!(pids, vec![joined.to_erly()]);
+    let (action, left_group, pids) = decode(&notifications[1].notification);
+    assert_eq!(action, "leave");
+    assert_eq!(left_group, group("raw_group"));
+    assert_eq!(pids, vec![joined.to_erly()]);
+    assert_eq!(notifications[0].subscriber, subscriber.to_erly());
+    assert_eq!(notifications[1].subscriber, subscriber.to_erly());
+    assert!(matches!(
+        &notifications[0].notification,
+        EtfTerm::Tuple(parts) if parts.first() == Some(&EtfTerm::Reference(subscription_ref.clone()))
+    ));
+
+    vm.wiring
+        .host_op_tx
+        .send_selected_native_exit_source(subscriber.clone(), SelectedNativeExitSource::normal())
+        .expect("live test subscriber accepts normal retirement");
+    for _ in 0..200 {
+        if !vm
+            .wiring
+            .host_op_tx
+            .has_live_pid_directory_entry(&subscriber.to_erly())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !vm.wiring
+            .host_op_tx
+            .has_live_pid_directory_entry(&subscriber.to_erly()),
+        "the test caller no longer has a live PID directory entry before the stale request"
+    );
+
+    // PgTestVm does not install SelectedPgService, so explicitly drive the
+    // host's existing owner-exit cleanup and wait for a later command on the
+    // same host lane before exercising the stale caller.
+    handle
+        .subscriber_down(subscriber.clone())
+        .expect("host accepts owner-exit subscription cleanup");
+    rt.block_on(handle.get_members(group("raw_group")))
+        .expect("get_members acknowledges the earlier owner-exit cleanup");
+
+    // A live channel alias keeps the stale caller's refusal observable after
+    // its pid has left the directory.
+    let transport = member_pid(&vm);
+    let alias = vm
+        .identity_domain()
+        .mint_ref([104, 0, 0])
+        .expect("test reply alias belongs to the active identity");
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    assert!(vm.install_channel_alias(
+        alias.clone(),
+        dreamvm_process::CompletionSender::new_owned(move |term| {
+            let reply = dreamvm_etf::owned_to_etf(term)
+                .expect("managed subscription response is representable as ETF");
+            let _ = reply_tx.send(reply);
+        }),
+    ));
+    let alias_tag = EtfTerm::List {
+        elements: vec![EtfTerm::Atom(atom("alias"))],
+        tail: Box::new(EtfTerm::Reference(alias.to_erly())),
+    };
+    send_group_subscription_with_tag(
+        &vm,
+        &transport,
+        &subscriber,
+        group("retired_group"),
+        alias_tag.clone(),
+    );
+    let stale_reply = reply_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("stale local caller receives a managed refusal through its alias");
+    assert_eq!(
+        stale_reply,
+        EtfTerm::Tuple(vec![
+            alias_tag,
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("error")),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("pg_error")),
+                    EtfTerm::Atom(atom("host")),
+                ]),
+            ]),
+        ])
+    );
+
+    let marker_subscriber = member_pid(&vm);
+    let marker_call_ref = send_group_subscription(
+        &vm,
+        &marker_subscriber,
+        &marker_subscriber,
+        group("marker_group"),
+        105,
+    );
+    let marker_reply = await_mailbox_message(&vm, &marker_subscriber);
+    let EtfTerm::Tuple(marker_reply) = &marker_reply else {
+        panic!("live marker subscription reply is a tuple: {marker_reply:?}");
+    };
+    assert_eq!(marker_reply.len(), 2);
+    assert_eq!(marker_reply[0], EtfTerm::Reference(marker_call_ref));
+    let EtfTerm::Tuple(marker_snapshot) = &marker_reply[1] else {
+        panic!("live marker snapshot is a tuple: {:?}", marker_reply[1]);
+    };
+    assert_eq!(marker_snapshot.len(), 2);
+    assert!(matches!(&marker_snapshot[0], EtfTerm::Reference(_)));
+    assert_eq!(
+        marker_snapshot[1],
+        EtfTerm::Nil,
+        "empty group snapshot is encoded as the canonical nil term"
+    );
+
+    rt.block_on(handle.join(group("retired_group"), vec![member_pid(&vm)]))
+        .expect("join after the stale subscription was refused");
+    let marker_member = member_pid(&vm);
+    rt.block_on(handle.join(group("marker_group"), vec![marker_member.clone()]))
+        .expect("live marker receives a later ordered notification");
+
+    let mut after_refusal = Vec::new();
+    for _ in 0..50 {
+        after_refusal.extend(events.drain());
+        if after_refusal.iter().any(|event| {
+            let (action, notified_group, pids) = decode(&event.notification);
+            action == "join"
+                && notified_group == group("marker_group")
+                && pids == vec![marker_member.to_erly()]
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        after_refusal.len(),
+        1,
+        "only the live marker notification arrives after the stale refusal"
+    );
+    let (action, notified_group, pids) = decode(&after_refusal[0].notification);
+    assert_eq!(action, "join");
+    assert_eq!(notified_group, group("marker_group"));
+    assert_eq!(pids, vec![marker_member.to_erly()]);
+    assert_eq!(after_refusal[0].subscriber, marker_subscriber.to_erly());
 
     handle.shutdown();
 }

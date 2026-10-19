@@ -10,6 +10,12 @@ This crate registers the ordinary lexical `pg` providers for `join/3`,
 `pg.beam` remains responsible for convenience wrappers. There is no owning
 `Term` dispatch table or alternate crate composition.
 
+The registered scope also accepts the local `{subscribe, {group, Group}}`
+GenCall used by `Fiber::pg_monitor`. It uses the same `PgHost` snapshot and
+subscriber monitor as the lexical `monitor/2` provider, then routes membership
+deltas through the existing host event path. This local adapter does not
+implement the full OTP `data_publisher` protocol.
+
 A distributed VM installs one `SelectedPgService` through its single-assignment
 `VmServices` slot after the final node identity is established. The service
 retains the real supervised `PgHostHandle`, its exact identity domain, and the

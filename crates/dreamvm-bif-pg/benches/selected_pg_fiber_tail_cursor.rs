@@ -1,3 +1,5 @@
+//! Fixed-work benchmark for real PG batches delivered through Fiber receive.
+
 #[path = "../tests/support/selected_pg_fiber.rs"]
 mod selected_pg_fiber;
 

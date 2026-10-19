@@ -1,3 +1,7 @@
+//! Integration check for real host-backed PG batches through Fiber receive.
+//! The test drives the installed service, scheduler mailbox, and selected
+//! notification classifier, then verifies the exact decoded batch result.
+
 #[path = "support/selected_pg_fiber.rs"]
 mod selected_pg_fiber;
 

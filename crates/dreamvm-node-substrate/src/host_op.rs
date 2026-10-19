@@ -1173,6 +1173,27 @@ impl HostOpSender {
         self
     }
 
+    /// Whether `pid` has an exact local live entry in the sender's original
+    /// PID directory at this instant. The directory treats published
+    /// `PendingSpawn`, `Active`, and `Moving` entries as live.
+    ///
+    /// This is a point-in-time directory observation for host adapters that
+    /// must order a synchronous local admission against already-published
+    /// process retirement. It is not a lease and is not a general
+    /// `is_process_alive/1` oracle.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_live_pid_directory_entry(&self, pid: &erly_symbols::Pid) -> bool {
+        let Some(directory) = self.pid_directory.as_ref() else {
+            return false;
+        };
+        let Ok(pid) = self.identity_domain().classify_pid(pid.clone(), None) else {
+            return false;
+        };
+        pid.local_parts(self.identity_domain()).is_some()
+            && directory.directory_generation(&pid).is_some()
+    }
+
     pub(crate) fn pid_directory_handle(&self) -> Option<std::sync::Arc<PidDirectory>> {
         self.pid_directory.as_ref().map(std::sync::Arc::clone)
     }
