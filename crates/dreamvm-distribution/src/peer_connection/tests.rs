@@ -2476,9 +2476,18 @@ async fn inbound_pid_monitor_reservation_refusal_retries_without_publication() {
         .expect("prepared monitor admission can be refused before publication");
     assert!(matches!(failure.error, DistError::InboundStorageCapacity));
     assert!(failure.unadmitted_events.is_empty());
-    assert!(receiver.drain().is_empty(), "the refused monitor was not published");
-    assert!(peer.dist_monitors.is_empty(), "the refused monitor was not committed");
-    assert!(peer.retained_head.is_some(), "the exact inbound frame is retained");
+    assert!(
+        receiver.drain().is_empty(),
+        "the refused monitor was not published"
+    );
+    assert!(
+        peer.dist_monitors.is_empty(),
+        "the refused monitor was not committed"
+    );
+    assert!(
+        peer.retained_head.is_some(),
+        "the exact inbound frame is retained"
+    );
     assert!(peer.retained_projection.as_ref().unwrap().event.is_some());
 
     let retried = peer

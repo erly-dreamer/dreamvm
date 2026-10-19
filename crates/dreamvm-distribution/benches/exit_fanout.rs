@@ -434,12 +434,7 @@ fn inbound_monitor_records(
             let reference_id = if duplicates { 1 } else { index as u32 + 1 };
             let reference = ErlRef::new(remote_node.clone(), 1, &[reference_id])
                 .expect("valid fixed inbound monitor ref");
-            let watcher = ErlPid::new(
-                remote_node.clone(),
-                10_000 + index as u32,
-                0,
-                1,
-            );
+            let watcher = ErlPid::new(remote_node.clone(), 10_000 + index as u32, 0, 1);
             (reference, watcher)
         })
         .collect()
@@ -479,7 +474,10 @@ async fn admit_inbound_monitors(
     let deadline = Instant::now() + WORKLOAD_DEADLINE;
     let mut routed = 0;
     while routed < population {
-        assert!(Instant::now() < deadline, "inbound monitor admission timed out");
+        assert!(
+            Instant::now() < deadline,
+            "inbound monitor admission timed out"
+        );
         let events = receiver
             .poll_events(READ_WINDOW)
             .await
@@ -503,12 +501,7 @@ async fn admit_inbound_monitors(
             .take_front()
             .expect("inbound monitor reaches the scheduler inbox");
         match (pid_target, event) {
-            (
-                true,
-                DreamDistEvent::MonitorP {
-                    to, ref_, by, ..
-                },
-            ) => {
+            (true, DreamDistEvent::MonitorP { to, ref_, by, .. }) => {
                 assert_eq!(to, context.target, "local pid target is retained");
                 assert_eq!(ref_.to_erly(), *reference, "wire ref is retained");
                 assert_eq!(by.to_erly(), *watcher, "remote watcher is retained");
@@ -587,7 +580,10 @@ async fn demonitor_inbound_monitor(
         ),
         "the PID target and ref reach the inbox in order"
     );
-    assert!(context.inbox.take_front().is_none(), "one demonitor event only");
+    assert!(
+        context.inbox.take_front().is_none(),
+        "one demonitor event only"
+    );
     assert_eq!(receiver.dist_monitors.len(), population_after);
     assert!(
         !receiver.dist_monitors.contains(reference),
@@ -822,7 +818,10 @@ async fn run_inbound_monitor_workload(
                         "the queued monitor ref is removed exactly once"
                     );
                 }
-                assert!(receiver.dist_monitors.is_empty(), "noproc replies retire rows");
+                assert!(
+                    receiver.dist_monitors.is_empty(),
+                    "noproc replies retire rows"
+                );
                 fixture.records.clone()
             }
             InboundMonitorWorkload::DuplicateNameReply => {
@@ -839,7 +838,10 @@ async fn run_inbound_monitor_workload(
                     );
                     responses.push((reference, watcher));
                 }
-                assert!(receiver.dist_monitors.is_empty(), "duplicate replies retire all rows");
+                assert!(
+                    receiver.dist_monitors.is_empty(),
+                    "duplicate replies retire all rows"
+                );
                 responses
             }
         };
@@ -863,7 +865,10 @@ async fn run_inbound_monitor_workload(
             &mut digest,
         )
         .await;
-        assert!(receiver.dist_monitors.is_empty(), "cohort leaves no receiver rows");
+        assert!(
+            receiver.dist_monitors.is_empty(),
+            "cohort leaves no receiver rows"
+        );
         assert!(
             sender.local_monitors.len() <= population,
             "reused refs keep sender-side bookkeeping bounded across cohorts"
@@ -887,7 +892,11 @@ async fn run_inbound_monitor_workload(
     } else if matches!(workload, InboundMonitorWorkload::PidDemonitorThenExit) {
         println!(
             "row={} population={} admitted={} demonitored={} completed={}",
-            workload.label(), population, total_admitted, total_demonitored, total_completed
+            workload.label(),
+            population,
+            total_admitted,
+            total_demonitored,
+            total_completed
         );
         println!(
             "work_digest=inbound-monitor-{}-{population}-{digest:016x}",
@@ -924,13 +933,20 @@ async fn main() {
     if let Some(workload) = monitor_workload {
         let population = args
             .next()
-            .map(|value| value.parse::<usize>().expect("monitor population is an integer"))
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .expect("monitor population is an integer")
+            })
             .expect("monitor workloads require a population argument");
         let rounds = args
             .next()
             .map(|value| value.parse::<u32>().expect("cohort count is an integer"))
             .unwrap_or(1);
-        assert!(args.next().is_none(), "unexpected inbound-monitor arguments");
+        assert!(
+            args.next().is_none(),
+            "unexpected inbound-monitor arguments"
+        );
         run_inbound_monitor_workload(workload, population, rounds).await;
         return;
     }

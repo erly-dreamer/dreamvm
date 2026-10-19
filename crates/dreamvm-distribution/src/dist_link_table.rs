@@ -30,11 +30,11 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
-#[cfg(feature = "indexed-inbound-monitors")]
-use std::collections::HashMap;
 use indexmap::IndexMap;
 use indexmap::{Equivalent, IndexSet};
 use rustc_hash::FxBuildHasher;
+#[cfg(feature = "indexed-inbound-monitors")]
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// Reservation failure from the active link-table representation.
@@ -602,11 +602,7 @@ impl DistMonitorTable {
             remote_watcher: watcher_pid,
         });
         #[cfg(feature = "indexed-inbound-monitors")]
-        Self::record_indexed_append(
-            &mut self.first_by_ref,
-            &self.monitors[index].ref_,
-            index,
-        );
+        Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
     /// Reserve one registered-name monitor request without changing its order.
@@ -631,8 +627,10 @@ impl DistMonitorTable {
     ) {
         debug_assert!(self.monitors.len() < self.monitors.capacity());
         #[cfg(feature = "indexed-inbound-monitors")]
-        debug_assert!(self.first_by_ref.contains_key(&ref_)
-            || self.first_by_ref.len() < self.first_by_ref.capacity());
+        debug_assert!(
+            self.first_by_ref.contains_key(&ref_)
+                || self.first_by_ref.len() < self.first_by_ref.capacity()
+        );
         #[cfg(feature = "indexed-inbound-monitors")]
         let index = self.monitors.len();
         self.monitors.push(RemoteMonitorEntry {
@@ -642,11 +640,7 @@ impl DistMonitorTable {
             remote_watcher: watcher_pid,
         });
         #[cfg(feature = "indexed-inbound-monitors")]
-        Self::record_indexed_append(
-            &mut self.first_by_ref,
-            &self.monitors[index].ref_,
-            index,
-        );
+        Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
     /// Record an inbound registered-name monitor before the scheduler resolves
@@ -662,11 +656,7 @@ impl DistMonitorTable {
             remote_watcher: watcher_pid,
         });
         #[cfg(feature = "indexed-inbound-monitors")]
-        Self::record_indexed_append(
-            &mut self.first_by_ref,
-            &self.monitors[index].ref_,
-            index,
-        );
+        Self::record_indexed_append(&mut self.first_by_ref, &self.monitors[index].ref_, index);
     }
 
     /// Bind an unresolved name monitor to the process selected when MONITOR_P
@@ -882,7 +872,7 @@ impl DistMonitorTable {
             entry.first = first;
             entry.count = old_count - 1;
             #[cfg(debug_assertions)]
-                self.debug_assert_ref_index_matches_rows(removed_ref);
+            self.debug_assert_ref_index_matches_rows(removed_ref);
         }
 
         if index < new_len {
@@ -2563,7 +2553,10 @@ mod tests {
         table.insert_named(a.clone(), name.clone(), duplicate_watcher.clone());
         table.insert(moved.clone(), local.clone(), moved_tail_watcher.clone());
 
-        assert!(!table.bind_named(&a, local.clone()), "the first PID row wins");
+        assert!(
+            !table.bind_named(&a, local.clone()),
+            "the first PID row wins"
+        );
         #[cfg(debug_assertions)]
         table.debug_assert_reference_index_matches_rows();
 
@@ -2572,7 +2565,10 @@ mod tests {
             .take_down(&a, noproc.clone(), false)
             .expect("the first duplicate row is removed");
         assert!(matches!(first, DistMessage::MonitorPExit { to, .. } if to == first_watcher));
-        assert!(table.bind_named(&a, local.clone()), "the remaining name row binds");
+        assert!(
+            table.bind_named(&a, local.clone()),
+            "the remaining name row binds"
+        );
         assert_eq!(
             table.first_by_ref.get(&a),
             Some(&InboundMonitorRefIndex { first: 3, count: 1 })
@@ -2588,16 +2584,24 @@ mod tests {
         let moved_first = table
             .take_down(&moved, noproc.clone(), false)
             .expect("the moved tail row is now first for its ref");
-        assert!(matches!(moved_first, DistMessage::MonitorPExit { to, .. } if to == moved_tail_watcher));
+        assert!(
+            matches!(moved_first, DistMessage::MonitorPExit { to, .. } if to == moved_tail_watcher)
+        );
         #[cfg(debug_assertions)]
         table.debug_assert_reference_index_matches_rows();
 
         table.remove(&a);
-        assert!(!table.contains(&a), "remove deletes every duplicate ref row");
+        assert!(
+            !table.contains(&a),
+            "remove deletes every duplicate ref row"
+        );
         assert!(table.contains(&b));
         table.remove_local(&local);
         assert!(!table.contains(&moved));
-        assert!(table.contains(&b), "unresolved name rows survive local removal");
+        assert!(
+            table.contains(&b),
+            "unresolved name rows survive local removal"
+        );
         assert_eq!(table.len(), 1);
         #[cfg(debug_assertions)]
         table.debug_assert_reference_index_matches_rows();
