@@ -643,15 +643,13 @@ loop_values(N, M) when N > 0 ->
 %%     reductions (proportional to node count). A flat charge keeps the deltas
 %%     ~equal (the failing-test-first signal). This is the bug `len(argN)`
 %%     could not fix: it would charge flat (1) for a nested term.
-%%   * FLAT-GUARD -- `term_to_binary/1` stays FLAT even on a 10x-larger deep
-%%     term, matching OTP 29.0.1 (which charges ~1 reduction regardless of size
-%%     -- charging it proportionally would DIVERGE from C BEAM). The Deep ratio
-%%     must stay near 1.0.
+%%   * `term_to_binary/1` is proportional too: OTP 29.0.5 bills it per term
+%%     walked, so a 10x-larger deep term charges about 10x.
 %%
 %% Returns:
 %%   {HashSmall, HashLarge,        %% phash2/1 over deep nested term, 10x
 %%    B2tSmall,  B2tLarge,         %% binary_to_term/1 over a deep term, 10x
-%%    T2bSmall,  T2bLarge}         %% term_to_binary/1 over a deep term (FLAT)
+%%    T2bSmall,  T2bLarge}         %% term_to_binary/1 over a deep term, 10x
 slope_deep() ->
     SmallDeep = deep_term(?SMALL),
     LargeDeep = deep_term(?LARGE),
@@ -690,5 +688,6 @@ loop_b2t(N, B) when N > 0 ->
 
 loop_t2b(0, _T) -> ok;
 loop_t2b(N, T) when N > 0 ->
-    _ = erlang:term_to_binary(T),
+    %% The result is consumed: erlc drops an unused term_to_binary/1 call.
+    true = is_binary(erlang:term_to_binary(T)),
     loop_t2b(N - 1, T).

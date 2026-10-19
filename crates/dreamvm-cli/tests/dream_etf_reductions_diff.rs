@@ -67,9 +67,11 @@ fn parse(output: &str) -> Rows {
         .collect()
 }
 
-/// Decode is billed in whole units of a documented size, so DREAM must agree
-/// with OTP almost exactly. Encode's unit count depends on how OTP's size pass
-/// treats lists, so it is held to a wider band.
+/// Both codecs are billed in whole units of a documented size, so DREAM must
+/// agree with OTP to rounding: the allowance is two percent or three
+/// reductions, whichever is larger; three percent for encoding, whose list
+/// cells OTP's size pass counts a few units differently. The rounding comes
+/// from where each engine splits a call into slices.
 fn within(dream: i64, otp: i64, fraction: f64) -> bool {
     let allowed = (otp as f64 * fraction).max(3.0);
     ((dream - otp) as f64).abs() <= allowed
@@ -92,14 +94,19 @@ fn etf_codecs_charge_otp_reductions() {
         let (encode, decode) = dream[name];
         // OTP bills a map's keys and values one unit each when decoding;
         // DREAM's decoder bills a term it reads and unwinds twice, which a list
-        // or tuple of leaves matches and a map does not (1.5 times OTP).
-        let decode_band = if name == "map_1000" { 0.6 } else { 0.15 };
+        // or tuple of leaves matches and a map does not (1.5 times OTP). OTP's
+        // encoder bills a flatmap's pairs a little more than DREAM's walk.
+        let (decode_band, encode_band) = if name == "map_1000" {
+            (0.6, 0.2)
+        } else {
+            (0.02, 0.03)
+        };
         if !within(decode, *otp_decode, decode_band) {
             failures.push(format!(
                 "{name}: binary_to_term charged {decode} reductions (OTP: {otp_decode})"
             ));
         }
-        if !within(encode, *otp_encode, 0.35) {
+        if !within(encode, *otp_encode, encode_band) {
             failures.push(format!(
                 "{name}: term_to_binary charged {encode} reductions (OTP: {otp_encode})"
             ));

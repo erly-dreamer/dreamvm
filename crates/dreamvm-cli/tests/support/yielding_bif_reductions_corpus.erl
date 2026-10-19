@@ -18,6 +18,8 @@ cases() ->
     Pairs = [{I, I} || I <- lists:seq(1, 20000)],
     Chars = lists:duplicate(50000, 16#e9),
     Big = lists:seq(1, 600000),
+    Tuples = [{I, I} || I <- lists:seq(1, 4000)],
+    Chain = lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, 4000)),
     [{iolist_to_binary, fun() -> iolist_to_binary(Iolist) end},
      {md5_200k, fun() -> erlang:md5(Bin) end},
      {maps_from_list, fun() -> maps:from_list(Pairs) end},
@@ -26,7 +28,12 @@ cases() ->
      {lists_reverse_600k, fun() -> lists:reverse(Big) end},
      {characters_to_binary, fun() -> unicode:characters_to_binary(Chars) end},
      {list_to_binary, fun() -> list_to_binary(Iolist) end},
-     {binary_to_list, fun() -> binary_to_list(Bin) end}].
+     {binary_to_list, fun() -> binary_to_list(Bin) end},
+     {binary_replace, fun() -> binary:replace(Bin, <<"j">>, <<"JJ">>, [global]) end},
+     {phash2_ints, fun() -> erlang:phash2(lists:seq(1, 4000)) end},
+     {phash2_tuples, fun() -> erlang:phash2(Tuples) end},
+     {phash2_chain, fun() -> erlang:phash2(Chain) end},
+     {phash2_binary, fun() -> erlang:phash2(Bin) end}].
 
 run() ->
     Reps = 5,

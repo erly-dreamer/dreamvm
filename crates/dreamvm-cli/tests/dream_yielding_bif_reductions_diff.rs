@@ -57,6 +57,64 @@ fn parse(output: &str) -> BTreeMap<String, i64> {
         .collect()
 }
 
+/// How far DREAM may sit from OTP, as a fraction, and why. A case absent from
+/// this table must agree to rounding: two percent or three reductions.
+const RESIDUALS: &[(&str, f64, &str)] = &[
+    (
+        "md5_200k",
+        0.05,
+        "DREAM bills a trailing partial round as a whole reduction",
+    ),
+    (
+        "maps_from_list",
+        0.45,
+        "OTP bills its hash-array build at about 0.8 reductions an association, DREAM one an association read",
+    ),
+    (
+        "binary_split_all",
+        0.2,
+        "OTP's single-byte search is a memchr whose per-hit cost varies with the haystack",
+    ),
+    (
+        "binary_matches",
+        0.2,
+        "OTP's Boyer-Moore search is a memchr whose per-hit cost varies with the haystack",
+    ),
+    (
+        "lists_reverse_600k",
+        0.55,
+        "OTP bills 60 cells a reduction on its allocating path and 40 on its in-heap path; DREAM bills 40",
+    ),
+    (
+        "characters_to_binary",
+        0.1,
+        "OTP bills the size pass at a fifth of a unit a character; DREAM counts it in whole slice work",
+    ),
+    (
+        "phash2_ints",
+        0.05,
+        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
+    ),
+    (
+        "phash2_chain",
+        0.2,
+        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
+    ),
+    (
+        "phash2_binary",
+        0.3,
+        "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
+    ),
+];
+
+fn allowance(name: &str, otp: i64) -> f64 {
+    let fraction = RESIDUALS
+        .iter()
+        .find(|(case, _, _)| *case == name)
+        .map_or(0.02, |(_, fraction, _)| *fraction);
+    (otp as f64 * fraction).max(3.0)
+}
+
 #[test]
 fn yielding_bifs_charge_otp_reductions() {
     let Some(otp) = support::canonical_otp() else {
@@ -71,10 +129,7 @@ fn yielding_bifs_charge_otp_reductions() {
     );
     let failures: Vec<_> = otp
         .iter()
-        .filter(|(name, otp)| {
-            let allowed = (**otp as f64 * 0.5).max(3.0);
-            ((dream[*name] - **otp) as f64).abs() > allowed
-        })
+        .filter(|(name, otp)| ((dream[*name] - **otp) as f64).abs() > allowance(name, **otp))
         .map(|(name, otp)| format!("{name}: charged {} reductions (OTP: {otp})", dream[name]))
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));

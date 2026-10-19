@@ -1197,17 +1197,16 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
 ///      constant 2 (a 2-tuple), so a `len(argN)` charge would NOT grow, only
 ///      a deep-walk-derived charge does.
 ///
-///   2. FLAT-GUARD, `term_to_binary/1` stays FLAT even on a 10x-larger deep
-///      term, matching OTP 29.0.5 (measured: small=34, large=34, ratio 1.0).
-///      OTP charges `term_to_binary` ~1 reduction regardless of term size;
-///      charging it proportionally would DIVERGE from C BEAM (BEAM-compat is
-///      non-negotiable). This guard fails if a future change wrongly makes
-///      `term_to_binary` size-proportional.
+///   2. `term_to_binary/1` is proportional too. OTP bills it per term walked
+///      (`TERM_TO_BINARY_LOOP_FACTOR`), so a 10x-larger deep term charges about
+///      10x. A flat charge here would diverge from C BEAM.
 ///
-/// OTP 29.0.5 reference (same fixture, NOT asserted equal):
-///   phash2:         small ~1444  large ~14105 (ratio ~9.8)
-///   binary_to_term: small ~6551  large ~14608 (ratio ~2.2)
-///   term_to_binary: small ~34    large ~34    (ratio ~1.0 , FLAT)
+/// OTP 29.0.5 reference (same fixture, a loop of 30 calls, NOT asserted equal;
+/// `dream_etf_reductions_diff` and `dream_yielding_bif_reductions_diff` pin
+/// the exact rates):
+///   phash2:         small ~2464  large ~23554 (ratio ~9.6)
+///   binary_to_term: small ~5404  large ~26931 (ratio ~5.0)
+///   term_to_binary: small ~5734  large ~56616 (ratio ~9.9)
 #[test]
 fn reductions_grow_with_deep_term_size_for_walk_bifs() {
     let mut vm = build_vm();
@@ -1236,18 +1235,13 @@ fn reductions_grow_with_deep_term_size_for_walk_bifs() {
         );
     }
 
-    // FLAT-GUARD: term_to_binary must stay flat (OTP charges ~1 reduction
-    // regardless of size). The deltas across a 10x-larger deep term must stay
-    // within a tight band of each other, a clear growth would mean DREAM has
-    // wrongly made term_to_binary size-proportional, diverging from C BEAM.
+    // term_to_binary is billed per term walked, as binary_to_term is.
     let (t2b_small, t2b_large) = (int(&e[4]), int(&e[5]));
     assert!(
-        t2b_large < t2b_small * 3 / 2 + 4,
-        "term_to_binary/1 must stay FLAT across a 10x-larger deep term to match \
-         OTP 29.0.5 (small={t2b_small}, large={t2b_large}, ratio={:.2}). A \
-         materially larger LARGE delta means it was wrongly made \
-         size-proportional, OTP charges ~1 reduction regardless of term size, \
-         so a proportional charge here DIVERGES from C BEAM.",
+        t2b_large * MARGIN_DEN > t2b_small * MARGIN_NUM,
+        "term_to_binary/1 must GROW with deep term size to match OTP 29.0.5, \
+         which bills it per term walked (small={t2b_small}, large={t2b_large}, \
+         ratio={:.2}).",
         t2b_large as f64 / t2b_small.max(1) as f64
     );
 }
