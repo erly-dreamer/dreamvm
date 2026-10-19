@@ -699,6 +699,26 @@ impl ClassicPortResource {
         crate::resource::stop_output_flush(&inner);
     }
 
+    /// Release the value of this closed canonical resource at final retirement.
+    /// A flushing Port keeps that same value available for scheduled queries.
+    #[doc(hidden)]
+    pub fn finish_output_flush(&self) {
+        let ClassicResource::Connected(resource) = &self.resource else {
+            return;
+        };
+        let closed = resource
+            .with_value(|state| {
+                state
+                    .inner()
+                    .closed
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .unwrap_or(false);
+        if closed {
+            crate::tcp::mark_closed(&self.as_resource_ref());
+        }
+    }
+
     /// Whether the original ordinary output still owns accepted bytes.
     #[doc(hidden)]
     #[must_use]
@@ -1068,7 +1088,11 @@ impl ClassicPortResource {
             }
         }
         let reference = self.as_resource_ref();
-        contain(&mut || crate::tcp::mark_closed(&reference));
+        // ResourceRef::close drops the value, not just its public admission.
+        // Keep this same value until the original accepted output drains.
+        if !self.output_flush_pending() {
+            contain(&mut || crate::tcp::mark_closed(&reference));
+        }
         contain(&mut || {
             crate::tcp::notify_retained_socket_down(
                 &self.monitors,

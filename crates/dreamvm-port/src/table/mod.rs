@@ -387,8 +387,11 @@ impl Drop for PortTable {
             let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 resource.stop_output_flush();
             }));
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resource.finish_output_flush();
+            }));
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resource)));
-            for incident in [close.err(), stopped.err(), retired.err()]
+            for incident in [close.err(), stopped.err(), finished.err(), retired.err()]
                 .into_iter()
                 .flatten()
             {

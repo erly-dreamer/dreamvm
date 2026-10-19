@@ -243,6 +243,13 @@ impl SelectedPortRetirement {
         retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || drop(port_data),
         )));
+        if let Some(resource) = classic_resource.as_ref() {
+            retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || {
+                    resource.finish_output_flush();
+                },
+            )));
+        }
         retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || drop(classic_resource),
         )));

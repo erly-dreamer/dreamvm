@@ -3059,3 +3059,62 @@ async fn closing_output_wakes_home_after_final_write_cancel_or_clear() {
         );
     }
 }
+
+#[tokio::test]
+async fn canonical_close_keeps_same_resource_until_output_retirement() {
+    struct ClosingMembership;
+    impl dreamvm_resources::port_membership::SelectedPortMembership for ClosingMembership {
+        fn is_live(&self, _: u64) -> bool {
+            false
+        }
+        fn linked_ports(&self, _: &dreamvm_term::Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+            Ok(Vec::new())
+        }
+    }
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let port = domain.mint_port(1).unwrap();
+    let owner = domain.mint_pid(1, 0).unwrap();
+    let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let resource = dreamvm_resources::Resource::new_unregistered(
+        SocketState::new(
+            crate::resource::AcceptedStream::Unix(sender),
+            Some(owner),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap(),
+    );
+    let inner = resource.with_value(SocketState::clone_inner).unwrap();
+    loop {
+        match inner.socket_fd.try_write(&[7; 4096]) {
+            Ok(n) => assert!(n > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            result => panic!("original physical output: {result:?}"),
+        }
+    }
+    let pending = crate::resource::PendingSocketSend::admit(&inner, 3).unwrap();
+    let canonical = crate::ClassicPortResource::from_resource_ref(
+        &resource.as_resource_ref(),
+        crate::ClassicBirthRegistry::Tcp(Arc::new(crate::tcp::TcpRegistry::new())),
+        port,
+        domain.clone(),
+        Arc::new(ClosingMembership),
+        Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+        Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
+    )
+    .unwrap();
+    let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+    canonical.close_with_reason(&normal, &normal).unwrap();
+    assert!(resource.with_value(|_| ()).is_ok());
+    assert!(canonical.output_flush_pending());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    assert!(canonical.retain_output_flush(&notify));
+    drop(pending);
+    tokio::time::timeout(std::time::Duration::from_secs(3), notify.notified())
+        .await
+        .unwrap();
+    assert!(!canonical.output_flush_pending());
+    canonical.finish_output_flush();
+    assert!(resource.with_value(|_| ()).is_err());
+    assert!(canonical.as_resource_ref().is_closed());
+}
