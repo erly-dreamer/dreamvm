@@ -398,17 +398,19 @@ fn selected_collections_settle_all_five_binary_vheap_words_from_physical_totals(
         .unwrap();
         assert_eq!(heap.observation().cold_allocation_words, 0);
         assert!(!heap.observation().cold_allocation_pressure);
+        let settled = heap.observation();
         assert_eq!(after.min_bin_vheap_size, 75_113);
         assert_eq!(after.bin_vheap_size, 75_113);
         match kind {
             RegionSetCollectionKind::Minor => {
-                // A binary allocated after the last collection lies above the
-                // high-water mark, so a first minor collection leaves it in the
-                // young virtual heap, as the pinned OTP reports for the same
-                // sequence (bin_vheap_size 8, bin_old_vheap_size 0).
+                // A fresh binary above the high-water mark stays young in the
+                // first Minor, as in the pinned OTP. That collection establishes
+                // the mature prefix; the second Minor promotes the survivor.
                 assert_eq!(after.bin_vheap, 65 / core::mem::size_of::<usize>());
                 assert_eq!(after.bin_old_vheap, 0);
                 assert_eq!(after.bin_old_vheap_size, dreamvm_gc::BIN_VH_MIN_SIZE);
+                assert_eq!(settled.bin_vheap, 0);
+                assert_eq!(settled.bin_old_vheap, 65 / core::mem::size_of::<usize>());
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
                 assert_eq!(after.bin_vheap, 65 / core::mem::size_of::<usize>());

@@ -492,6 +492,13 @@ old space. Newer live allocations remain young and become survivors for the
 next collection. Stopped growth preserves that boundary; full and hibernate
 collection reset retained objects to young survivors. This follows OTP's
 original high-water boundary for direct words and resident binary-lease slots.
+Minor binary-vheap settlement retains the prior old credit and adds only the
+actual charged young survivors promoted by the same mark. It does not replace
+that credit with the physical OLD lease census: literal relocation can create
+owned OLD leases without immediate policy credit. Full still recomputes usage
+from the complete reachable census. The retired tuple/binary owning control
+preserves zero credit after copy and Minor, then credits the retained payload
+after Full; the finite target release service remains unfinished.
 Opaque map Store payloads still use an enclosing descriptor census, which
 cannot represent the age or identity of nested binary shells shared by map
 versions. Their process-copy bindings remain unfinished in the
