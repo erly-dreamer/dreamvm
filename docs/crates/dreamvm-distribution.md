@@ -186,7 +186,14 @@ PID-target monitor admission, inbound `DEMONITOR_P` against a populated table,
 and repeated name-monitor cohorts on one peer pair. Each row validates inbox
 order, terminal frames, and an empty receiver table at the cohort barrier. The
 consumer measures the full command and covers one peer; it is not a TLS or
-cross-peer contention comparison.
+cross-peer contention comparison. Its inbox is bound to a standalone VM
+identity distinct from the loopback handshake names: both endpoints run in one
+host process, whose live-node identity registry correctly prevents the
+sender's external peer lease from being claimed again as a local distribution
+identity. The component fixture therefore exercises the real wire codec,
+inbox admission, and per-peer relationship table, while bypassing production
+node peer selection and registered-name lookup. It is not an end-to-end
+named-VM or OTP distribution qualification.
 
 The per-peer local-origin link table uses a small vector and promotes to an
 ordered index set at 32 entries, then attempts to demote at two or fewer.

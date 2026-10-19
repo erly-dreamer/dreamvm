@@ -11,7 +11,13 @@
 //! The inbound-monitor modes send real loopback `MONITOR_P` frames through a
 //! `PeerConnection`, decode and admit them to the inbox, then use ordinary
 //! binding, demonitor, noproc, or local-exit paths and validate terminal
-//! frames. `monitor-steady-bind-exit` reuses one established peer pair for
+//! frames. This component fixture binds its inbox to a standalone VM identity
+//! distinct from the two distribution handshake endpoints. It exercises the
+//! real wire codec, inbox admission, and per-peer relationship table, but
+//! bypasses production node peer selection and registered-name lookup; it is
+//! not an end-to-end named-VM or OTP distribution qualification. The handshake
+//! node names and the bound inbox identity are asserted separately in the
+//! fixture. `monitor-steady-bind-exit` reuses one established peer pair for
 //! multiple cohorts. The external command includes connection setup, frame
 //! sends, inbox publication, frame validation, and peer teardown.
 //! `monitor-pid-demonitor-exit <population>` admits PID-target rows, sends a
@@ -33,12 +39,14 @@ use dreamvm_process::DistMonitorTarget;
 use dreamvm_resources::{
     DistEvent as DreamDistEvent, DistInbox, DistInboxReceiver, DistInboxSender,
 };
-use dreamvm_term::{NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::{DistEvent, DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 const COOKIE: &str = "dreamvm_exit_fanout_bench";
+const LOOPBACK_CLIENT_NODE: &str = "fanout_client@127.0.0.1";
+const LOOPBACK_SERVER_NODE: &str = "fanout_server@127.0.0.1";
 const LINK_COUNT: usize = 8;
 const MONITOR_COUNT: usize = 8;
 const LARGE_REASON_BYTES: usize = 16 * 1024;
@@ -135,8 +143,8 @@ fn peer_ids(client_node: &NodeName, server_node: &NodeName) -> PeerIds {
 }
 
 async fn connected_peers() -> (PeerConnection, PeerConnection, PeerIds) {
-    let client_name = NodeName::parse("fanout_client@127.0.0.1").expect("client node name");
-    let server_name = NodeName::parse("fanout_server@127.0.0.1").expect("server node name");
+    let client_name = NodeName::parse(LOOPBACK_CLIENT_NODE).expect("client node name");
+    let server_name = NodeName::parse(LOOPBACK_SERVER_NODE).expect("server node name");
     let mut server = DistServer::new(server_name.as_str(), COOKIE).expect("construct server");
     let mut listener = server
         .bind_without_epmd("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -369,29 +377,51 @@ struct InboundMonitorFixture {
 
 struct InboundMonitorContext {
     target: DreamPid,
+    local_node: Atom,
     inbox_sender: DistInboxSender,
     inbox: DistInboxReceiver,
     atom_table: Arc<AtomTable>,
 }
 
 fn inbound_monitor_context(receiver: &mut PeerConnection) -> InboundMonitorContext {
+    // This benchmark keeps both ends of the loopback connection in one host
+    // process. The sender's PeerConnection already retains an external lease
+    // for the server handshake name, so the inbox uses the ordinary standalone
+    // VM identity instead of claiming that same node as local a second time.
     let domain = VmIdentityDomain::new();
-    let owner = domain
-        .begin_distribution_incarnation()
-        .expect("fresh loopback receiver domain");
-    let server_node = NodeName::parse("fanout_server@127.0.0.1").expect("valid server node");
-    let mut reservation = NodeIdentityReservation::exact(server_node, 1)
-        .expect("loopback receiver identity is unique");
-    domain
-        .activate_distribution(&owner, &mut reservation)
-        .expect("activate loopback receiver identity");
+    let local_node = domain.wire_identity().atom().clone();
+    assert_eq!(
+        receiver.peer_name().as_str(),
+        LOOPBACK_CLIENT_NODE,
+        "receiver is bound to the actual loopback client handshake peer"
+    );
+    assert_ne!(
+        local_node.as_str(),
+        LOOPBACK_CLIENT_NODE,
+        "standalone inbox identity differs from the client handshake name"
+    );
+    assert_ne!(
+        local_node.as_str(),
+        LOOPBACK_SERVER_NODE,
+        "standalone inbox identity differs from the server handshake name"
+    );
     let target = domain.mint_pid(500, 0).expect("fixed local monitor target");
+    assert!(
+        target.local_parts(&domain).is_some(),
+        "monitor target belongs to the inbox VM identity domain"
+    );
+    assert_eq!(
+        target.to_erly().node(),
+        &local_node,
+        "monitor target carries the inbox VM wire identity"
+    );
     let (inbox_sender, inbox) = DistInbox::new_in_domain(domain.clone());
     receiver
         .bind_inbound_domain(&domain)
         .expect("bind real peer to the inbox's VM domain");
     InboundMonitorContext {
         target,
+        local_node,
         inbox_sender,
         inbox,
         atom_table: Arc::new(AtomTable::new(1024)),
@@ -455,7 +485,7 @@ async fn admit_inbound_monitors(
         DistMonitorTarget::Pid(context.target.clone())
     } else {
         DistMonitorTarget::Name {
-            node: Atom::known("fanout_server@127.0.0.1"),
+            node: context.local_node.clone(),
             name: name.clone(),
         }
     };
