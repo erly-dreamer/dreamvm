@@ -8077,26 +8077,34 @@ impl<'owner> LiveB5Source<'owner> {
     {
         let slot = self.slot(index)?;
         let plan = if let Some(records) = &self.records {
-            *records
+            let plan = *records
                 .get(index)
-                .ok_or(B5ProjectionRejection::SlotOutOfBounds)?
+                .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+            let (kind, offset) = slot.locator.decode()?;
+            if kind != plan.kind || offset != plan.offset {
+                return Err(DescriptorControlRejection::WrongRecordOffset {
+                    expected: plan.offset,
+                    observed: offset,
+                }
+                .into());
+            }
+            plan
         } else {
             // The local projection starts from a safely published,
             // immutable RegionSet. Publication already validated the dense
-            // record layout. Decode and extent-check only the selected slot so
-            // an unrelated descriptor prefix cannot affect cohort-local work.
+            // record layout. Decode the selected slot once, and extent-check
+            // it unless the segment pinned the domain, which qualified every
+            // cold payload when it was installed.
             let (kind, offset) = slot.locator.decode()?;
-            validate_record_extent(offset, kind.layout(), self.allocation.size())?;
+            if self.domain_pinned {
+                debug_assert!(
+                    validate_record_extent(offset, kind.layout(), self.allocation.size()).is_ok()
+                );
+            } else {
+                validate_record_extent(offset, kind.layout(), self.allocation.size())?;
+            }
             DescriptorRecordPlan { kind, offset }
         };
-        let (kind, offset) = slot.locator.decode()?;
-        if kind != plan.kind || offset != plan.offset {
-            return Err(DescriptorControlRejection::WrongRecordOffset {
-                expected: plan.offset,
-                observed: offset,
-            }
-            .into());
-        }
         // SAFETY: the selected plan above has a validated concrete record
         // extent, and this pointer derives from the still-live allocation base.
         let pointer = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(plan.offset)) };

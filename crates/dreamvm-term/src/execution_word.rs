@@ -608,6 +608,7 @@ impl ExecutionWord {
     /// # Errors
     ///
     /// Rejects malformed and heap-private bit patterns.
+    #[inline]
     fn decode_raw(raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
         decode_execution_word(raw)
     }
@@ -623,6 +624,7 @@ impl ExecutionWord {
     /// # Errors
     ///
     /// Rejects malformed and heap-private bit patterns.
+    #[inline]
     fn decode(self) -> Result<DecodedExecutionWord, ExecutionWordError> {
         Self::decode_raw(self.raw)
     }
