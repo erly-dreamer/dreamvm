@@ -298,6 +298,24 @@ measure on focused workloads:
   strictly increasing source offset; compare `binary_search_by_key` against the
   linear scan on short (1–4 site) and large plans.
 
+## Code server primary archive entry index and Rustler dirty-handle locking
+
+Two leads in `dreamvm-code-server` and `dreamvm-rustler-shim` trade a cached index
+or atomic fast path against baseline container costs:
+
+- **Primary archive entry index (`crates/dreamvm-code-server/src/code_path.rs`):**
+  `CachedPrimaryArchive` clones `PrimaryArchiveBytes` (`Arc<[u8]>`) and walks zip
+  central-directory headers on each `contains_dir` or `list_dir_entries` query.
+  Building an immutable directory-and-entry index inside `OnceLock` alongside the
+  parsed archive would avoid repeated central-directory walks on archive-backed
+  releases at the cost of one upfront index build per primary archive.
+- **Rustler `DirtyHandle` atomic state check (`crates/dreamvm-rustler-shim/src/env.rs`):**
+  `DirtyHandle` guards `done` and `waker` under a `Mutex` on every dirty NIF poll
+  and completion wake. Packing the terminal state bit into an `AtomicU8` beside an
+  `AtomicWaker` (or checking an atomic completion flag before locking) could
+  reduce lock traffic under contended dirty NIF wakeups; measure on a dirty-NIF
+  benchmark before replacing the single mutex.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
