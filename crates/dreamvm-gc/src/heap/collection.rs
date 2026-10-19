@@ -430,10 +430,20 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
-        let copied = self
-            .heap
-            .region_set
-            .copy_retired_message_literals(lease, &mut words, &messages, source);
+        let mut binary_base = self.heap.region_set_binary_vheap_base();
+        let copied = self.heap.region_set.copy_retired_message_literals(
+            lease,
+            &mut words,
+            &messages,
+            &mut binary_base,
+            source,
+        );
+        // Each successful append publishes its original allocation report.
+        // Settle that same base even when a later edge leaves a safe prefix.
+        self.heap.settle_region_set_binary_usage(
+            binary_base.young_binary_words,
+            binary_base.old_binary_words,
+        );
         let result = match copied {
             Ok(commit) => match self
                 .heap
@@ -454,6 +464,68 @@ impl ProcessTermScope<'_> {
         roots.publish_rewritten(&self.heap.region_set, lease, &words);
         post.run(&self.heap.region_set, lease, capability, &words);
         result
+    }
+
+    /// Observe process-info heap quantities under the complete root owner.
+    ///
+    /// The original mailbox range selects off-heap-exclusive observations;
+    /// all semantic Fragment storage remains included in process memory.
+    /// Binary exclusions subtract from the existing process policy credit,
+    /// preserving the deferred credit of OLD literal relocation. This reads
+    /// the same source descriptors without collecting or rewriting roots.
+    ///
+    /// # Errors
+    /// Returns domain, complete-inventory, allocation or storage refusal
+    /// without changing roots, policy counters or published heap ownership.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing inventory supplies its original post holder and mailbox range"
+    )]
+    pub fn observe_heap_with_root_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<dreamvm_term::RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<ProcessHeapObservation, ProcessRegionCollectionFailure<InventoryError>> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+        let (roots, post, excluded) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        let mut words = Vec::new();
+        words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::AllocationFailure,
+            )
+        })?;
+        words.extend(roots.iter().copied());
+        let (visible, fragment_words, excluded_binary) = self
+            .heap
+            .region_set
+            .heap_word_observation_for_roots(lease, &words, excluded)
+            .map_err(ProcessRegionCollectionFailure::Collection)?;
+        let mut observation = self.observation().with_heap_words(visible);
+        observation.fragment_words = fragment_words;
+        observation.bin_vheap = observation.bin_vheap.saturating_sub(excluded_binary[0]);
+        observation.bin_old_vheap = observation.bin_old_vheap.saturating_sub(excluded_binary[1]);
+        // No words moved, so the original post holder only retains its
+        // existing borrows through observation. It needs no refresh callback.
+        drop(post);
+        Ok(observation)
     }
 
     /// Prepare or resume the original max-heap-admitted collection.

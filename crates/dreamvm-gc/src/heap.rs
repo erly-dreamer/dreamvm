@@ -251,6 +251,9 @@ pub struct ProcessHeapObservation {
     /// Occupied words in the contiguous young block, excluding original fragments.
     pub young_contiguous_len: usize,
     pub old_len: usize,
+    /// Complete semantic Message Fragment extent for a qualified process-info
+    /// memory snapshot. The ordinary header snapshot leaves this at zero.
+    pub fragment_words: usize,
     pub bin_vheap: usize,
     pub bin_vheap_size: usize,
     pub bin_old_vheap: usize,
@@ -669,6 +672,7 @@ impl ProcessHeapPolicy {
             young_survivor_len: region.young_survivor_word_len(),
             young_contiguous_len: region.young_heap_word_len(),
             old_len,
+            fragment_words: 0,
             bin_vheap: self.bin_vheap(),
             bin_vheap_size: self.bin_vheap_size(),
             bin_old_vheap: self.bin_old_vheap(),
@@ -1021,7 +1025,10 @@ impl ProcessHeap {
     #[doc(hidden)]
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
-        Self::observe_fields(self)
+        self.policy.observation(
+            &self.region_set,
+            self.region_set.occupied_cold_record_words(),
+        )
     }
 
     /// Create the sole process heap inside one scheduler term domain.
