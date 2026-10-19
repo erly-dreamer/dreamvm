@@ -2185,6 +2185,15 @@ a compound module literal, and repeated creation is the adjacent control. The
 OTP 29.0.5 and pins the lowered update and creation opcode paths. This remains
 a baseline workload and does not select a runtime implementation.
 
+The private direct-crate `native-record-activated-vec` feature compares keeping
+the producer's activated-coordinate Vec in the pre-side-effect record request
+instead of repacking it into an exact boxed slice. It leaves the resident value
+slab and request owners unchanged. The same benchmark adds tiny and steady
+`isrec2(notrec, pt3)` controls; that fixture path constructs an ordinary tuple
+and does not execute `put_record`. Its result line reports the request and
+`InterpError` layout sizes separately from the fixed-work digest, so a carrier
+size change is visible without being confused with workload output.
+
 ## Exceptions and stack traces
 
 BEAM exceptions remain values until they cross the process boundary.

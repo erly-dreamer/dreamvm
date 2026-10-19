@@ -363,6 +363,9 @@ pub struct PutRecordMaterializationRequest {
     pub(crate) definition_owner: Option<ExecutionModuleDispatchBorrow>,
     pub(crate) existing_input_count: usize,
     pub(crate) kind: PutRecordMaterializationKind,
+    #[cfg(feature = "native-record-activated-vec")]
+    pub(crate) activated: Vec<ResidentActivatedOperandCoordinate>,
+    #[cfg(not(feature = "native-record-activated-vec"))]
     pub(crate) activated: Box<[ResidentActivatedOperandCoordinate]>,
     pub(crate) recipe: PutRecordBuildRecipe,
     pub(crate) _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,

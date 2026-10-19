@@ -536,16 +536,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.resident_put_record.is_some() {
             return Err(PutRecordMaterializationFailure::StaleRequest.into());
         }
-        let activated_count = activated.len();
-        let mut exact_activated = Vec::new();
-        exact_activated
-            .try_reserve_exact(activated_count)
-            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        if exact_activated.capacity() != activated_count {
-            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-        }
-        exact_activated.extend(activated);
-        let activated = exact_activated;
+        #[cfg(not(feature = "native-record-activated-vec"))]
+        let activated = {
+            let activated_count = activated.len();
+            let mut exact_activated = Vec::new();
+            exact_activated
+                .try_reserve_exact(activated_count)
+                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+            if exact_activated.capacity() != activated_count {
+                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+            }
+            exact_activated.extend(activated);
+            exact_activated
+        };
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| PutRecordMaterializationFailure::DestinationReservation)?;
@@ -595,6 +598,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 definition_owner,
                 existing_input_count,
                 kind,
+                #[cfg(feature = "native-record-activated-vec")]
+                activated,
+                #[cfg(not(feature = "native-record-activated-vec"))]
                 activated: activated.into_boxed_slice(),
                 recipe,
                 _thread_bound: core::marker::PhantomData,
