@@ -10191,7 +10191,7 @@ impl RegionSetOwner {
         &self,
         geometry: Option<&SegmentGeometry>,
     ) -> RegionSetHeapWordObservation {
-        collection::semantic_heap_observation(self, None, false, geometry)
+        collection::semantic_heap_observation(self, None, geometry)
             .expect("published ordinary objects retain qualified semantic extents")
             .0
     }

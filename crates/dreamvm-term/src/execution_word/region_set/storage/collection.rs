@@ -1708,12 +1708,11 @@ fn validate_direct_tail(
 }
 
 /// Project the original allocated objects without retaining an observation cache.
-/// A mark view restricts the same census; Fragment-only attribution uses the
-/// original placement metadata rather than an independent mailbox ledger.
+/// A mark view restricts the same census. The original Inbox root range
+/// selects visibility even after collection incorporates Message storage.
 pub(super) fn semantic_heap_observation(
     owner: &RegionSetOwner,
     marks: Option<&B5Reachability>,
-    fragment_only: bool,
     geometry: Option<&SegmentGeometry>,
 ) -> Result<(RegionSetHeapWordObservation, [usize; 2]), B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, geometry)?;
@@ -1729,7 +1728,6 @@ pub(super) fn semantic_heap_observation(
             let metadata = source.start_metadata(space, index)?;
             let word = source.direct_root_word(space, index)?;
             if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1)
-                && (!fragment_only || metadata.placement == HeapObjectPlacement::Fragment)
                 && !source
                     .literal_origins
                     .iter()
@@ -1767,7 +1765,6 @@ pub(super) fn semantic_heap_observation(
     for index in 0..source.descriptor.cold_len {
         let (slot, plan, record) = source.record_pointer(index)?;
         if marks.is_some_and(|marks| marks.descriptors[index] == 0)
-            || (fragment_only && slot.placement != HeapObjectPlacement::Fragment)
             || source.literal_origins.iter().any(|origin| {
                 matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
                     if reference.owner_slot() as usize == index + 1)
@@ -1835,8 +1832,9 @@ impl RegionSetOwner {
     /// Observe current semantic words and binary descriptors under complete roots.
     ///
     /// Returns visible generation words, all allocated Fragment words for
-    /// process memory, and young/old binary payload words exclusive to the excluded roots. Only objects
-    /// exclusive to the selected off-heap Inbox roots are hidden from GC-info;
+    /// process memory, and young/old binary payload words exclusive to the
+    /// excluded roots. Only objects exclusive to the selected off-heap Inbox
+    /// roots are hidden from GC-info, including after resident collection;
     /// an ordinary resident reference retains its original attribution.
     ///
     /// # Errors
@@ -1866,7 +1864,7 @@ impl RegionSetOwner {
             });
         }
         let result = (|| {
-            let (mut visible, _) = semantic_heap_observation(self, None, false, None)?;
+            let (mut visible, _) = semantic_heap_observation(self, None, None)?;
             let mut excluded_binary = [0usize; 2];
             let fragment_words = visible.young_fragment_words;
             if let Some(range) = excluded {
@@ -1892,7 +1890,7 @@ impl RegionSetOwner {
                         .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                 )?;
                 let (ordinary, ordinary_binary) =
-                    semantic_heap_observation(self, Some(&marks), true, None)?;
+                    semantic_heap_observation(self, Some(&marks), None)?;
                 extend_b5_reachability(
                     &source,
                     &mut marks,
@@ -1909,7 +1907,7 @@ impl RegionSetOwner {
                         }),
                 )?;
                 let (combined, combined_binary) =
-                    semantic_heap_observation(self, Some(&marks), true, None)?;
+                    semantic_heap_observation(self, Some(&marks), None)?;
                 let exclusive = combined.checked_difference(ordinary)?;
                 visible = visible.checked_difference(exclusive)?;
                 for generation in 0..2 {
