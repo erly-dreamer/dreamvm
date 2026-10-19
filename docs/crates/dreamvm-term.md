@@ -1806,16 +1806,19 @@ retains the original source Vec for guarded installation. Literal, zero-word
 tuple, identity and remaining cold graphs still use their original delivery
 fallback; their complete message-purpose fit and copying remain unfinished.
 
-Within qualified cons/tuple graphs with immediate or boxed-integer leaves,
-integers use the original fallible numeric constructor for each Message
-occurrence, with normalized header and limb words in the copied
-quantity independently of physical direct storage. Generated Message recipes
+Within qualified cons/tuple graphs with immediate, boxed-integer or finite-float
+leaves, numbers use the original fallible numeric constructor for each Message
+occurrence. The copied quantity includes normalized integer headers and limbs
+or the float header and payload, independently of physical direct storage. Generated Message recipes
 expand repeated source roles and recipe nodes through the original node copier
 and canonical builder before the same imported-role writer. Checked occurrence
 extents reject overflow before a destination loan. An absent on-heap fit stays
 Message purpose; Ordinary construction retains its original aliases. The real
 ordinary tuple and Port monitor-DOWN controls qualify repeated dynamic 80-bit
-integer edges. Other cold families and literal copy geometry remain open.
+integer and finite-float edges with complete numeric GC-info reports. Float
+copying preserves signed-zero bits; original slot age and placement select its
+occupied words, and shared-root exclusion counts each original object once.
+Other cold families and literal copy geometry remain open.
 
 Message copies of opaque Store maps select the original ordered key/value
 roots and cached routes, then append their compound fields to that same

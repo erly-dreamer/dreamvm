@@ -723,7 +723,7 @@ impl ProcessTermScope<'_> {
 
     /// Capture GC-info counters with the original qualified word quantities.
     ///
-    /// This reads boxed integer age and placement from the same source slots
+    /// This reads boxed numeric age and placement from the same source slots
     /// used by collection admission; it neither builds terms nor changes them.
     /// Other cold-family semantic quantities remain unqualified.
     ///

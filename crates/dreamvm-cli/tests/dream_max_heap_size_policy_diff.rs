@@ -274,7 +274,6 @@ fn ordinary_cold_message_numeric_rows_match_otp() {
 }
 
 #[test]
-#[ignore = "float Message edges preserve aliases and omit their copied words"]
 fn ordinary_float_message_numeric_rows_match_otp() {
     compare_entry(
         "float_message_edges_raw",
@@ -283,7 +282,6 @@ fn ordinary_float_message_numeric_rows_match_otp() {
 }
 
 #[test]
-#[ignore = "generated Port DOWN Message preserves repeated float reason aliases"]
 fn generated_port_down_copies_float_reason_edges() {
     compare_entry("float_port_monitor_reason", "{true,false,7}");
 }

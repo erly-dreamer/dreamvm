@@ -1074,10 +1074,10 @@ ordinal into a caller-owned output root. Source, ordinal and child validation
 precede output mutation; non-record and out-of-range cases leave it unchanged.
 Name-based language field projection remains a separate operation.
 
-## Boxed-integer Message observations
+## Boxed-numeric Message observations
 
 Selected GC-info and GC trace snapshots use the existing per-object age and
-placement observation for normalized boxed-integer words. The complete incoming
+placement observation for normalized boxed integers and finite floats. The complete incoming
 copy quantity remains distinct from physical direct storage. Fresh Fragment
 words appear only in the message-buffer quantity; actual collection incorporates
 them before publishing the mature prefix. Simple process-info requests retain
@@ -1087,6 +1087,9 @@ Running and parked completed-GC wordsize subtract the qualified live generations
 from the same frozen start snapshot's contiguous young, message-buffer and old
 quantities. Owning tests reclaim a real old integer and a discarded incoming
 integer fragment. The ordinary dynamic repeated-integer message differential
-pins every GC-info field beside strict copied-word fit and alias checks.
+pins every GC-info field beside strict copied-word fit and alias checks. The
+adjacent dynamic-float control pins the two-word boxed representation, copied
+edge independence and every heap/fragment field. Float generation
+transitions and exclusive-root subtraction use the original slot metadata.
 Remaining cold, literal and off-heap lifetime geometry is not established by
-these integer controls.
+these numeric controls.

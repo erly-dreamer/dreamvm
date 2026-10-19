@@ -246,9 +246,9 @@ pub struct ProcessHeapObservation {
     pub cold_allocation_pressure: bool,
     pub old_limit: usize,
     pub young_len: usize,
-    /// Original mature prefix in the same direct-word units as `young_len`.
+    /// Original mature prefix in the same selected units as `young_len`.
     pub young_survivor_len: usize,
-    /// Direct words in the contiguous young block, excluding original fragments.
+    /// Occupied words in the contiguous young block, excluding original fragments.
     pub young_contiguous_len: usize,
     pub old_len: usize,
     pub bin_vheap: usize,
@@ -276,7 +276,7 @@ impl ProcessHeapObservation {
     ///
     /// The ordinary header observation remains unchanged. GC-info and trace
     /// consumers use the original stopped word observation, including boxed
-    /// integer slots, without introducing another census or retained cache.
+    /// numeric slots, without introducing another census or retained cache.
     #[doc(hidden)]
     #[must_use]
     pub fn with_heap_words(mut self, words: dreamvm_term::RegionSetHeapWordObservation) -> Self {

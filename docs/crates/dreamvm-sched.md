@@ -7472,13 +7472,13 @@ the later admitted identity through fun metadata and ETF output.
 
 Generated mailbox Message recipes retain their original source holders while
 preparing each recipe-node and owned-role occurrence through the canonical term
-builder and importer. Repeated dynamic integer edges copy independently in the
-real Port monitor-DOWN reason and ordinary message controls. The optional
+builder and importer. Repeated dynamic integer and finite-float edges copy
+independently in the real Port monitor-DOWN reason and ordinary message controls. The optional
 on-heap fit does not select Message purpose. Generic construction retains its
 original aliases; source refusal leaves the original caller-owned recipe and
 roles available to retry.
 
-Selected process-info snapshots request boxed-integer age and placement words
+Selected process-info snapshots request boxed-numeric age and placement words
 only for GC-info. Collection traces use the same quantities, including original
 message buffers when calculating reclaimed words. Other cold and literal
 message shapes retain their explicit parity obligations.

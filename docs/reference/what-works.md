@@ -306,8 +306,9 @@ collection-kind tags as pinned OTP. Map updates such as `maps:remove/2`
 complete across scheduler yields without repeating the call or charging its
 entry again. The `recent_size` field in GC traces and
 `process_info(Pid, garbage_collection_info)` reports the mature young prefix,
-excluding fresh appends. Boxed-integer headers and magnitude limbs are included
-in the corresponding young, old and message-buffer quantities.
+excluding fresh appends. Boxed-integer headers and magnitude limbs, and the
+header and payload words of finite floats, are included in the corresponding
+young, old and message-buffer quantities.
 Installed message-fragment words appear in `mbuf_size` until collection
 incorporates them into the contiguous `heap_size`. The stack reading includes
 saved continuation words. Remote `process_info/2` replies are built outside the
@@ -315,10 +316,10 @@ target heap, so constructing the response does not add words to the target or
 trigger its garbage collection. Other boxed-cold and literal geometry remain tracked in the
 [parity gaps](otp-parity-gaps.md).
 
-Repeated boxed integers in nonliteral tuple or cons graphs whose other leaves
-are immediate values copy independently. Generated Port monitor DOWN messages
+Repeated boxed integers and finite floats in nonliteral tuple or cons graphs
+whose other leaves are immediate values copy independently. Generated Port monitor DOWN messages
 also copy their qualified reason graphs independently. On-heap fit uses the
-complete copied quantity, and GC-info reports the copied integer words in the
+complete copied quantity, and GC-info reports the copied numeric words in the
 contiguous heap or message buffer as appropriate. Message graphs mixing other
 cold leaves retain their [parity gaps](otp-parity-gaps.md).
 
