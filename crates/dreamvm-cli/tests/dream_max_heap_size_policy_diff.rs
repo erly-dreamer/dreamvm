@@ -344,3 +344,8 @@ fn internal_identity_roundtrips_remain_immediate() {
         "[{pid,{true,true,0}},{port,{true,true,0}}]",
     );
 }
+
+#[test]
+fn independently_produced_internal_identities_remain_immediate() {
+    compare_entry("identity_independent_immediates", "{true,true}");
+}

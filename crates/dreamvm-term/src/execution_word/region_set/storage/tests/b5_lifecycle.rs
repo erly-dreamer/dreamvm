@@ -2404,29 +2404,45 @@ fn collection_exclusion_counts_identity_shells_once_per_original_object() {
                     identity: domain.vm.mint_ref_words(&[17, 19, 23]).unwrap(),
                 })),
                 Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-                    identity: Ref::external(erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap()),
+                    identity: Ref::external(
+                        erly_symbols::Ref::new(node, 41, &[29, 31, 37]).unwrap(),
+                    ),
                 })),
                 Some(ResidentDescriptorInput::Pid(ResidentPidDescriptor {
                     identity: domain.vm.mint_pid(43, 3).unwrap(),
                 })),
-            ].into_boxed_slice(),
+            ]
+            .into_boxed_slice(),
             hamt_descriptors: Box::new([]),
             descriptor_capacity: 3,
         },
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(owner.heap_word_observation().young_words, 8);
     // The ordinary root shares the first reference. Only the external
     // reference is exclusive to the duplicated mailbox range; PID costs zero.
-    let mut roots = [external_word(1), external_word(1), external_word(2), external_word(2), external_word(3)];
-    let commit = owner.compact_stopped_roots_with_excluded_range(
-        &domain.lease, RegionSetCollectionKind::Full, &mut roots,
-        Some(RegionSetCollectionRootRange::new(1, 4)),
-    ).unwrap();
+    let mut roots = [
+        external_word(1),
+        external_word(1),
+        external_word(2),
+        external_word(2),
+        external_word(3),
+    ];
+    let commit = owner
+        .compact_stopped_roots_with_excluded_range(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            Some(RegionSetCollectionRootRange::new(1, 4)),
+        )
+        .unwrap();
     assert_eq!(commit.report.excluded.young_heap_words_before, 5);
     assert_eq!(commit.report.excluded.young_heap_words_after, 5);
     assert_eq!(commit.report.excluded.young_direct_words_before, 0);
     assert_eq!(owner.heap_word_observation().young_survivor_words, 8);
-    owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots).unwrap();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
     let observation = owner.heap_word_observation();
     assert_eq!((observation.young_words, observation.old_words), (0, 8));
     owner.close();

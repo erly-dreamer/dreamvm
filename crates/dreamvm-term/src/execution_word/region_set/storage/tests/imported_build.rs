@@ -5537,10 +5537,23 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
         LocalIdentityMaterialization::Pid(domain.vm.mint_pid(17, 3).unwrap()),
         LocalIdentityMaterialization::Port(domain.vm.mint_port(19).unwrap()),
         LocalIdentityMaterialization::Ref(domain.vm.mint_ref_words(&[23, 29, 31]).unwrap()),
-        LocalIdentityMaterialization::Ref(domain.vm.mint_pid_ref([17, 1 << 16, 0, 0x43, 0]).unwrap()),
-        LocalIdentityMaterialization::Pid(Pid::external(erly_symbols::Pid::new(node.clone(), 37, 3, 41))),
-        LocalIdentityMaterialization::Port(Port::external(erly_symbols::Port::new(node.clone(), 43, 41))),
-        LocalIdentityMaterialization::Ref(Ref::external(erly_symbols::Ref::new(node, 41, &[47, 53, 59]).unwrap())),
+        LocalIdentityMaterialization::Ref(
+            domain.vm.mint_pid_ref([17, 1 << 16, 0, 0x43, 0]).unwrap(),
+        ),
+        LocalIdentityMaterialization::Pid(Pid::external(erly_symbols::Pid::new(
+            node.clone(),
+            37,
+            3,
+            41,
+        ))),
+        LocalIdentityMaterialization::Port(Port::external(erly_symbols::Port::new(
+            node.clone(),
+            43,
+            41,
+        ))),
+        LocalIdentityMaterialization::Ref(Ref::external(
+            erly_symbols::Ref::new(node, 41, &[47, 53, 59]).unwrap(),
+        )),
     ];
     let base = RegionSetFragmentInstallVHeapBase::default();
     for identity in identities {
@@ -5557,17 +5570,37 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             };
             let pair = builder.tuple(&[value, value])?;
             builder.select_result(pair)
-        }).unwrap();
+        })
+        .unwrap();
         let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let root = sender.install_prepared_term_build(&domain.lease, Box::new([]), base,
-            recipe.try_duplicate_for_recoverable_preparation().unwrap()
-                .prepare_same_vm_process_term_build_with_transient_pins(
-                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() }, 0, 0,
-                ).unwrap(),
-        ).unwrap().exported_root;
+        let root = sender
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                base,
+                recipe
+                    .try_duplicate_for_recoverable_preparation()
+                    .unwrap()
+                    .prepare_same_vm_process_term_build_with_transient_pins(
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        0,
+                        0,
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .exported_root;
         assert_eq!(sender.heap_word_observation().young_words, 3 + leaf_words);
-        let detached = sender.detach_fragment_root_batch(&domain.lease, &[root]).unwrap();
-        let owned = detached.fragment.into_owned_roots().unwrap().into_terms().next().unwrap();
+        let detached = sender
+            .detach_fragment_root_batch(&domain.lease, &[root])
+            .unwrap();
+        let owned = detached
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
         let before = owner_projection_state(&sender);
         let copied = 3 + 2 * leaf_words;
         for (message, free, words, fragments) in [
@@ -5580,39 +5613,75 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
                 vec![owned.clone()],
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            ).unwrap();
+            )
+            .unwrap();
             let prepared = if message {
-                prepared.with_incoming_message_allocation(free.map(RegionSetIncomingMessageAllocation::new))
-            } else { prepared };
-            let commit = receiver.install_prepared_same_vm_owned_term_import_batch(
-                &domain.lease, Box::new([]), prepared, base,
-            ).unwrap();
+                prepared.with_incoming_message_allocation(
+                    free.map(RegionSetIncomingMessageAllocation::new),
+                )
+            } else {
+                prepared
+            };
+            let commit = receiver
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    base,
+                )
+                .unwrap();
             let observation = receiver.heap_word_observation();
-            assert_eq!((observation.young_words, observation.young_fragment_words), (words, fragments));
-            assert_eq!(receiver.generation_word_lens().0, 3, "no physical filler words");
-            let (first, second) = receiver.with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
-                assert_eq!(term.flat_copy_words(), Ok(copied as u64));
-                let first = term.tuple_element_word(0).unwrap().unwrap();
-                let second = term.tuple_element_word(1).unwrap().unwrap();
-                // These are private descriptor coordinates, not BEAM immediates.
-                assert_eq!(first == second, !message);
-                (first, second)
-            }).unwrap();
-            receiver.with_owner_term_ref_pair(first, second, |left, right| {
-                assert_eq!(left.same_tagged_word(&right).unwrap(), !message || leaf_words == 0);
-            }).unwrap();
+            assert_eq!(
+                (observation.young_words, observation.young_fragment_words),
+                (words, fragments)
+            );
+            assert_eq!(
+                receiver.generation_word_lens().0,
+                3,
+                "no physical filler words"
+            );
+            let (first, second) = receiver
+                .with_term_ref(&domain.lease, commit.exported_roots[0], |term| {
+                    assert_eq!(term.flat_copy_words(), Ok(copied as u64));
+                    let first = term.tuple_element_word(0).unwrap().unwrap();
+                    let second = term.tuple_element_word(1).unwrap().unwrap();
+                    // These are private descriptor coordinates, not BEAM immediates.
+                    assert_eq!(first == second, !message);
+                    (first, second)
+                })
+                .unwrap();
+            receiver
+                .with_owner_term_ref_pair(first, second, |left, right| {
+                    assert_eq!(
+                        left.same_tagged_word(&right).unwrap(),
+                        !message || leaf_words == 0
+                    );
+                })
+                .unwrap();
             receiver.close();
             assert_eq!(owner_projection_state(&sender), before);
         }
         let (expanded, roles) = recipe.prepare_incoming_message_copy(&[]).unwrap();
         assert!(roles.is_empty());
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let prepared = expanded.prepare_same_vm_process_term_build_with_transient_pins(
-            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() }, 0, 0,
-        ).unwrap().with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(copied)));
-        receiver.install_prepared_term_build(&domain.lease, Box::new([]), base, prepared).unwrap();
+        let prepared = expanded
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                0,
+            )
+            .unwrap()
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(
+                copied,
+            )));
+        receiver
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, prepared)
+            .unwrap();
         let words = receiver.heap_word_observation();
-        assert_eq!((words.young_words, words.young_fragment_words), (copied, copied));
+        assert_eq!(
+            (words.young_words, words.young_fragment_words),
+            (copied, copied)
+        );
         receiver.close();
         sender.close();
     }

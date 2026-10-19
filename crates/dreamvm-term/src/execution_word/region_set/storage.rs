@@ -10218,8 +10218,10 @@ impl RegionSetOwner {
                 .expect("a published cold slot retains its checked record");
             if !matches!(
                 plan.kind,
-                DescriptorRecordKind::ResidentBigInt | DescriptorRecordKind::ResidentFloat
-                    | DescriptorRecordKind::ResidentRef | DescriptorRecordKind::ResidentPort
+                DescriptorRecordKind::ResidentBigInt
+                    | DescriptorRecordKind::ResidentFloat
+                    | DescriptorRecordKind::ResidentRef
+                    | DescriptorRecordKind::ResidentPort
                     | DescriptorRecordKind::ResidentPid
             ) {
                 continue;
@@ -10243,9 +10245,15 @@ impl RegionSetOwner {
                         .expect("an allocated integer fits the semantic word quantity")
                 }
                 ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
-                ResidentDescriptorView::Ref(value) => usize::try_from(value.identity.beam_heap_words()).unwrap(),
-                ResidentDescriptorView::Port(value) => usize::try_from(value.identity.beam_heap_words()).unwrap(),
-                ResidentDescriptorView::Pid(value) => usize::try_from(value.identity.beam_heap_words()).unwrap(),
+                ResidentDescriptorView::Ref(value) => {
+                    usize::try_from(value.identity.beam_heap_words()).unwrap()
+                }
+                ResidentDescriptorView::Port(value) => {
+                    usize::try_from(value.identity.beam_heap_words()).unwrap()
+                }
+                ResidentDescriptorView::Pid(value) => {
+                    usize::try_from(value.identity.beam_heap_words()).unwrap()
+                }
                 _ => unreachable!("the checked slot selects a numeric or identity record"),
             };
             words
@@ -21488,24 +21496,36 @@ fn extend_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentRef => {
                         // SAFETY: the checked record kind and extent select this identity.
-                        let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
-                        reachability.cold_heap_words.include_cold(slot.age, slot.placement,
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            slot.placement,
                             usize::try_from(descriptor.identity.beam_heap_words())
-                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?)?;
+                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentPort => {
                         // SAFETY: the checked record kind and extent select this identity.
-                        let descriptor = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
-                        reachability.cold_heap_words.include_cold(slot.age, slot.placement,
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            slot.placement,
                             usize::try_from(descriptor.identity.beam_heap_words())
-                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?)?;
+                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentPid => {
                         // SAFETY: the checked record kind and extent select this identity.
-                        let descriptor = unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
-                        reachability.cold_heap_words.include_cold(slot.age, slot.placement,
+                        let descriptor =
+                            unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            slot.placement,
                             usize::try_from(descriptor.identity.beam_heap_words())
-                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?)?;
+                                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                        )?;
                     }
                     DescriptorRecordKind::ResidentResource => {}
                     DescriptorRecordKind::ResidentMagicRef => {

@@ -648,7 +648,9 @@ impl PreparedFragmentDescriptor {
     fn identity_copy_words(&self) -> Option<usize> {
         let words = match self {
             Self::Resident(ResidentDescriptorInput::Ref(value)) => value.identity.beam_heap_words(),
-            Self::Resident(ResidentDescriptorInput::Port(value)) => value.identity.beam_heap_words(),
+            Self::Resident(ResidentDescriptorInput::Port(value)) => {
+                value.identity.beam_heap_words()
+            }
             Self::Resident(ResidentDescriptorInput::Pid(value)) => value.identity.beam_heap_words(),
             _ => return None,
         };
@@ -658,13 +660,19 @@ impl PreparedFragmentDescriptor {
     fn duplicate_identity(&self) -> Option<Self> {
         Some(Self::Resident(match self {
             Self::Resident(ResidentDescriptorInput::Ref(value)) => {
-                ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity: value.identity.clone() })
+                ResidentDescriptorInput::Ref(ResidentRefDescriptor {
+                    identity: value.identity.clone(),
+                })
             }
             Self::Resident(ResidentDescriptorInput::Port(value)) => {
-                ResidentDescriptorInput::Port(ResidentPortDescriptor { identity: value.identity.clone() })
+                ResidentDescriptorInput::Port(ResidentPortDescriptor {
+                    identity: value.identity.clone(),
+                })
             }
             Self::Resident(ResidentDescriptorInput::Pid(value)) => {
-                ResidentDescriptorInput::Pid(ResidentPidDescriptor { identity: value.identity.clone() })
+                ResidentDescriptorInput::Pid(ResidentPidDescriptor {
+                    identity: value.identity.clone(),
+                })
             }
             _ => return None,
         }))
@@ -2628,7 +2636,8 @@ impl FragmentCopyPlan {
             let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
                 return None;
             };
-            zero_based_slot.checked_sub(first_descriptor)
+            zero_based_slot
+                .checked_sub(first_descriptor)
                 .and_then(|index| self.descriptor_inputs.get(index))
                 .and_then(Option::as_ref)
                 .filter(|input| input.identity_copy_words().is_some())
@@ -2712,7 +2721,8 @@ impl FragmentCopyPlan {
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
                         descriptors: 1,
-                        copied_words: identity.identity_copy_words()
+                        copied_words: identity
+                            .identity_copy_words()
                             .ok_or(FragmentHeapCopyRejection::Capacity)?,
                         ..Default::default()
                     });
@@ -2896,7 +2906,8 @@ impl FragmentCopyPlan {
                     .and_then(PreparedFragmentDescriptor::duplicate_identity)
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                 object.placement = FragmentCopyPlacement::Cold {
-                    zero_based_slot: first_descriptor.checked_add(descriptors.len())
+                    zero_based_slot: first_descriptor
+                        .checked_add(descriptors.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
                 descriptors.push(Some(descriptor));
@@ -3158,9 +3169,9 @@ impl FragmentCopyPlan {
                             | FragmentObjectShape::Cons
                             | FragmentObjectShape::BigInt
                             | FragmentObjectShape::Float
-                    | FragmentObjectShape::Ref
-                    | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid
+                            | FragmentObjectShape::Ref
+                            | FragmentObjectShape::Port
+                            | FragmentObjectShape::Pid
                     )
             })
             .then_some(self.imported_allocation_words)

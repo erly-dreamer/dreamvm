@@ -707,19 +707,26 @@ impl<'owner> RegionSetTermRef<'owner> {
         if self.word == other.word {
             return Ok(true);
         }
-        Ok(match (self.external_descriptor()?, other.external_descriptor()?) {
-            (Some(ResidentDescriptorView::Pid(left)), Some(ResidentDescriptorView::Pid(right))) => {
-                left.identity.exact_local_identity_key().is_some_and(|identity| {
-                    right.identity.exact_local_identity_key().as_ref() == Some(&identity)
-                })
-            }
-            (Some(ResidentDescriptorView::Port(left)), Some(ResidentDescriptorView::Port(right))) => {
-                left.identity.internal_domain().is_some_and(|domain| {
+        Ok(
+            match (self.external_descriptor()?, other.external_descriptor()?) {
+                (
+                    Some(ResidentDescriptorView::Pid(left)),
+                    Some(ResidentDescriptorView::Pid(right)),
+                ) => left
+                    .identity
+                    .exact_local_identity_key()
+                    .is_some_and(|identity| {
+                        right.identity.exact_local_identity_key().as_ref() == Some(&identity)
+                    }),
+                (
+                    Some(ResidentDescriptorView::Port(left)),
+                    Some(ResidentDescriptorView::Port(right)),
+                ) => left.identity.internal_domain().is_some_and(|domain| {
                     right.identity.local_parts(domain) == Some(left.identity.id())
-                })
-            }
-            _ => false,
-        })
+                }),
+                _ => false,
+            },
+        )
     }
 
     /// Capture this value for one later terminal build in the same call.
