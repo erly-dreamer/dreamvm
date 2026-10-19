@@ -951,7 +951,8 @@ the guarded installer; off-heap messages retain their copy purpose on both
 paths while preserving their existing storage policy. The verified mailbox
 root subtraction still owns their max-heap exclusion; a missing fit receipt
 does not establish fragment lifetime across receive, collection or a queue-mode
-change. Generic imports preserve aliases. Complete remaining cold and literal Message copy and fit, trace-label literal copying, off-heap lifetime and the
+change. Generic imports preserve aliases. Complete remaining cold and literal Message copy and fit, trace-label literal
+copying, off-heap lifetime and the
 physical cold-pressure gate remain unfinished.
 Running PostDispatch and parked BEAM system-task collection admit the original
 pre-copy max-heap
