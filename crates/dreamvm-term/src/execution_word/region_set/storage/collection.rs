@@ -609,7 +609,6 @@ impl RegionSetOwner {
         };
         faults.check(RelocationFaultPoint::AfterReachability)?;
         let collection = B5CollectionPlan::prepare(&source, reachability, mode, released_source)?;
-        if released_source.is_some() { eprintln!("LC diagnostic stage plan"); }
         let expected_binary_vheap = match &collection.literal_release {
             Some(release) => release.binary_vheap,
             None => reachability
@@ -618,7 +617,6 @@ impl RegionSetOwner {
         };
 
         let replacement_descriptor = collection.replacement_descriptor(&source)?;
-        if released_source.is_some() { eprintln!("LC diagnostic stage descriptor"); }
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
         let reserve = if mode == B5CollectionMode::Hibernate || descriptor_for_layout.is_none() {
@@ -651,7 +649,6 @@ impl RegionSetOwner {
             Some(&collection),
             None,
         )?;
-        if released_source.is_some() { eprintln!("LC diagnostic stage draft"); }
         let mut work = B5RelocationWork::default();
         for direct in collection.direct_plans() {
             initialize_collected_direct_space(
@@ -664,7 +661,6 @@ impl RegionSetOwner {
                 &mut work,
             )?;
         }
-        if released_source.is_some() { eprintln!("LC diagnostic stage direct"); }
         initialize_collected_direct_tails_and_starts(
             &mut draft,
             &destination,
@@ -672,7 +668,6 @@ impl RegionSetOwner {
             &collection,
             faults,
         )?;
-        if released_source.is_some() { eprintln!("LC diagnostic stage starts"); }
         let rewritten_all_roots = rewrite_roots(
             traced_roots,
             &source,
@@ -682,7 +677,6 @@ impl RegionSetOwner {
             faults,
             &mut work,
         )?;
-        if released_source.is_some() { eprintln!("LC diagnostic stage roots"); }
         initialize_relocated_descriptors(
             &mut draft,
             &source,
@@ -692,20 +686,15 @@ impl RegionSetOwner {
             &mut work,
         )?;
 
-        if released_source.is_some() { eprintln!("LC diagnostic stage cold"); }
         draft.validate_before_publication(descriptor_for_layout)?;
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
         let candidate = draft.publish();
-        if released_source.is_some() { eprintln!("LC diagnostic stage candidate"); }
         let candidate_source = LiveB5Source::open(&candidate)?;
         let candidate_reachability =
             trace_b5_collection_reachability(&candidate_source, &rewritten_all_roots, mode)?;
         if !candidate_reachability.is_complete(&candidate_source)?
             || candidate_reachability.binary_vheap != expected_binary_vheap
         {
-            if released_source.is_some() {
-                eprintln!("LC diagnostic candidate complete={} actualbins={:?} expectedbins={:?}", candidate_reachability.is_complete(&candidate_source)?, candidate_reachability.binary_vheap, expected_binary_vheap);
-            }
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;

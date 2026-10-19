@@ -10386,7 +10386,7 @@ impl RegionSetOwner {
                 retirement_incident: false,
             });
         }
-        let source = LiveB5Source::open(self).map_err(|error| { eprintln!("LC diagnostic lower reject: {error:?}"); map_production_collection_rejection(error) })?;
+        let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
         if source.descriptor.old_len != 0
             || source.descriptor.young_survivor_words != source.descriptor.young_len
         {
@@ -10401,7 +10401,7 @@ impl RegionSetOwner {
                 faults,
                 |_| false,
             )
-            .map_err(|error| { eprintln!("LC diagnostic lower reject: {error:?}"); map_production_collection_rejection(error) })?
+            .map_err(map_production_collection_rejection)?
         {
             PreparedB5CollectionAttempt::Deferred(trace) => trace,
             PreparedB5CollectionAttempt::Ready(_) => unreachable!("literal copy retains its trace"),
@@ -10415,7 +10415,7 @@ impl RegionSetOwner {
                 Some(release.source()),
                 faults,
             )
-            .map_err(|error| { eprintln!("LC diagnostic lower reject: {error:?}"); map_production_collection_rejection(error) })?;
+            .map_err(map_production_collection_rejection)?;
         let handle = self
             .handle
             .take()

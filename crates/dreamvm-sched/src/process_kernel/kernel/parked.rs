@@ -2623,10 +2623,7 @@ impl ProcessKernel {
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(process, &task.interp,
                             x_extent, y_extent, task.parked_apply_task());
-                        let Some(authority) = task.interp.current_dispatch_literal_semantic_authority() else {
-                            eprintln!("LC diagnostic unread has no original literal capability for {pid:?}");
-                            return None;
-                        };
+                        let authority = task.interp.current_dispatch_literal_semantic_authority()?;
                         let mut task_roots = task.split_gc_roots();
                         let roots = RootScope::split_running(resident.process_mut(), &mut task_roots,
                             TaskNativeOwnerAuthority { absence: absence.reborrow() }, x_extent, y_extent,
@@ -2651,10 +2648,7 @@ impl ProcessKernel {
                                 if failure.retirement_incident => { unread_incident = true; return None; }
                             Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
                                 retirement_incident: true, .. }) => { unread_incident = true; return None; }
-                            Err(error) => {
-                                eprintln!("LC diagnostic unread rejected for {pid:?}: {error:?}");
-                                return None;
-                            }
+                            Err(_) => return None,
                         };
                         if !resident_references {
                             let request = resident
@@ -3162,10 +3156,7 @@ impl ProcessKernel {
                             retirement_incident: commit.retirement_incident,
                         })
                     }
-                    Err(error) => {
-                        eprintln!("LC diagnostic resident copy rejected for {pid:?}: {error:?}; heap={:?}", heap.observation());
-                        None
-                    },
+                    Err(_) => None,
                 };
                 task.pending_post_dispatch_gc = Some(seat);
                 result

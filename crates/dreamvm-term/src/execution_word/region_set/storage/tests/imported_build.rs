@@ -4428,6 +4428,206 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
 }
 
 #[test]
+fn nested_message_binary_keeps_its_original_literal_lease_role() {
+    use crate::ResidentPersistentTermStoreVersion;
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let binary = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::from(vec![0x71; 1024])),
+            ObjectKind::Binary,
+            8192,
+            0,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let version = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
+        .put(OwnedTerm::portable_small(1).unwrap(), binary)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let other = fragments
+        .sealed_tuple(&[29])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let version = version
+        .put(OwnedTerm::portable_small(2).unwrap(), other)
+        .unwrap()
+        .into_version()
+        .unwrap();
+    let imported = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![
+            version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap(),
+            version
+                .lookup(OwnedTerm::portable_small(2).unwrap())
+                .unwrap()
+                .unwrap(),
+        ],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = sender
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            imported,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let module = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(37),
+            ]))],
+            module_literal_activation_identity(),
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        )
+        .unwrap();
+    let module = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            imported.exported_roots,
+            prepare_module_literal_batch(&module, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = module.rewritten_existing_roots.unwrap().into_vec();
+    roots.push(module.exported_roots[0]);
+    let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
+        let old = builder.existing(roots.get(0).unwrap())?;
+        let published = builder.existing(roots.get(1).unwrap())?;
+        let module = builder.existing(roots.get(2).unwrap())?;
+        let ordinary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x52; 1024]))?;
+        let shell = builder.tuple(&[old, old, published, module, ordinary])?;
+        builder.select_result(shell)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+    )
+    .unwrap();
+    let built = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let detached = sender
+        .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .unwrap();
+    assert!(detached.report.literal_origin_metadata_requested_bytes > 0);
+    let message = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        message,
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(10_000)));
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let copied = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        copied.report.imported_young_binary_words, 128,
+        "only the ordinary sibling imports a process-owned BinRef"
+    );
+    let mut roots = copied.exported_roots.into_vec();
+    let (_replacement, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    release.retire();
+    receiver
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    receiver
+        .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+        .unwrap();
+    let source = LiveB5Source::open(&receiver).unwrap();
+    let shell = match roots[0].decode().unwrap() {
+        DecodedExecutionWord::Direct(root) => source
+            .direct_coordinate(root, RelocationWordLocation::Root(0))
+            .unwrap(),
+        _ => panic!("the original message keeps its tuple shell"),
+    };
+    let mut children = Vec::new();
+    for index in 1..=5 {
+        children.push(
+            source
+                .word(shell.0, shell.1 + index)
+                .unwrap()
+                .decode_execution()
+                .unwrap(),
+        );
+    }
+    assert_eq!(children[0], children[1]);
+    assert!(
+        source
+            .literal_origins
+            .iter()
+            .all(|origin| !origin.origin.matches_persistent_source(release.source()))
+    );
+    for child in &children[2..4] {
+        assert!(
+            source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == *child),
+            "unrelated published and module origins remain qualified"
+        );
+    }
+    drop(source);
+    receiver
+        .with_owner_term_ref(roots[0], |shell| {
+            for (index, expected) in [(0, 0x71), (4, 0x52)] {
+                shell
+                    .with_tuple_element(index, |value| {
+                        assert_eq!(
+                            value.with_binary_bytes(|bytes| bytes.to_vec()).unwrap(),
+                            Some(vec![expected; 1024])
+                        );
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    let physical = receiver.scan_binary_vheap(&roots).unwrap();
+    assert_eq!((physical.young_words, physical.old_words), (128, 128));
+    receiver.close();
+    sender.close();
+}
+
+#[test]
 fn prepared_persistent_message_rechecks_retirement_before_install() {
     use crate::ResidentPersistentTermStoreVersion;
     use core::convert::Infallible;
