@@ -21,7 +21,7 @@ enum Work<'root> {
 /// Maps and native record definitions currently lack a qualified unique census
 /// of their implicit containers. They return no complete quantity, never a
 /// partial size that can admit space.
-pub(super) fn persistent_literal_area_words(
+pub(in crate::execution_word) fn persistent_literal_area_words(
     key: &PersistentRoot,
     value: &PersistentRoot,
 ) -> Result<Option<u64>, PersistentMapRejection> {
