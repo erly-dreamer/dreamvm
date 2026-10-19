@@ -7578,6 +7578,25 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             })
             .unwrap();
         lease.restore_origin().unwrap();
+        // Install a real borrowed unread value while its table binding is
+        // still published. Release must copy this Message before considering
+        // the separate resident dictionary reference for Major.
+        kernel
+            .publish_selected_mailbox_payload(
+                &pid,
+                SelectedMailboxPayload::Owned(version.lookup(key()).unwrap().unwrap()),
+                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                false,
+                true,
+                Some(dreamvm_resources::SelectedMessageFrom::Process(pid.clone())),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.inbox.message_len()),
+            Some(1)
+        );
         let (empty, source) = version.erase(key()).unwrap().into_parts();
         let source = source.unwrap();
         source.retire();

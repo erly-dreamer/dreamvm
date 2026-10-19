@@ -2517,7 +2517,7 @@ impl ProcessKernel {
         let transaction = lease.with_rust_host_gc_scope(key,
                 |process,
                  mut heap_scope,
-                 _store_roots|
+                 mut store_roots|
                  -> Result<
                     Option<(
                         dreamvm_process::PreparedResidentSignalDelivery,
@@ -2552,8 +2552,35 @@ impl ProcessKernel {
                     let mut parsed =
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
+                    let observation = if selected_process_info_requires_heap_inventory(&parsed) {
+                        let off_heap = process.flags.message_queue_data_off_heap;
+                        let plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store_roots.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(
+                            process, authorities, native_owner.reborrow(),
+                        );
+                        let inventory = RustHostRootInventory::new(scope, plan);
+                        let mut zero_roots = None;
+                        let observation = heap_scope.observe_heap_with_root_inventory(
+                            term_lease,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded = off_heap.then(|| inventory.selected_mailbox_root_range());
+                                let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                                zero_roots = Some(zero);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, excluded))
+                            },
+                        );
+                        drop(zero_roots);
+                        observation.map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?
+                    } else {
+                        heap_scope.observation()
+                    };
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
-                        selected_process_info_heap_observation(&heap_scope, &parsed), &observed_status, selected_process_info_fields(&parsed),
+                        observation, &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
