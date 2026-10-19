@@ -24,11 +24,12 @@ pub(crate) const MAX_ORIGINS: usize = 4094;
 #[cfg(feature = "jemalloc")]
 pub(crate) const MAX_ORIGINS_PLUS_ONE: usize = MAX_ORIGINS + 1;
 
-// Threads are assigned stripes round-robin as they first charge, so up to
-// sixteen threads allocating in one origin each update their own cache line;
-// beyond that, threads whose assignments differ by sixteen share one. A read
-// sums the stripes.
-const STRIPES: usize = 16;
+// Each of the first `STRIPES - 1` threads to charge owns a stripe outright, so
+// it updates its cache line with a plain load and store: no other thread ever
+// writes it. Every later thread shares the last stripe, which is updated
+// atomically. A read sums the stripes.
+const STRIPES: usize = 64;
+const SHARED_STRIPE: usize = STRIPES - 1;
 
 // 128 bytes covers CPUs that fetch adjacent cache-line pairs.
 #[repr(align(128))]
@@ -150,7 +151,9 @@ fn stripe() -> usize {
     STRIPE.with(|stripe| {
         let mut index = stripe.get();
         if index == usize::MAX {
-            index = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
+            index = NEXT_STRIPE
+                .fetch_add(1, Ordering::Relaxed)
+                .min(SHARED_STRIPE);
             stripe.set(index);
         }
         index
@@ -158,17 +161,29 @@ fn stripe() -> usize {
 }
 
 #[inline]
+fn add(slot: u16, bytes: usize) {
+    let index = stripe();
+    let cell = &SLOTS[usize::from(slot)].stripes[index].0;
+    if index == SHARED_STRIPE {
+        cell.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        // This thread is the only writer of its stripe, so the sum needs no
+        // atomic read-modify-write; readers see either value.
+        cell.store(
+            cell.load(Ordering::Relaxed).wrapping_add(bytes),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[inline]
 pub(crate) fn charge(slot: u16, bytes: usize) {
-    SLOTS[usize::from(slot)].stripes[stripe()]
-        .0
-        .fetch_add(bytes, Ordering::Relaxed);
+    add(slot, bytes);
 }
 
 #[inline]
 pub(crate) fn release(slot: u16, bytes: usize) {
-    SLOTS[usize::from(slot)].stripes[stripe()]
-        .0
-        .fetch_sub(bytes, Ordering::Relaxed);
+    add(slot, bytes.wrapping_neg());
 }
 
 /// The live bytes of `slot`, exact when no thread is charging or releasing.

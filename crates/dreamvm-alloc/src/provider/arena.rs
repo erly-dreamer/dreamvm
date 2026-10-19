@@ -408,6 +408,7 @@ pub(crate) fn use_thread_caches() {
 /// origin arenas. Other threads take blocks from the backend and are tracked
 /// in the slim index.
 #[inline]
+#[cfg(test)]
 pub(crate) fn thread_has_caches() -> bool {
     TABLE.with(|table| table.get().is_some())
 }
@@ -505,31 +506,39 @@ fn create_tcache(table: &TcacheFlags, slot: u16) -> c_int {
 
 // --- blocks ---------------------------------------------------------------
 
-/// The `mallocx` flags for a block of `slot`, or `None` if the slot has no
-/// arena and cannot get one.
-#[inline]
-fn flags(slot: u16, layout: Layout) -> Option<c_int> {
-    let mut word = account::placement(slot);
-    if word == 0 {
-        if !ensure_arena(slot) {
-            return None;
-        }
-        word = account::placement(slot);
-    }
-    Some(word as c_int | tcache(slot) | align_flag(layout))
+/// The result of trying to place a block in an origin's arena.
+pub(crate) enum Placed {
+    /// The calling thread did not opt in to explicit caches.
+    NoCaches,
+    /// The slot has no arena and cannot get one.
+    NoArena,
+    /// The block (null when the backend refused).
+    Block(*mut u8),
 }
 
-/// Allocates in `slot`'s arena. `Err` means the slot has no arena (the caller
-/// treats the block as a host block); `Ok(null)` is an ordinary refusal.
+/// Allocates in `slot`'s arena through the calling thread's explicit cache.
 ///
 /// # Safety
 ///
 /// `layout` must have a nonzero size.
 #[inline]
-pub(crate) unsafe fn alloc(slot: u16, layout: Layout, zeroed: bool) -> Result<*mut u8, ()> {
-    let Some(flags) = flags(slot, layout) else {
-        return Err(());
+pub(crate) unsafe fn alloc(slot: u16, layout: Layout, zeroed: bool) -> Placed {
+    let Some(entries) = TABLE.with(Cell::get) else {
+        return Placed::NoCaches;
     };
+    let mut word = account::placement(slot);
+    if word == 0 {
+        if !ensure_arena(slot) {
+            return Placed::NoArena;
+        }
+        word = account::placement(slot);
+    }
+    let table = TcacheFlags::new(entries);
+    let cache = match table.get(slot) {
+        Some(flag) => flag,
+        None => create_tcache(&table, slot),
+    };
+    let flags = word as c_int | cache | align_flag(layout);
     let flags = if zeroed { flags | ZERO } else { flags };
     // SAFETY: a nonzero size and a flag word built from this arena and a
     // thread cache that only holds this arena's blocks.
@@ -537,7 +546,7 @@ pub(crate) unsafe fn alloc(slot: u16, layout: Layout, zeroed: bool) -> Result<*m
     if !block.is_null() {
         account::charge(slot, layout.size());
     }
-    Ok(block)
+    Placed::Block(block)
 }
 
 /// Frees a block of `slot` and releases its charge.

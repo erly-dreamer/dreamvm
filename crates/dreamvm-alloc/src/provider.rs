@@ -138,12 +138,13 @@ impl<A: GlobalAlloc + 'static> Allocator<A> {
     /// slim index.
     unsafe fn allocate(&self, layout: Layout, slot: u16, zeroed: bool) -> *mut u8 {
         #[cfg(feature = "jemalloc")]
-        if places_in_arenas::<A>() && arena::thread_has_caches() {
+        if places_in_arenas::<A>() {
             // SAFETY: the caller supplies a valid layout with a nonzero size.
-            if let Ok(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
+            if let arena::Placed::Block(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
                 return block;
             }
-            // No arena for this slot: an indexed block in the default arena.
+            // A thread without explicit caches, or a slot without an arena:
+            // an indexed block in the default arena.
         }
         // SAFETY: as above.
         let pointer = unsafe { self.host_allocate(layout, zeroed) };
@@ -289,9 +290,9 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
         #[cfg(feature = "jemalloc")]
-        if slot != 0 && places_in_arenas::<A>() && arena::thread_has_caches() {
+        if slot != 0 && places_in_arenas::<A>() {
             // SAFETY: the layout has a nonzero size.
-            if let Ok(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
+            if let arena::Placed::Block(block) = unsafe { arena::alloc(slot, layout, zeroed) } {
                 let pointer = NonNull::new(block).ok_or(AllocError)?;
                 return Ok(NonNull::slice_from_raw_parts(pointer, layout.size()));
             }

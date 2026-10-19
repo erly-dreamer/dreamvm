@@ -90,13 +90,12 @@ shut down still release correctly.
 - A refused allocation frees only the block it just obtained. A resize the
   backend refuses leaves the original block, its bytes, and its charge
   untouched.
-- Each account has sixteen cache-padded stripes, assigned to threads
-  round-robin as they first charge, so up to sixteen threads allocating in
-  one category update separate cache lines; beyond sixteen, threads share
-  stripes. A block may be
-  released on a different stripe than it was charged to, so only the sum of
-  stripes is meaningful; a snapshot that races a charge and its release can
-  read a negative sum and reports it as zero.
+- Each account has sixty-four cache-padded stripes. The first sixty-three
+  threads to charge own a stripe outright and update it with a plain load and
+  store, since no other thread writes it; later threads share the last stripe
+  with an atomic add. A block may be released on a different stripe than it was
+  charged to, so only the sum of stripes is meaningful; a snapshot that races a
+  charge and its release can read a negative sum and reports it as zero.
 - Counters cannot overflow: they sum the sizes of live, disjoint allocations.
 - Entering a scope never allocates. Freeing never reads the thread-local
   scope, so it works during thread teardown. Entering a scope after the
