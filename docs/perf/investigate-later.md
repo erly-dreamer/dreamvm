@@ -136,6 +136,88 @@ predate later loader work and are not a current optimization basis. Add the
 missing row described in [subsystem-measurements.md](subsystem-measurements.md)
 before selecting a loader change.
 
+## Streaming `zstd` zero-copy input lending and sub-binary remainder
+
+Every `compress_stream_nif` and `decompress_stream_nif` step in
+`dreamvm-bif-zstd` currently copies the entire remaining input twice: once into
+an owned `Vec<u8>` via `ByteCollector::copy_slice` (`selected.rs`), and again
+into `CodecOutcome::ContinueRem { remainder: input[in_pos..].to_vec(), .. }`
+(`backend.rs`) when the ~128 KiB output buffer fills before exhausting input,
+yielding $O(S^2 / 128\text{ KiB})$ total copy bytes across a large payload. C
+BEAM inspects the input zero-copy via `enif_inspect_binary` and returns the
+unconsumed suffix with `enif_make_sub_binary`. Lending the resident slice for
+the synchronous codec step via `YieldingResumeContext::with_binary_window` and
+returning a retained sub-binary range over the input root would eliminate both
+per-step copies. Measure with a fixed-work benchmark driving `drive_stream` over
+an 8–16 MiB incompressible input, comparing `instructions:u`, `cycles:u`, CPU
+time, and allocation bytes while verifying byte-for-byte parity with
+`zstd_diff`.
+
+## Ordered ETS slot rank navigation and fixation-exit precheck
+
+Two `dreamvm-ets` registry operations do linear work where retained metadata can
+bound or skip it:
+
+- `begin_slot` (`crates/dreamvm-ets/src/selected_registry.rs`) starts an ordered
+  cursor at the first node with `skip = slot`, advancing and cloning every
+  preceding row even though each immutable AVL node in `selected_ordered_store`
+  retains subtree `key_count`. A rank-directed initializer using `key_count`
+  would reach slot $k$ in $O(\log N)$ while preserving the frozen root, physical
+  path seat, terminal coordinate, and bounded edge-work charging.
+- `advance_fixation_exit` (`crates/dreamvm-ets/src/selected_registry.rs`)
+  prepares a `release_all` receipt for every table with `metadata.fixation.total
+  > 0`, allocating a replacement `processes` vector and cloning every other
+  fixer PID even when the exiting process is absent from the fixer list. Adding
+  a bounded revision-qualified presence check before allocating the replacement
+  vector would turn non-fixer exits into allocation-free no-ops.
+
+Compare matched release A/A and seven pinned interleaved A/B runs across small
+and large ordered tables and fixation lists, reporting `instructions:u`,
+`cycles:u`, CPU time, and allocation/clone counts.
+
+## Exact `ac_tab` host queries via hash key route
+
+`begin_ac_tab_host_query` (`crates/dreamvm-ets/src/selected_registry.rs`) knows
+the exact two-atom (`{application_master, App}`) or three-atom (`{env, App,
+Key}`) lookup key, but opens a full table object cursor and scans earlier rows.
+For the standard `ac_tab` hash table with `keypos = 1`, hashing the fixed atom
+tuple with the canonical exact-key stream and querying the immutable hash
+snapshot directly (falling back to the scan only for non-default keypos or table
+layouts) would bound `is_application_running` and `application_env_value` to
+collision candidates. Measure on boot and repeated environment queries across
+small and large `ac_tab` tables.
+
+## ETS and trace match-specification compiler and evaluator scaling
+
+Five scaling paths in `crates/dreamvm-ets/src/selected_trace_match.rs` and
+`selected_match_spec_test.rs` warrant targeted measurement before changing their
+state machines:
+
+- **Incremental scratch reservation (`reserve_vec` / `reserve_evaluation_vec`):**
+  `SourceIndexBuilder` and the evaluator call `try_reserve_exact(required -
+  values.len())` as they grow `nodes`, `edges`, `paths`, and `recipes` one item
+  at a time. Fallible amortized growth bounded by the existing correctness caps
+  trades spare retained capacity for fewer allocator calls and copies.
+- **Descending sparse variable label sorting:** newly seen sparse ETS variable
+  labels are insertion-sorted one swap per charged step (`ets_label_sort_next`),
+  taking $O(V^2)$ swaps for $V$ descending labels. Interning into stable slots
+  and sorting a label-to-slot view once in $O(V \log V)$ would bound worst-case
+  compile work.
+- **Wide tuple sibling probes in `InternPath`:** positional children prepend to
+  their parent's `first_child` list and probe prior siblings linearly on first
+  visitation, taking $O(W^2)$ probes on a $W$-element tuple pattern. Compare a
+  parent-qualified positional child directory against the current linked list on
+  both narrow and wide tuple heads.
+- **Program literal reader prefix scan (`literal_cursor`):** each literal cursor
+  restarts `OwnedTermVisitCursor` at node 0 and discards events until reaching
+  the target ordinal. Following the indexed parent/child route before streaming
+  the literal subtree would avoid quadratic prefix walks on specs with many
+  literals or large early binaries.
+- **`erlang:match_spec_test/3` source index reuse:** `SelectedMatchSpecLintReport`
+  already constructs `SourceIndexBuilder` for the full source, and transferring
+  that validated structural index into `SelectedTraceMatchCompileWorkspace`
+  would avoid indexing and retaining the source tree twice on opt-in test calls.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
