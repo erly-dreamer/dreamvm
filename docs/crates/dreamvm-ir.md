@@ -12,9 +12,12 @@ SDK. Applications normally load code through `dreamvm-native`, the assembled
 runtime, or the scheduler's module-loading APIs.
 
 Instrumented body `debug_line` instructions retain their location and live X
-register extent in the portable instruction image. Entry instrumentation is
-removed during lowering; ordinary source and coverage markers carry location
-only. Runtime debugger suspension belongs to the interpreter.
+register extent in the portable instruction image. When present, `debug_line`
+item indices link with the loader's decoded `DbgB` debugger metadata to build the
+cooked portable ETF term list for `code:get_debug_info/1`, stored in
+`BreakpointLineTable::debug_info`. Entry instrumentation is removed during
+lowering; ordinary source and coverage markers carry location only. Runtime
+debugger suspension belongs to the interpreter.
 
 ## Lowering a module
 

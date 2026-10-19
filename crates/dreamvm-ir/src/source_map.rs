@@ -113,6 +113,8 @@ impl LineMap {
     }
 }
 
+use crate::ModuleTermIndex;
+
 /// Per-module line-breakpoint sites: the source lines at which
 /// `erl_debugger:breakpoint/3` can install a line breakpoint.
 ///
@@ -135,12 +137,24 @@ pub struct BreakpointLineTable {
     /// marker and several markers can name the same line (its
     /// `build_breakpoints_info_for_fun` folds them into one map key).
     pub(crate) entries: Vec<(u32, u32)>,
+    /// Module debug info term index (for `code:get_debug_info/1`), if present.
+    pub(crate) debug_info: Option<ModuleTermIndex>,
 }
 
 impl BreakpointLineTable {
     /// Whether the module carries no breakpoint sites at all.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Return the module-level cooked debug-info literal index, if present.
+    pub fn debug_info(&self) -> Option<ModuleTermIndex> {
+        self.debug_info
+    }
+
+    /// Set the module-level cooked debug-info literal index.
+    pub fn set_debug_info(&mut self, debug_info: Option<ModuleTermIndex>) {
+        self.debug_info = debug_info;
     }
 
     /// Record a breakpoint site on source `line` inside function `function`.

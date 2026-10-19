@@ -79,6 +79,12 @@
 mod records;
 pub use records::{RawRecordDef, RawRecordDefault, RawRecordField, RecordChunkError};
 
+mod debug_info;
+pub use debug_info::{
+    DebugInfoChunkError, RawAtomOrBinary, RawCall, RawDebugInfo, RawDebugItem, RawFrameSize,
+    RawVarMapping, RawVarName, RawVarValue,
+};
+
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
@@ -294,6 +300,8 @@ pub struct ModuleRepr {
     /// their portable values. LitT-backed defaults retain their exact source
     /// index and resolved value.
     pub records: Vec<RawRecordDef>,
+    /// Decoded debug information from the `"DbgB"` chunk (`+beam_debug_info`).
+    pub debug_info: Option<RawDebugInfo>,
 }
 
 impl ModuleRepr {
@@ -363,6 +371,10 @@ pub enum LoaderError {
     /// The native-record `"Recs"` chunk (OTP 29 typed records) was malformed.
     #[error("native-record chunk error: {0}")]
     RecordChunk(#[from] RecordChunkError),
+
+    /// The debug-information `"DbgB"` chunk was malformed.
+    #[error("debug info chunk error: {0}")]
+    DebugInfoChunk(#[from] DebugInfoChunkError),
 
     /// Static local record creation names a definition absent from `Recs`.
     #[error("missing local native-record definition: {name}")]
@@ -456,6 +468,10 @@ pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], LoaderError> {
     if let Some(chunk) = beam.chunk(b"Recs") {
         records::decode_recs_chunk(chunk.data, beam.atoms(), &literals)
             .map_err(LoaderError::RecordChunk)?;
+    }
+    if let Some(chunk) = beam.chunk(b"DbgB") {
+        debug_info::decode_dbgb_chunk(chunk.data, beam.atoms(), &literals)
+            .map_err(LoaderError::DebugInfoChunk)?;
     }
     Ok(beam.module_md5())
 }
@@ -579,6 +595,11 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
             .map_err(LoaderError::RecordChunk)?,
         None => Vec::new(),
     };
+    let debug_info = match beam.chunk(b"DbgB") {
+        Some(chunk) => debug_info::decode_dbgb_chunk(chunk.data, &atoms, literal_image.as_slice())
+            .map_err(LoaderError::DebugInfoChunk)?,
+        None => None,
+    };
 
     // OTP's create_local_record transformation resolves only direct local
     // atom creation (nil source) during loading. Dynamic/external creation
@@ -623,6 +644,7 @@ fn build_module_repr(beam: &ParsedBeam, complete_input: &[u8]) -> Result<ModuleR
         compile_info,
         md5,
         records,
+        debug_info,
     })
 }
 

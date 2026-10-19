@@ -1743,19 +1743,17 @@ providers and inverse interpreter coverage dispatcher are retired.
 
 ### Loaded debugger metadata
 
-`code:get_debug_info/1` remains unimplemented independently of native
-coverage support. Pinned OTP's `beam_bif_load.c::code_get_debug_info_1`
-reads the current loaded code header. A non-atom or absent current module
-raises `badarg`; a header without debugger metadata returns `none`.
-Otherwise it returns line-indexed `frame_size`, `vars` and `calls` entries
-from the loaded `DbgB` table, not the abstract-code `Dbgi` chunk.
+`code:get_debug_info/1` reads the loaded module's debug metadata, matching pinned
+OTP's `beam_bif_load.c::code_get_debug_info_1`. A non-atom or absent current module
+raises `badarg`; a module without debugger metadata returns `none`. When line
+breakpoints are disabled for the loaded generation, it returns `[]`. Otherwise it
+returns line-indexed `frame_size`, `vars` and `calls` entries from the loaded `DbgB`
+table, not the abstract-code `Dbgi` chunk.
 
-The canonical erly executable validator already checks version-1 `DbgB`
-records through its compact operand reader, but does not expose a decoded
-debugger table. DREAM does not yet retain that table with its code generation.
-A provider must preserve its variable sources, call entries and frame markers;
-returning `none` for present metadata would not establish parity. This is
-separate from inspecting a suspended process's actual register and frame state.
+The loader decodes version-1 `DbgB` chunks into `RawDebugInfo`, and IR lowering links
+item indices to source lines from `debug_line` instructions to cook the portable
+ETF term list into the module's literal image. The interpreter's module-info
+materializer builds the answer under `ModuleInfoKey::DebugInfo`.
 
 ### Rustler NIF external-term decoding
 

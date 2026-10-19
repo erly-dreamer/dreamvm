@@ -484,6 +484,7 @@ pub(crate) struct PreparedCandidate {
     candidate: Arc<DreamModule>,
     info: LoadedModuleInfo,
     source: LoadedFilename,
+    line_breakpoint_instrumented: Option<bool>,
 }
 
 struct StagedCodeCandidate {
@@ -1350,6 +1351,7 @@ fn prepare_candidate(
             candidate,
             info,
             source,
+            line_breakpoint_instrumented: None,
         })
     })
 }
@@ -1373,6 +1375,7 @@ fn resolved_candidate(
             candidate: Arc::new(prepared.module),
             info: prepared.info,
             source,
+            line_breakpoint_instrumented: None,
         })
     })
 }
@@ -2107,7 +2110,7 @@ fn prepare_finish_loading_handles(
         }
     };
     let mut reductions = 0u32;
-    for (module, bytes) in claim.prepared() {
+    for (module, bytes, instrumented) in claim.prepared() {
         reductions = reductions.saturating_add(1);
         match prepare_candidate(
             module.clone(),
@@ -2116,7 +2119,10 @@ fn prepare_finish_loading_handles(
             atom_table,
             bif_table,
         ) {
-            Ok(candidate) => candidates.push(candidate),
+            Ok(mut candidate) => {
+                candidate.line_breakpoint_instrumented = Some(*instrumented);
+                candidates.push(candidate);
+            }
             Err(reason) => errors.push((module.clone(), reason)),
         }
     }
@@ -2333,6 +2339,10 @@ impl Scheduler {
                 let activated = server
                     .acquire_pending_for_on_load(&token)
                     .expect("the exact default stage token retains its activated pending owner");
+                let instrumented = candidate
+                    .line_breakpoint_instrumented
+                    .unwrap_or_else(|| self.env.vm_registries.debugger_line_breakpoints_enabled());
+                activated.set_line_breakpoint_instrumented(instrumented);
                 let on_load = on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                 let retirement = trace.map(|trace| trace.commit(|| {}));
                 drop(server);
@@ -2427,6 +2437,12 @@ impl Scheduler {
                         let activated = server
                             .acquire_pending_for_on_load(&token)
                             .expect("the exact staged token retains its activated pending owner");
+                        let instrumented = candidate
+                            .line_breakpoint_instrumented
+                            .unwrap_or_else(|| {
+                                self.env.vm_registries.debugger_line_breakpoints_enabled()
+                            });
+                        activated.set_line_breakpoint_instrumented(instrumented);
                         let on_load =
                             on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                         let retirement = trace.map(|trace| trace.commit(|| {}));
@@ -2467,6 +2483,7 @@ impl Scheduler {
             candidate,
             info,
             source: source.unwrap_or_else(|| LoadedFilename::Atom("preloaded".to_owned())),
+            line_breakpoint_instrumented: None,
         };
         match self.activate_code_candidate(&prepared) {
             ModuleActivationAttempt::Staged(staged) => {
@@ -2557,14 +2574,20 @@ impl Scheduler {
                     }
                     Err(error) => return ModuleActivationAttempt::Rejected(vec![error]),
                 };
-                debug_assert_eq!(tokens.len(), metadata.len());
                 let staged = tokens
                     .into_iter()
                     .zip(metadata)
-                    .map(|(token, (module, on_load))| {
+                    .zip(candidates)
+                    .map(|((token, (module, on_load)), candidate)| {
                         let activated = server
                             .acquire_pending_for_on_load(&token)
                             .expect("each default batch token retains its activated pending owner");
+                        let instrumented = candidate
+                            .line_breakpoint_instrumented
+                            .unwrap_or_else(|| {
+                                self.env.vm_registries.debugger_line_breakpoints_enabled()
+                            });
+                        activated.set_line_breakpoint_instrumented(instrumented);
                         let on_load =
                             on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                         StagedCodeCandidate {
@@ -2717,10 +2740,18 @@ impl Scheduler {
                 match server.stage_activated_batch(prepared) {
                     Ok(tokens) => {
                         debug_assert_eq!(tokens.len(), metadata.len());
-                        for (token, (module, on_load)) in tokens.into_iter().zip(metadata) {
+                        for ((token, (module, on_load)), candidate) in
+                            tokens.into_iter().zip(metadata).zip(candidates)
+                        {
                             let activated = server.acquire_pending_for_on_load(&token).expect(
                                 "each exact batch token retains its activated pending owner",
                             );
+                            let instrumented = candidate
+                                .line_breakpoint_instrumented
+                                .unwrap_or_else(|| {
+                                    self.env.vm_registries.debugger_line_breakpoints_enabled()
+                                });
+                            activated.set_line_breakpoint_instrumented(instrumented);
                             let on_load =
                                 on_load.map(|hook| Self::activate_on_load_hook(&activated, hook));
                             staged.push(StagedCodeCandidate {

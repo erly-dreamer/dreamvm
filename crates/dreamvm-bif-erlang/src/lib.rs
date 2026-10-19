@@ -321,6 +321,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_dt_prepend_vm_tag_data_1_selected_shim as *const (),
         stdlib::bif_dt_append_vm_tag_data_1_selected_shim as *const (),
         erl_debugger::bif_erl_debugger_supported_selected_shim as *const (),
+        erl_debugger::bif_erl_debugger_instrumentations_selected_shim as *const (),
+        erl_debugger::bif_erl_debugger_toggle_instrumentations_selected_shim as *const (),
         erl_debugger::bif_erl_debugger_register_selected_shim as *const (),
         erl_debugger::bif_erl_debugger_unregister_selected_shim as *const (),
         erl_debugger::bif_erl_debugger_whereis_selected_shim as *const (),

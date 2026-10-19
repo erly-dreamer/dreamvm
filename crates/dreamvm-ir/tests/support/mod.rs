@@ -29,6 +29,7 @@ pub fn empty_module_repr(name: Atom) -> ModuleRepr {
         compile_info: None,
         md5: [0; 16],
         records: Vec::new(),
+        debug_info: None,
     }
 }
 

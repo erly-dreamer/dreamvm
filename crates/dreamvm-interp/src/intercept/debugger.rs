@@ -31,7 +31,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
         live: u32,
     ) -> Result<DispatchStep, InterpError> {
-        if !dreamvm_bif_erlang::debugger::attached()
+        if !module.line_breakpoint_instrumented()
+            || !dreamvm_bif_erlang::debugger::attached()
             || !dreamvm_bif_erlang::debugger::any_line_breakpoint()
         {
             self.process.ip += 1;
@@ -321,6 +322,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             let verdict = match self.debugger_loaded_module(&m_atom) {
                 None => ErlDebuggerBreakpointVerdict::ModuleMissing(m_atom),
+                Some(module) if !module.line_breakpoint_instrumented() => {
+                    ErlDebuggerBreakpointVerdict::ModuleUnsupported(m_atom)
+                }
                 Some(module) if module.module().breakpoint_lines.contains_line(line) => {
                     ErlDebuggerBreakpointVerdict::Accepted {
                         module: m_atom,
@@ -488,31 +492,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 lines: Vec::new(),
                             });
                         }
-                        for (func_idx, line) in module.module().breakpoint_lines.entries() {
-                            if let Some(snapshot) = snapshots.get_mut(func_idx as usize) {
-                                if snapshot.lines.try_reserve(1).is_err() {
-                                    return Some(Err(
-                                        ResidentStatelessBifFailure::HolderAllocation.into(),
-                                    ));
+                        if module.line_breakpoint_instrumented() {
+                            for (func_idx, line) in module.module().breakpoint_lines.entries() {
+                                if let Some(snapshot) = snapshots.get_mut(func_idx as usize) {
+                                    if snapshot.lines.try_reserve(1).is_err() {
+                                        return Some(Err(
+                                            ResidentStatelessBifFailure::HolderAllocation.into(),
+                                        ));
+                                    }
+                                    snapshot.lines.push(ErlDebuggerBreakpointLineSnapshot {
+                                        line,
+                                        armed: false,
+                                    });
                                 }
-                                snapshot
-                                    .lines
-                                    .push(ErlDebuggerBreakpointLineSnapshot { line, armed: false });
                             }
-                        }
-                        for snapshot in &mut snapshots {
-                            snapshot.lines.sort_unstable_by_key(|entry| entry.line);
-                            snapshot.lines.dedup_by_key(|entry| entry.line);
-                            for entry in &mut snapshot.lines {
-                                entry.armed = dreamvm_bif_erlang::debugger::is_line_breakpoint(
-                                    &m_atom, entry.line,
-                                );
+                            for snapshot in &mut snapshots {
+                                snapshot.lines.sort_unstable_by_key(|entry| entry.line);
+                                snapshot.lines.dedup_by_key(|entry| entry.line);
+                                for entry in &mut snapshot.lines {
+                                    entry.armed = dreamvm_bif_erlang::debugger::is_line_breakpoint(
+                                        &m_atom, entry.line,
+                                    );
+                                }
                             }
                         }
                         ErlDebuggerBreakpointEnumeration::Module(snapshots)
                     }
                     Some((function, function_arity)) => {
                         let snapshot_lines = |index: u32| {
+                            if !module.line_breakpoint_instrumented() {
+                                return Ok::<_, ResidentStatelessBifFailure>(Vec::new());
+                            }
                             let mut lines: Vec<u32> = module
                                 .module()
                                 .breakpoint_lines

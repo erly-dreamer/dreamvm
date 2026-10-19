@@ -87,6 +87,7 @@ mod fun_old_index_failure_order_tests {
             compile_info: None,
             md5: [0; 16],
             records: Vec::new(),
+            debug_info: None,
         }
     }
 

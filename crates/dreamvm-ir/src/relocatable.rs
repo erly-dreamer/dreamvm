@@ -474,6 +474,7 @@ fn validate_portable_term_image(module: &DreamModule) -> Result<(), RelocatableC
     for (selector, name) in [
         (module.metadata.attributes, "attributes"),
         (module.metadata.compile, "compile info"),
+        (module.breakpoint_lines.debug_info(), "debug info"),
     ] {
         let Some(index) = selector else {
             continue;
@@ -1262,6 +1263,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             self.u32(function);
             self.u32(line);
         }
+        self.optional_module_term_index(module.breakpoint_lines.debug_info)?;
 
         let mut facts: Vec<_> = module.operand_type_facts.iter().collect();
         facts.sort_by_key(|(key, _)| (key.ip, operand_role_tag(key.role)));
@@ -2989,6 +2991,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
             }
             breakpoint_lines.push(function, self.u32()?);
         }
+        breakpoint_lines.set_debug_info(self.optional_module_term_index()?);
 
         let fact_count =
             self.bounded_count("type fact count", self.limits.max_collection_entries)?;

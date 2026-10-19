@@ -2705,9 +2705,14 @@ input pointer.
 breakpoint and enumeration intercepts fall
 through to the preloaded `undef` body before argument validation, matching
 OTP's disabled debugger mode. Late
-`erts_debug:set_internal_state(debugger_support, true)` and
-per-module instrumentation snapshots require a separate module-load
-transaction and remain unsupported.
+`erts_debug:set_internal_state(debugger_support, true)` dynamically enables
+debugger support, while `+Dibpl true|false` configures line breakpoint
+instrumentation. Each module generation snapshots its load-time line breakpoint
+instrumentation (`line_breakpoint_instrumented`). Arming a breakpoint in a module
+loaded without instrumentation returns `{error, {unsupported, Module}}`, and
+execution skips `op_debug_line`. `code:get_debug_info/1` materializes through
+`ModuleInfoKey::DebugInfo`, returning the cooked `DbgB` list when instrumented,
+`[]` when uninstrumented at load time, and `none` when no `DbgB` chunk is present.
 
 The separate nondefault `test-observability` feature also exposes exact
 interpreter-side native-boundary attribution. `CallExt` and `CallExtOnly`

@@ -91,6 +91,10 @@ use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use erly_symbols::Atom;
 
 use dreamvm_resources::DebuggerInspection;
+use dreamvm_term::{
+    LexicalBoundedMapField as Field, RegionSetBoundedMapProjection as Projection,
+    RegionSetTermProjectionRejection,
+};
 
 // erl_debugger.c accepts only an OTP Small, then narrows its signed value to
 // C int before rejecting negatives. Preserve both validation boundaries.
@@ -267,6 +271,112 @@ pub fn bif_erl_debugger_supported_selected<'call>(
         .unwrap_or_else(|_| {
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("a rejected debugger capability leaves an exception terminal")
+        })
+}
+
+/// Report configured debug instrumentations. Requires debugger support.
+/// Returns `#{line_breakpoint => boolean()}`.
+/// OTP: `erl_debugger.c::erl_debugger_instrumentations_0`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "instrumentations",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_erl_debugger_instrumentations_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    if !crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled()) {
+        return call
+            .raise(ExceptionSpec::ErrorName("undef"))
+            .expect("disabled debugger retains its exception terminal");
+    }
+    let line_breakpoints =
+        crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_line_breakpoints());
+    let outcome = call.return_built(args, &[], move |builder| {
+        let val = builder.atom(Atom::known(if line_breakpoints { "true" } else { "false" }))?;
+        let map = builder.ordered_atom_map(&[(Atom::known("line_breakpoint"), val)])?;
+        builder.select(map)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a refused instrumentations return retains its exception terminal"),
+    }
+}
+
+/// Toggle debug instrumentations. Requires debugger support and a map of
+/// `#{line_breakpoint => boolean()}`. Returns `ok`.
+/// OTP: `erl_debugger.c::erl_debugger_toggle_instrumentations_1`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_debugger",
+    name = "toggle_instrumentations",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erl_debugger_toggle_instrumentations_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    if !crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled()) {
+        return call
+            .raise(ExceptionSpec::ErrorName("undef"))
+            .expect("disabled debugger retains its exception terminal");
+    }
+    let pairs = match args.with_term_ref(0, |value| value.bounded_map_pairs(64, 0)) {
+        Ok(Ok(Projection::Pairs(pairs))) => pairs,
+        Ok(Ok(Projection::NotMap | Projection::Limit { .. })) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid instrumentations map retains its exception terminal");
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("allocation refusal retains its exception terminal");
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("unexpected projection refusal retains its exception terminal");
+        }
+    };
+    let mut line_breakpoint_setting = None;
+    for (key, value) in pairs {
+        let (Field::Atom(key), Field::Atom(value)) = (key, value) else {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid instrumentations map retains its exception terminal");
+        };
+        let enabled = match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("invalid instrumentations value retains its exception terminal");
+            }
+        };
+        match key.as_str() {
+            "line_breakpoint" => line_breakpoint_setting = Some(enabled),
+            _ => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("unknown instrumentation key retains its exception terminal");
+            }
+        }
+    }
+    if let Some(enabled) = line_breakpoint_setting {
+        crate::vm_registries::with_current_or_fallback(|vm| {
+            vm.set_debugger_line_breakpoints(enabled);
+        });
+    }
+    call.return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("return refusal retains its exception terminal")
         })
 }
 

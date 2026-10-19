@@ -168,6 +168,11 @@ impl Harness {
         self.vm.configure_debugger(enabled);
     }
 
+    /// Enable or disable Erlang debugger line breakpoint instrumentation for subsequent module loads.
+    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
+        self.vm.configure_debugger_line_breakpoints(enabled);
+    }
+
     /// Construct a new harness with a fresh [`Vm`].
     ///
     /// Delegates to [`Vm::new`] then preloads OTP runtime wrappers and iterators.

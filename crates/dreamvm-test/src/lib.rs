@@ -393,6 +393,11 @@ impl Vm {
         self.inner.configure_debugger(enabled);
     }
 
+    /// Enable or disable Erlang debugger line breakpoint instrumentation for subsequent module loads.
+    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
+        self.inner.configure_debugger_line_breakpoints(enabled);
+    }
+
     /// Create a VM whose code path can resolve installed OTP modules.
     ///
     /// The OTP root is discovered in this order:

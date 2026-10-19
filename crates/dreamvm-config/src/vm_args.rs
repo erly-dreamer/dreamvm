@@ -194,6 +194,7 @@ impl CliOverrides {
 /// | `+Bc`   | `break_mode`           | (none)                   |
 /// | `+W` / `+WVALUE` | `warning_map` | `w`, `e`, or `i` |
 /// | `+K`    | `kernel_poll`          | `true` or `false`        |
+/// | `+Dibpl` | `debugger_line_breakpoints` | `true` or `false` |
 /// | `+stbt` / `+stbtX` | `scheduler_bind_type`  | bind-type string         |
 /// | `+sbt` / `+sbtX`   | `scheduler_bind_type`  | bind-type string         |
 /// | `+fnl`  | `filename_encoding`    | (glued: `l`)             |
@@ -344,8 +345,26 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             continue;
         }
 
+        if let Some(value) = flag
+            .name
+            .strip_prefix("+Dibpl")
+            .filter(|value| !value.is_empty())
+        {
+            match value {
+                "true" => flags.debugger_line_breakpoints = Some(true),
+                "false" => flags.debugger_line_breakpoints = Some(false),
+                _ => unknown.push(flag.name.clone()),
+            }
+            continue;
+        }
+
         match flag.name.as_str() {
             "+D" => flags.debugger_enabled = true,
+            "+Dibpl" => match flag.args.first().map(String::as_str) {
+                Some("true") => flags.debugger_line_breakpoints = Some(true),
+                Some("false") => flags.debugger_line_breakpoints = Some(false),
+                _ => unknown.push(flag.name.clone()),
+            },
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
             "+Bi" => flags.break_mode = Some(BreakMode::Ignore),
             "+Bc" => flags.break_mode = Some(BreakMode::Cooperative),
@@ -1374,6 +1393,29 @@ mod tests {
         let (enabled, unknown) = parse_vm_flags(&parse("+D\n"));
         assert!(enabled.debugger_enabled);
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn debugger_line_breakpoints_flag_parsing() {
+        let (default, unknown) = parse_vm_flags(&parse(""));
+        assert_eq!(default.debugger_line_breakpoints, None);
+        assert!(unknown.is_empty());
+
+        let (enabled, unknown) = parse_vm_flags(&parse("+Dibpl true\n"));
+        assert_eq!(enabled.debugger_line_breakpoints, Some(true));
+        assert!(unknown.is_empty());
+
+        let (disabled, unknown) = parse_vm_flags(&parse("+Dibpl false\n"));
+        assert_eq!(disabled.debugger_line_breakpoints, Some(false));
+        assert!(unknown.is_empty());
+
+        let (glued, unknown) = parse_vm_flags(&parse("+Dibplfalse\n"));
+        assert_eq!(glued.debugger_line_breakpoints, Some(false));
+        assert!(unknown.is_empty());
+
+        let (invalid, unknown) = parse_vm_flags(&parse("+Dibpl maybe\n"));
+        assert_eq!(invalid.debugger_line_breakpoints, None);
+        assert!(unknown.contains(&"+Dibpl".to_string()));
     }
 
     #[test]

@@ -18,7 +18,8 @@ use dreamvm_term::Ref;
 use erly_symbols::Atom;
 
 /// A prepared, validated module image awaiting `finish_loading/1`.
-pub type Prepared = (Atom, Vec<u8>);
+/// The boolean snapshots whether line breakpoints are enabled at preparation time.
+pub type Prepared = (Atom, Vec<u8>, bool);
 
 /// Prepared loader state owned by one VM and shared by its schedulers.
 #[derive(Debug, Default)]
@@ -224,7 +225,12 @@ impl PreparedCodeRegistry {
                 on_load: AtomicBool::new(on_load),
             });
             handles.insert(reference.clone(), Arc::downgrade(&handle));
-            entries.images.insert(reference, (module, beam));
+            let line_breakpoints = crate::vm_registries::with_current_or_fallback(|vm| {
+                vm.debugger_line_breakpoints_enabled()
+            });
+            entries
+                .images
+                .insert(reference, (module, beam, line_breakpoints));
             Ok(dreamvm_term::MagicPayload::new(handle))
         })
     }
@@ -274,7 +280,12 @@ impl PreparedCodeRegistry {
                 .expect("prepared-code registry is not poisoned");
             let additional = entries.rollback_reserved.saturating_add(1);
             entries.images.reserve(additional);
-            entries.images.insert(handle, (module, beam));
+            let line_breakpoints = crate::vm_registries::with_current_or_fallback(|vm| {
+                vm.debugger_line_breakpoints_enabled()
+            });
+            entries
+                .images
+                .insert(handle, (module, beam, line_breakpoints));
         })
     }
 

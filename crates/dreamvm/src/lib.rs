@@ -423,6 +423,7 @@ pub struct SchedulerSeed {
     /// `VmSettings` extensions effect gate.
     dream_extensions: bool,
     debugger_enabled: bool,
+    debugger_line_breakpoints: bool,
     /// Exact pre-scheduler native-text facts and generated expectation.
     /// Absent for generic and low-level VM construction.
     native_code_service: Accounted<
@@ -473,6 +474,7 @@ impl SchedulerSeed {
             test_capabilities: Accounted::new(Vec::new(), context.clone()),
             dream_extensions: false,
             debugger_enabled: false,
+            debugger_line_breakpoints: true,
             native_code_service: Accounted::new(None, context),
             runtime_limits: dreamvm_sched::SchedulerRuntimeLimits::default(),
             accounting,
@@ -487,6 +489,13 @@ impl SchedulerSeed {
     ///
     pub fn configure_debugger(&mut self, enabled: bool) {
         self.debugger_enabled = enabled;
+    }
+
+    /// Enable or disable Erlang debugger line breakpoints for subsequent calls.
+    ///
+    /// Line breakpoints default to enabled (`true`), matching OTP.
+    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
+        self.debugger_line_breakpoints = enabled;
     }
 
     /// Install the checked VM policies used by every scheduler built from this
@@ -667,6 +676,9 @@ impl SchedulerSeed {
         sched
             .vm_registries()
             .set_debugger_enabled(self.debugger_enabled);
+        sched
+            .vm_registries()
+            .set_debugger_line_breakpoints(self.debugger_line_breakpoints);
         if !self.code_path.is_empty() {
             *sched.code_path_mut() = self.code_path.clone();
         }
@@ -827,6 +839,13 @@ impl Vm {
     /// ```
     pub fn configure_debugger(&mut self, enabled: bool) {
         self.seed.configure_debugger(enabled);
+    }
+
+    /// Enable or disable Erlang debugger line-breakpoint instrumentation for
+    /// subsequent module loads.
+    #[doc(hidden)]
+    pub fn configure_debugger_line_breakpoints(&mut self, enabled: bool) {
+        self.seed.configure_debugger_line_breakpoints(enabled);
     }
 
     /// Configure the backend of schedulers subsequently seeded by this VM.

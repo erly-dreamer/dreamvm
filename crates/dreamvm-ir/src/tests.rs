@@ -317,7 +317,7 @@ mod instruction_size {
         );
         assert_eq!(
             std::mem::size_of::<DreamModule>(),
-            680,
+            688,
             "the module retains one branded source image, one appended portable-root vector, \
              and the native process-entry origin flag"
         );

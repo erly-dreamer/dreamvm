@@ -394,6 +394,12 @@ pub(super) fn configure_vm_flags(
     scheduler
         .vm_registries()
         .set_debugger_enabled(vm_flags.debugger_enabled);
+    if let Some(line_breakpoints) = vm_flags.debugger_line_breakpoints {
+        scheduler
+            .vm_registries()
+            .set_debugger_line_breakpoints(line_breakpoints);
+    }
+    scheduler.refresh_activated_debugger_instrumentation();
 
     // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
     // supplied on the command line (the highest-precedence source). It flows into

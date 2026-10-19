@@ -3934,12 +3934,13 @@ impl Scheduler {
             .code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let instrumented = self.env.vm_registries.debugger_line_breakpoints_enabled();
         for token in &tokens {
-            pending.push(
-                server
-                    .acquire_pending_for_on_load(token)
-                    .expect("the exact staged portable token retains its pending owner"),
-            );
+            let pending_owner = server
+                .acquire_pending_for_on_load(token)
+                .expect("the exact staged portable token retains its pending owner");
+            pending_owner.set_line_breakpoint_instrumented(instrumented);
+            pending.push(pending_owner);
         }
 
         if let Err(error) = pending.iter().try_for_each(|module| {
@@ -4265,6 +4266,26 @@ impl Scheduler {
         observe: impl FnOnce(Option<&DreamModule>) -> R,
     ) -> R {
         self.env.modules.observe_current(module, observe)
+    }
+
+    /// Refresh line breakpoint instrumentation across activated modules to match
+    /// the current VM registry state.
+    pub fn refresh_activated_debugger_instrumentation(&self) {
+        let instrumented = self.env.vm_registries.debugger_line_breakpoints_enabled();
+        for module in self
+            .env
+            .modules
+            .acquire_current_dispatch_snapshot()
+            .dispatch
+            .values()
+        {
+            module.set_line_breakpoint_instrumented(instrumented);
+        }
+        self.env
+            .code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refresh_activated_debugger_instrumentation(instrumented);
     }
 
     /// Report whether `module:function/arity` is currently callable.

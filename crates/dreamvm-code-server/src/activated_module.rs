@@ -96,6 +96,9 @@ pub struct ActivatedExecutionModule {
     /// One interpreter-owned word per instruction offset for facts that are
     /// fixed once a call site has been seen. Zero means not yet recorded.
     site_facts: OnceLock<Box<[AtomicU64]>>,
+    /// Whether this module generation has line breakpoint instrumentation
+    /// (matching OTP's `hdr->debugger_flags`).
+    line_breakpoint_instrumented: AtomicBool,
 }
 
 /// What a call site resolved to, valid while the callable epoch it was
@@ -292,7 +295,20 @@ impl ActivatedExecutionModule {
             remote_call_sites: OnceLock::new(),
             plain_user_sites: OnceLock::new(),
             site_facts: OnceLock::new(),
+            line_breakpoint_instrumented: AtomicBool::new(true),
         }))
+    }
+
+    /// Report whether this module generation has line breakpoint instrumentation.
+    #[must_use]
+    pub fn line_breakpoint_instrumented(&self) -> bool {
+        self.line_breakpoint_instrumented.load(Ordering::Acquire)
+    }
+
+    /// Set whether this module generation has line breakpoint instrumentation.
+    pub fn set_line_breakpoint_instrumented(&self, instrumented: bool) {
+        self.line_breakpoint_instrumented
+            .store(instrumented, Ordering::Release);
     }
 
     /// The fact word the interpreter recorded for instruction `ip`, if any.

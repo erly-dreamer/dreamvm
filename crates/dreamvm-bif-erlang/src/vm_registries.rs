@@ -586,6 +586,9 @@ pub struct VmRegistries {
     /// Whether this VM enabled OTP's process debugger at boot with `+D`.
     /// Independent VMs retain independent debugger capability state.
     debugger_enabled: AtomicBool,
+    /// Whether debugger line breakpoints are enabled (defaults to true,
+    /// matching OTP's ERTS_DEBUGGER_LINE_BREAKPOINTS flag `+Dibpl true|false`).
+    debugger_line_breakpoints: AtomicBool,
     /// This VM's virtual clock (testing-experience pillar 3). Disabled by
     /// default, so time reads fall through to the real OS clock. A
     /// test-capability VM freezes/advances it; the scheduler installs it into
@@ -1485,6 +1488,25 @@ impl VmRegistries {
         self.debugger_enabled.load(Ordering::Acquire)
     }
 
+    /// Set whether debugger line breakpoints are enabled (`+Dibpl true|false`).
+    pub fn set_debugger_line_breakpoints(&self, enabled: bool) {
+        self.debugger_line_breakpoints
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Report whether debugger line breakpoints are configured on.
+    #[must_use]
+    pub fn debugger_line_breakpoints(&self) -> bool {
+        self.debugger_line_breakpoints.load(Ordering::Acquire)
+    }
+
+    /// Report whether debugger line breakpoints are actively enabled
+    /// (both debugger support and line breakpoints must be enabled).
+    #[must_use]
+    pub fn debugger_line_breakpoints_enabled(&self) -> bool {
+        self.debugger_enabled() && self.debugger_line_breakpoints()
+    }
+
     /// Create registries around an explicitly owned spawn-default store.
     ///
     /// # Errors
@@ -1607,6 +1629,7 @@ impl VmRegistries {
                     cookies: Arc::new(RwLock::new(CookieStore::new(identity_domain.clone()))),
                     is_alive: std::sync::atomic::AtomicBool::new(false),
                     debugger_enabled: AtomicBool::new(false),
+                    debugger_line_breakpoints: AtomicBool::new(true),
                     virtual_clock: Arc::new(dreamvm_timer::VirtualClock::for_vm_clock(Arc::clone(
                         &clock,
                     ))),
@@ -2043,6 +2066,21 @@ mod tests {
         enabled.set_debugger_enabled(true);
         assert!(enabled.debugger_enabled());
         assert!(!default.debugger_enabled());
+    }
+
+    #[test]
+    fn debugger_line_breakpoints_defaults_and_toggle() {
+        let vm = VmRegistries::new().expect("qualified test VM clock");
+        assert!(vm.debugger_line_breakpoints());
+        assert!(!vm.debugger_enabled());
+        assert!(!vm.debugger_line_breakpoints_enabled());
+
+        vm.set_debugger_enabled(true);
+        assert!(vm.debugger_line_breakpoints_enabled());
+
+        vm.set_debugger_line_breakpoints(false);
+        assert!(!vm.debugger_line_breakpoints());
+        assert!(!vm.debugger_line_breakpoints_enabled());
     }
 
     #[test]

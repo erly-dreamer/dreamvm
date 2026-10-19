@@ -15,6 +15,8 @@ mod context;
 use dreamvm_loader::{ModuleRepr, RawRecordDefault};
 use dreamvm_term::BifResolver;
 use erly_beam_disasm::Operand as DisasmOperand;
+use erly_etf::Term;
+use erly_symbols::Atom;
 
 use crate::{
     BreakpointLineTable, DreamModule, FunctionIr, Instruction, IrError, Label, LabelOffsets,
@@ -117,6 +119,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         .as_ref()
         .map(|lt| lt.files.iter().map(String::as_str).collect())
         .unwrap_or_default();
+    let mut debug_line_items = std::collections::HashMap::<usize, u32>::new();
 
     for func in &module.functions {
         // Record per-function metadata. The entry label matches the
@@ -224,6 +227,9 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
                     // `functions` already holds this function (pushed above), so
                     // its index is the last one.
                     breakpoint_lines.push((functions.len() - 1) as u32, line);
+                }
+                if let Some(item_index) = marker.debug_item_index {
+                    debug_line_items.insert(item_index, line);
                 }
             }
         }
@@ -341,6 +347,13 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
         }
         None => None,
     };
+
+    if let Some(raw_debug_info) = &module.debug_info {
+        let cooked_debug_info = build_cooked_debug_info_term(raw_debug_info, &debug_line_items);
+        let index =
+            lowering_context.append_portable_term(PortableModuleTerm::Etf(cooked_debug_info))?;
+        breakpoint_lines.set_debug_info(Some(index));
+    }
 
     let metadata = ModuleMetadata {
         source_identity: module.source_identity,
@@ -503,6 +516,8 @@ struct InstrumentationMarker {
     /// Whether the marker is a line-breakpoint site, i.e. a point
     /// `erl_debugger:breakpoint/3` may arm. Only a `line`-kind `debug_line` is.
     breakpoint_site: bool,
+    /// The 0-based debug item index in DbgB, if this is a debug_line marker.
+    debug_item_index: Option<usize>,
 }
 
 /// Classify a decoded bytecode instruction as a coverage / line-debugger marker.
@@ -517,6 +532,7 @@ fn instrumentation_marker(instr: &erly_beam_disasm::Instruction) -> Option<Instr
             Some(DisasmOperand::U(index)) => Some(InstrumentationMarker {
                 location_index: *index,
                 breakpoint_site: false,
+                debug_item_index: None,
             }),
             _ => None,
         },
@@ -524,14 +540,158 @@ fn instrumentation_marker(instr: &erly_beam_disasm::Instruction) -> Option<Instr
             (Some(DisasmOperand::Atom(Some(kind))), Some(DisasmOperand::U(index)))
                 if kind.as_str() != "entry" =>
             {
+                let debug_item_index = match instr.args.get(2) {
+                    Some(DisasmOperand::U(item_index)) if *item_index > 0 => {
+                        Some((*item_index as usize) - 1)
+                    }
+                    _ => None,
+                };
                 Some(InstrumentationMarker {
                     location_index: *index,
                     breakpoint_site: true,
+                    debug_item_index,
                 })
             }
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn build_cooked_debug_info_term(
+    raw_debug_info: &dreamvm_loader::RawDebugInfo,
+    line_by_item_index: &std::collections::HashMap<usize, u32>,
+) -> erly_etf::Term {
+    let mut elements = Vec::new();
+
+    for (item_idx, item) in raw_debug_info.items.iter().enumerate() {
+        let Some(&line) = line_by_item_index.get(&item_idx) else {
+            continue;
+        };
+
+        let frame_size_term = match item.frame_size {
+            dreamvm_loader::RawFrameSize::None => Term::Atom(Atom::known("none")),
+            dreamvm_loader::RawFrameSize::Entry => Term::Atom(Atom::known("entry")),
+            dreamvm_loader::RawFrameSize::Size(size) => {
+                if size <= 255 {
+                    Term::SmallInteger(size as u8)
+                } else {
+                    Term::Integer(size as i32)
+                }
+            }
+        };
+
+        let mut vars_list = Vec::with_capacity(item.vars.len());
+        for var in &item.vars {
+            let name_term = match &var.name {
+                dreamvm_loader::RawVarName::Integer(i) => {
+                    if *i >= 0 && *i <= 255 {
+                        Term::SmallInteger(*i as u8)
+                    } else {
+                        Term::Integer(*i as i32)
+                    }
+                }
+                dreamvm_loader::RawVarName::Binary(b) => b.clone(),
+            };
+            let where_term = match &var.value {
+                dreamvm_loader::RawVarValue::X(reg) => Term::Tuple(vec![
+                    Term::Atom(Atom::known("x")),
+                    if *reg <= 255 {
+                        Term::SmallInteger(*reg as u8)
+                    } else {
+                        Term::Integer(*reg as i32)
+                    },
+                ]),
+                dreamvm_loader::RawVarValue::Y(reg) => Term::Tuple(vec![
+                    Term::Atom(Atom::known("y")),
+                    if *reg <= 255 {
+                        Term::SmallInteger(*reg as u8)
+                    } else {
+                        Term::Integer(*reg as i32)
+                    },
+                ]),
+                dreamvm_loader::RawVarValue::Value(v) => {
+                    Term::Tuple(vec![Term::Atom(Atom::known("value")), v.clone()])
+                }
+            };
+            vars_list.push(Term::Tuple(vec![name_term, where_term]));
+        }
+        let vars_term = if vars_list.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: vars_list,
+                tail: Box::new(Term::Nil),
+            }
+        };
+
+        let mut calls_list = Vec::with_capacity(item.calls.len());
+        for call in &item.calls {
+            match call {
+                dreamvm_loader::RawCall::Local { fun, arity } => {
+                    let fun_term = match fun {
+                        dreamvm_loader::RawAtomOrBinary::Atom(a) => Term::Atom(a.clone()),
+                        dreamvm_loader::RawAtomOrBinary::Binary(b) => b.clone(),
+                    };
+                    let arity_term = if *arity <= 255 {
+                        Term::SmallInteger(*arity as u8)
+                    } else {
+                        Term::Integer(*arity as i32)
+                    };
+                    calls_list.push(Term::Tuple(vec![fun_term, arity_term]));
+                }
+                dreamvm_loader::RawCall::Remote { module, fun, arity } => {
+                    let mod_term = match module {
+                        dreamvm_loader::RawAtomOrBinary::Atom(a) => Term::Atom(a.clone()),
+                        dreamvm_loader::RawAtomOrBinary::Binary(b) => b.clone(),
+                    };
+                    let fun_term = match fun {
+                        dreamvm_loader::RawAtomOrBinary::Atom(a) => Term::Atom(a.clone()),
+                        dreamvm_loader::RawAtomOrBinary::Binary(b) => b.clone(),
+                    };
+                    let arity_term = if *arity <= 255 {
+                        Term::SmallInteger(*arity as u8)
+                    } else {
+                        Term::Integer(*arity as i32)
+                    };
+                    calls_list.push(Term::Tuple(vec![mod_term, fun_term, arity_term]));
+                }
+                dreamvm_loader::RawCall::Variable(v) => {
+                    calls_list.push(v.clone());
+                }
+            }
+        }
+        let calls_term = if calls_list.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: calls_list,
+                tail: Box::new(Term::Nil),
+            }
+        };
+
+        let map = Term::Map(vec![
+            (Term::Atom(Atom::known("calls")), calls_term),
+            (Term::Atom(Atom::known("frame_size")), frame_size_term),
+            (Term::Atom(Atom::known("vars")), vars_term),
+        ]);
+
+        let line_term = if line <= 255 {
+            Term::SmallInteger(line as u8)
+        } else {
+            Term::Integer(line as i32)
+        };
+
+        elements.push(Term::Tuple(vec![line_term, map]));
+    }
+
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
     }
 }
 

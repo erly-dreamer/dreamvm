@@ -978,6 +978,9 @@ pub struct VmFlags {
     /// `+D` enables OTP's process debugger for this VM at startup.
     pub debugger_enabled: bool,
 
+    /// `+Dibpl true|false` toggles debugger line breakpoints (defaults to true).
+    pub debugger_line_breakpoints: Option<bool>,
+
     /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
     /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 to 134 217 727

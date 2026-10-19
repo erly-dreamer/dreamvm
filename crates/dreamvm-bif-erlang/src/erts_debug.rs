@@ -77,8 +77,10 @@ pub fn bif_erts_debug_same_2_selected<'call>(
 
 /// Read an emulator test capability.
 ///
-/// `available_internal_state` returns `true`. Other keys raise `badarg`;
-/// unsupported keys cannot promise an emulator barrier or process observation.
+/// `available_internal_state` returns `true`. `debugger_support` returns
+/// whether the emulator was booted with or dynamically enabled debugger
+/// support (`true` or `false`). Other keys raise `badarg`; unsupported keys
+/// cannot promise an emulator barrier or process observation.
 #[dreamvm_bif_macro::bif(
     module = "erts_debug",
     name = "get_internal_state",
@@ -89,8 +91,13 @@ pub fn bif_erts_debug_get_internal_state_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let available = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(atom)) => atom.is_some_and(|atom| atom.as_str() == "available_internal_state"),
+    let key = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("unsupported internal state retains its exception terminal");
+        }
         Ok(Err(error)) => {
             return call
                 .raise(crate::arith::selected_projection_exception(error))
@@ -102,12 +109,20 @@ pub fn bif_erts_debug_get_internal_state_1_selected<'call>(
                 .expect("internal-state access retains its exception terminal");
         }
     };
-    if !available {
-        return call
-            .raise(ExceptionSpec::Badarg)
-            .expect("unsupported internal state retains its exception terminal");
-    }
-    call.return_atom(args, Atom::known("true"))
+    let result = match key.as_str() {
+        "available_internal_state" => "true",
+        "debugger_support" => {
+            let enabled =
+                crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled());
+            if enabled { "true" } else { "false" }
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("unsupported internal state retains its exception terminal");
+        }
+    };
+    call.return_atom(args, Atom::known(result))
         .unwrap_or_else(|_| {
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("internal-state return refusal retains its exception terminal")
@@ -118,6 +133,9 @@ pub fn bif_erts_debug_get_internal_state_1_selected<'call>(
 ///
 /// Boolean `available_internal_state` requests return `true`, the previous
 /// permanently available state. They do not disable diagnostic access.
+/// `debugger_support` dynamically enables debugger support when passed `true`,
+/// returning `ok`; any other value returns atom `badarg` (without raising an
+/// exception), matching OTP.
 /// `ets_force_trap` returns `notsup`, as an OTP build without force-trap
 /// instrumentation does. Other keys raise `badarg` rather than claim an
 /// unsupported synchronization effect.
@@ -140,6 +158,20 @@ pub fn bif_erts_debug_set_internal_state_2_selected<'call>(
                 Ok(value
                     .filter(|value| matches!(value.as_str(), "true" | "false"))
                     .map(|_| "true"))
+            }
+            Some("debugger_support") => {
+                let is_true = match value.as_atom() {
+                    Ok(Some(atom)) => atom.as_str() == "true",
+                    _ => false,
+                };
+                if is_true {
+                    crate::vm_registries::with_current_or_fallback(|vm| {
+                        vm.set_debugger_enabled(true);
+                    });
+                    Ok(Some("ok"))
+                } else {
+                    Ok(Some("badarg"))
+                }
             }
             _ => Ok(None),
         }

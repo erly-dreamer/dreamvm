@@ -2181,6 +2181,10 @@ impl ExecutionModuleDispatchBorrow {
     fn shared(&self) -> Self {
         Self(Arc::clone(&self.0))
     }
+
+    fn line_breakpoint_instrumented(&self) -> bool {
+        self.activated_module().line_breakpoint_instrumented()
+    }
 }
 
 /// Move-only authority for one current selected dispatch's lexical semantics.
@@ -5156,6 +5160,7 @@ enum ErlDebuggerBreakpointVerdict {
         install: bool,
     },
     ModuleMissing(erly_symbols::Atom),
+    ModuleUnsupported(erly_symbols::Atom),
     LineRejected {
         unsupported: bool,
         line: i64,
@@ -5700,6 +5705,7 @@ impl ErlDebuggerBreakpointVerdict {
             self,
             Self::Accepted { .. }
                 | Self::ModuleMissing(_)
+                | Self::ModuleUnsupported(_)
                 | Self::LineRejected { .. }
                 | Self::Enumeration(_)
         )
@@ -5798,6 +5804,14 @@ impl ErlDebuggerBreakpointVerdict {
                     )?;
                     let module = builder.atom(module.clone())?;
                     builder.tuple(&[badkey, module])?
+                }
+                Self::ModuleUnsupported(module) => {
+                    let unsupported = builder.atom(
+                        erly_symbols::Atom::from_utf8(b"unsupported")
+                            .expect("the debugger rejection is a valid atom"),
+                    )?;
+                    let module = builder.atom(module.clone())?;
+                    builder.tuple(&[unsupported, module])?
                 }
                 Self::LineRejected { unsupported, line } => {
                     let reason = if *unsupported {
@@ -14498,7 +14512,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let name = owner.atom(function.name).atom().clone();
         if !matches!(
             name.as_str(),
-            "which" | "get_object_code" | "where_is_file" | "priv_dir"
+            "which" | "get_object_code" | "where_is_file" | "priv_dir" | "get_debug_info"
         ) {
             return None;
         }
@@ -14919,6 +14933,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let is_tail = site.is_tail();
+        if module_name == "code" && func_name == "get_debug_info" && arity == 1 {
+            return Some(self.try_intercept_selected_code_get_debug_info(site, dest_arity));
+        }
         if module_name == "code" && func_name == "atomic_load" && arity == 1 {
             let ctx = self.proc_ctx.as_deref()?;
             let service = ctx.code_service.clone()?;

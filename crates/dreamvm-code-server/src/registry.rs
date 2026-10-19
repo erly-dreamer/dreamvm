@@ -1368,6 +1368,23 @@ impl CodeServer {
         Ok(())
     }
 
+    /// Refresh line breakpoint instrumentation on all activated modules.
+    pub fn refresh_activated_debugger_instrumentation(&self, instrumented: bool) {
+        for entry in self.modules.values() {
+            if let Some(curr) = &entry.curr {
+                curr.set_line_breakpoint_instrumented(instrumented);
+            }
+            if let Some(old) = &entry.old {
+                old.module().set_line_breakpoint_instrumented(instrumented);
+            }
+            if let Some(pending) = &entry.pending {
+                pending
+                    .module
+                    .set_line_breakpoint_instrumented(instrumented);
+            }
+        }
+    }
+
     /// Iterator over all registered module entries.
     pub fn iter(&self) -> impl Iterator<Item = (&Atom, &ModuleEntry)> {
         self.modules

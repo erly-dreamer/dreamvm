@@ -19,7 +19,7 @@ crates behind one small DREAM-facing API.
   MD5, and optional compiler-emitted `on_load` MFA.
 - `LoaderError` preserves the boundary that failed: filesystem access, BEAM
   container or structural decoding, instruction decoding, the obsolete atom
-  table policy, or native-record decoding.
+  table policy, native-record decoding, or `DbgB` debugger metadata decoding.
 
 `ModuleRepr` contains:
 
@@ -29,6 +29,8 @@ crates behind one small DREAM-facing API.
 - decoded functions and their source locations;
 - the exact portable `LitT` image, attributes, compile information, and line
   information;
+- decoded version-1 `DbgB` debugger metadata (`RawDebugInfo`) with frame size,
+  variable mappings, and call entries;
 - the `Type` chunk version used by IR lowering's trust decision;
 - a typed SHA-256 identity of the exact complete accepted `.beam` byte stream;
 - the module digest used by `beam_lib:md5/1` and `code:module_md5/1`;

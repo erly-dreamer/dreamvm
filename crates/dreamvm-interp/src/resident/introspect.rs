@@ -14,6 +14,7 @@ pub(crate) enum ModuleInfoKey {
     Compile,
     NativeAddresses,
     Native,
+    DebugInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +352,9 @@ pub(crate) fn prepare_module_info_literals(
     stripped: bool,
 ) -> Result<Vec<ResidentActivatedOperandCoordinate>, ModuleInfoMaterializationFailure> {
     let module = owner.module();
+    let debug_info_needed = key == ModuleInfoKey::DebugInfo
+        && module.breakpoint_lines.debug_info().is_some()
+        && owner.activated_module().line_breakpoint_instrumented();
     let literal_count = usize::from(
         !stripped
             && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Attributes)
@@ -359,7 +363,7 @@ pub(crate) fn prepare_module_info_literals(
         !stripped
             && matches!(key, ModuleInfoKey::All | ModuleInfoKey::Compile)
             && module.metadata.compile.is_some(),
-    );
+    ) + usize::from(debug_info_needed);
     let mut literals = Vec::new();
     literals
         .try_reserve_exact(literal_count)
@@ -400,7 +404,23 @@ pub(crate) fn prepare_module_info_literals(
     } else {
         None
     };
-    let _ = (attributes_role, compile_role);
+    let debug_info_role = if debug_info_needed {
+        module
+            .breakpoint_lines
+            .debug_info()
+            .map(|index| {
+                let role = literals.len();
+                literals.push(ResidentActivatedOperandCoordinate {
+                    owner: ResidentActivatedOperandOwner::Execution,
+                    value: ModuleValue::Image(index),
+                });
+                Ok(role)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let _ = (attributes_role, compile_role, debug_info_role);
     Ok(literals)
 }
 
@@ -427,10 +447,21 @@ pub(crate) fn prepare_module_info_term_build_plan(
     } else {
         None
     };
+    let debug_info_needed = key == ModuleInfoKey::DebugInfo
+        && module.breakpoint_lines.debug_info().is_some()
+        && owner.activated_module().line_breakpoint_instrumented();
+    let debug_info_role = if debug_info_needed {
+        Some(usize::from(attributes_role.is_some()) + usize::from(compile_role.is_some()))
+    } else {
+        None
+    };
 
     let descriptors = owner.activated_module().nif_descriptors();
-    let local_root_count =
-        usize::from(attributes_role.is_some()) + usize::from(compile_role.is_some());
+    let local_root_count = usize::from(attributes_role.is_some())
+        + usize::from(compile_role.is_some())
+        + usize::from(debug_info_role.is_some());
+    let has_debug_info = module.breakpoint_lines.debug_info().is_some();
+    let line_breakpoint_instrumented = owner.activated_module().line_breakpoint_instrumented();
     let plan =
         PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
             let answer =
@@ -520,6 +551,21 @@ pub(crate) fn prepare_module_info_term_build_plan(
                         None => builder.nil()?,
                     },
                     ModuleInfoKey::Native => builder.atom(module_info_atom("false"))?,
+                    ModuleInfoKey::DebugInfo => {
+                        if !has_debug_info {
+                            builder.atom(module_info_atom("none"))?
+                        } else if !line_breakpoint_instrumented {
+                            builder.nil()?
+                        } else {
+                            let role = debug_info_role
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            builder.existing(
+                                roots
+                                    .get(role)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            )?
+                        }
+                    }
                 };
             builder.select_result(answer)
         })
