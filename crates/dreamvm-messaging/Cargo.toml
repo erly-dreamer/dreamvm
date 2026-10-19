@@ -28,5 +28,9 @@ dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 # Materialize selected semantic plans in a real safe process heap.
 dreamvm-gc = { path = "../dreamvm-gc" }
 
+[[bench]]
+name = "direct_classifier"
+harness = false
+
 [lints]
 workspace = true
