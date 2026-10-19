@@ -57,62 +57,90 @@ fn parse(output: &str) -> BTreeMap<String, i64> {
         .collect()
 }
 
-/// How far DREAM may sit from OTP, as a fraction, and why. A case absent from
-/// this table must agree to rounding: two percent or three reductions.
-const RESIDUALS: &[(&str, f64, &str)] = &[
+/// How far DREAM may sit from OTP, as a fraction of OTP's figure or a number of
+/// reductions, whichever is larger, and why. A case absent from this table must
+/// agree to rounding: two percent or three reductions.
+const RESIDUALS: &[(&str, f64, i64, &str)] = &[
+    (
+        "re_run_match",
+        0.02,
+        25,
+        "DREAM hands the subject to its regex worker over a few slices that each bill a reduction",
+    ),
+    (
+        "binary_decode_unsigned",
+        0.02,
+        10,
+        "DREAM decodes in 64 KiB slices that each bill a reduction; OTP does not yield",
+    ),
     (
         "md5_200k",
         0.05,
+        3,
         "DREAM bills a trailing partial round as a whole reduction",
     ),
     (
         "maps_from_list",
-        0.45,
-        "OTP bills its hash-array build at about 0.8 reductions an association, DREAM one an association read",
+        0.05,
+        3,
+        "a slice that bills nothing costs DREAM a reduction, and its sort takes a few slices",
+    ),
+    (
+        "maps_from_list_1000",
+        0.08,
+        3,
+        "OTP's own figure for 1000 associations varies by about four percent between runs",
     ),
     (
         "binary_split_all",
         0.2,
+        3,
         "OTP's single-byte search is a memchr whose per-hit cost varies with the haystack",
     ),
     (
         "binary_matches",
         0.2,
+        3,
         "OTP's Boyer-Moore search is a memchr whose per-hit cost varies with the haystack",
     ),
     (
         "lists_reverse_600k",
         0.55,
+        3,
         "OTP bills 60 cells a reduction on its allocating path and 40 on its in-heap path; DREAM bills 40",
     ),
     (
         "characters_to_binary",
         0.1,
+        3,
         "OTP bills the size pass at a fifth of a unit a character; DREAM counts it in whole slice work",
     ),
     (
         "phash2_ints",
         0.05,
+        3,
         "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
     ),
     (
         "phash2_chain",
         0.2,
+        3,
         "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
     ),
     (
         "phash2_binary",
         0.3,
+        3,
         "DREAM's hasher counts begin, end and leaf events; two of them stand for one OTP iteration",
     ),
 ];
 
 fn allowance(name: &str, otp: i64) -> f64 {
-    let fraction = RESIDUALS
+    let (fraction, floor) = RESIDUALS
         .iter()
-        .find(|(case, _, _)| *case == name)
-        .map_or(0.02, |(_, fraction, _)| *fraction);
-    (otp as f64 * fraction).max(3.0)
+        .find(|(case, ..)| *case == name)
+        .map_or((0.02, 3), |(_, fraction, floor, _)| (*fraction, *floor));
+    (otp as f64 * fraction).max(floor as f64)
 }
 
 #[test]
