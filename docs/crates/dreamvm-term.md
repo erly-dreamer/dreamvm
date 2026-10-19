@@ -1837,7 +1837,8 @@ lease custody and the canonical tail writer retain their existing contracts.
 
 Actual incoming messages select a separate copy purpose from an ordinary
 alias-preserving graph copy. The on-heap fit receipt is optional for an
-off-heap queue; its absence does not change that message purpose. Qualified
+off-heap queue; its absence selects Fragment placement without changing that
+message purpose. Ordinary copies retain Heap placement. Qualified
 nonliteral cons and nonempty-tuple graphs expand each child and root occurrence
 into the same prepared writer arrays. The original vacant direct and descriptor
 extents bound expansion before the commit loan, and the sole tail commit

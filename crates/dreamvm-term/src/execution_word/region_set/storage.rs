@@ -12637,12 +12637,13 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
-        let new_placement = plan
-            .message_purpose
-            .allocation()
-            .map_or(HeapObjectPlacement::Heap, |allocation| {
+        let new_placement = match plan.message_purpose {
+            TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
+            TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
+            TermBuildMessagePurpose::Incoming(Some(allocation)) => {
                 allocation.placement(plan.direct_message_copy_words())
-            });
+            }
+        };
         retain_term_build_identities(&source, lease, &mut plan.nodes)?;
         for index in source.descriptor.young_len..source.descriptor.young_capacity {
             if source

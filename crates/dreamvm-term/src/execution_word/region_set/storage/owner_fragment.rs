@@ -2292,33 +2292,33 @@ impl RegionSetOwner {
         } else {
             source.descriptor.young_capacity
         };
-        let incoming_message_allocation = match output_plan {
-            MultiFragmentOutputPlan::ExportSelectedRoots {
-                incoming_message_copy,
-                ..
-            } => incoming_message_copy.and_then(|message| message.allocation),
-            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
-                plan.message_purpose.allocation()
-            }
-            _ => None,
-        };
-        let new_placement =
-            incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
-                let imported = message_copy_complete
-                    .then(|| {
-                        plans.iter().try_fold(0_usize, |words, plan| {
-                            words.checked_add(plan.direct_message_copy_words()?)
-                        })
+        // An absent on-heap fit belongs to the original off-heap Message.
+        // Ordinary copies have no Message purpose at all.
+        let new_placement = match incoming_message_copy {
+            None => HeapObjectPlacement::Heap,
+            Some(message) => {
+                message
+                    .allocation
+                    .map_or(HeapObjectPlacement::Fragment, |allocation| {
+                        let imported = message_copy_complete
+                            .then(|| {
+                                plans.iter().try_fold(0_usize, |words, plan| {
+                                    words.checked_add(plan.direct_message_copy_words()?)
+                                })
+                            })
+                            .flatten();
+                        let complete = match output_plan {
+                            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => imported
+                                .and_then(|words| {
+                                    words.checked_add(plan.direct_message_copy_words()?)
+                                }),
+                            MultiFragmentOutputPlan::ExportSelectedRoots { .. } => imported,
+                            _ => None,
+                        };
+                        allocation.placement(complete)
                     })
-                    .flatten();
-                let complete = match output_plan {
-                    MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => imported
-                        .and_then(|words| words.checked_add(plan.direct_message_copy_words()?)),
-                    MultiFragmentOutputPlan::ExportSelectedRoots { .. } => imported,
-                    _ => None,
-                };
-                allocation.placement(complete)
-            });
+            }
+        };
         let descriptor = CanonicalDescriptor {
             young_len: next_direct,
             young_fragment_words: source
@@ -2343,7 +2343,7 @@ impl RegionSetOwner {
         // Imported roles stay unpublished until this single canonical tail
         // commit. Supported generated nodes use staged coordinates and do not
         // semantically project an uninstalled imported object.
-        let imported_append_allowed = incoming_message_allocation.is_none() && {
+        let imported_append_allowed = incoming_message_copy.is_none() && {
             #[cfg(test)]
             {
                 import_faults.selected.is_none()
@@ -2531,7 +2531,7 @@ impl RegionSetOwner {
             ));
         }
 
-        if incoming_message_allocation.is_none()
+        if incoming_message_copy.is_none()
             && matches!(
                 output_plan,
                 MultiFragmentOutputPlan::ExportSelectedRoots { .. }
@@ -2720,7 +2720,7 @@ impl RegionSetOwner {
         // The qualified module-literal planner above proves lineage and the
         // empty map's canonical shape. No child or lease needs relocation.
         // Preserve its prepared input until the final destination check.
-        if incoming_message_allocation.is_none()
+        if incoming_message_copy.is_none()
             && fragments.len() == 1
             && fragments[0].module_literal_hamt_states().is_some()
             && matches!(

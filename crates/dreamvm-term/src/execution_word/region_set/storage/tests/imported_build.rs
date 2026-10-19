@@ -5772,18 +5772,18 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
         .next()
         .unwrap();
     let source_before = owner_projection_state(&sender);
-    // None preserves the original off-heap storage policy while selecting
-    // Message multiplicity. It does not qualify off-heap fragment lifetime.
+    // The same absent fit means ordinary Heap storage or an off-heap
+    // Fragment according to the original copy purpose.
     for (capacity, message, fast, free, role_count, expected_words, expected_fragment) in [
         (128, false, false, None, 2, 23, 0),
         (128, true, false, Some(44), 1, 43, 0),
         (128, true, false, Some(43), 1, 43, 43),
         (128, true, false, Some(87), 2, 86, 0),
-        (128, true, false, None, 2, 86, 0),
+        (128, true, false, None, 2, 86, 86),
         (16, true, false, Some(44), 1, 43, 0),
         (128, true, true, Some(44), 1, 43, 0),
         (128, true, true, Some(43), 1, 43, 43),
-        (128, true, true, None, 2, 86, 0),
+        (128, true, true, None, 2, 86, 86),
         (16, true, true, Some(44), 1, 43, 0),
     ] {
         let mut receiver = build(capacity);
@@ -5947,7 +5947,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         (false, None, 6, 0),
         (true, Some(10), 9, 0),
         (true, Some(9), 9, 9),
-        (true, None, 9, 0),
+        (true, None, 9, 9),
     ] {
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -6014,7 +6014,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         assert_eq!(observation.young_words, 11);
         assert_eq!(
             observation.young_fragment_words,
-            if free == Some(11) { 11 } else { 0 }
+            if free != Some(12) { 11 } else { 0 }
         );
         receiver
             .with_term_ref(&domain.lease, commit.exported_root, |term| {
@@ -6084,7 +6084,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         assert_eq!(observation.young_words, expected);
         assert_eq!(
             observation.young_fragment_words,
-            if free == Some(33) { 33 } else { 0 }
+            if message && free != Some(34) { 33 } else { 0 }
         );
         receiver
             .with_term_ref(&domain.lease, commit.exported_root, |term| {
@@ -6581,7 +6581,7 @@ fn incoming_float_message_copies_numeric_edges_and_strict_fit() {
             (false, None, 5, 0),
             (true, Some(8), 7, 0),
             (true, Some(7), 7, 7),
-            (true, None, 7, 0),
+            (true, None, 7, 7),
         ] {
             let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -6747,7 +6747,7 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
             (false, None, 3 + leaf_words, 0),
             (true, Some(copied + 1), copied, 0),
             (true, Some(copied), copied, copied),
-            (true, None, copied, 0),
+            (true, None, copied, copied),
         ] {
             let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
