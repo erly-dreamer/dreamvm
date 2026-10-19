@@ -316,6 +316,75 @@ or atomic fast path against baseline container costs:
   reduce lock traffic under contended dirty NIF wakeups; measure on a dirty-NIF
   benchmark before replacing the single mutex.
 
+## Jiffy map encoding snapshot projection and duplicate-key lookup
+
+Two `dreamvm-bif-jiffy` leads trade snapshot-boundary or hash-lookup work against
+allocations:
+
+- **Direct map snapshot projection (`crates/dreamvm-bif-jiffy/src/selected.rs`):**
+  encoding a map drains its snapshot into a destination-owned list of `{Key,
+  Value}` tuples via `advance_map_snapshot` before `ObjectTail` projects the keys
+  and values back out. A purpose-bound snapshot advance method on
+  `YieldingResumeContext` that yields retained key and value root IDs directly in
+  exact-key order would eliminate the temporary tuple and cons cells.
+- **Borrowed duplicate-key lookup under `dedupe_keys` (`selected.rs`, `parser.rs`):**
+  when `dedupe_keys` is enabled during decode, candidate object members clone key
+  bytes before inserting into the `seen` set; querying `HashSet::contains` with a
+  borrowed slice before cloning avoids allocations on duplicate keys at the cost of
+  a second lookup on unique keys.
+
+## Persistent-term lock scope, fused point updates, and HAMT cursor retention
+
+Three `dreamvm-persistent-term` leads in `crates/dreamvm-persistent-term/src/store.rs`
+and `crates/dreamvm-term/src/execution_word/persistent_term_store.rs` warrant
+measurement across single- and multi-threaded workloads:
+
+- **Unused-candidate retirement outside write guard:** when `put_new` or
+  `put_if_changed` is a no-op, returning the unused source roles from the mutation
+  outcome and retiring them after releasing the exclusive write guard matches
+  `retire_publication`'s displaced-version drop discipline.
+- **Point-lookup read-lock hold vs version clone (`get/1`, `get/2`):** compare
+  holding the table read lock across lookup against cloning the version `Arc` under
+  the lock and hashing/traversing outside across immediate and compound keys.
+- **Fused absent/changed key hash and retained snapshot HAMT cursor:** fusing the
+  existing-value check and insertion preparation into one point-update operation
+  avoids hashing the key twice on absent `put_new` or changed `put_if_changed`, and
+  retaining the allocation-free owning HAMT cursor inside `get/0` and `info/0`
+  snapshot state avoids reconstructing the root-to-leaf path on every row.
+
+## Classic and modern socket registry, batching, framing, and buffer leads
+
+Ten `dreamvm-bif-inet` leads trade secondary indexes, buffer pooling, or specialized
+syscall paths against baseline complexity:
+
+- **`PrimSocketRegistry::close_owned_by` owner index (`socket_nif.rs`):**
+  maintaining a per-owner descriptor set alongside the socket registry would bound
+  process-exit socket cleanup to $O(K)$ owned sockets instead of scanning all open
+  descriptors.
+- **`MmsgContinuation` payload buffer reuse (`socket_nif.rs`) and flat `sendmmsg`
+  iovec arena (`socket_sendmmsg_selected.rs`):** reusing payload buffers across
+  multi-message continuation yields and flattening per-message `Vec<iovec>` slices
+  into one contiguous scratch vector reduce per-batch heap allocations on high-rate
+  UDP workloads.
+- **Binary-only modern socket receive syscall path (`socket_nif.rs`):** branching
+  to `recv`/`read` when caller flags discard source address metadata avoids
+  `sockaddr` buffer setup and address projection on connected stream sockets.
+- **Interface ioctl geometric buffer growth (`socket_ioctl.rs`):** doubling the
+  `SIOCGIFCONF` buffer from 32 entries instead of growing by 10 `ifreq` records per
+  retry bounds syscall retries on hosts with many network interfaces.
+- **Soft-only `inet:getopts/2` fast path (`inet_getopts.rs`):** skipping kernel
+  descriptor inspection when an option request contains only VM-soft options avoids
+  lock and syscall overhead in tight option-query loops.
+- **Fragmented line and HTTP delimiter scan cursor (`tcp.rs`, `resource/reader.rs`):**
+  recording the already-scanned prefix length across partial reads avoids
+  rescanning earlier chunks when assembling long fragmented lines.
+- **Lazy UDP landing buffer allocation (`udp.rs`), direct IPv4 multicast filter
+  packing (`socket_nif/options.rs`), and direct bounded TCP stream receive buffers
+  (`tcp.rs`):** deferring UDP landing buffers until first receive, streaming
+  `IP_MSFILTER` source addresses directly into the syscall payload buffer, and
+  reading bounded `< 64 KiB` passive TCP receives directly into destination binary
+  storage reduce idle memory and intermediate copies.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
