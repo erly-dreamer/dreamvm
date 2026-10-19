@@ -111,6 +111,33 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     })
     .unwrap();
     assert_eq!((heap.bin_vheap(), heap.bin_old_vheap()), (0, 0));
+    let before_literal_copy = heap.observation();
+    let allocation = heap
+        .with_term_scope(|scope| {
+            scope.prepare_retired_persistent_literal_allocation(
+                &release,
+                ProcessRegionMaxHeapPolicy {
+                    limit: Some(before_literal_copy.max_heap_young_limit + 37),
+                    kill: true,
+                    include_shared_binaries: true,
+                    off_heap_mailbox: false,
+                    check_minor_before_full: false,
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(allocation.extra_old_words, 38);
+    assert_eq!(
+        allocation.extra_young_words,
+        before_literal_copy.max_heap_young_limit
+    );
+    assert_eq!(
+        allocation.total_words,
+        before_literal_copy.max_heap_young_limit + 38
+    );
+    assert!(allocation.total_words > allocation.limit && allocation.kill);
+    assert_eq!(heap.observation(), before_literal_copy);
     heap.region_set
         .copy_retired_persistent_literals(&lease, &mut values, &release)
         .unwrap();

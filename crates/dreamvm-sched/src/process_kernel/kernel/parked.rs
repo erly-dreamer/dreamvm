@@ -2,6 +2,12 @@
 
 use crate::process_kernel::*;
 
+#[cfg(feature = "beam")]
+enum ParkedLiteralCopyOutcome {
+    Copied { retirement_incident: bool },
+    Refused,
+}
+
 impl ProcessKernel {
     /// Import one owned trap result into its exact parked BEAM resident.
     ///
@@ -2630,6 +2636,7 @@ impl ProcessKernel {
                                     .source,
                             ),
                             copied: false,
+                            allocation: None,
                         }
                     } else {
                         Purpose::Requests
@@ -2702,7 +2709,10 @@ impl ProcessKernel {
                     let copied = self.copy_parked_retired_persistent_literals(pid)?;
                     match copied {
                         None => return Ok(None),
-                        Some(true) => {
+                        Some(ParkedLiteralCopyOutcome::Refused) => continue,
+                        Some(ParkedLiteralCopyOutcome::Copied {
+                            retirement_incident: true,
+                        }) => {
                             return Ok(Some((
                                 reductions,
                                 false,
@@ -2711,7 +2721,9 @@ impl ProcessKernel {
                                 )),
                             )));
                         }
-                        Some(false) => {}
+                        Some(ParkedLiteralCopyOutcome::Copied {
+                            retirement_incident: false,
+                        }) => {}
                     }
                 }
                 let mut first = match self.complete_parked_selected_system_gc(pid)? {
@@ -2915,7 +2927,7 @@ impl ProcessKernel {
     fn copy_parked_retired_persistent_literals(
         &mut self,
         pid: &DreamPid,
-    ) -> Result<Option<bool>, TasklessGcBlock> {
+    ) -> Result<Option<ParkedLiteralCopyOutcome>, TasklessGcBlock> {
         use crate::run_loop::{PendingGc, PendingSystemTaskGcPurpose as Purpose};
         let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
         let Some(mut lease) = residents
@@ -2938,16 +2950,76 @@ impl ProcessKernel {
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
                     panic!("literal copy keeps the original system GC seat");
                 };
-                let Purpose::LiteralRelease { source, copied } = &mut pending.purpose else {
+                let Purpose::LiteralRelease {
+                    source,
+                    copied,
+                    allocation,
+                } = &mut pending.purpose
+                else {
                     panic!("only the original literal purpose selects this copy");
                 };
                 if *copied {
                     task.pending_post_dispatch_gc = Some(seat);
-                    return Some(false);
+                    return Some(ParkedLiteralCopyOutcome::Copied {
+                        retirement_incident: false,
+                    });
                 }
                 let source = source
                     .as_ref()
                     .expect("an unfinished literal copy retains its source");
+                let admitted = match *allocation {
+                    Some(admitted) => admitted,
+                    None => {
+                        let flags = &resident.process().flags;
+                        let policy = dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                            limit: flags.max_heap_size,
+                            kill: flags.max_heap_size_kill,
+                            include_shared_binaries: flags.max_heap_size_include_shared_binaries,
+                            off_heap_mailbox: flags.message_queue_data_off_heap,
+                            check_minor_before_full: false,
+                        };
+                        let Ok(Some(admitted)) =
+                            heap.prepare_retired_persistent_literal_allocation(source, policy)
+                        else {
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return None;
+                        };
+                        *allocation = Some(admitted);
+                        if admitted.total_words > admitted.limit {
+                            if let Some(trace) = &mut pending.trace {
+                                let mut info = crate::run_loop::selected_gc_trace_info(
+                                    heap.gc_info_observation(),
+                                    task.interp.stack_words,
+                                    0,
+                                );
+                                info.values[1] =
+                                    info.values[1].saturating_add(admitted.extra_old_words);
+                                info.values[2] =
+                                    info.values[2].saturating_add(admitted.extra_young_words);
+                                trace.max_heap_size_after_literal_major(info);
+                            }
+                            if flags.max_heap_size_error_logger {
+                                tracing::error!(
+                                    total_heap_words = admitted.total_words,
+                                    limit_words = admitted.limit,
+                                    kill = admitted.kill,
+                                    "max_heap_size limit reached"
+                                );
+                            }
+                            task.pending_post_dispatch_gc = Some(seat);
+                            return None;
+                        }
+                        admitted
+                    }
+                };
+                if admitted.kill && admitted.total_words > admitted.limit {
+                    resident.process_mut().transition_to_exiting(
+                        dreamvm_process::ExitStatusReason { is_normal: false },
+                    );
+                    pending.phase = Some(crate::run_loop::PendingSelectedGcPhase::Refused);
+                    task.pending_post_dispatch_gc = Some(seat);
+                    return Some(ParkedLiteralCopyOutcome::Refused);
+                }
                 let root_plan = RootCountPlan::running(
                     resident.process(),
                     &task.interp,
@@ -2979,6 +3051,7 @@ impl ProcessKernel {
                         term_lease,
                         &capability,
                         source,
+                        admitted,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots, post) =
@@ -2994,7 +3067,9 @@ impl ProcessKernel {
                 let result = match outcome {
                     Ok(commit) => {
                         *copied = true;
-                        Some(commit.retirement_incident)
+                        Some(ParkedLiteralCopyOutcome::Copied {
+                            retirement_incident: commit.retirement_incident,
+                        })
                     }
                     Err(_) => None,
                 };

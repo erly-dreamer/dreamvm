@@ -668,6 +668,17 @@ impl PendingSelectedGcTrace {
         self.advance_edge(SelectedGcTraceEdge::MaxHeap, info);
     }
 
+    pub(crate) fn max_heap_size_after_literal_major(
+        &mut self,
+        info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    ) {
+        assert!(
+            self.major && self.edge == SelectedGcTraceEdge::End,
+            "literal OLD admission follows the completed ordinary Major"
+        );
+        self.advance_edge(SelectedGcTraceEdge::MaxHeap, info);
+    }
+
     pub(crate) fn start_major_collection(
         &mut self,
         info: dreamvm_process::inbox::ResidentGcTraceInfo,

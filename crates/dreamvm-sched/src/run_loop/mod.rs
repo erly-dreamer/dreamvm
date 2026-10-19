@@ -621,6 +621,7 @@ pub(crate) enum PendingSystemTaskGcPurpose {
     LiteralRelease {
         source: Option<dreamvm_term::ResidentPersistentTermRelease>,
         copied: bool,
+        allocation: Option<dreamvm_gc::ProcessRegionMaxHeapAdmission>,
     },
 }
 

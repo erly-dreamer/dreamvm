@@ -205,6 +205,45 @@ fn collection_max_heap_admission(
 }
 
 impl ProcessTermScope<'_> {
+    /// Prepare the original literal area's prospective OLD block after Major.
+    ///
+    /// The complete stored key/value area selects capacity, independently of
+    /// the subset still reachable in this process. `None` preserves a source
+    /// whose internal containers have no qualified unique size yet.
+    ///
+    /// # Errors
+    /// Returns source storage refusal or overflow without changing the heap.
+    #[doc(hidden)]
+    pub fn prepare_retired_persistent_literal_allocation(
+        &self,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        policy: ProcessRegionMaxHeapPolicy,
+    ) -> Result<Option<ProcessRegionMaxHeapAdmission>, dreamvm_term::ResidentPersistentTermRejection>
+    {
+        let Some(area_words) = source.original_area_words()? else {
+            return Ok(None);
+        };
+        let young = self.heap.max_heap_limits.young;
+        let old = next_heap_size(area_words, 0);
+        let binary = if policy.include_shared_binaries {
+            self.heap.bin_vheap().checked_add(self.heap.bin_old_vheap())
+        } else {
+            Some(0)
+        };
+        let total = binary
+            .and_then(|binary| young.checked_add(old)?.checked_add(binary))
+            .ok_or(dreamvm_term::ResidentPersistentTermRejection::SystemLimit)?;
+        Ok(Some(ProcessRegionMaxHeapAdmission {
+            total_words: total,
+            // erl_gc.c::erts_garbage_collect_literals passes the current young
+            // block as an extra in its max event, although it allocates OLD.
+            extra_young_words: young,
+            extra_old_words: old,
+            limit: policy.limit.unwrap_or(usize::MAX),
+            kill: policy.kill,
+        }))
+    }
+
     /// Inspect actual installed references before selecting a literal Major.
     ///
     /// # Errors
@@ -234,6 +273,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         source: &dreamvm_term::ResidentPersistentTermRelease,
+        allocation: ProcessRegionMaxHeapAdmission,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -266,6 +306,8 @@ impl ProcessTermScope<'_> {
             .region_set
             .copy_retired_persistent_literals(lease, &mut words, source)
             .map_err(ProcessRegionCollectionFailure::Collection)?;
+        self.heap.old_limit = allocation.extra_old_words;
+        self.heap.max_heap_limits.old = allocation.extra_old_words;
         self.heap.cold_collection_baseline_words =
             self.heap.region_set.occupied_cold_record_words();
         roots.publish_rewritten(&self.heap.region_set, lease, &words);

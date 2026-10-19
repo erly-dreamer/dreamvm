@@ -118,10 +118,19 @@ before reconciliation or wakes. Actual installed origin records select whether
 a Major is needed; processes without references do not receive an invented
 collection. The original parked GC seat retains the source through Major and
 complete-root selective OLD relocation without another completed-GC debit or
-immediate binary credit. The entire removed key/value area's semantic OLD
-reservation, unread-message purpose and late ingress/private-birth cutoff
-remain unfinished. This partial runtime join does not qualify borrowing for
-publication.
+immediate binary credit. Its retained allocation receipt sizes OLD from the
+complete original key/value area, including the enclosing pair and objects the
+target no longer reaches. Original Fragment identity and object coordinates
+preserve sharing before scalar projection. Capacity publishes only after the
+physical copy commits; an exceeded limit retains the original post-Major max
+edge before refusal or a non-killing copy.
+
+Unique internal-map and native-record container sizing remains unqualified.
+Those sources return no complete quantity rather than authorizing a partial
+OLD reservation. This is a private checkpoint, not a new supported refusal for
+persistent maps. Unread-message purpose and the late ingress/private-birth
+cutoff also remain unfinished. The partial runtime join does not qualify
+borrowing for publication.
 
 Each dispatcher pass attempts one captured target or retires one completed
 table source. The same cursor remains retry authority. Normal and fatal target
