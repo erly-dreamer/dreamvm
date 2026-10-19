@@ -71,6 +71,17 @@ that checks the final counters and normal service termination before drained
 scheduler shutdown. The measurement includes runtime and service setup and
 teardown rather than timing envelope parsing alone.
 
+The default-off `selected-envelope-lazy-role-reserve` feature is a measured
+candidate for placing the existing role-vector reservations only in envelope
+arms that retain roles. It keeps each reservation before reference reads that
+can publish a MagicRef, and preserves the source across storage refusal and
+retry. A storage refusal may follow more cached header probes than with the
+default reservation point, so this is a failure-order trade, not a pure
+work-removal claim. The maintained ping-pong rows exercise the open
+gen_server draft path; selected-plan behavior remains covered by the existing
+selected-delivery controls. Repeated allocations across recognized-envelope
+retries are not addressed.
+
 PG membership-list decoding uses a same-backing tail cursor. NodeInfo proplist
 decoding keeps its existing role-path walk. The maintained consumer is in
 `dreamvm-bif-pg`: real `PgHost` join/leave notifications pass through the

@@ -406,11 +406,16 @@ impl EnvelopeProbe {
             _ => return Ok(OpenGenServerDeliveryDraft::info()),
         };
         let mut roles = Vec::new();
+        #[cfg(not(feature = "selected-envelope-lazy-role-reserve"))]
         roles
             .try_reserve_exact(3)
             .map_err(|_| EnvelopeProbeNext::Storage)?;
         let kind = match (arity, tag.as_str()) {
             (3, "$gen_call" | "system") => {
+                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                roles
+                    .try_reserve_exact(3)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
                 let from_path = root.tuple_field(1).map_err(storage)?;
                 if !matches!(self.get(from_path.clone())?, EnvelopeHeader::Tuple(2)) {
                     return Ok(OpenGenServerDeliveryDraft::info());
@@ -467,6 +472,10 @@ impl EnvelopeProbe {
                 }
             }
             (2, "$gen_cast") => {
+                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                roles
+                    .try_reserve_exact(3)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
                 roles.push(root.tuple_field(1).map_err(storage)?);
                 OpenGenServerDraftKind::Cast { payload_role: 0 }
             }
@@ -475,6 +484,10 @@ impl EnvelopeProbe {
                     EnvelopeHeader::Atom(atom) if atom.as_str() == "$gen_timeout" => {}
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
                 }
+                #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+                roles
+                    .try_reserve_exact(3)
+                    .map_err(|_| EnvelopeProbeNext::Storage)?;
                 let reference = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
                     EnvelopeHeader::Ref(reference) => reference,
                     _ => return Ok(OpenGenServerDeliveryDraft::info()),
@@ -826,6 +839,7 @@ impl EnvelopeProbe {
             _ => None,
         };
         let mut roles = Vec::new();
+        #[cfg(not(feature = "selected-envelope-lazy-role-reserve"))]
         roles
             .try_reserve_exact(2)
             .map_err(|_| EnvelopeProbeNext::Storage)?;
@@ -834,6 +848,10 @@ impl EnvelopeProbe {
             {
                 return Ok(info());
             }
+            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            roles
+                .try_reserve_exact(2)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
             let mref = match self.get_reference(root.tuple_field(1).map_err(storage)?)? {
                 EnvelopeHeader::Ref(reference) => reference,
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
@@ -884,6 +902,10 @@ impl EnvelopeProbe {
                 EnvelopeHeader::Pid(pid) => pid,
                 _ => return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft::foreign())),
             };
+            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            roles
+                .try_reserve_exact(2)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
             roles.push(root.tuple_field(2).map_err(storage)?);
             return Ok(SelectedEnvelopePlan::Ready(SelectedDeliveryDraft {
                 roles,
@@ -978,6 +1000,10 @@ impl EnvelopeProbe {
         }
 
         if arity == 4 {
+            #[cfg(feature = "selected-envelope-lazy-role-reserve")]
+            roles
+                .try_reserve_exact(2)
+                .map_err(|_| EnvelopeProbeNext::Storage)?;
             let subscription = match self.get_reference(root.tuple_field(0).map_err(storage)?)? {
                 EnvelopeHeader::Ref(reference) => reference,
                 _ => return Ok(info()),
