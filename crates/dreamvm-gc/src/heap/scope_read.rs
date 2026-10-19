@@ -8,7 +8,7 @@ impl ProcessTermScope<'_> {
     #[doc(hidden)]
     #[must_use]
     pub fn has_persistent_literal_origins(&self) -> bool {
-        self.heap.region_set.has_persistent_literal_origins()
+        self.region.owner().has_persistent_literal_origins()
     }
 }
 

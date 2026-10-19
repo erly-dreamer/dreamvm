@@ -223,10 +223,12 @@ impl ProcessTermScope<'_> {
         let Some(area_words) = source.original_area_words()? else {
             return Ok(None);
         };
-        let young = self.heap.max_heap_limits.young;
+        let young = self.policy.max_heap_limits.young;
         let old = super::sizing::next_heap_size(area_words, 0);
         let binary = if policy.include_shared_binaries {
-            self.heap.bin_vheap().checked_add(self.heap.bin_old_vheap())
+            self.policy
+                .bin_vheap()
+                .checked_add(self.policy.bin_old_vheap())
         } else {
             Some(0)
         };
@@ -321,12 +323,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionCollectionFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, post) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
@@ -337,18 +339,19 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
-        let commit = self
-            .heap
-            .region_set
-            .copy_retired_persistent_literals(lease, &mut words, source)
-            .map_err(ProcessRegionCollectionFailure::Collection)?;
-        self.heap.old_limit = allocation.extra_old_words;
-        self.heap.max_heap_limits.old = allocation.extra_old_words;
-        self.heap.cold_collection_baseline_words =
-            self.heap.region_set.occupied_cold_record_words();
-        roots.publish_rewritten(&self.heap.region_set, lease, &words);
-        post.run(&self.heap.region_set, lease, capability, &words);
-        Ok(commit)
+        self.with_parts(|heap| {
+            let commit = heap
+                .region_set
+                .copy_retired_persistent_literals(lease, &mut words, source)
+                .map_err(ProcessRegionCollectionFailure::Collection)?;
+            heap.policy.old_limit = allocation.extra_old_words;
+            heap.policy.max_heap_limits.old = allocation.extra_old_words;
+            heap.policy.cold_collection_baseline_words =
+                heap.region_set.occupied_cold_record_words();
+            roots.publish_rewritten(heap.region_set, lease, &words);
+            post.run(heap.region_set, lease, capability, &words);
+            Ok(commit)
+        })
     }
 
     /// Copy retired literal edges in unread messages under complete roots.
@@ -451,12 +454,12 @@ impl ProcessTermScope<'_> {
         ProcessRegionCollectionFailure<InventoryError>,
     > {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (mut roots, post, messages) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
@@ -467,40 +470,43 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
-        let mut binary_base = self.heap.region_set_binary_vheap_base();
-        let copied = self.heap.region_set.copy_retired_message_literals(
-            lease,
-            &mut words,
-            &messages,
-            &mut binary_base,
-            source,
-        );
-        // Each successful append publishes its original allocation report.
-        // Settle that same base even when a later edge leaves a safe prefix.
-        self.heap.settle_region_set_binary_usage(
-            binary_base.young_binary_words,
-            binary_base.old_binary_words,
-        );
-        let result = match copied {
-            Ok(commit) => match self
-                .heap
-                .region_set
-                .contains_retired_persistent_literal_references(lease, &words, source)
-            {
-                Ok(resident) => Ok((commit, resident)),
-                Err(rejection) => Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
-                    rejection,
-                    retirement_incident: commit.retirement_incident,
-                }),
-            },
-            Err(failure) => Err(ProcessRegionCollectionFailure::LiteralMessageCopy(failure)),
-        };
-        // The term owner may have committed earlier message edges before
-        // refusing a later one. Publish its exact complete words on BOTH
-        // terminals before returning the same accepted request for retry.
-        roots.publish_rewritten(&self.heap.region_set, lease, &words);
-        post.run(&self.heap.region_set, lease, capability, &words);
-        result
+        self.with_parts(|heap| {
+            let mut binary_base = heap.policy.region_set_binary_vheap_base();
+            let copied = heap.region_set.copy_retired_message_literals(
+                lease,
+                &mut words,
+                &messages,
+                &mut binary_base,
+                source,
+            );
+            // Each successful append publishes its original allocation report.
+            // Settle that same base even when a later edge leaves a safe prefix.
+            heap.policy.settle_region_set_binary_usage(
+                binary_base.young_binary_words,
+                binary_base.old_binary_words,
+            );
+            let result = match copied {
+                Ok(commit) => match heap
+                    .region_set
+                    .contains_retired_persistent_literal_references(lease, &words, source)
+                {
+                    Ok(resident) => Ok((commit, resident)),
+                    Err(rejection) => {
+                        Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
+                            rejection,
+                            retirement_incident: commit.retirement_incident,
+                        })
+                    }
+                },
+                Err(failure) => Err(ProcessRegionCollectionFailure::LiteralMessageCopy(failure)),
+            };
+            // The term owner may have committed earlier message edges before
+            // refusing a later one. Publish its exact complete words on BOTH
+            // terminals before returning the same accepted request for retry.
+            roots.publish_rewritten(heap.region_set, lease, &words);
+            post.run(heap.region_set, lease, capability, &words);
+            result
+        })
     }
 
     /// Observe process-info heap quantities under the complete root owner.
@@ -536,12 +542,12 @@ impl ProcessTermScope<'_> {
         >,
     ) -> Result<ProcessHeapObservation, ProcessRegionCollectionFailure<InventoryError>> {
         let identity = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
-            ProcessRegionRootAdmission::new(self.heap.region_set.root_admission_view(), identity);
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let (roots, post, excluded) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
@@ -553,8 +559,8 @@ impl ProcessTermScope<'_> {
         })?;
         words.extend(roots.iter().copied());
         let (visible, fragment_words, excluded_binary) = self
-            .heap
-            .region_set
+            .region
+            .owner()
             .heap_word_observation_for_roots(lease, &words, excluded)
             .map_err(ProcessRegionCollectionFailure::Collection)?;
         let mut observation = self.observation().with_heap_words(visible);

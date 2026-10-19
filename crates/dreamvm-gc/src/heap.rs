@@ -1025,10 +1025,7 @@ impl ProcessHeap {
     #[doc(hidden)]
     #[must_use]
     pub fn observation(&self) -> ProcessHeapObservation {
-        self.policy.observation(
-            &self.region_set,
-            self.region_set.occupied_cold_record_words(),
-        )
+        Self::observe_fields(self)
     }
 
     /// Create the sole process heap inside one scheduler term domain.
