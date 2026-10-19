@@ -224,7 +224,7 @@ impl ProcessTermScope<'_> {
             return Ok(None);
         };
         let young = self.heap.max_heap_limits.young;
-        let old = next_heap_size(area_words, 0);
+        let old = super::sizing::next_heap_size(area_words, 0);
         let binary = if policy.include_shared_binaries {
             self.heap.bin_vheap().checked_add(self.heap.bin_old_vheap())
         } else {
