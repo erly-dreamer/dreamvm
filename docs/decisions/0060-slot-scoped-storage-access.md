@@ -189,16 +189,19 @@ did not hold.
   JIT feature, and needs S4's agreement.
 
 Measured against the structural baseline (instructions:u, same workloads,
-interleaved): ring 4.25x to 3.89x of the v0.8 binary (-8.5%), gen_server
-7.05x to 6.76x (-4.0%), parse -1%, counters, ETF and boot unchanged. The
-projection in this decision (ring about 3.1x, gen_server about 3.5x) assumed
-the send, ingress and install paths read through the segment too. They do
-not: they call term functions that open the owner afresh. A ring hop still
-opens storage 45 times, down from about 60, and only about 4 of those are
-the first open of a scope. The remaining opens belong to the effect-commit
-work (ADR 0061), and the custody and copy costs that dominate gen_server
-belong to S1 and S3. The fitting cons law is met: 1.0 opening per cell
-(was 3.0), 0 construction requests, 0.004 slow prologues per instruction.
+interleaved, frame-pointer builds): ring -9.2% (4.25x to 3.86x of the v0.8
+binary), gen_server -6.2% (7.05x to 6.61x), ETF -3.9%, parse -1.9%, boot
+-1.5%, counters unchanged. The projection in this decision (ring about 3.1x,
+gen_server about 3.5x) assumed the send, ingress and install paths read
+through the segment too. They call term functions that open the owner
+afresh, and a ring hop still opens storage 45 times, down from about 60. An
+opening costs 0.6 percent of the instructions in total, so converting the
+remaining opens would gain about half a percent. What is left of the read
+bucket is the interpreter's per-read glue, the external pid records the send
+path reads, and per-BIF context setup. The custody and copy costs that
+dominate gen_server belong to S1 and S3. The fitting cons law is met: 1.0
+opening per cell (was 3.0), 0 construction requests, 0.004 slow prologues per
+instruction.
 
 ## Consequences
 

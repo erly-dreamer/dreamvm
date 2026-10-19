@@ -51,7 +51,7 @@ receive side.
 
 ## What is left
 
-A ring hop still opens storage 45 times: the send copy (14), ingress and
+A ring hop still opens storage 45 times (0.6 percent of instructions in total): the send copy (14), ingress and
 install (13), the cohort detach (6), the `self()` pid build (4), and the
 first open of each scope (about 4). Those call term functions that qualify the
 owner themselves rather than using the segment's geometry, so the read-loan
