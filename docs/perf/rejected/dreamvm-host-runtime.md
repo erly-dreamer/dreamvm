@@ -55,8 +55,8 @@ after its initial block. In total the campaign retained 360 raw records: 24
 warm and 336 measured invocations, with 84 AA and 84 AB pairs and no
 exclusions. The workload ran on CPU 2 for serial rows and CPUs 2 and 3 for
 threaded rows; the CPU 6 observer sampled every 250 ms. Across the campaign it
-recorded 586 host samples, a maximum sample gap of 0.259 s, maximum measured
-CPU busy fraction of 2.93%, zero observed builders, and zero workload CPU-steal
+recorded 586 host samples, a maximum sample gap of 0.259 s, maximum per-workcore
+quiet-gate busy fraction of 2.93%, zero observed builders, and zero workload CPU-steal
 ticks. The host was an Intel Core Ultra 9 285HX; Cargo/rustc were 1.95.0 and
 perf was 7.2.2.
 
@@ -120,12 +120,13 @@ visible; the pooled row above contains all 14 pairs for each metric.
 | `tuple-threaded-4096` / `followup7` | 7 | 9,442.039→9,035.660; −3.708% [−12.076,+4.054] | 3,979.706→3,845.858; −2.815% [−9.808,+3.408] | 808.536→775.305; −2.793% [−9.242,+4.298] | 69,276→69,560; +0.770% [−2.451,+1.766] |
 
 **Source disposition:** The feature, scoped-name helper, feature-only
-`Context::send` path, and candidate-only identity tests and test adjustments
-have been removed. The ordinary production and term sources are restored to
-their baseline form. The
-common `raw_context_send` benchmark, its dependencies, and its ten workloads
-remain as the maintained consumer. The underlying performance finding remains
-open; this rejection applies to this scoped-borrow implementation.
+`Context::send` path, and borrowed-helper lifetime test have been removed. The
+ordinary production and term sources are restored to their baseline form; the
+node-identity classification regression test remains and exercises the
+ordinary path. The common `raw_context_send` benchmark, its dependencies, and
+its ten workloads remain as the maintained consumer. The underlying
+performance finding remains open; this rejection applies to this scoped-borrow
+implementation.
 
 **Reopen when:** A simpler implementation demonstrates a repeatable CPU or
 resource benefit on the maintained consumer without adding equivalent
