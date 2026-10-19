@@ -25,7 +25,8 @@
          float_port_monitor_reason/0,
          identity_message_edges_raw/0, identity_immediate_roundtrips/0,
          identity_roundtrip_target/2, identity_independent_immediates/0, persistent_literal_release/0,
-         persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0]).
+         persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0,
+         persistent_unread_release/0, persistent_unread_target/2]).
 
 live() ->
     [{Words, live_probe(Words)} || Words <- [1000, 3000, 4000, 6000, 8000]].
@@ -1190,3 +1191,97 @@ persistent_qualified_binary_origins() ->
 
 persistent_qualified_snapshot_pair([{{?MODULE, qualified_snapshot, _}, _} = Pair | _]) -> Pair;
 persistent_qualified_snapshot_pair([_ | Rest]) -> persistent_qualified_snapshot_pair(Rest).
+
+%% Copy only the retired binding in each original unread message.
+%% The off-heap memory increase witnesses completion without querying messages,
+%% whose reply copies cannot reveal the aliases retained in the actual inbox.
+persistent_unread_literal() -> {module_literal, kept}.
+persistent_unread_release() ->
+    [persistent_unread_probe(Mode) || Mode <- [on_heap, off_heap]].
+persistent_unread_probe(Mode) ->
+    Key = {?MODULE, Mode}, OtherKey = {?MODULE, published},
+    ok = persistent_term:put(Key, {retired, binary:copy(<<7>>, 1024)}),
+    ok = persistent_term:put(OtherKey, {published, erlang:unique_integer([positive])}),
+    Old = persistent_term:get(Key), Other = persistent_term:get(OtherKey),
+    Literal = persistent_unread_literal(), Parent = self(),
+    {Pid, Monitor} = spawn_opt(?MODULE, persistent_unread_target, [Parent, Mode],
+        [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
+    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    1 = erlang:trace(Pid, true, [garbage_collection]),
+    Pid ! {payload, 1, Old, Old, Other, Other, Literal, Literal},
+    Pid ! {payload, 2, Old, Old, Other, Other, Literal, Literal},
+    Before = persistent_unread_info(Pid), {memory,MemoryBefore}=process_info(Pid,memory),
+    Flat = erts_debug:flat_size(Old),
+    true = persistent_term:erase(Key),
+    After = persistent_unread_wait(Pid, Mode, Before, MemoryBefore, 4*Flat*erlang:system_info(wordsize), Deadline),
+    {memory,MemoryAfter}=process_info(Pid,memory),
+    Ref = erlang:trace_delivered(Pid),
+    Events = persistent_unread_events(Pid, Ref, [], Deadline),
+    1 = erlang:trace(Pid, false, [garbage_collection]),
+    Pid ! inspect,
+    Result = receive {report, Pid, Value1, Value2, Flags} ->
+        {payload,1,Old,Old,Other,Other,Literal,Literal} = Value1,
+        {payload,2,Old,Old,Other,Other,Literal,Literal} = Value2,
+        Received = persistent_unread_info(Pid),
+        Pid ! minor,
+        receive {minor_done,Pid} -> ok after persistent_unread_remaining(Deadline) -> error(minor_timeout) end,
+        Minor = persistent_unread_info(Pid),
+        Pid ! full,
+        receive {full_done,Pid} -> ok after persistent_unread_remaining(Deadline) -> error(full_timeout) end,
+        Full = persistent_unread_info(Pid),
+        {Mode, Flat, MemoryAfter-MemoryBefore, Before, After, Events,
+         true, Flags, Received, Minor, Full}
+    after persistent_unread_remaining(Deadline) -> error(report_timeout) end,
+    Pid ! stop,
+    receive {'DOWN', Monitor, process, Pid, normal} -> ok
+    after persistent_unread_remaining(Deadline) -> error(down_timeout) end,
+    true = persistent_term:erase(OtherKey),
+    Result.
+
+persistent_unread_target(Parent, _Mode) ->
+    true = erlang:garbage_collect(),
+    Parent ! {ready, self()},
+    receive inspect -> ok after 5000 -> error(inspect_timeout) end,
+    M1 = receive {payload,1,_,_,_,_,_,_}=A -> A after 5000 -> error(first_timeout) end,
+    M2 = receive {payload,2,_,_,_,_,_,_}=B -> B after 5000 -> error(second_timeout) end,
+    V1 = element(3,M1), V2 = element(4,M1), V3 = element(3,M2),
+    Flags = {erts_debug:same(V1,V2),erts_debug:same(V1,V3),
+        erts_debug:same(element(2,V1),element(2,V2)),
+        erts_debug:same(element(5,M1),element(6,M1)),
+        erts_debug:same(element(5,M1),element(5,M2)),
+        erts_debug:same(element(7,M1),element(8,M1)),
+        erts_debug:same(element(7,M1),element(7,M2))},
+    Parent ! {report,self(),M1,M2,Flags},
+    receive minor -> true = erlang:garbage_collect(self(), [{type,minor}])
+    after 5000 -> error(minor_timeout) end,
+    Parent ! {minor_done,self()},
+    receive full -> true = erlang:garbage_collect()
+    after 5000 -> error(full_timeout) end,
+    Parent ! {full_done,self()},
+    receive stop -> {M1,M2} after 5000 -> error(stop_timeout) end.
+
+persistent_unread_info(Pid) ->
+    {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
+    Info.
+persistent_unread_wait(Pid, Mode, Before, MemoryBefore, CopiedBytes, Deadline) ->
+    Info=persistent_unread_info(Pid), {memory,Memory}=process_info(Pid,memory),
+    Ready=case Mode of
+        on_heap -> proplists:get_value(old_heap_size,Info)>proplists:get_value(old_heap_size,Before);
+        off_heap -> Memory>=MemoryBefore+CopiedBytes
+    end,
+    case Ready of
+        true -> Info;
+        false -> _=persistent_unread_remaining(Deadline), erlang:yield(), persistent_unread_wait(Pid,Mode,Before,MemoryBefore,CopiedBytes,Deadline)
+    end.
+
+persistent_unread_events(Pid, Ref, Acc, Deadline) ->
+    receive
+        {trace,Pid,Tag,_Info} -> persistent_unread_events(Pid,Ref,[Tag|Acc],Deadline);
+        {trace_delivered,Pid,Ref} -> lists:reverse(Acc)
+    after persistent_unread_remaining(Deadline) -> error(trace_timeout) end.
+persistent_unread_remaining(Deadline) ->
+    case Deadline-erlang:monotonic_time(millisecond) of
+        N when N>0 -> N;
+        _ -> error(unread_release_timeout)
+    end.
