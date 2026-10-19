@@ -1,9 +1,7 @@
 # ETF default segment preservation comparison
 
-Source labels in this record are historical lookup keys. The local experiment
-branches and tags were removed after consolidation. The [frozen source
-inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
-exact revisions retained in the history of `audrey-improvements-20261013`.
+Source labels in this record are historical and descriptive; implementation
+and evidence remain in Git history.
 
 Status: Candidate rejected; duplicate-flatten finding remains open
 

@@ -1,9 +1,7 @@
 # Rejected dreamvm-timer performance changes
 
-Source labels in this record are historical lookup keys. The local experiment
-branches and tags were removed after consolidation. The [frozen source
-inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
-exact revisions retained in the history of `audrey-improvements-20261013`.
+Source labels in this record are historical and descriptive; implementation
+and evidence remain in Git history.
 
 ## Scan current heap when smaller than historical map capacity
 
@@ -94,8 +92,8 @@ retain the three independently frozen comparisons and allocation evidence.
   complete read-lock/split candidate removes the selected mutex bottleneck.
   Single-reader sampling gains do not qualify the exclusive-reader peer.
 - **Source:** Historical labels `perf/timer-native-sampling/pinned-baseline`
-  and `pinned-unix-candidate` resolve through the frozen source inventory.
-  The source is retained in history; production has one RwLock owner.
+  and `pinned-unix-candidate` are descriptive; source remains in Git history.
+  Production has one RwLock owner.
 - **Reopen when:** A concrete exclusive-reader design avoids these contention
   costs and wins matched reader/writer controls against then-current production.
 

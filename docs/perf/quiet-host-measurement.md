@@ -23,7 +23,8 @@ and recorded OTP version do not describe the current product.
    and footprint. Instructions help explain executed work; they do not measure
    bytes copied or shared-ownership contention. Choose additional observations
    for the suspected cost and report counter scope accurately.
-6. Save provenance and results in [dated runs](runs/README.md), with fresh review.
+6. Record the settings, workload, provenance and results concisely in [dated
+   runs](runs/README.md).
    Update [performance status](status.md) when the result changes qualified
    standing. Resume agents as soon as the serialized measurement ends.
 
