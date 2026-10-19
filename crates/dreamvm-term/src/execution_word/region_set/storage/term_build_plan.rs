@@ -4,6 +4,192 @@
 
 use super::*;
 
+fn exact_copy_box<T: Copy>(source: &[T]) -> Result<Box<[T]>, ()> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len()).map_err(|_| ())?;
+    if !has_exact_capacity(&copy, source.len()) {
+        return Err(());
+    }
+    copy.extend_from_slice(source);
+    finish_exact_box(copy, source.len()).map_err(|_| ())
+}
+
+fn exact_copy_control_box<T: Copy>(source: &BuildBox<T>) -> Result<BuildBox<T>, ()> {
+    let mut copy = BuildVec::new_in(ControlBox::allocator(source).clone());
+    copy.try_reserve_exact(source.len()).map_err(|_| ())?;
+    if !has_exact_build_capacity(&copy, source.len()) {
+        return Err(());
+    }
+    copy.extend_from_slice(source);
+    finish_exact_build_box(copy, source.len()).map_err(|_| ())
+}
+
+fn exact_copy_bytes(source: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len()).map_err(|_| ())?;
+    if !has_exact_capacity(&copy, source.len()) {
+        return Err(());
+    }
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
+fn duplicate_payload(source: &TermBuildBinaryPayload) -> Result<TermBuildBinaryPayload, ()> {
+    match source {
+        TermBuildBinaryPayload::Inline(bytes) => Ok(TermBuildBinaryPayload::Inline(
+            OwnedBinaryBytes::from_vec(exact_copy_bytes(&bytes.bytes)?),
+        )),
+        TermBuildBinaryPayload::Leased(descriptor) => Ok(TermBuildBinaryPayload::Leased(
+            ResidentBinaryLeaseDescriptor {
+                owner: descriptor.owner.clone_exact(),
+                generation: descriptor.generation,
+                writable_epoch: descriptor.writable_epoch,
+                writable_active: descriptor.writable_active,
+            },
+        )),
+    }
+}
+
+fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
+    match source {
+        TermBuildNode::Ref { identity } => Ok(TermBuildNode::Ref {
+            identity: identity.clone(),
+        }),
+        TermBuildNode::MagicRef { descriptor } => Ok(TermBuildNode::MagicRef {
+            descriptor: descriptor.as_ref().map(|descriptor| {
+                ContainedMagicRefDescriptor::new(
+                    descriptor.get().identity.clone(),
+                    descriptor.get().payload.clone(),
+                )
+            }),
+        }),
+        TermBuildNode::Port { identity } => Ok(TermBuildNode::Port {
+            identity: identity.clone(),
+        }),
+        TermBuildNode::Resource { descriptor } => Ok(TermBuildNode::Resource {
+            descriptor: descriptor.as_ref().map(|descriptor| {
+                ContainedResourceDescriptor::new(descriptor.get().resource.clone())
+            }),
+        }),
+        TermBuildNode::Pid { identity } => Ok(TermBuildNode::Pid {
+            identity: identity.clone(),
+        }),
+        TermBuildNode::Fun {
+            module,
+            function,
+            creator,
+            env,
+            new_uniq,
+            arity,
+            fun_label,
+            index,
+            old_index,
+            old_uniq,
+            kind,
+        } => Ok(TermBuildNode::Fun {
+            module: *module,
+            function: *function,
+            creator: creator.clone(),
+            env: exact_copy_control_box(env)?,
+            new_uniq: *new_uniq,
+            arity: *arity,
+            fun_label: *fun_label,
+            index: *index,
+            old_index: *old_index,
+            old_uniq: *old_uniq,
+            kind: *kind,
+        }),
+        TermBuildNode::Cons { head, tail } => Ok(TermBuildNode::Cons {
+            head: *head,
+            tail: *tail,
+        }),
+        TermBuildNode::Tuple { fields } => Ok(TermBuildNode::Tuple {
+            fields: exact_copy_control_box(fields)?,
+        }),
+        TermBuildNode::TupleUpdate { source, fields } => Ok(TermBuildNode::TupleUpdate {
+            source: *source,
+            fields: exact_copy_control_box(fields)?,
+        }),
+        TermBuildNode::NativeRecordUpdate {
+            source,
+            module,
+            name,
+            is_exported,
+            field_count,
+            updates,
+        } => Ok(TermBuildNode::NativeRecordUpdate {
+            source: *source,
+            module: *module,
+            name: *name,
+            is_exported: *is_exported,
+            field_count: *field_count,
+            updates: exact_copy_control_box(updates)?,
+        }),
+        TermBuildNode::NativeRecord {
+            module,
+            name,
+            is_exported,
+            field_names,
+            fields,
+        } => Ok(TermBuildNode::NativeRecord {
+            module: *module,
+            name: *name,
+            is_exported: *is_exported,
+            field_names: exact_copy_control_box(field_names)?,
+            fields: exact_copy_control_box(fields)?,
+        }),
+        TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        } => Ok(TermBuildNode::FlatMap {
+            pair_count: *pair_count,
+            children: exact_copy_control_box(children)?,
+        }),
+        TermBuildNode::BigInt { sign, limbs } => Ok(TermBuildNode::BigInt {
+            sign: *sign,
+            limbs: exact_copy_box(limbs)?,
+        }),
+        TermBuildNode::Float { bits } => Ok(TermBuildNode::Float { bits: *bits }),
+        TermBuildNode::Binary {
+            kind,
+            bit_start,
+            bit_len,
+            payload,
+        } => Ok(TermBuildNode::Binary {
+            kind: *kind,
+            bit_start: *bit_start,
+            bit_len: *bit_len,
+            payload: payload.as_ref().map(duplicate_payload).transpose()?,
+        }),
+        TermBuildNode::BinaryView {
+            expected,
+            source,
+            kind,
+            bit_start,
+            bit_len,
+        } => Ok(TermBuildNode::BinaryView {
+            expected: expected.clone_exact(),
+            source: *source,
+            kind: *kind,
+            bit_start: *bit_start,
+            bit_len: *bit_len,
+        }),
+        TermBuildNode::MatchContext {
+            source,
+            expected,
+            bit_position,
+            bit_end,
+        } => Ok(TermBuildNode::MatchContext {
+            source: *source,
+            expected: expected
+                .as_ref()
+                .map(BinaryViewSourceExpectation::clone_exact),
+            bit_position: *bit_position,
+            bit_end: *bit_end,
+        }),
+    }
+}
+
 impl BinaryViewSourceExpectation {
     fn clone_exact(&self) -> Self {
         Self {
@@ -141,10 +327,15 @@ impl PreparedTermBuild {
             .all(|node| {
                 matches!(
                     node,
-                    TermBuildNode::Cons { .. } | TermBuildNode::Tuple { .. }
+                    TermBuildNode::Cons { .. }
+                        | TermBuildNode::Tuple { .. }
+                        | TermBuildNode::BigInt { .. }
+                        | TermBuildNode::Ref { .. }
+                        | TermBuildNode::Port { .. }
+                        | TermBuildNode::Pid { .. }
                 )
             })
-            .then_some(self.direct_words)
+            .then_some(self.allocation_words)
     }
 
     /// Move the original resolved recipe without allocating or changing its bindings.
@@ -856,6 +1047,87 @@ impl TermBuildNode {
             }
             _ => None,
         }
+    }
+
+    fn remap_message_children(
+        &mut self,
+        mut map: impl FnMut(usize) -> Result<usize, RegionSetTermBuildRejection>,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let mut replace = |value: &mut usize| {
+            *value = map(*value)?;
+            Ok::<_, RegionSetTermBuildRejection>(())
+        };
+        match self {
+            Self::Fun {
+                module,
+                function,
+                env,
+                ..
+            } => {
+                replace(module)?;
+                replace(function)?;
+                for value in env.iter_mut() {
+                    replace(value)?;
+                }
+            }
+            Self::Cons { head, tail } => {
+                replace(head)?;
+                replace(tail)?;
+            }
+            Self::Tuple { fields } => {
+                for value in fields.iter_mut() {
+                    replace(value)?;
+                }
+            }
+            Self::TupleUpdate { source, fields } => {
+                replace(source)?;
+                for value in fields.iter_mut().flatten() {
+                    replace(value)?;
+                }
+            }
+            Self::NativeRecord {
+                module,
+                name,
+                field_names,
+                fields,
+                ..
+            } => {
+                replace(module)?;
+                replace(name)?;
+                for value in field_names.iter_mut().chain(fields.iter_mut()) {
+                    replace(value)?;
+                }
+            }
+            Self::NativeRecordUpdate {
+                source,
+                module,
+                name,
+                updates,
+                ..
+            } => {
+                replace(source)?;
+                replace(module)?;
+                replace(name)?;
+                for (_, value) in updates.iter_mut() {
+                    replace(value)?;
+                }
+            }
+            Self::FlatMap { children, .. } => {
+                for value in children.iter_mut() {
+                    replace(value)?;
+                }
+            }
+            Self::MatchContext { source, .. } | Self::BinaryView { source, .. } => replace(source)?,
+            Self::Ref { .. }
+            | Self::MagicRef { .. }
+            | Self::Port { .. }
+            | Self::Resource { .. }
+            | Self::Pid { .. }
+            | Self::BigInt { .. }
+            | Self::Float { .. }
+            | Self::Binary { .. } => {}
+        }
+        Ok(())
     }
 
     pub(super) fn selected_census_extra_work(&self) -> Result<usize, RegionSetTermBuildRejection> {
@@ -1643,195 +1915,160 @@ impl PreparedTermBuildPlan {
         })
     }
 
+    /// Expand each incoming Message recipe edge through the original builder.
+    ///
+    /// The source plan and owned roles remain borrowed until the complete
+    /// replacement recipe is prepared. Original role qualifications are cloned
+    /// unchanged; the ordinary importer still owns their later grouping.
+    ///
+    /// # Errors
+    /// Returns typed capacity, allocation or source-shape refusal before any
+    /// destination owner is borrowed or published. The original inputs remain
+    /// available to their request owner on every refusal.
+    #[doc(hidden)]
+    pub fn prepare_incoming_message_copy(
+        &self,
+        owned: &[OwnedTerm],
+    ) -> Result<(Self, Vec<OwnedTerm>), RegionSetTermBuildRejection> {
+        use RegionSetTermBuildRejection as Failure;
+        if owned.len() != self.local_root_count || self.cohort_outputs.is_some() {
+            return Err(Failure::InvalidBuiltTerm);
+        }
+        #[derive(Clone, Copy)]
+        struct Extent {
+            values: usize,
+            nodes: usize,
+            roles: usize,
+        }
+        impl Extent {
+            fn add(self, other: Self) -> Result<Self, RegionSetTermBuildRejection> {
+                let add = |left: usize, right: usize| {
+                    left.checked_add(right)
+                        .filter(|count| {
+                            u64::try_from(*count).is_ok_and(|count| count <= MAX_PROCESS_HEAP_WORDS)
+                        })
+                        .ok_or(RegionSetTermBuildRejection::Capacity)
+                };
+                Ok(Self {
+                    values: add(self.values, other.values)?,
+                    nodes: add(self.nodes, other.nodes)?,
+                    roles: add(self.roles, other.roles)?,
+                })
+            }
+        }
+        let mut extents = Vec::<Extent>::new();
+        extents
+            .try_reserve_exact(self.values.len())
+            .map_err(|_| Failure::Allocation)?;
+        for (index, value) in self.values.iter().enumerate() {
+            let mut extent = Extent {
+                values: 1,
+                nodes: 0,
+                roles: usize::from(matches!(value, TermBuildValue::ExistingRoot(_))),
+            };
+            if let TermBuildValue::Node(node) = value {
+                extent.nodes = 1;
+                let node = self.nodes.get(*node).ok_or(Failure::InvalidBuiltTerm)?;
+                for child in 0..node.selected_census_child_count()? {
+                    if let Some(child) = node.selected_census_child(child) {
+                        if child >= index {
+                            return Err(Failure::InvalidBuiltTerm);
+                        }
+                        extent =
+                            extent.add(*extents.get(child).ok_or(Failure::InvalidBuiltTerm)?)?;
+                    }
+                }
+            }
+            extents.push(extent);
+        }
+        let extent = *extents.get(self.root).ok_or(Failure::InvalidBuiltTerm)?;
+        let mut builder = TermBuilder::new(extent.roles);
+        builder
+            .values
+            .try_reserve_exact(extent.values)
+            .map_err(|_| Failure::Allocation)?;
+        builder
+            .nodes
+            .try_reserve_exact(extent.nodes)
+            .map_err(|_| Failure::Allocation)?;
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(extent.roles)
+            .map_err(|_| Failure::Allocation)?;
+        let mut work = Vec::new();
+        work.try_reserve_exact(
+            extent
+                .values
+                .checked_add(extent.nodes)
+                .ok_or(Failure::Capacity)?,
+        )
+        .map_err(|_| Failure::Allocation)?;
+        let mut results = Vec::new();
+        results
+            .try_reserve_exact(extent.values)
+            .map_err(|_| Failure::Allocation)?;
+        work.push((self.root, false));
+        while let Some((value, exit)) = work.pop() {
+            let original = self.values.get(value).ok_or(Failure::InvalidBuiltTerm)?;
+            let staged = match original {
+                TermBuildValue::Node(node) => {
+                    let original = self.nodes.get(*node).ok_or(Failure::InvalidBuiltTerm)?;
+                    let children = original.selected_census_child_count()?;
+                    if !exit {
+                        work.push((value, true));
+                        for child in (0..children).rev() {
+                            if let Some(child) = original.selected_census_child(child) {
+                                work.push((child, false));
+                            }
+                        }
+                        continue;
+                    }
+                    let count = (0..children)
+                        .filter(|child| original.selected_census_child(*child).is_some())
+                        .count();
+                    let first = results
+                        .len()
+                        .checked_sub(count)
+                        .ok_or(Failure::InvalidBuiltTerm)?;
+                    let mut mapped = results[first..].iter().copied();
+                    let mut node = duplicate_node(original).map_err(|_| Failure::Allocation)?;
+                    node.remap_message_children(|_| {
+                        mapped.next().ok_or(Failure::InvalidBuiltTerm)
+                    })?;
+                    if mapped.next().is_some() {
+                        return Err(Failure::InvalidBuiltTerm);
+                    }
+                    results.truncate(first);
+                    let index = builder.nodes.len();
+                    builder.nodes.push(node);
+                    TermBuildValue::Node(index)
+                }
+                TermBuildValue::ExistingRoot(role) => {
+                    let original = owned.get(*role).ok_or(Failure::InvalidBuiltTerm)?;
+                    let index = roles.len();
+                    roles.push(original.clone());
+                    TermBuildValue::ExistingRoot(index)
+                }
+                TermBuildValue::Small(value) => TermBuildValue::Small(*value),
+                TermBuildValue::Atom(atom) => TermBuildValue::Atom(atom.clone()),
+                TermBuildValue::Nil => TermBuildValue::Nil,
+            };
+            let index = builder.values.len();
+            builder.values.push(staged);
+            results.push(index);
+        }
+        if results.len() != 1
+            || builder.values.len() != extent.values
+            || builder.nodes.len() != extent.nodes
+            || roles.len() != extent.roles
+        {
+            return Err(Failure::InvalidBuiltTerm);
+        }
+        builder.root = results.pop();
+        Ok((builder.prepare()?, roles))
+    }
+
     pub(super) fn try_duplicate_for_recoverable_preparation(&self) -> Result<Self, ()> {
-        fn exact_copy_box<T: Copy>(source: &[T]) -> Result<Box<[T]>, ()> {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(source.len()).map_err(|_| ())?;
-            if !has_exact_capacity(&copy, source.len()) {
-                return Err(());
-            }
-            copy.extend_from_slice(source);
-            finish_exact_box(copy, source.len()).map_err(|_| ())
-        }
-
-        fn exact_copy_control_box<T: Copy>(source: &BuildBox<T>) -> Result<BuildBox<T>, ()> {
-            let mut copy = BuildVec::new_in(ControlBox::allocator(source).clone());
-            copy.try_reserve_exact(source.len()).map_err(|_| ())?;
-            if !has_exact_build_capacity(&copy, source.len()) {
-                return Err(());
-            }
-            copy.extend_from_slice(source);
-            finish_exact_build_box(copy, source.len()).map_err(|_| ())
-        }
-
-        fn exact_copy_bytes(source: &[u8]) -> Result<Vec<u8>, ()> {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(source.len()).map_err(|_| ())?;
-            if !has_exact_capacity(&copy, source.len()) {
-                return Err(());
-            }
-            copy.extend_from_slice(source);
-            Ok(copy)
-        }
-
-        fn duplicate_payload(
-            source: &TermBuildBinaryPayload,
-        ) -> Result<TermBuildBinaryPayload, ()> {
-            match source {
-                TermBuildBinaryPayload::Inline(bytes) => Ok(TermBuildBinaryPayload::Inline(
-                    OwnedBinaryBytes::from_vec(exact_copy_bytes(&bytes.bytes)?),
-                )),
-                TermBuildBinaryPayload::Leased(descriptor) => Ok(TermBuildBinaryPayload::Leased(
-                    ResidentBinaryLeaseDescriptor {
-                        owner: descriptor.owner.clone_exact(),
-                        generation: descriptor.generation,
-                        writable_epoch: descriptor.writable_epoch,
-                        writable_active: descriptor.writable_active,
-                    },
-                )),
-            }
-        }
-
-        fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
-            match source {
-                TermBuildNode::Ref { identity } => Ok(TermBuildNode::Ref {
-                    identity: identity.clone(),
-                }),
-                TermBuildNode::MagicRef { descriptor } => Ok(TermBuildNode::MagicRef {
-                    descriptor: descriptor.as_ref().map(|descriptor| {
-                        ContainedMagicRefDescriptor::new(
-                            descriptor.get().identity.clone(),
-                            descriptor.get().payload.clone(),
-                        )
-                    }),
-                }),
-                TermBuildNode::Port { identity } => Ok(TermBuildNode::Port {
-                    identity: identity.clone(),
-                }),
-                TermBuildNode::Resource { descriptor } => Ok(TermBuildNode::Resource {
-                    descriptor: descriptor.as_ref().map(|descriptor| {
-                        ContainedResourceDescriptor::new(descriptor.get().resource.clone())
-                    }),
-                }),
-                TermBuildNode::Pid { identity } => Ok(TermBuildNode::Pid {
-                    identity: identity.clone(),
-                }),
-                TermBuildNode::Fun {
-                    module,
-                    function,
-                    creator,
-                    env,
-                    new_uniq,
-                    arity,
-                    fun_label,
-                    index,
-                    old_index,
-                    old_uniq,
-                    kind,
-                } => Ok(TermBuildNode::Fun {
-                    module: *module,
-                    function: *function,
-                    creator: creator.clone(),
-                    env: exact_copy_control_box(env)?,
-                    new_uniq: *new_uniq,
-                    arity: *arity,
-                    fun_label: *fun_label,
-                    index: *index,
-                    old_index: *old_index,
-                    old_uniq: *old_uniq,
-                    kind: *kind,
-                }),
-                TermBuildNode::Cons { head, tail } => Ok(TermBuildNode::Cons {
-                    head: *head,
-                    tail: *tail,
-                }),
-                TermBuildNode::Tuple { fields } => Ok(TermBuildNode::Tuple {
-                    fields: exact_copy_control_box(fields)?,
-                }),
-                TermBuildNode::TupleUpdate { source, fields } => Ok(TermBuildNode::TupleUpdate {
-                    source: *source,
-                    fields: exact_copy_control_box(fields)?,
-                }),
-                TermBuildNode::NativeRecordUpdate {
-                    source,
-                    module,
-                    name,
-                    is_exported,
-                    field_count,
-                    updates,
-                } => Ok(TermBuildNode::NativeRecordUpdate {
-                    source: *source,
-                    module: *module,
-                    name: *name,
-                    is_exported: *is_exported,
-                    field_count: *field_count,
-                    updates: exact_copy_control_box(updates)?,
-                }),
-                TermBuildNode::NativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    field_names,
-                    fields,
-                } => Ok(TermBuildNode::NativeRecord {
-                    module: *module,
-                    name: *name,
-                    is_exported: *is_exported,
-                    field_names: exact_copy_control_box(field_names)?,
-                    fields: exact_copy_control_box(fields)?,
-                }),
-                TermBuildNode::FlatMap {
-                    pair_count,
-                    children,
-                } => Ok(TermBuildNode::FlatMap {
-                    pair_count: *pair_count,
-                    children: exact_copy_control_box(children)?,
-                }),
-                TermBuildNode::BigInt { sign, limbs } => Ok(TermBuildNode::BigInt {
-                    sign: *sign,
-                    limbs: exact_copy_box(limbs)?,
-                }),
-                TermBuildNode::Float { bits } => Ok(TermBuildNode::Float { bits: *bits }),
-                TermBuildNode::Binary {
-                    kind,
-                    bit_start,
-                    bit_len,
-                    payload,
-                } => Ok(TermBuildNode::Binary {
-                    kind: *kind,
-                    bit_start: *bit_start,
-                    bit_len: *bit_len,
-                    payload: payload.as_ref().map(duplicate_payload).transpose()?,
-                }),
-                TermBuildNode::BinaryView {
-                    expected,
-                    source,
-                    kind,
-                    bit_start,
-                    bit_len,
-                } => Ok(TermBuildNode::BinaryView {
-                    expected: expected.clone_exact(),
-                    source: *source,
-                    kind: *kind,
-                    bit_start: *bit_start,
-                    bit_len: *bit_len,
-                }),
-                TermBuildNode::MatchContext {
-                    source,
-                    expected,
-                    bit_position,
-                    bit_end,
-                } => Ok(TermBuildNode::MatchContext {
-                    source: *source,
-                    expected: expected
-                        .as_ref()
-                        .map(BinaryViewSourceExpectation::clone_exact),
-                    bit_position: *bit_position,
-                    bit_end: *bit_end,
-                }),
-            }
-        }
-
         let mut values = BuildVec::new_in(self.values.allocator().clone());
         values
             .try_reserve_exact(self.values.len())

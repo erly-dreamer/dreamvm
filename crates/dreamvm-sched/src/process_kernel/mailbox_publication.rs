@@ -1553,6 +1553,10 @@ where
 {
     use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
+    let (plan, _owned) = plan
+        .prepare_incoming_message_copy(&[])
+        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
+
     let root_map =
         dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
             .map_err(|_| ResidentMailboxPublicationFailure::RootInventory)?;
@@ -1614,6 +1618,10 @@ where
     I: ResidentInboxRootInventory<'roots>,
 {
     use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+    let (plan, _owned) = plan
+        .prepare_incoming_message_copy(&[])
+        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
 
     let output: &mut [ExecutionWord; 2] = output
         .try_into()
@@ -1682,6 +1690,10 @@ where
     I: ResidentInboxRootInventory<'roots>,
 {
     use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+
+    let (plan, owned) = plan
+        .prepare_incoming_message_copy(&owned)
+        .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
 
     let mut retained_zero_roots = None;
     let prepared = heap_scope.prepare_same_vm_owned_term_term_build(

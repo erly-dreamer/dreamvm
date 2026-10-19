@@ -5121,6 +5121,99 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         receiver.close();
         assert_eq!(owner_projection_state(&sender), before);
     }
+    let source_recipe = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let role = builder.existing(roots.get(0).unwrap())?;
+        let big = builder.bigint((1_u128 << 80).into())?;
+        let shared = builder.tuple(&[role, big])?;
+        let result = builder.tuple(&[shared, shared])?;
+        builder.select_result(result)
+    })
+    .unwrap();
+    let original_values = source_recipe.values.as_ptr();
+    let inputs = vec![owned.clone()];
+    for (message, free, expected) in [
+        (false, None, 15),
+        (true, Some(34), 33),
+        (true, Some(33), 33),
+        (true, None, 33),
+    ] {
+        let (plan, roles) = if message {
+            source_recipe
+                .prepare_incoming_message_copy(&inputs)
+                .unwrap()
+        } else {
+            (
+                source_recipe
+                    .try_duplicate_for_recoverable_preparation()
+                    .unwrap(),
+                inputs.clone(),
+            )
+        };
+        assert_eq!(roles.len(), if message { 2 } else { 1 });
+        let prepared = plan
+            .prepare_same_vm_owned_term_term_build(
+                roles,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+        let prepared = if message {
+            prepared
+                .with_incoming_message_allocation(free.map(RegionSetIncomingMessageAllocation::new))
+        } else {
+            prepared
+        };
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        let observation = receiver.heap_word_observation();
+        assert_eq!(observation.young_words, expected);
+        assert_eq!(
+            observation.young_fragment_words,
+            if free == Some(33) { 33 } else { 0 }
+        );
+        receiver
+            .with_term_ref(&domain.lease, commit.exported_root, |term| {
+                let first = term.tuple_element_word(0).unwrap().unwrap();
+                let second = term.tuple_element_word(1).unwrap().unwrap();
+                assert_eq!(first == second, !message);
+                assert_eq!(term.flat_copy_words(), Ok(33));
+            })
+            .unwrap();
+        receiver.close();
+        assert_eq!(source_recipe.values.as_ptr(), original_values);
+        assert_eq!(owner_projection_state(&sender), before);
+    }
+    let overflowing = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let mut value = builder.existing(roots.get(0).unwrap())?;
+        for _ in 0..64 {
+            value = builder.tuple(&[value, value])?;
+        }
+        builder.select_result(value)
+    })
+    .unwrap();
+    assert!(matches!(
+        overflowing.prepare_incoming_message_copy(&inputs),
+        Err(RegionSetTermBuildRejection::Capacity)
+    ));
+    assert_eq!(owner_projection_state(&sender), before);
+    assert_eq!(source_recipe.values.as_ptr(), original_values);
+    // The original builder rejects dead nodes, so no unused exponential DAG
+    // can precede a tiny selected result in a sealed recipe.
+    let dead = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(7)?;
+        let _dead = builder.tuple(&[small, small])?;
+        builder.select_result(small)
+    });
+    assert!(matches!(
+        dead,
+        Err(RegionSetTermBuildRejection::UnreachableNode)
+    ));
     sender.close();
 }
 
