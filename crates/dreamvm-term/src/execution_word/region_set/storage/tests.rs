@@ -7261,6 +7261,7 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
             &domain.lease,
             &mut roots,
             &[(0, None)],
+            &mut RegionSetFragmentInstallVHeapBase::default(),
             &release,
             1,
         )
@@ -7272,7 +7273,13 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     );
     assert_eq!(owner.young_word_len(), before + 2);
     owner
-        .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+        .copy_retired_message_literals(
+            &domain.lease,
+            &mut roots,
+            &[(0, None)],
+            &mut RegionSetFragmentInstallVHeapBase::default(),
+            &release,
+        )
         .unwrap();
     assert_eq!(owner.young_word_len(), before + 4);
     assert!(
@@ -7337,7 +7344,13 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     }
     drop(source);
     owner
-        .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+        .copy_retired_message_literals(
+            &domain.lease,
+            &mut roots,
+            &[(0, None)],
+            &mut RegionSetFragmentInstallVHeapBase::default(),
+            &release,
+        )
         .unwrap();
     assert_eq!(
         owner.young_word_len(),
@@ -7403,7 +7416,7 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
-        let mut roots = [imported.exported_roots[0]];
+        let mut roots = [imported.exported_roots[0]; 2];
         let (_, release) = version
             .erase(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -7411,13 +7424,48 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
         let release = release.unwrap();
         release.retire();
         let before = owner.young_word_len();
-        owner
-            .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+        let mut vheap = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 9,
+            old_binary_words: 11,
+        };
+        let refused = owner
+            .copy_retired_message_literals_with_fault(
+                &domain.lease,
+                &mut roots,
+                &[(0, None), (1, None)],
+                &mut vheap,
+                &release,
+                1,
+            )
+            .err()
             .unwrap();
+        assert_eq!(
+            refused.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
+        assert_eq!(
+            vheap.young_binary_words,
+            9 + if length == 1024 { 256 } else { 0 }
+        );
+        assert_eq!(vheap.old_binary_words, 11);
+        owner
+            .copy_retired_message_literals(
+                &domain.lease,
+                &mut roots,
+                &[(0, None), (1, None)],
+                &mut vheap,
+                &release,
+            )
+            .unwrap();
+        assert_eq!(
+            vheap.young_binary_words,
+            9 + if length == 1024 { 512 } else { 0 }
+        );
+        assert_eq!(vheap.old_binary_words, 11);
         let physical_window_words = if length == 4 { 4 } else { 6 };
         assert_eq!(
             owner.young_word_len(),
-            before + 3 + 2 * physical_window_words
+            before + 2 * (3 + 2 * physical_window_words)
         );
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let DecodedExecutionWord::Direct(reference) = roots[0].decode().unwrap() else {
@@ -7558,7 +7606,13 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         release.retire();
         let before = owner.young_word_len();
         owner
-            .copy_retired_message_literals(&domain.lease, &mut roots, &[(0, None)], &release)
+            .copy_retired_message_literals(
+                &domain.lease,
+                &mut roots,
+                &[(0, None)],
+                &mut RegionSetFragmentInstallVHeapBase::default(),
+                &release,
+            )
             .unwrap();
         if kind == 4 {
             assert_eq!(owner.young_word_len(), before);

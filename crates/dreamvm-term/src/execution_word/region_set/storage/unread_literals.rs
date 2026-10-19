@@ -152,12 +152,14 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
         messages: &[(usize, Option<usize>)],
+        vheap: &mut RegionSetFragmentInstallVHeapBase,
         release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
         self.copy_retired_message_literals_inner(
             lease,
             roots,
             messages,
+            vheap,
             release,
             #[cfg(test)]
             None,
@@ -170,10 +172,18 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
         messages: &[(usize, Option<usize>)],
+        vheap: &mut RegionSetFragmentInstallVHeapBase,
         release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
         after: usize,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
-        self.copy_retired_message_literals_inner(lease, roots, messages, release, Some(after))
+        self.copy_retired_message_literals_inner(
+            lease,
+            roots,
+            messages,
+            vheap,
+            release,
+            Some(after),
+        )
     }
 
     fn copy_retired_message_literals_inner(
@@ -181,6 +191,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
         messages: &[(usize, Option<usize>)],
+        vheap: &mut RegionSetFragmentInstallVHeapBase,
         release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
         #[cfg(test)] fail_after: Option<usize>,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetFragmentInstallFailure> {
@@ -247,14 +258,14 @@ impl RegionSetOwner {
                             lease,
                             existing.into_boxed_slice(),
                             prepared,
-                            RegionSetFragmentInstallVHeapBase::default(),
+                            *vheap,
                             fault,
                         ),
                     None => self.install_prepared_same_vm_owned_term_import_batch(
                         lease,
                         existing.into_boxed_slice(),
                         prepared,
-                        RegionSetFragmentInstallVHeapBase::default(),
+                        *vheap,
                     ),
                 };
                 #[cfg(not(test))]
@@ -262,12 +273,16 @@ impl RegionSetOwner {
                     lease,
                     existing.into_boxed_slice(),
                     prepared,
-                    RegionSetFragmentInstallVHeapBase::default(),
+                    *vheap,
                 );
                 let commit = match commit {
                     Ok(commit) => commit,
                     Err(failure) => return Ok(Err(failure)),
                 };
+                // Settle the same original import receipt before another edge
+                // can refuse. The GC owner publishes this base even on Err.
+                vheap.young_binary_words = commit.report.replacement_young_binary_words;
+                vheap.old_binary_words = commit.report.replacement_old_binary_words;
                 retirement_incident |= commit.retirement_incident;
                 #[cfg(test)]
                 {
