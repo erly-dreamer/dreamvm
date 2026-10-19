@@ -6,6 +6,11 @@ publish.workspace = true
 license.workspace = true
 description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
+[features]
+default = []
+# Compare constant-depth NodeInfo list cursors in the owning classifier only.
+selected-node-info-list-tail-cursor = []
+
 [dependencies]
 # Terms, identity wrappers, and canonical mailbox ownership.
 dreamvm-term = { path = "../dreamvm-term" }
