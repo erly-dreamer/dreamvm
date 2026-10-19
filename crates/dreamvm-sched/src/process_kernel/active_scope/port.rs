@@ -1076,12 +1076,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.process().pid.clone(),
                 self.schedule_directory_generation(),
             );
-            assert!(matches!(call, SelectedPortHomeCall::CommandSource { .. }));
+            assert!(matches!(*call, SelectedPortHomeCall::CommandSource { .. }));
             pending.phase = Phase::BusyCommand(SelectedPortHomeRequest {
                 command_execution: SelectedPortCommandExecution::Queued,
                 port: pending.port.clone(),
                 resume_ip: resume.resume_ip(),
-                call,
+                call: *call,
                 completion: completion.into(),
             });
             self.process_mut().busy_port_wait = Some(dreamvm_error::BusyPortWait::Command(resume));

@@ -812,7 +812,9 @@ pub enum SelectedPortHomeResult {
     /// Original direct command stays unsent and retains its complete input.
     BusyCommand {
         wait: SelectedPortSendBusyWait,
-        call: SelectedPortHomeCall,
+        // Boxed: the retained command input is over two kilobytes, and a busy
+        // port is the rare outcome beside a completed call.
+        call: Box<SelectedPortHomeCall>,
     },
     Call(Result<SelectedPortHomeTerminal, ResidentPortCallError>),
     /// A contained callback incident has no invented operation result.
@@ -841,7 +843,7 @@ impl SelectedPortHomeResult {
             Self::BusyCommand { wait, call } => {
                 let first =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(wait))).err();
-                let later = call.retire();
+                let later = (*call).retire();
                 match (first, later) {
                     (None, result) => result,
                     (Some(first), Ok(())) => Err(first),

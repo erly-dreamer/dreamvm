@@ -6659,7 +6659,7 @@ impl Scheduler {
                         return Ok((
                             ResultSource::BusyCommand {
                                 wait,
-                                call: restore(data),
+                                call: Box::new(restore(data)),
                             },
                             None,
                             None,
