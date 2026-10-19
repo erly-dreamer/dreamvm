@@ -19,8 +19,9 @@
 //   gen_server_ping_pong/n100   -- 100 round-trips
 //   gen_server_ping_pong/n1000  -- 1000 round-trips
 //
-// Set DREAM_GEN_SERVER_ROW to call-1, call-64, call-4096, cast-64,
-// foreign-cast-64, or foreign-info-64 for one deterministic native workload.
+// Set DREAM_GEN_SERVER_ROW to one deterministic native workload: the six
+// gen-server rows below, or node-info-up-2, node-info-down-3, and
+// node-info-down-4096 for selected node metadata delivery.
 //
 // Performance budget: within 1.5x C BEAM for per-call latency.
 //   C BEAM baseline: TODO -- add `scripts/perf-throughput.sh` ping-pong timer.
@@ -35,12 +36,13 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group};
 use dreamvm::{OwnedTerm, Vm as BeamVm};
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ProcessHandle, SchedulerRuntime, ServiceSpec, ShutdownOutcome,
-    TypedAction, TypedCallReply, TypedGenServer, calls,
+    HandleCall, NoMessage, ProcessHandle, ProcessSpec, SchedulerRuntime, ServiceSpec,
+    ShutdownOutcome, TypedAction, TypedCallReply, TypedGenServer, calls,
 };
-use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm as NifOwnedTerm};
-use erly_symbols::Atom;
+use dreamvm_messaging::{Delivery, NodeDownReason, NodeType, Request};
+use dreamvm_nif::{Decode, Encode, OwnedTerm as NifOwnedTerm, Resource, SelectedEncodeContext};
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
+use erly_symbols::{Atom, NodeName};
 
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -339,6 +341,11 @@ fn bench_native_typed_gen_server(c: &mut Criterion) {
 }
 
 fn run_fixed_native_row(row_name: &str) {
+    if row_name.starts_with("node-info-") {
+        run_fixed_node_info_row(row_name);
+        return;
+    }
+
     let row = FixedRow::parse(row_name);
     let runtime = NativeRuntime::start();
     let count = row.count();
@@ -422,6 +429,291 @@ fn run_fixed_native_row(row_name: &str) {
         counters.foreign_infos,
         counters.total,
     );
+}
+
+#[derive(Clone, Copy)]
+enum NodeInfoRow {
+    UpTwo,
+    DownThree,
+    Down4096,
+}
+
+impl NodeInfoRow {
+    fn parse(name: &str) -> Self {
+        match name {
+            "node-info-up-2" => Self::UpTwo,
+            "node-info-down-3" => Self::DownThree,
+            "node-info-down-4096" => Self::Down4096,
+            _ => panic!("unknown DREAM_GEN_SERVER_ROW: {name}"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::UpTwo => "node-info-up-2",
+            Self::DownThree => "node-info-down-3",
+            Self::Down4096 => "node-info-down-4096",
+        }
+    }
+
+    fn is_down(self) -> bool {
+        !matches!(self, Self::UpTwo)
+    }
+
+    fn info_pairs(self) -> usize {
+        match self {
+            Self::UpTwo => 2,
+            Self::DownThree => 3,
+            Self::Down4096 => 4096,
+        }
+    }
+
+    fn expected_connection_id(self) -> u64 {
+        match self {
+            Self::UpTwo => 2,
+            Self::DownThree => 3,
+            Self::Down4096 => 4096,
+        }
+    }
+
+    fn expected_node_type(self) -> NodeType {
+        match self {
+            Self::UpTwo => NodeType::Visible,
+            Self::DownThree | Self::Down4096 => NodeType::Hidden,
+        }
+    }
+
+    fn unknown_pairs(self) -> usize {
+        match self {
+            Self::Down4096 => 4092,
+            Self::UpTwo | Self::DownThree => 0,
+        }
+    }
+}
+
+enum NodeInfoValue {
+    Small(u64),
+    Atom(Atom),
+    Resource(Resource<u64>),
+}
+
+impl Encode for NodeInfoValue {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Small(value) => value.encode_selected(context),
+            Self::Atom(value) => value.encode_selected(context),
+            Self::Resource(value) => value.encode_selected(context),
+        }
+    }
+}
+
+#[derive(Encode)]
+#[term(tuple)]
+struct NodeInfoEvent {
+    tag: Atom,
+    node: Atom,
+    info: Vec<(Atom, NodeInfoValue)>,
+}
+
+fn node_info_event(row: NodeInfoRow) -> (NodeInfoEvent, Option<dreamvm_nif::ResourceRef>) {
+    let connection_id = atom("connection_id");
+    let node_type = atom("node_type");
+    let node_down_reason = atom("nodedown_reason");
+    let mut info = Vec::with_capacity(row.info_pairs());
+    let mut reason_ref = None;
+
+    match row {
+        NodeInfoRow::UpTwo => {
+            info.push((connection_id, NodeInfoValue::Small(2)));
+            info.push((node_type, NodeInfoValue::Atom(atom("visible"))));
+        }
+        NodeInfoRow::DownThree => {
+            info.push((connection_id, NodeInfoValue::Small(3)));
+            info.push((node_type, NodeInfoValue::Atom(atom("hidden"))));
+            let reason = Resource::new_unregistered(3_u64);
+            reason_ref = Some(reason.as_resource_ref());
+            info.push((node_down_reason, NodeInfoValue::Resource(reason)));
+        }
+        NodeInfoRow::Down4096 => {
+            info.push((connection_id.clone(), NodeInfoValue::Small(1)));
+            let extension = atom("extension");
+            for _ in 0..row.unknown_pairs() {
+                info.push((extension.clone(), NodeInfoValue::Small(0)));
+            }
+            info.push((node_type, NodeInfoValue::Atom(atom("hidden"))));
+            let reason = Resource::new_unregistered(4096_u64);
+            reason_ref = Some(reason.as_resource_ref());
+            info.push((node_down_reason, NodeInfoValue::Resource(reason)));
+            info.push((connection_id, NodeInfoValue::Small(4096)));
+        }
+    }
+
+    assert_eq!(info.len(), row.info_pairs(), "fixed NodeInfo input size");
+    let tag = atom(if row.is_down() { "nodedown" } else { "nodeup" });
+    let node = atom("node_info_peer@127.0.0.1");
+    (NodeInfoEvent { tag, node, info }, reason_ref)
+}
+
+fn run_fixed_node_info_row(row_name: &str) {
+    let row = NodeInfoRow::parse(row_name);
+    let (event, expected_reason) = node_info_event(row);
+    let seed = BeamVm::new();
+    let scheduler = seed
+        .build_persistent_scheduler()
+        .expect("persistent scheduler seed activates");
+    let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
+    let node = runtime.node().clone();
+    let expected_node = NodeName::parse("node_info_peer@127.0.0.1")
+        .expect("fixed benchmark node name is valid");
+
+    let (subscriber_ready_tx, subscriber_ready_rx) = sync_channel(1);
+    let (subscriber_done_tx, subscriber_done_rx) = sync_channel(1);
+    let subscriber = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            let snapshot = context
+                .monitor_nodes()
+                .await
+                .expect("subscribe to node events");
+            subscriber_ready_tx
+                .send(snapshot.is_empty())
+                .expect("report empty fresh-node snapshot");
+
+            match context.recv::<u64>().await {
+                Some(Delivery::NodeUp { node, info }) if !row.is_down() => {
+                    assert_eq!(node, expected_node);
+                    assert_eq!(info.connection_id, Some(row.expected_connection_id()));
+                    assert_eq!(info.node_type, Some(row.expected_node_type()));
+                    assert!(info.reason.is_none());
+                }
+                Some(Delivery::NodeDown { node, info }) if row.is_down() => {
+                    assert_eq!(node, expected_node);
+                    assert_eq!(info.connection_id, Some(row.expected_connection_id()));
+                    assert_eq!(info.node_type, Some(row.expected_node_type()));
+                    let Some(NodeDownReason::Foreign(reason)) = info.reason else {
+                        panic!("unknown down reason remains a typed foreign owner");
+                    };
+                    let expected = expected_reason
+                        .as_ref()
+                        .expect("down rows carry a foreign resource reason");
+                    let actual = reason
+                        .as_resource_ref()
+                        .expect("foreign reason is a resource")
+                        .expect("foreign reason resource remains present");
+                    assert!(actual.ptr_eq(expected), "foreign reason keeps resource identity");
+                }
+                other => panic!("expected the selected NodeInfo delivery, got {other:?}"),
+            }
+            subscriber_done_tx
+                .send(())
+                .expect("report selected NodeInfo result");
+
+            match context.recv::<u64>().await {
+                Some(Delivery::Info(value)) if value == u64::MAX => {}
+                other => panic!("expected the normal stop marker, got {other:?}"),
+            }
+            Ok(())
+        }))
+        .expect("spawn NodeInfo subscriber");
+
+    let (watcher_ready_tx, watcher_ready_rx) = sync_channel(1);
+    let (normal_down_tx, normal_down_rx) = sync_channel(1);
+    let subscriber_pid = subscriber.pid().clone();
+    let watcher = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            let monitor = context
+                .monitor(subscriber_pid)
+                .await
+                .expect("monitor NodeInfo subscriber");
+            watcher_ready_tx
+                .send(())
+                .expect("report installed exit monitor");
+            loop {
+                match context.recv::<u64>().await {
+                    Some(Delivery::Down { mref, reason, .. })
+                        if &mref == monitor.reference() =>
+                    {
+                        assert_eq!(
+                            reason.as_portable_atom().map(Atom::as_str),
+                            Some("normal"),
+                            "subscriber exits normally after its stop marker"
+                        );
+                        normal_down_tx
+                            .send(())
+                            .expect("report normal subscriber DOWN");
+                        return Ok(());
+                    }
+                    Some(other) => panic!("unexpected monitor watcher delivery: {other:?}"),
+                    None => panic!("watcher mailbox closed before subscriber DOWN"),
+                }
+            }
+        }))
+        .expect("spawn NodeInfo exit watcher");
+
+    assert!(
+        subscriber_ready_rx
+            .recv_timeout(NATIVE_TIMEOUT)
+            .expect("subscriber arms monitor_nodes"),
+        "fresh runtime has no connected peers"
+    );
+    watcher_ready_rx
+        .recv_timeout(NATIVE_TIMEOUT)
+        .expect("watcher installs subscriber monitor");
+    subscriber
+        .send_blocking(event)
+        .expect("send event-shaped NodeInfo message through process ingress");
+    subscriber
+        .send_blocking(u64::MAX)
+        .expect("send normal subscriber stop marker");
+    subscriber_done_rx
+        .recv_timeout(NATIVE_TIMEOUT)
+        .expect("subscriber classifies the NodeInfo message");
+    normal_down_rx
+        .recv_timeout(NATIVE_TIMEOUT)
+        .expect("watcher observes normal subscriber exit");
+
+    drop(subscriber);
+    drop(watcher);
+    drop(node);
+    assert_eq!(runtime.shutdown(), ShutdownOutcome::Drained);
+
+    let (nodeup, nodedown) = if row.is_down() { (0, 1) } else { (1, 0) };
+    let foreign_reason = if row.is_down() { 1 } else { 0 };
+    println!(
+        "schema=dreamvm-messaging-node-info-list:v1 row={} node_events=1 stop_markers=1 info_pairs={} nodeup={} nodedown={} connection_id={} node_type={} foreign_reason_identity={} unknown_pairs={} stop=normal-down shutdown=drained",
+        row.name(),
+        row.info_pairs(),
+        nodeup,
+        nodedown,
+        row.expected_connection_id(),
+        if row.expected_node_type() == NodeType::Visible {
+            "visible"
+        } else {
+            "hidden"
+        },
+        foreign_reason,
+        row.unknown_pairs(),
+    );
+    println!(
+        "work_digest=dreamvm-messaging-node-info-list:v1:{}:1:1:{}:{}:{}:{}:{}:{}:{}",
+        row.name(),
+        row.info_pairs(),
+        nodeup,
+        nodedown,
+        row.expected_connection_id(),
+        if row.expected_node_type() == NodeType::Visible {
+            "visible"
+        } else {
+            "hidden"
+        },
+        foreign_reason,
+        row.unknown_pairs(),
+    );
+    drop(seed);
 }
 
 fn atom(name: &str) -> Atom {

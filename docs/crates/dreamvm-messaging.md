@@ -113,6 +113,16 @@ value from the current pair owner directly; the completed result may return
 the original envelope for retirement while that reason owner still shares its
 backing.
 
+The maintained `dreamvm` `gen_server_ping_pong` consumer also has three fixed
+NodeInfo rows. Each starts an async process, arms `AsyncContext::monitor_nodes`,
+and sends a node-event-shaped term through `ProcessHandle::send_blocking` for
+classification by `AsyncContext::recv`. The two- and three-pair rows exercise
+small node-up/down shapes; the 4,096-pair application-shaped down event checks
+duplicate-last-wins fields, ignored extension keys, and the identity of an
+opaque foreign reason. These rows exercise the real mailbox and selected
+classifier path, but the event-shaped stimulus is an application send rather
+than a distribution connection producer.
+
 ## OTP wire and reply routing
 
 The classifier accepts the three `gen:reply_tag()` forms used by OTP:
