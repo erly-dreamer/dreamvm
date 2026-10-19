@@ -842,8 +842,8 @@ mod tests {
         let mut first = PreparedClassicSocketSend::prepare(inner.clone(), vec![7; total], false);
         first.admit();
         let queued = inner.stats.pending_output_bytes();
-        assert!(queued > 0 && queued < total);
-        let physical = total - queued;
+        assert!(queued > 0 && queued < u64::try_from(total).unwrap());
+        let physical = total - usize::try_from(queued).unwrap();
         let mut second =
             PreparedClassicSocketSend::prepare(inner.clone(), b"stale".to_vec(), false);
         second.admit();
