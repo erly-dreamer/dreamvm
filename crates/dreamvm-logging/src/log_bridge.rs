@@ -120,8 +120,19 @@ pub fn event_for(record: &Record, context: Vec<(String, String)>) -> LogEvent {
     LogEvent::new(level, record.args().to_string(), meta)
 }
 
+/// Code-generator crates narrate every function they compile at `info`; the IR
+/// of each function is 17 to 28 KiB on stderr per run. Only their warnings and
+/// errors are diagnostics. `DREAM_JIT_DUMP_DIR` writes the IR to files on
+/// request.
+fn is_code_generator_narration(target: &str, level: LogLevel) -> bool {
+    level > LogLevel::Warn && (target.starts_with("cranelift") || target.starts_with("regalloc"))
+}
+
 impl Log for DreamLogBridge {
     fn enabled(&self, metadata: &Metadata) -> bool {
+        if is_code_generator_narration(metadata.target(), metadata.level()) {
+            return false;
+        }
         self.context
             .as_ref()
             .and_then(|context| context())
@@ -133,6 +144,9 @@ impl Log for DreamLogBridge {
     }
 
     fn log(&self, record: &Record) {
+        if is_code_generator_narration(record.target(), record.level()) {
+            return;
+        }
         let level = map_level(record.level());
         let context = self.context.as_ref().and_then(|context| context());
         match context {
@@ -203,6 +217,20 @@ mod tests {
             .module_path(Some(module))
             .args(*args)
             .build()
+    }
+
+    #[test]
+    fn code_generator_narration_is_not_a_diagnostic() {
+        assert!(is_code_generator_narration(
+            "cranelift_jit::backend",
+            LogLevel::Info
+        ));
+        assert!(is_code_generator_narration("regalloc2::ion", LogLevel::Debug));
+        assert!(!is_code_generator_narration(
+            "cranelift_jit::backend",
+            LogLevel::Warn
+        ));
+        assert!(!is_code_generator_narration("skutter::planner", LogLevel::Info));
     }
 
     #[test]
