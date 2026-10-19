@@ -7735,7 +7735,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
         // The ordinary native scope cannot mutate the completed Major heap.
         let (directory, attachment) = kernel.host_attachments.active_identity(&pid).unwrap();
-        let (state, residents, _) = kernel
+        let (state, residents, native) = kernel
             .split_rust_host_gc_owner(
                 &pid,
                 directory,
