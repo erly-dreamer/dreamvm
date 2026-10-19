@@ -252,6 +252,19 @@ fn flatten_message_graph(
             TermBuildNode::Ref { identity } => TermBuildNode::Ref {
                 identity: identity.clone(),
             },
+            TermBuildNode::Binary {
+                kind,
+                bit_start,
+                bit_len,
+                payload: Some(TermBuildBinaryPayload::Inline(bytes)),
+            } => TermBuildNode::Binary {
+                kind: *kind,
+                bit_start: *bit_start,
+                bit_len: *bit_len,
+                payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
+                    bytes.bytes.clone(),
+                ))),
+            },
             TermBuildNode::Float { bits } => TermBuildNode::Float { bits: *bits },
             TermBuildNode::BigInt { sign, limbs } => TermBuildNode::BigInt {
                 sign: *sign,
@@ -552,10 +565,11 @@ impl RegionSetOwner {
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::Ref
             ) && !(message
-                && matches!(
+                && (matches!(
                     node.shape,
                     FragmentObjectShape::Float | FragmentObjectShape::BigInt
-                ))
+                ) || (node.shape == FragmentObjectShape::Binary
+                    && matches!(node.binary, Some(RegionSetDetachBinaryMode::Inline)))))
         }) {
             return Ok(callback(None));
         }
@@ -680,6 +694,14 @@ impl RegionSetOwner {
                             .checked_add(node.source_span)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     ))
+                } else if node.shape == FragmentObjectShape::Binary {
+                    // An inline binary is one object of its source span.
+                    Ok((
+                        values,
+                        starts
+                            .checked_add(node.source_span)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    ))
                 } else {
                     Ok((values, starts))
                 }
@@ -779,6 +801,56 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                     TermBuildNode::BigInt { sign, limbs }
+                }
+                FragmentObjectShape::Binary => {
+                    let (space, start) = node
+                        .direct_coordinate()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let header = match source
+                        .word(space, start)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .decode_control()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    {
+                        ObjectStorageControl::Header(header)
+                            if header.kind() == ObjectKind::Binary =>
+                        {
+                            header
+                        }
+                        _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+                    };
+                    let window = source
+                        .validate_binary_window(space, start, header)
+                        .map_err(map_term_build_relocation_rejection)?;
+                    if window.lease.is_some() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let byte_len = usize::try_from(window.bit_len / 8)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(byte_len)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for index in start + 3..start + node.source_span {
+                        let word = source
+                            .word(space, index)
+                            .map_err(map_term_build_relocation_rejection)?
+                            .raw()
+                            .to_be_bytes();
+                        let take = (byte_len - bytes.len()).min(BEAM_WORD_BYTES);
+                        bytes.extend_from_slice(&word[..take]);
+                    }
+                    if bytes.len() != byte_len {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    TermBuildNode::Binary {
+                        kind: ObjectKind::Binary,
+                        bit_start: 0,
+                        bit_len: window.bit_len,
+                        payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
+                            bytes,
+                        ))),
+                    }
                 }
                 _ => unreachable!("unsupported families miss before staging"),
             };

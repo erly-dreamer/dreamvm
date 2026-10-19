@@ -3435,3 +3435,76 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
     // a list is one per occurrence.
     assert!(words(5) > 0 && words(6) > 0 && words(7) > 0);
 }
+
+/// A message holding inline binaries copies them straight into the receiver,
+/// one object per occurrence, with their bytes intact. A binary larger than the
+/// inline limit keeps the detached path.
+#[test]
+fn lexical_peer_message_copy_carries_inline_binaries() {
+    let domain = Domain::new();
+    let payloads: [Vec<u8>; 3] = [b"abc".to_vec(), (0..64u8).collect(), Vec::new()];
+    for (shape, payload) in payloads.iter().enumerate() {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 64;
+        let mut receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let bin = builder.binary(OwnedBinaryBytes::from_vec(payload.clone()))?;
+            let value = builder.tuple(&[bin, bin])?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase::default();
+        let root = sender
+            .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+            .unwrap()
+            .exported_root;
+        let mut commit = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[root],
+                base,
+                None,
+                |loan| {
+                    loan.unwrap_or_else(|| panic!("binary shape {shape} copies directly"))
+                        .commit()
+                        .unwrap()
+                },
+            )
+            .unwrap_or_else(|error| panic!("shape {shape}: {error:?}"));
+        let output = commit.take_cohort_outputs().unwrap()[0];
+        for element in 0..2 {
+            let mut field = ExecutionWord::nil();
+            assert!(
+                receiver
+                    .project_owner_tuple_element_into(output, element, &mut field)
+                    .unwrap()
+            );
+            let bytes = receiver
+                .with_term_ref(&domain.lease, field, |term| term.as_binary_bytes())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, payload, "shape {shape} element {element}");
+        }
+        sender.close();
+        receiver.close();
+    }
+}
