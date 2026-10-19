@@ -53,12 +53,14 @@ fn arming_the_cap_clears_pressure() {
 
 /// BEAM heap checks allow an allocation that ends exactly at the heap limit,
 /// but carry an over-limit request to the scheduler before allocation starts.
+/// The reserved guard is the pinned reference's four words
+/// (`STACK_HEAP_RESERVED_WORDS`).
 #[test]
 fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
     arm_alloc_pressure_cap(9, 0);
     assert!(
-        request_young_capacity(8),
-        "eight words plus OTP's guard fit"
+        request_young_capacity(5),
+        "five words plus the four-word guard fit exactly"
     );
     assert!(!young_alloc_pressure());
     assert_eq!(
@@ -67,7 +69,7 @@ fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
     );
 
     assert!(
-        !request_young_capacity(9),
+        !request_young_capacity(6),
         "one word past the cap must request collection"
     );
     assert!(young_alloc_pressure());
@@ -84,14 +86,15 @@ fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
 }
 
 /// Y-stack words consume the same logical block as heap words even though
-/// DREAM stores them separately. OTP's guard word remains reserved as well.
+/// DREAM stores them separately. The pinned reference's four guard words
+/// remain reserved as well.
 #[test]
 fn heap_need_checks_include_the_logical_stack() {
-    arm_alloc_pressure_cap(9, 2);
+    arm_alloc_pressure_cap(12, 2);
     set_stack_words(3);
     assert!(
         request_young_capacity(3),
-        "2 heap + 3 stack + 3 need + 1 guard"
+        "2 heap + 3 stack + 3 need + 4 guard"
     );
     assert!(
         !request_young_capacity(4),
@@ -99,7 +102,7 @@ fn heap_need_checks_include_the_logical_stack() {
     );
     assert_eq!(
         take_young_capacity_request().map(|request| request.reserved_words()),
-        Some(8)
+        Some(11)
     );
     clear_alloc_pressure_cap();
 }

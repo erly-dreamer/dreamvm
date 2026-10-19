@@ -24,7 +24,9 @@ fn checked_plan_heap_words_include_aliased_boxes_and_reject_partial_families() {
         builder.select_result(value)
     })
     .unwrap();
-    assert_eq!(partial.allocation_words, 0);
+    // A boxed float occupies a header and one double (two heap words), but the
+    // plan still refuses to authorize capacity for the family as complete.
+    assert_eq!(partial.allocation_words, 2);
     assert_eq!(partial.complete_heap_words(), None);
 }
 

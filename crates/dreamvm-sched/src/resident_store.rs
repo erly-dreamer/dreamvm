@@ -14597,13 +14597,15 @@ mod tests {
     /// separate resource obligations.
     // One heap baseline word ensures new cold allocations request reclamation.
     //
-    // 1264 = 1248 + 16, both from `Process` fields (792 -> 808 bytes): the
+    // 1272 = 1248 + 16 + 8, all from `Process` fields (792 -> 816 bytes): the
     // explicit `scheduler_binding` that survives offline suspension (added
-    // 2026-10-10, e60b260db) and the unsent `busy_port_send` resume request
-    // (2026-10-17, d345e3b77). Both are read on the wake and TrapWaiting
-    // paths, so they stay inline; moving them behind the rare box would add an
-    // allocation to those paths to save 16 bytes per process.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1264;
+    // 2026-10-10, e60b260db), the unsent `busy_port_send` resume request
+    // (2026-10-17, d345e3b77), and `mbuf_size`, the original process's
+    // heap-fragment word count that message placement reads on every arrival
+    // (2026-10-19). All are read on hot wake, arrival and TrapWaiting paths, so
+    // they stay inline; moving them behind the rare box would add an
+    // allocation to those paths to save 24 bytes per process.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1272;
 
     /// Structural density of one current resident.
     ///

@@ -402,8 +402,12 @@ fn selected_collections_settle_all_five_binary_vheap_words_from_physical_totals(
         assert_eq!(after.bin_vheap_size, 75_113);
         match kind {
             RegionSetCollectionKind::Minor => {
-                assert_eq!(after.bin_vheap, 0);
-                assert_eq!(after.bin_old_vheap, 65 / core::mem::size_of::<usize>());
+                // A binary allocated after the last collection lies above the
+                // high-water mark, so a first minor collection leaves it in the
+                // young virtual heap, as the pinned OTP reports for the same
+                // sequence (bin_vheap_size 8, bin_old_vheap_size 0).
+                assert_eq!(after.bin_vheap, 65 / core::mem::size_of::<usize>());
+                assert_eq!(after.bin_old_vheap, 0);
                 assert_eq!(after.bin_old_vheap_size, dreamvm_gc::BIN_VH_MIN_SIZE);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
