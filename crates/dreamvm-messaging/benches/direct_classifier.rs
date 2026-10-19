@@ -7,16 +7,20 @@ use dreamvm_messaging::{
 };
 use dreamvm_nif::{Decode, OwnedDecodeCapacityRequest, OwnedTerm};
 use dreamvm_term::{
-    AtomIndex, NodeIdentityReservation, PreparedTermBuildPlan, SchedulerTermLease,
+    AtomIndex, NodeIdentityReservation, Pid, PreparedTermBuildPlan, Ref, SchedulerTermLease,
     TermBuildRootMap, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
-use erly_symbols::{Atom, NodeName, Pid, Ref};
+use erly_symbols::{Atom, NodeName};
 
 const OPERATIONS: u64 = 65_536;
 const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-struct Fixture(VmIdentityRuntimeOwner, TermDomainOwner, SchedulerTermLease);
+struct Fixture {
+    _runtime: VmIdentityRuntimeOwner,
+    _owner: TermDomainOwner,
+    _lease: SchedulerTermLease,
+}
 
 fn materialize(domain: VmIdentityDomain, plan: PreparedTermBuildPlan) -> (OwnedTerm, Fixture) {
     let runtime = VmIdentityRuntimeOwner::new(domain);
@@ -42,7 +46,14 @@ fn materialize(domain: VmIdentityDomain, plan: PreparedTermBuildPlan) -> (OwnedT
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
         .unwrap();
     drop(heap);
-    (source, Fixture(runtime, owner, lease))
+    (
+        source,
+        Fixture {
+            _runtime: runtime,
+            _owner: owner,
+            _lease: lease,
+        },
+    )
 }
 
 fn message_plan(tag: Option<&'static str>, call: Option<(Pid, Ref)>) -> PreparedTermBuildPlan {
