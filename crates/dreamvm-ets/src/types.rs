@@ -94,9 +94,10 @@ pub enum WriteConcurrency {
     ExplicitLocks(u32),
 }
 
-/// Compute the `ets:info(T, write_concurrency)` value from the table's type,
-/// access mode, and requested option, a pure function mirroring OTP's
-/// status-flag derivation.
+/// Compute the creation-time `ets:info(T, write_concurrency)` value from the
+/// table's type, creation-time access mode, and requested option, mirroring OTP's
+/// status-flag derivation. Concurrency flags are frozen at creation and retained
+/// across subsequent protection changes via `ets:setopts/2`.
 ///
 /// A `private` table always reports `false` regardless of the requested option.
 /// Otherwise the requested form is reflected verbatim. The `ExplicitLocks`

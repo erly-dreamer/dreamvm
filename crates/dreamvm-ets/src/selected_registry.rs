@@ -13,7 +13,8 @@ use dreamvm_term::{MagicPayload, OwnedTerm, Pid, Ref, VmIdentityDomain, exact_ha
 use erly_symbols::Atom;
 
 use crate::{
-    AccessMode, ResidentEtsHashTable, ResidentEtsOrderedTable, TableId, TableType, WriteConcurrency,
+    AccessMode, ResidentEtsHashTable, ResidentEtsOrderedTable, TableId, TableType,
+    WriteConcurrency, effective_write_concurrency,
 };
 
 #[cfg(feature = "fixation-exit-presence")]
@@ -455,6 +456,9 @@ impl ResidentEtsRegistry {
         } else {
             ResidentEtsTableStorage::Hash(ResidentEtsHashTable::new(id, self.vm.clone()))
         };
+        let effective_wc = effective_write_concurrency(table_type, access, write_concurrency);
+        let effective_rc = read_concurrency && access != AccessMode::Private;
+        let effective_dc = effective_wc != WriteConcurrency::Off && decentralized_counters;
         Ok(ResidentEtsPreparedCreate {
             table: Arc::new(ResidentEtsTable {
                 id,
@@ -463,10 +467,10 @@ impl ResidentEtsRegistry {
                     table_type,
                     named_table,
                     keypos,
-                    read_concurrency,
-                    write_concurrency,
+                    read_concurrency: effective_rc,
+                    write_concurrency: effective_wc,
                     compressed,
-                    decentralized_counters,
+                    decentralized_counters: effective_dc,
                 },
                 metadata: RwLock::new(metadata),
                 storage,

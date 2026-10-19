@@ -9900,3 +9900,161 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
         }
     }
 }
+
+#[test]
+fn parse_resident_ets_create_options_respects_otp_decentralized_counters_rules() {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (_owner, lease) = runtime
+        .claim_term_domain_owner()
+        .expect("one test term-domain owner");
+    let registry = ResidentEtsRegistry::new(domain);
+    let atoms = make_atom_table();
+
+    let atom = |name: &'static str| erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap();
+
+    let parse = |plan: PreparedTermBuildPlan| {
+        let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&lease, 256)
+            .expect("one test process heap");
+        heap.with_term_scope(|mut scope| {
+            let mut word = dreamvm_term::execution_word_proof().nil();
+            let prepared = scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |a: erly_symbols::Atom| atoms.intern(a.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .expect("canonical ETS options plan prepares");
+            prepared
+                .build()
+                .expect("canonical ETS options plan builds")
+                .into_parts()
+                .0
+                .publish_into(&mut word);
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            crate::resident::ets::parse_resident_ets_create_options(&terms, &registry, word)
+                .expect("valid ETS options list")
+                .options
+        })
+    };
+
+    // 1. [ordered_set] -> decentralized_counters = true
+    let opts1 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let os = b.atom(atom("ordered_set"))?;
+            let nil = b.nil()?;
+            let list = b.cons(os, nil)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts1.table_type, dreamvm_ets::TableType::OrderedSet);
+    assert!(opts1.decentralized_counters);
+
+    // 2. [{write_concurrency, auto}] -> decentralized_counters = true
+    let opts2 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let tag = b.atom(atom("write_concurrency"))?;
+            let auto = b.atom(atom("auto"))?;
+            let tuple = b.tuple(&[tag, auto])?;
+            let nil = b.nil()?;
+            let list = b.cons(tuple, nil)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts2.write_concurrency, dreamvm_ets::WriteConcurrency::Auto);
+    assert!(opts2.decentralized_counters);
+
+    // 3. [{write_concurrency, true}, ordered_set] -> decentralized_counters = true
+    let opts3 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let tag = b.atom(atom("write_concurrency"))?;
+            let t = b.atom(atom("true"))?;
+            let tuple = b.tuple(&[tag, t])?;
+            let os = b.atom(atom("ordered_set"))?;
+            let nil = b.nil()?;
+            let tail = b.cons(os, nil)?;
+            let list = b.cons(tuple, tail)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts3.table_type, dreamvm_ets::TableType::OrderedSet);
+    assert_eq!(opts3.write_concurrency, dreamvm_ets::WriteConcurrency::On);
+    assert!(opts3.decentralized_counters);
+
+    // 4. [ordered_set, {write_concurrency, true}] -> decentralized_counters = true
+    let opts4 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let os = b.atom(atom("ordered_set"))?;
+            let tag = b.atom(atom("write_concurrency"))?;
+            let t = b.atom(atom("true"))?;
+            let tuple = b.tuple(&[tag, t])?;
+            let nil = b.nil()?;
+            let tail = b.cons(tuple, nil)?;
+            let list = b.cons(os, tail)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts4.table_type, dreamvm_ets::TableType::OrderedSet);
+    assert_eq!(opts4.write_concurrency, dreamvm_ets::WriteConcurrency::On);
+    assert!(opts4.decentralized_counters);
+
+    // 5. [{write_concurrency, true}] on default set -> decentralized_counters = false
+    let opts5 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let tag = b.atom(atom("write_concurrency"))?;
+            let t = b.atom(atom("true"))?;
+            let tuple = b.tuple(&[tag, t])?;
+            let nil = b.nil()?;
+            let list = b.cons(tuple, nil)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts5.table_type, dreamvm_ets::TableType::Set);
+    assert_eq!(opts5.write_concurrency, dreamvm_ets::WriteConcurrency::On);
+    assert!(!opts5.decentralized_counters);
+
+    // 6. [ordered_set, {decentralized_counters, false}] -> decentralized_counters = false
+    let opts6 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let os = b.atom(atom("ordered_set"))?;
+            let tag = b.atom(atom("decentralized_counters"))?;
+            let f = b.atom(atom("false"))?;
+            let tuple = b.tuple(&[tag, f])?;
+            let nil = b.nil()?;
+            let tail = b.cons(tuple, nil)?;
+            let list = b.cons(os, tail)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts6.table_type, dreamvm_ets::TableType::OrderedSet);
+    assert!(!opts6.decentralized_counters);
+
+    // 7. [{decentralized_counters, false}, ordered_set] -> decentralized_counters = false (override at end)
+    let opts7 = parse(
+        PreparedTermBuildPlan::build(0, |b, _| {
+            let tag = b.atom(atom("decentralized_counters"))?;
+            let f = b.atom(atom("false"))?;
+            let tuple = b.tuple(&[tag, f])?;
+            let os = b.atom(atom("ordered_set"))?;
+            let nil = b.nil()?;
+            let tail = b.cons(os, nil)?;
+            let list = b.cons(tuple, tail)?;
+            b.select_result(list)
+        })
+        .unwrap(),
+    );
+    assert_eq!(opts7.table_type, dreamvm_ets::TableType::OrderedSet);
+    assert!(!opts7.decentralized_counters);
+}

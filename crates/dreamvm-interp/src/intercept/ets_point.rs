@@ -410,10 +410,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     resolve_resident_ets_locator(registry, field)
                                 })
                                 .map_err(|_| ())?
-                                .transpose()
-                                .map(|lookup| {
-                                    lookup.unwrap_or(ResidentEtsTableLookup::InvalidReference)
-                                });
+                                .ok_or(())?;
                         }
                         resolve_resident_ets_locator(registry, locator)
                     });
@@ -441,11 +438,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     Ok(true)
                                 );
                             if binary {
-                                self.process
+                                let holder = self
+                                    .process
                                     .resident_ets
                                     .as_mut()
-                                    .expect("an ETS holder was admitted")
-                                    .stage = ResidentEtsStage::Badarg;
+                                    .expect("an ETS holder was admitted");
+                                holder.endpoint_badarg_cause = Some("id");
+                                holder.stage = ResidentEtsStage::Badarg;
                                 continue;
                             }
                             if let Err(failure) =
@@ -469,22 +468,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted");
-                            if matches!(
-                                operation,
-                                ResidentEtsOperation::FirstLookup
-                                    | ResidentEtsOperation::LastLookup
-                            ) {
-                                // erl_db.c preserves the original lookup failure in
-                                // fvalue until its failing BIF frame is materialized.
-                                holder.endpoint_badarg_cause = match lookup {
+                            holder.endpoint_badarg_cause = if resume_page && lookup.is_err() {
+                                None
+                            } else {
+                                match lookup {
                                     Ok(ResidentEtsTableLookup::Missing) => Some("id"),
                                     Ok(
                                         ResidentEtsTableLookup::InvalidReference
                                         | ResidentEtsTableLookup::Foreign,
-                                    ) => Some("type"),
+                                    )
+                                    | Err(()) => Some("type"),
                                     _ => None,
-                                };
-                            }
+                                }
+                            };
                             holder.stage = ResidentEtsStage::Badarg;
                             continue;
                         }
@@ -514,7 +510,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let caller = &self.process.pid;
                     let allowed = self.process.ets_super_user
                         || match (operation, table.access()) {
-                            (ResidentEtsOperation::GiveAway, _) => table.owner() == *caller,
+                            (ResidentEtsOperation::GiveAway, dreamvm_ets::AccessMode::Public) => {
+                                true
+                            }
                             (ResidentEtsOperation::Info, _) => true,
                             (
                                 ResidentEtsOperation::Lookup
@@ -561,12 +559,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted");
-                        if matches!(
-                            operation,
-                            ResidentEtsOperation::FirstLookup | ResidentEtsOperation::LastLookup
-                        ) {
-                            holder.endpoint_badarg_cause = Some("access");
-                        }
+                        holder.endpoint_badarg_cause = Some("access");
                         holder.stage = ResidentEtsStage::Badarg;
                         continue;
                     }
@@ -1025,8 +1018,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 |term| term.tuple_arity().map_err(|_| ()),
                             );
                             if !matches!(arity, Ok(Some(arity)) if arity >= keypos) {
-                                self.process.resident_ets.as_mut().unwrap().stage =
-                                    ResidentEtsStage::Badarg;
+                                let holder = self.process.resident_ets.as_mut().unwrap();
+                                holder.endpoint_badarg_cause = Some("default");
+                                holder.stage = ResidentEtsStage::Badarg;
                                 continue;
                             }
                         }
@@ -1034,8 +1028,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             table.table_type(),
                             dreamvm_ets::TableType::Set | dreamvm_ets::TableType::OrderedSet
                         ) {
-                            self.process.resident_ets.as_mut().unwrap().stage =
-                                ResidentEtsStage::Badarg;
+                            let holder = self.process.resident_ets.as_mut().unwrap();
+                            if matches!(
+                                operation,
+                                ResidentEtsOperation::UpdateCounter
+                                    | ResidentEtsOperation::UpdateCounterDefault
+                            ) {
+                                holder.endpoint_badarg_cause = Some("table_type");
+                            }
+                            holder.stage = ResidentEtsStage::Badarg;
                             continue;
                         }
                         let counter = self
@@ -1052,11 +1053,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if operation == ResidentEtsOperation::SelectReplace
                         && table.table_type() == dreamvm_ets::TableType::Bag
                     {
-                        self.process
-                            .resident_ets
-                            .as_mut()
-                            .expect("ETS holder")
-                            .stage = ResidentEtsStage::Badarg;
+                        let holder = self.process.resident_ets.as_mut().expect("ETS holder");
+                        holder.endpoint_badarg_cause = Some("table_type");
+                        holder.stage = ResidentEtsStage::Badarg;
                         continue;
                     }
                     if operation == ResidentEtsOperation::ClearObjects {

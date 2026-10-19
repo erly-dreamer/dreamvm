@@ -7,8 +7,7 @@ use dreamvm_term::{OwnedTerm, Pid};
 use erly_symbols::Atom;
 
 use crate::{
-    AccessMode, ResidentEtsHashTable, ResidentEtsOrderedTable, TableId, TableType,
-    WriteConcurrency, effective_write_concurrency,
+    AccessMode, ResidentEtsHashTable, ResidentEtsOrderedTable, TableId, TableType, WriteConcurrency,
 };
 
 use super::cursors::{
@@ -256,11 +255,7 @@ impl ResidentEtsTable {
                     }))
                 }
                 Item::WriteConcurrency => {
-                    ResidentEtsInfoValue::WriteConcurrency(effective_write_concurrency(
-                        self.options.table_type,
-                        metadata.access,
-                        self.options.write_concurrency,
-                    ))
+                    ResidentEtsInfoValue::WriteConcurrency(self.options.write_concurrency)
                 }
                 Item::Name => ResidentEtsInfoValue::Atom(metadata.name.clone()),
                 Item::Owner => ResidentEtsInfoValue::Pid(metadata.owner.clone()),
@@ -388,11 +383,7 @@ impl ResidentEtsTable {
                 TableType::OrderedSet => "ordered_set",
             }))),
             ResidentEtsInfoItem::WriteConcurrency => Some(ResidentEtsInfoValue::WriteConcurrency(
-                effective_write_concurrency(
-                    self.options.table_type,
-                    self.access(),
-                    self.options.write_concurrency,
-                ),
+                self.options.write_concurrency,
             )),
         };
         ResidentEtsInfoSnapshot { item, value }

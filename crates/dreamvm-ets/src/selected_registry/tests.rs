@@ -1647,3 +1647,151 @@ fn owner_exit_never_hands_an_inherited_table_back_to_its_exiting_owner() {
         ResidentEtsTableLookup::Missing
     ));
 }
+
+#[test]
+fn concurrency_options_freeze_at_creation_and_persist_across_setopts() {
+    let vm = VmIdentityDomain::new();
+    let owner = vm.mint_pid(1, 0).unwrap();
+    let registry = ResidentEtsRegistry::new(vm);
+
+    // 1. Table created with public, write_concurrency=true, read_concurrency=true, decentralized_counters=true.
+    let table = create_table(
+        &registry,
+        atom("pub_wc_rc"),
+        owner.clone(),
+        ResidentEtsCreateOptions {
+            table_type: TableType::Set,
+            access: AccessMode::Public,
+            named_table: true,
+            write_concurrency: WriteConcurrency::On,
+            read_concurrency: true,
+            decentralized_counters: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::WriteConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::WriteConcurrency(WriteConcurrency::On))
+    ));
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::ReadConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(true))
+    ));
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::DecentralizedCounters)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(true))
+    ));
+
+    // Mutate protection to private via setopts: concurrency answers remain frozen as creation answers.
+    let mut receipt = registry.prepare_setopts(
+        Arc::clone(&table),
+        Some(atom("pub_wc_rc")),
+        owner.clone(),
+        ResidentEtsSetOptions {
+            protection: Some(AccessMode::Private),
+            heir: None,
+        },
+    );
+    registry.commit_setopts(&mut receipt, false).unwrap();
+
+    assert_eq!(table.access(), AccessMode::Private);
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::WriteConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::WriteConcurrency(WriteConcurrency::On))
+    ));
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::ReadConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(true))
+    ));
+    assert!(matches!(
+        table
+            .snapshot_info(ResidentEtsInfoItem::DecentralizedCounters)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(true))
+    ));
+
+    // 2. Table created with private, write_concurrency=true, read_concurrency=true, decentralized_counters=true.
+    // At creation, private protection disables fine locking, so effective wc/rc/dc are frozen as Off/false/false.
+    let priv_table = create_table(
+        &registry,
+        atom("priv_wc_rc"),
+        owner.clone(),
+        ResidentEtsCreateOptions {
+            table_type: TableType::Set,
+            access: AccessMode::Private,
+            named_table: true,
+            write_concurrency: WriteConcurrency::On,
+            read_concurrency: true,
+            decentralized_counters: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::WriteConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::WriteConcurrency(
+            WriteConcurrency::Off
+        ))
+    ));
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::ReadConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(false))
+    ));
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::DecentralizedCounters)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(false))
+    ));
+
+    // Mutate private table to public via setopts: frozen flags remain Off/false/false.
+    let mut receipt2 = registry.prepare_setopts(
+        Arc::clone(&priv_table),
+        Some(atom("priv_wc_rc")),
+        owner,
+        ResidentEtsSetOptions {
+            protection: Some(AccessMode::Public),
+            heir: None,
+        },
+    );
+    registry.commit_setopts(&mut receipt2, false).unwrap();
+
+    assert_eq!(priv_table.access(), AccessMode::Public);
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::WriteConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::WriteConcurrency(
+            WriteConcurrency::Off
+        ))
+    ));
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::ReadConcurrency)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(false))
+    ));
+    assert!(matches!(
+        priv_table
+            .snapshot_info(ResidentEtsInfoItem::DecentralizedCounters)
+            .value,
+        Some(ResidentEtsInfoValue::Boolean(false))
+    ));
+}

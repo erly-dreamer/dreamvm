@@ -25,7 +25,7 @@ pub(super) struct CounterUpdate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CounterFailure {
-    Badarg,
+    Badarg(Option<&'static str>),
     Allocation,
     NotReady,
 }
@@ -55,7 +55,7 @@ impl CounterRecipe {
         keypos: usize,
     ) -> Result<Self, CounterFailure> {
         if keypos == 0 || keypos > original.len() {
-            return Err(CounterFailure::Badarg);
+            return Err(CounterFailure::Badarg(None));
         }
         let count = match input {
             CounterInput::Many(updates) => updates.len(),
@@ -75,12 +75,21 @@ impl CounterRecipe {
             .map_err(|_| CounterFailure::Allocation)?;
         updated_fields.resize(original.len(), false);
         let mut push = |update: &CounterUpdate| -> Result<(), CounterFailure> {
-            let position = usize::try_from(update.position).map_err(|_| CounterFailure::Badarg)?;
-            if position == keypos
-                || position == 0
-                || original.get(position - 1).is_none_or(Option::is_none)
+            let Ok(position) = usize::try_from(update.position) else {
+                return Err(CounterFailure::Badarg(Some("position")));
+            };
+            if position == keypos {
+                return Err(CounterFailure::Badarg(Some("keypos")));
+            }
+            if position == 0 || position > original.len() {
+                return Err(CounterFailure::Badarg(Some("position")));
+            }
+            if original
+                .get(position - 1)
+                .and_then(Option::as_ref)
+                .is_none()
             {
-                return Err(CounterFailure::Badarg);
+                return Err(CounterFailure::Badarg(None));
             }
             updated_fields[position - 1] = true;
             updates.push(CounterUpdate {
@@ -95,7 +104,7 @@ impl CounterRecipe {
                 let position = keypos
                     .checked_add(1)
                     .and_then(|value| i64::try_from(value).ok())
-                    .ok_or(CounterFailure::Badarg)?;
+                    .ok_or(CounterFailure::Badarg(Some("position")))?;
                 push(&CounterUpdate {
                     position,
                     increment: increment.clone(),
@@ -211,7 +220,7 @@ impl CounterRecipe {
             || field_count > root_count
             || key_override.is_some_and(|(field, role)| field >= field_count || role >= root_count)
         {
-            return Err(CounterFailure::Badarg);
+            return Err(CounterFailure::Badarg(None));
         }
         Ok(CounterResultPlan {
             session: SelectedTermBuildSession::with_source_root_count(root_count),
@@ -317,7 +326,7 @@ impl CounterResultPlan {
         })();
         progress.map_err(|reason| match reason {
             RegionSetTermBuildRejection::Allocation => CounterFailure::Allocation,
-            _ => CounterFailure::Badarg,
+            _ => CounterFailure::Badarg(None),
         })
     }
 }
@@ -433,7 +442,7 @@ impl ElementResultPlan {
         })();
         progress.map_err(|error| match error {
             RegionSetTermBuildRejection::Allocation => CounterFailure::Allocation,
-            _ => CounterFailure::Badarg,
+            _ => CounterFailure::Badarg(None),
         })
     }
 }
@@ -646,7 +655,21 @@ mod tests {
             CounterRecipe::prepare(&invalid, &mut refused, 1)
                 .err()
                 .expect("key-position update must refuse"),
-            CounterFailure::Badarg
+            CounterFailure::Badarg(Some("keypos"))
+        );
+        let out_of_bounds = CounterInput::Single(update(5, 1));
+        assert_eq!(
+            CounterRecipe::prepare(&out_of_bounds, &mut refused, 1)
+                .err()
+                .expect("out-of-bounds position must refuse"),
+            CounterFailure::Badarg(Some("position"))
+        );
+        let zero_pos = CounterInput::Single(update(0, 1));
+        assert_eq!(
+            CounterRecipe::prepare(&zero_pos, &mut refused, 1)
+                .err()
+                .expect("zero position must refuse"),
+            CounterFailure::Badarg(Some("position"))
         );
         assert_eq!(
             refused, original,

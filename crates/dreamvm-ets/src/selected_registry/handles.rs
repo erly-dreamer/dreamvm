@@ -116,6 +116,10 @@ impl ResidentEtsPreparedGiveAway {
     pub fn recipient(&self) -> &Pid {
         &self.recipient
     }
+    /// Original table retained for ownership qualification.
+    pub fn table(&self) -> &Arc<ResidentEtsTable> {
+        &self.table
+    }
     /// Whether the complete qualified gift graph has been detached.
     pub fn has_gift(&self) -> bool {
         self.gift.is_some()

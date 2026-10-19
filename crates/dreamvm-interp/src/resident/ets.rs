@@ -1540,7 +1540,7 @@ pub(crate) fn parse_resident_ets_set_option(
 }
 
 pub(crate) struct ParsedResidentEtsCreateOptions {
-    options: ResidentEtsCreateOptions,
+    pub(crate) options: ResidentEtsCreateOptions,
     heir_data_option: Option<usize>,
 }
 
@@ -1554,6 +1554,8 @@ pub(crate) fn parse_resident_ets_create_options(
         let mut heir_data_option = None;
         let mut option_ordinal = 0usize;
         let mut rejected = false;
+        let mut is_decentralized_counters = false;
+        let mut decentralized_counters_option: Option<bool> = None;
         let visit = list.visit_list(usize::MAX, |item| {
             let RegionSetListItem::Element(option) = item else {
                 rejected = true;
@@ -1576,7 +1578,10 @@ pub(crate) fn parse_resident_ets_create_options(
                     "duplicate_bag" => {
                         options.table_type = dreamvm_ets::TableType::DuplicateBag;
                     }
-                    "ordered_set" => options.table_type = dreamvm_ets::TableType::OrderedSet,
+                    "ordered_set" => {
+                        is_decentralized_counters = true;
+                        options.table_type = dreamvm_ets::TableType::OrderedSet;
+                    }
                     "public" => options.access = dreamvm_ets::AccessMode::Public,
                     "private" => options.access = dreamvm_ets::AccessMode::Private,
                     "named_table" => options.named_table = true,
@@ -1626,17 +1631,23 @@ pub(crate) fn parse_resident_ets_create_options(
                         }
                         _ => false,
                     },
-                    "read_concurrency" | "decentralized_counters" => {
+                    "read_concurrency" => {
                         match option.with_tuple_element(1, |field| field.as_atom()) {
                             Ok(Some(Ok(Some(value))))
                                 if matches!(value.as_str(), "true" | "false") =>
                             {
-                                let enabled = value.as_str() == "true";
-                                if key.as_str() == "read_concurrency" {
-                                    options.read_concurrency = enabled;
-                                } else {
-                                    options.decentralized_counters = enabled;
-                                }
+                                options.read_concurrency = value.as_str() == "true";
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    "decentralized_counters" => {
+                        match option.with_tuple_element(1, |field| field.as_atom()) {
+                            Ok(Some(Ok(Some(value))))
+                                if matches!(value.as_str(), "true" | "false") =>
+                            {
+                                decentralized_counters_option = Some(value.as_str() == "true");
                                 true
                             }
                             _ => false,
@@ -1684,6 +1695,18 @@ pub(crate) fn parse_resident_ets_create_options(
                         .and_then(Result::ok)
                         .flatten()
                         .is_some_and(|value| {
+                            match value {
+                                dreamvm_ets::WriteConcurrency::Auto
+                                | dreamvm_ets::WriteConcurrency::ExplicitLocks(_) => {
+                                    is_decentralized_counters = true;
+                                }
+                                dreamvm_ets::WriteConcurrency::On => {
+                                    if options.table_type != dreamvm_ets::TableType::OrderedSet {
+                                        is_decentralized_counters = false;
+                                    }
+                                }
+                                dreamvm_ets::WriteConcurrency::Off => {}
+                            }
                             options.write_concurrency = value;
                             true
                         }),
@@ -1727,6 +1750,8 @@ pub(crate) fn parse_resident_ets_create_options(
         {
             return Err(());
         }
+        options.decentralized_counters =
+            decentralized_counters_option.unwrap_or(is_decentralized_counters);
         Ok(ParsedResidentEtsCreateOptions {
             options,
             heir_data_option,
@@ -3570,8 +3595,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         holder.stage = ResidentEtsStage::SystemLimit;
                         Ok(())
                     }
-                    ResidentEtsCreateFailure::NameExists
-                    | ResidentEtsCreateFailure::ForeignVm
+                    ResidentEtsCreateFailure::NameExists => {
+                        holder.endpoint_badarg_cause = Some("already_exists");
+                        holder.stage = ResidentEtsStage::Badarg;
+                        Ok(())
+                    }
+                    ResidentEtsCreateFailure::ForeignVm
                     | ResidentEtsCreateFailure::InvalidOptions => {
                         holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
@@ -3701,6 +3730,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Ok(())
                     }
                     ResidentEtsCreateFailure::NameExists => {
+                        holder.endpoint_badarg_cause = Some("already_exists");
                         holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
                     }
@@ -4845,6 +4875,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::Missing { .. }
                 if operation == ResidentEtsOperation::LookupElement =>
             {
+                holder.endpoint_badarg_cause = Some("badkey");
                 holder.stage = ResidentEtsStage::Badarg;
                 Ok(ResidentEtsAction::Badarg)
             }
@@ -4964,6 +4995,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Ok(ResidentEtsAction::Boolean(false));
                 }
                 if missing && operation == ResidentEtsOperation::UpdateCounter {
+                    holder.endpoint_badarg_cause = Some("badkey");
                     self.finish_ets_badarg(request)?;
                     return Ok(ResidentEtsAction::Badarg);
                 }
@@ -8102,10 +8134,54 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .take()
                 .expect("completed operation");
             if operation.increment {
+                let position = counter
+                    .keypos
+                    .and_then(|keypos| keypos.checked_add(1))
+                    .ok_or(ResidentEtsFailure::Badarg)?;
+                if position == 0 || position > counter.original_integers.len() {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = Some("position");
+                    return Err(ResidentEtsFailure::Badarg);
+                }
+                if counter
+                    .original_integers
+                    .get(position - 1)
+                    .and_then(Option::as_ref)
+                    .is_none()
+                {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = None;
+                    return Err(ResidentEtsFailure::Badarg);
+                }
                 counter.input = Some(selected_ets_counter::CounterInput::Increment(
                     operation.values[0].take().unwrap(),
                 ));
             } else {
+                let Ok(position) = usize::try_from(operation.position) else {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = Some("position");
+                    return Err(ResidentEtsFailure::Badarg);
+                };
+                if Some(position) == counter.keypos {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = Some("keypos");
+                    return Err(ResidentEtsFailure::Badarg);
+                }
+                if position == 0 || position > counter.original_integers.len() {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = Some("position");
+                    return Err(ResidentEtsFailure::Badarg);
+                }
+                if counter
+                    .original_integers
+                    .get(position - 1)
+                    .and_then(Option::as_ref)
+                    .is_none()
+                {
+                    let holder = self.resident_ets.as_mut().unwrap();
+                    holder.endpoint_badarg_cause = None;
+                    return Err(ResidentEtsFailure::Badarg);
+                }
                 let update = selected_ets_counter::CounterUpdate {
                     position: operation.position,
                     increment: operation.values[0].take().unwrap(),
@@ -8294,9 +8370,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .with_term_ref(position, |term| term.as_small())
                 .map_err(|_| ResidentEtsFailure::Projection)?
                 .ok_or(ResidentEtsFailure::Badarg)?;
-            let position = usize::try_from(position).map_err(|_| ResidentEtsFailure::Badarg)?;
-            if position == 0 || position > counter.fields.len() || Some(position) == counter.keypos
-            {
+            let Ok(position) = usize::try_from(position) else {
+                let holder = self.resident_ets.as_mut().unwrap();
+                holder.endpoint_badarg_cause = Some("position");
+                return Err(ResidentEtsFailure::Badarg);
+            };
+            if Some(position) == counter.keypos {
+                let holder = self.resident_ets.as_mut().unwrap();
+                holder.endpoint_badarg_cause = Some("keypos");
+                return Err(ResidentEtsFailure::Badarg);
+            }
+            if position == 0 || position > counter.fields.len() {
+                let holder = self.resident_ets.as_mut().unwrap();
+                holder.endpoint_badarg_cause = Some("position");
                 return Err(ResidentEtsFailure::Badarg);
             }
             let old_storage = Self::ets_update_storage(scope, counter.fields[position - 1])?;
@@ -8395,34 +8481,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             ResidentEtsCounterPhase::Prepare => {
-                let counter = self
-                    .resident_ets
-                    .as_mut()
-                    .unwrap()
-                    .counter
-                    .as_mut()
-                    .unwrap();
+                let holder = self.resident_ets.as_mut().unwrap();
+                let counter = holder.counter.as_mut().unwrap();
                 let work = counter.preparation_work.min(budget);
                 counter.preparation_work -= work;
                 self.fcalls = self.fcalls.saturating_sub(work as i32);
                 if counter.preparation_work == 0 {
-                    counter.recipe = Some(
-                        selected_ets_counter::CounterRecipe::prepare(
-                            counter
-                                .input
-                                .as_ref()
-                                .ok_or(ResidentEtsFailure::StaleRequest)?,
-                            &mut counter.original_integers,
-                            counter.keypos.ok_or(ResidentEtsFailure::StaleRequest)?,
-                        )
-                        .map_err(|failure| match failure {
-                            selected_ets_counter::CounterFailure::Allocation => {
-                                ResidentEtsFailure::Allocation
-                            }
-                            _ => ResidentEtsFailure::Badarg,
-                        })?,
+                    let prepared = selected_ets_counter::CounterRecipe::prepare(
+                        counter
+                            .input
+                            .as_ref()
+                            .ok_or(ResidentEtsFailure::StaleRequest)?,
+                        &mut counter.original_integers,
+                        counter.keypos.ok_or(ResidentEtsFailure::StaleRequest)?,
                     );
-                    counter.phase = ResidentEtsCounterPhase::Compute;
+                    match prepared {
+                        Ok(recipe) => {
+                            counter.recipe = Some(recipe);
+                            counter.phase = ResidentEtsCounterPhase::Compute;
+                        }
+                        Err(selected_ets_counter::CounterFailure::Allocation) => {
+                            return Err(ResidentEtsFailure::Allocation);
+                        }
+                        Err(selected_ets_counter::CounterFailure::Badarg(cause)) => {
+                            holder.endpoint_badarg_cause = cause;
+                            return Err(ResidentEtsFailure::Badarg);
+                        }
+                        Err(selected_ets_counter::CounterFailure::NotReady) => {
+                            return Err(ResidentEtsFailure::Badarg);
+                        }
+                    }
                 }
             }
             ResidentEtsCounterPhase::Compute => {
@@ -8805,17 +8893,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if *recipient_qualified {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        if receipt.recipient() != &self.pid
-            && receipt
-                .recipient()
-                .local_parts(holder.registry.identity_domain())
-                .is_some()
-            && recipient_is_live
-        {
-            *recipient_qualified = true;
-        } else {
+        let is_live_local = receipt
+            .recipient()
+            .local_parts(holder.registry.identity_domain())
+            .is_some()
+            && recipient_is_live;
+        if !is_live_local {
             self.withdraw_ets_clear_receipt();
-            self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
+            let holder = self.resident_ets.as_mut().expect("validated holder");
+            holder.endpoint_badarg_cause = None;
+            holder.stage = ResidentEtsStage::Badarg;
+        } else if receipt.table().owner() != self.pid {
+            self.withdraw_ets_clear_receipt();
+            let holder = self.resident_ets.as_mut().expect("validated holder");
+            holder.endpoint_badarg_cause = Some("not_owner");
+            holder.stage = ResidentEtsStage::Badarg;
+        } else if receipt.recipient() == &self.pid {
+            self.withdraw_ets_clear_receipt();
+            let holder = self.resident_ets.as_mut().expect("validated holder");
+            holder.endpoint_badarg_cause = Some("owner");
+            holder.stage = ResidentEtsStage::Badarg;
+        } else {
+            *recipient_qualified = true;
         }
         Ok(())
     }
