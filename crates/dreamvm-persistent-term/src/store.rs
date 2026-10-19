@@ -466,14 +466,30 @@ impl PersistentTermTable {
                 .expect("the source is retained");
             return Ok(PersistentTermReleaseFanout::Complete(release.source));
         };
+        let pid = pid.clone();
+        let source = release.source.clone();
+        let mut current = Some(current);
         let mut committed = false;
         let mut commit = || {
             assert!(!committed, "one original release target commits once");
-            targets.next += 1;
+            current.as_mut().expect("the original publication loan is held")
+                .releases.front_mut().expect("the original source remains first")
+                .targets.as_mut().expect("the original target snapshot is retained")
+                .next += 1;
             committed = true;
+            // Reconciliation and wakes follow the accepted ingress tail.
+            // Release this table loan before those external effects can run.
+            drop(current.take());
         };
-        let result = publish(pid, release.source.clone(), &mut commit);
+        let result = publish(&pid, source, &mut commit);
         Ok(PersistentTermReleaseFanout::Target(result))
+    }
+
+    /// Bound one dispatcher pass by the removed bindings already queued.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn pending_retired_value_count(&self) -> usize {
+        self.read().releases.len()
     }
 
     /// Atomically replace the current table with one empty same-VM version.

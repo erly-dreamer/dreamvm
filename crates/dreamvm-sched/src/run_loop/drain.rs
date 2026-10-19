@@ -1837,7 +1837,11 @@ impl Scheduler {
             .kernel
             .with_resident(pid, dreamvm_process::Process::has_pending_system_gc)
             .unwrap_or(false);
-        if pending_gc {
+        let literal_gc = self.kernel.with_beam_task(pid, |task| {
+            task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref())
+                .is_some_and(crate::run_loop::PendingGc::is_literal_release)
+        }).unwrap_or(false);
+        if pending_gc || literal_gc {
             let requested = self
                 .kernel
                 .with_beam_task(pid, |task| match task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()) {
@@ -1845,8 +1849,12 @@ impl Scheduler {
                     _ => None,
                 }).flatten().or_else(|| self.kernel.with_resident(pid, |process| process.flags.gc_request).flatten());
             if let Some(mode) = requested {
-                let Ok(Some((gc_reductions, kill, incident))) =
+                let outcome = if literal_gc {
+                    self.kernel.collect_parked_persistent_literals(pid, &mut self.io.port_table)
+                } else {
                     self.kernel.collect_parked_beam_process(pid, mode, &mut self.io.port_table)
+                };
+                let Ok(Some((gc_reductions, kill, incident))) = outcome
                 else {
                     return false;
                 };
@@ -1912,6 +1920,41 @@ impl Scheduler {
                 );
                 return true;
             }
+        }
+
+        let generation = self.kernel.with_beam_task(pid, |task| {
+            task.interp.resident_persistent_term_generation()
+        }).flatten();
+        let literal_ready = self.kernel.with_resident_mut(pid, |process| {
+            process.advance_persistent_literal_release_dependency(generation)
+        }).unwrap_or(false);
+        if literal_ready {
+            let Ok(Some((reductions, kill, incident))) = self.kernel
+                .collect_parked_persistent_literals(pid, &mut self.io.port_table) else {
+                return false;
+            };
+            self.charge_parked_system_reductions(pid, reductions);
+            if let Some(incident) = incident {
+                self.terminate_process_immediately_with_incident(
+                    pid, if kill { ExitReason::Killed } else { ExitReason::SystemLimit }, incident,
+                );
+                return true;
+            }
+            if kill {
+                self.terminate_process_immediately(pid, ExitReason::Killed);
+                return true;
+            }
+        } else if generation.is_some_and(|generation| self.kernel.with_resident(pid, |process| {
+            process.persistent_literal_release_waits_for(generation)
+        }).unwrap_or(false)) {
+            // The release is accepted and unmarked. Let exactly its captured
+            // continuation finish its original rooted result or capacity GC.
+            self.kernel.with_rescheduled_resident_mut(pid, |process| {
+                if process.status == ProcessStatus::Waiting {
+                    process.status = ProcessStatus::Runnable;
+                }
+            });
+            self.kernel.ensure_beam_queued(pid, false);
         }
 
         let pending_introspect = self
@@ -1993,6 +2036,9 @@ impl Scheduler {
     /// service nominations. Observations remain indexed throughout service, so
     /// unwind or a retryable destination build cannot erase discoverability.
     pub(super) fn drain_pending_resident_services(&mut self) {
+        if self.kernel.drive_persistent_literal_releases() {
+            self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(1));
+        }
         let candidates = self.kernel.pending_resident_service_len();
         if candidates == 0 {
             return;

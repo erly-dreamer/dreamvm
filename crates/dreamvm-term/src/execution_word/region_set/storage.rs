@@ -10347,6 +10347,37 @@ impl RegionSetOwner {
         self.compact_stopped_roots_with_excluded_range(lease, kind, roots, None)
     }
 
+    /// Check the original installed origin records before selecting literal GC.
+    ///
+    /// This scans actual occupied storage, including objects not yet reclaimed
+    /// by GC, as OTP's literal-reference check does. It does not infer a live
+    /// process reference from the retained table source's strong count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a foreign or still-published source, or malformed owner storage.
+    #[doc(hidden)]
+    pub fn contains_retired_persistent_literals(
+        &self,
+        lease: &SchedulerTermLease,
+        release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
+    ) -> Result<bool, RegionSetCollectionRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetCollectionRejection::TermDomain)?;
+        if release.is_published()
+            || !release.source().root.belongs_to_vm(&lease.vm_identity_domain())
+        {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        }
+        if self.is_empty() == Ok(true) {
+            return Ok(false);
+        }
+        let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
+        Ok(source.literal_origins.iter().any(|entry| {
+            entry.origin.matches_persistent_source(release.source())
+        }))
+    }
+
     /// Copy this retired binding's resident literal objects into OLD.
     ///
     /// The target must complete its ordinary Major first and retain the same

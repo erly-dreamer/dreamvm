@@ -112,8 +112,16 @@ The target request enters the existing accepted internal system-task owner,
 alongside code checks. Before marking it may retain the exact original
 persistent-term call generation once, letting that call install its result
 roots and consume its terminal. Its dependency cannot silently switch to a
-later call. This rootless holder does not itself perform a collection or
-change process binary credit; the collection driver join remains unfinished.
+later call. The private dispatcher now advances that original cursor through
+the selected rootless signal publication. Acceptance ends the table loan
+before reconciliation or wakes. Actual installed origin records select whether
+a Major is needed; processes without references do not receive an invented
+collection. The original parked GC seat retains the source through Major and
+complete-root selective OLD relocation without another completed-GC debit or
+immediate binary credit. The entire removed key/value area's semantic OLD
+reservation, unread-message purpose and late ingress/private-birth cutoff
+remain unfinished. This partial runtime join does not qualify borrowing for
+publication.
 
 The target operations have distinct copy purposes. `handle_cla` in
 `erl_proc_sig_queue.c` processes unread messages before the literal-copy signal
