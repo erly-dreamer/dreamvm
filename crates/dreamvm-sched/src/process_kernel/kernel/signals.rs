@@ -115,14 +115,7 @@ impl ProcessKernel {
             return Ok(true);
         }
         let rust_host = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost);
-        if rust_host
-            && self
-                .with_resident(
-                    pid,
-                    dreamvm_process::Process::persistent_literal_release_freezes_source,
-                )
-                .unwrap_or(false)
-        {
+        if rust_host && self.host_attachments.active_identity(pid).is_some() {
             return self.complete_rust_host_persistent_literal_release(pid);
         }
         debug_assert_ne!(
@@ -137,13 +130,10 @@ impl ProcessKernel {
             if !process.advance_persistent_literal_release_dependency(None) {
                 return Ok(None);
             }
-            let source = process
-                .ready_persistent_literal_release()
-                .expect("the original dependency and predecessor prefix are ready");
-            if heap
-                .contains_retired_persistent_literals(self.state.term_domain_lease(), source)
-                .map_err(|_| ())?
-            {
+            // An inactive host has no root capability yet. No installed
+            // persistent origin proves absence; any metadata retains this
+            // same front until independent activation exposes full roots.
+            if heap.has_persistent_literal_origins() {
                 return Err(());
             }
             Ok(Some(
@@ -158,7 +148,6 @@ impl ProcessKernel {
             .expect("literal absence restores its exact resident");
         let source = match source {
             Ok(source) => source,
-            Err(()) if rust_host => return self.complete_rust_host_persistent_literal_release(pid),
             Err(()) => return Err(()),
         };
         let Some(source) = source else {

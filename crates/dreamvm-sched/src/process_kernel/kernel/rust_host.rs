@@ -3065,7 +3065,7 @@ impl ProcessKernel {
                         &source,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
-                            inventory.qualify_message_root_cohorts(&mut messages)?;
+                            inventory.qualify_message_root_cohorts(&mut messages);
                             let (roots, zero, post) = inventory.into_process_region_collection_parts();
                             zero_roots = Some(zero);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
