@@ -225,12 +225,18 @@ mod tests {
             "cranelift_jit::backend",
             LogLevel::Info
         ));
-        assert!(is_code_generator_narration("regalloc2::ion", LogLevel::Debug));
+        assert!(is_code_generator_narration(
+            "regalloc2::ion",
+            LogLevel::Debug
+        ));
         assert!(!is_code_generator_narration(
             "cranelift_jit::backend",
             LogLevel::Warn
         ));
-        assert!(!is_code_generator_narration("skutter::planner", LogLevel::Info));
+        assert!(!is_code_generator_narration(
+            "skutter::planner",
+            LogLevel::Info
+        ));
     }
 
     #[test]
