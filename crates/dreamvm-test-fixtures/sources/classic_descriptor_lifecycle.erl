@@ -1,5 +1,5 @@
 -module(classic_descriptor_lifecycle).
--export([closing_flush/0,kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
+-export([timeout_input/0,closing_flush/0,kill_flush/0,linger_flush/0,timeout_owned_active/0,timeout_owned/0,replacement/0, ignore/0, owned/0, active_ignore/0, caller_exit/0, header/0, roles/0, pending_accept/0, datagram/0, accept_options/0, active_roles/0, active_open_role/0, active_pending_accept/0, active_rearm_pending_accept/0, multi_pending_accept/0, setopts_input/0, connect_output/0, connect_inherited_alarm/0, timeout_close/0, timeout_active/0, output_reply/0, output_command_trapped/0, output_command_killed/0, wrapper_backend/0, wrapper_udp_backend/0, accept/2, recv/2, recv/3, invoke_accept/3, invoke_recv/4, invoke_recv2/3]).
 
 replacement() -> run(false),run(true).
 run(OldReady) ->
@@ -1063,3 +1063,27 @@ closing_flush() ->
         erlang:port_info(W)=:=undefined}]),
     gen_tcp:close(A),gen_tcp:close(L),ok=file:delete(P),
     process_flag(trap_exit,Old),ok.
+
+
+timeout_input() ->
+    {L1,C1,A1,F1}=pair(), {L2,C2,A2,F2}=pair(),
+    {ok,W}=prim_inet:fdopen(tcp,inet,stream,F1),
+    ok=prim_inet:setopts(W,[{mode,binary},{packet,line},{active,false}]),
+    ok=gen_tcp:send(A1,<<"held">>),
+    {error,timeout}=prim_inet:recv(W,0,100),
+    {error,timeout}=gen_tcp:recv(C1,0,0),
+    Before=inet:getstat(W,[recv_oct,recv_cnt]),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F2:32,1:32>>),
+    {ok,Ref}=prim_inet:async_recv(W,0,3000),
+    ok=gen_tcp:send(A2,<<"\n">>),
+    Read=receive {inet_async,W,Ref,V}->V after 3000->missing end,
+    After=inet:getstat(W,[recv_oct,recv_cnt]),
+    [1]=port_control(W,16#03f1a30d,<<1,1,F1:32,1:32>>),
+    ok=prim_inet:close(W),
+    ok=gen_tcp:send(C1,<<"first-alive">>),
+    {ok,<<"first-alive">>}=gen_tcp:recv(A1,0,3000),
+    ok=gen_tcp:send(C2,<<"second-alive">>),
+    {ok,<<"second-alive">>}=gen_tcp:recv(A2,0,3000),
+    io:format("TIMEOUT_INPUT=~0p~n",[{Before,Read,After,
+        prim_inet:getfd(C1)=:={ok,F1},prim_inet:getfd(C2)=:={ok,F2}}]),
+    clean(L1,C1,A1),clean(L2,C2,A2).

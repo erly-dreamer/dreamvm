@@ -1100,3 +1100,17 @@ fn classic_tcp_closing_port_keeps_query_lifetime_until_output_drains() {
         stock
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn classic_tcp_timeout_buffer_counts_completed_frames_after_fdopen() {
+    let stock = verdict(&run_descriptor_fixture("timeout_input", false));
+    assert_eq!(
+        stock,
+        r#"TIMEOUT_INPUT={{ok,[{recv_oct,0},{recv_cnt,0}]},{ok,<<"held\n">>},{ok,[{recv_oct,5},{recv_cnt,1}]},true,true}"#
+    );
+    assert_eq!(
+        verdict(&run_descriptor_fixture("timeout_input", true)),
+        stock
+    );
+}
