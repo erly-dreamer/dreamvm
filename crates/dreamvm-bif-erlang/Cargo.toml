@@ -15,6 +15,10 @@ unicode-borrowed-window-consumer = []
 # Private normal-library workload; the scheduler support is a dev dependency.
 prim-buffer-write-bench = ["dreamvm-sched/prim-buffer-write-bench"]
 
+# Private real-BEAM call-profile admission workload. It must build without
+# `test-observability`, so a workspace-unified build skips it.
+call-profile-admission-bench = []
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [
@@ -136,6 +140,7 @@ required-features = ["unicode-borrowed-window-consumer"]
 [[bench]]
 name = "selected_call_profile_admission"
 harness = false
+required-features = ["call-profile-admission-bench"]
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
 # necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc

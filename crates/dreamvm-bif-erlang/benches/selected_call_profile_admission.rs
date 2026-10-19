@@ -336,10 +336,10 @@ mod linux {
         )
     }
 
-    fn validate(
-        result: EtfTerm,
-        row: Row,
-    ) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<bool>, usize) {
+    /// Per-worker counts, times, memory and positivity, plus the session total.
+    type Validated = (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<bool>, usize);
+
+    fn validate(result: EtfTerm, row: Row) -> Validated {
         let EtfTerm::Tuple(fields) = &result else {
             panic!("profile fixture must return a tuple, got {result:?}");
         };

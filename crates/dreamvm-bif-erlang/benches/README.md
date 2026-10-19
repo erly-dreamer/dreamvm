@@ -107,6 +107,7 @@ fixture through the ordinary BIF scheduler:
 
 ```sh
 cargo build --release -p dreamvm-bif-erlang \
+  --features call-profile-admission-bench \
   --bench selected_call_profile_admission --message-format=json-render-diagnostics
 ```
 
