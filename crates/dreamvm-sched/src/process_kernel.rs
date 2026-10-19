@@ -108,7 +108,7 @@ pub(crate) use introspect::{
     parse_taskless_selected_introspect_request, prepare_selected_introspect_plan,
     prepare_selected_process_display_plan, selected_existing_build_root, selected_introspect_list,
     selected_local_spawn_arguments, selected_local_spawn_monitor_tag, selected_port_info_term_plan,
-    selected_process_info_fields, selected_static_charlist,
+    selected_process_info_fields, selected_process_info_heap_observation, selected_static_charlist,
 };
 pub(crate) use lease::{CurrentLeaseDisposition, apply_status_disposed, membership_for_status};
 #[cfg(feature = "beam")]

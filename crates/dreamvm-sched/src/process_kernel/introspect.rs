@@ -480,6 +480,22 @@ pub(crate) fn prepare_selected_process_display_plan(
 }
 
 #[cfg(feature = "beam")]
+pub(crate) fn selected_process_info_heap_observation(
+    scope: &dreamvm_gc::ProcessTermScope<'_>,
+    parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
+) -> dreamvm_gc::ProcessHeapObservation {
+    if parsed.keys.iter().any(|key| {
+        matches!(key,
+        dreamvm_interp::SelectedIntrospectParsedKey::Atom(name)
+            if name.as_str() == "garbage_collection_info")
+    }) {
+        scope.gc_info_observation()
+    } else {
+        scope.observation()
+    }
+}
+
+#[cfg(feature = "beam")]
 pub(crate) fn selected_process_info_fields(
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
 ) -> dreamvm_process::SelectedProcessInfoFields {

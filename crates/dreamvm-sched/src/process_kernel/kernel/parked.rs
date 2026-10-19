@@ -1990,7 +1990,7 @@ impl ProcessKernel {
                         parse_taskless_selected_introspect_request(process, &mut heap_scope, &items)
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
-                        heap_scope.gc_info_observation(), &observed_status, selected_process_info_fields(&parsed),
+                        selected_process_info_heap_observation(&heap_scope, &parsed), &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -2234,7 +2234,7 @@ impl ProcessKernel {
                         .parse_selected_introspect_request(&mut heap_scope, &items)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
                     let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
-                        heap_scope.gc_info_observation(), &observed_status, selected_process_info_fields(&parsed),
+                        selected_process_info_heap_observation(&heap_scope, &parsed), &observed_status, selected_process_info_fields(&parsed),
                     );
                     complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
@@ -2803,11 +2803,7 @@ impl ProcessKernel {
                                 trace.finish_collection(crate::run_loop::selected_gc_trace_info(
                                     after,
                                     task.interp.stack_words,
-                                    pending.start_info.values[7]
-                                        .saturating_add(pending.start_info.values[6])
-                                        .saturating_sub(
-                                            after.young_len.saturating_add(after.old_len),
-                                        ),
+                                    crate::run_loop::selected_gc_reclaimed_words(pending.start_info, after),
                                 ));
                             }
                             pending.phase = Some(Phase::Completed {
