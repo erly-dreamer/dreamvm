@@ -7,6 +7,11 @@
 //! distribution teardown clears them before retiring the old incarnation.
 //! Targets are values and may change wire equality: numeric collisions are
 //! filtered against their current full forward value, never treated as identity.
+#![allow(
+    clippy::mutable_key_type,
+    reason = "reverse cohorts clone the forward binding's exact peer/reference keys, whose existing protocol stability ends when peer or VM-incarnation teardown removes the binding"
+)]
+
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::{DreamRef, NodeName, Pid, PreparedDistNameMonitorBindFailure};
