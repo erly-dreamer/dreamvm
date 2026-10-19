@@ -3286,6 +3286,7 @@ impl ProcessKernel {
                 return None;
             }
             let min_heap_size = process.flags.min_heap_size;
+            let exclude_mailbox = literal_release && process.flags.message_queue_data_off_heap;
             let plan = RootCountPlan::rust_host(process);
             let authorities = RustHostResidentRootAuthorities {
                 state: state.gc_root_authorities(),
@@ -3302,13 +3303,15 @@ impl ProcessKernel {
                     dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
+                        let excluded =
+                            exclude_mailbox.then(|| inventory.selected_mailbox_root_range());
                         let (roots, zero, post_collection) =
                             inventory.into_process_region_collection_parts();
                         zero_roots = Some(zero);
                         Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
                             roots,
                             post_collection,
-                            None,
+                            excluded,
                         ))
                     },
                 );

@@ -357,7 +357,8 @@ impl ProcessTermScope<'_> {
     /// Consequently a later allocation refusal can retain a safe copied
     /// prefix. This wrapper always refreshes the complete root inventory and
     /// postcollection holders after the copy attempt, including on refusal.
-    /// No ordinary collection or binary policy accounting occurs here.
+    /// Original Message import credits settle once per accepted append.
+    /// No extra collection or OLD literal-relocation credit is recorded.
     ///
     /// # Errors
     /// Returns admission refusal before copying, or the exact copy/residual

@@ -7748,10 +7748,47 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             Err::<(), _>(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease)
         );
         lease
-            .with_rust_host_literal_release_scope(attachment, |process, mut heap, _| {
+            .with_rust_host_literal_release_scope(attachment, |process, mut heap, mut store| {
                 let before = heap.observation();
                 assert_eq!(before.old_len, 0);
                 assert_eq!(before.young_survivor_len, before.young_len);
+                assert!(process.flags.message_queue_data_off_heap);
+                let plan = RootCountPlan::rust_host(process);
+                let scope = RootScope::split_rust_host(
+                    process,
+                    RustHostResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store: store.reborrow(),
+                    },
+                    native.reborrow(),
+                );
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let mut zero = None;
+                let observed = heap
+                    .observe_heap_with_root_inventory(state.term_domain_lease(), |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let excluded = inventory.selected_mailbox_root_range();
+                        let (roots, retained, post) =
+                            inventory.into_process_region_collection_parts();
+                        zero = Some(retained);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots,
+                            post,
+                            Some(excluded),
+                        ))
+                    })
+                    .unwrap();
+                drop(zero);
+                assert!(before.young_len > 0);
+                assert_eq!(
+                    observed.young_len, 0,
+                    "unread copies stay excluded after the actual Major incorporates them"
+                );
+                assert_eq!(observed.young_survivor_len, 0);
+                assert_eq!(observed.fragment_words, 0);
+                assert_eq!(observed.young_limit, before.young_limit);
+                assert_eq!(observed.old_limit, before.old_limit);
+                assert_eq!(heap.observation(), before);
                 let roots = process.native_process_dictionary().to_vec();
                 let allocation = heap
                     .prepare_retired_persistent_literal_allocation(
@@ -7871,56 +7908,60 @@ fn native_host_service_retains_accepted_cold_introspection() {
     kernel.complete_pending_resident_service(&initial).unwrap();
     assert!(!kernel.resident_has_pending_service(&pid));
 
-    // Actual host introspection remains selected after its arrival has
-    // moved into the accepted cold request, with no Inbox signal left.
-    let requester = kernel.spawn_resident(SpawnOpts::default());
-    let (ack, _wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
-    let reply = kernel
-        .state
-        .prepare_resident_delivery_route(&requester)
-        .unwrap()
-        .unwrap()
-        .prepare_introspect_reply(ack)
-        .unwrap();
-    let request = kernel
-        .state
-        .prepare_resident_delivery_route(&pid)
-        .unwrap()
-        .unwrap()
-        .prepare_introspect_request(
-            dreamvm_resources::IntrospectItems::CurrentFunction,
-            reply,
-            false,
-        )
-        .unwrap();
-    assert!(
-        kernel
-            .with_resident_owner(|owner| {
-                dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
-            })
+    for items in [
+        dreamvm_resources::IntrospectItems::CurrentFunction,
+        dreamvm_resources::IntrospectItems::GcInfo,
+        dreamvm_resources::IntrospectItems::OwnerRead(OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("memory"),
+        )),
+    ] {
+        // Actual host introspection remains selected after its arrival has
+        // moved into the accepted cold request, with no Inbox signal left.
+        let requester = kernel.spawn_resident(SpawnOpts::default());
+        let (ack, _wait) = dreamvm_resources::ResidentIntrospectReplyAck::channel();
+        let reply = kernel
+            .state
+            .prepare_resident_delivery_route(&requester)
             .unwrap()
-    );
-    assert!(matches!(
-        kernel.drain_selected_resident_staging(&pid, None),
-        ResidentStagedDrainOutcome::SignalBoundary { .. }
-    ));
-    // The staging boundary installs the boxed signal. Its selected
-    // system-service pass admits that signal into the cold request.
-    assert!(kernel.drain_native_process_signals_with_service(&pid, true, None, None, None));
-    assert!(
-        !kernel
-            .with_resident(&pid, dreamvm_process::Process::has_pending_signals)
             .unwrap()
-    );
-    assert!(kernel.resident_has_pending_service(&pid));
-    assert!(matches!(
-        kernel.complete_rust_host_selected_introspect(&pid, None),
-        Ok(true)
-    ));
-    let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
-    assert_eq!(service.pid(), &pid);
-    kernel.complete_pending_resident_service(&service).unwrap();
-    assert!(!kernel.resident_has_pending_service(&pid));
+            .prepare_introspect_reply(ack)
+            .unwrap();
+        let request = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_introspect_request(items, reply, false)
+            .unwrap();
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        // The staging boundary installs the boxed signal. Its selected
+        // system-service pass admits that signal into the cold request.
+        assert!(kernel.drain_native_process_signals_with_service(&pid, true, None, None, None));
+        assert!(
+            !kernel
+                .with_resident(&pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap()
+        );
+        assert!(kernel.resident_has_pending_service(&pid));
+        assert!(matches!(
+            kernel.complete_rust_host_selected_introspect(&pid, None),
+            Ok(true)
+        ));
+        let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
+        assert_eq!(service.pid(), &pid);
+        kernel.complete_pending_resident_service(&service).unwrap();
+        assert!(!kernel.resident_has_pending_service(&pid));
+    }
 }
 
 #[test]
