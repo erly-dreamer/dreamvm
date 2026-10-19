@@ -2782,6 +2782,7 @@ impl ProcessKernel {
                             return SelectedHostServiceOutcome::Drive(None);
                         };
                         if lease.process().has_deferred_message_builders()
+                            || lease.process().ready_persistent_literal_release().is_some()
                             || !lease.startup_drive_allowed()
                             || matches!(
                                 lease.process().status,
@@ -2902,6 +2903,26 @@ impl ProcessKernel {
             )
         };
         progressed |= host_progressed;
+        #[cfg(feature = "beam")]
+        if self
+            .with_resident(pid, |process| {
+                process.ready_persistent_literal_release().is_some()
+            })
+            .unwrap_or(false)
+        {
+            progressed |= self
+                .complete_rust_host_persistent_literal_release(pid)
+                .unwrap_or(false);
+            retry |= self
+                .with_resident(pid, |process| {
+                    process.ready_persistent_literal_release().is_some()
+                        && !matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        )
+                })
+                .unwrap_or(false);
+        }
         self.collect_drained_rust_host_heap(pid);
         retry |= self
             .with_resident(pid, |process| {
@@ -2953,11 +2974,198 @@ impl ProcessKernel {
         (progressed, fatal_exits)
     }
 
+    /// Advance only the original ready native literal-release front.
+    /// A completed Major remains recorded in that front while copy retries.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_rust_host_persistent_literal_release(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<bool, ()> {
+        use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
+
+        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+            return Err(());
+        };
+        // Let an already selected send or receive settlement finish before
+        // marking. No host callback may start another operation meanwhile.
+        if self
+            .selected_rust_host_send_identity()
+            .is_some_and(|(owner, _, _)| owner == *pid)
+            || self
+                .selected_rust_host_exit_identity()
+                .is_some_and(|(owner, _, _)| owner == *pid)
+        {
+            return Err(());
+        }
+        let (state, residents, native_owner) = self
+            .split_rust_host_gc_owner(
+                pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+            )
+            .map_err(|_| ())?;
+        if native_owner.receive_trace_pending() {
+            return Err(());
+        }
+        let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
+            return Ok(false);
+        };
+        let term_lease = state.term_domain_lease();
+        let attempted = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
+            if matches!(
+                process.status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            ) || process.has_deferred_message_builders()
+                || !process.advance_persistent_literal_release_dependency(None)
+            {
+                return (false, None, None, false, false);
+            }
+            // This clone cannot be a final user owner: the same accepted front
+            // retains its original source throughout every fallible operation.
+            let source = process.ready_persistent_literal_release().unwrap().clone();
+            let phase = process.persistent_literal_release_native_phase().unwrap();
+            if phase == Phase::Major {
+                match heap.contains_retired_persistent_literals(term_lease, &source) {
+                    Ok(false) => {
+                        return (
+                            true,
+                            Some(
+                                process
+                                    .take_ready_persistent_literal_release()
+                                    .unwrap()
+                                    .source,
+                            ),
+                            None,
+                            false,
+                            false,
+                        );
+                    }
+                    Ok(true) => {
+                        process.request_gc(GcRequest::Major);
+                        return (false, None, None, true, false);
+                    }
+                    Err(_) => return (false, None, None, false, false),
+                }
+            }
+            let Phase::Copy { max_heap_reported } = phase else {
+                unreachable!()
+            };
+            let flags = &process.flags;
+            let policy = dreamvm_gc::ProcessRegionMaxHeapPolicy {
+                limit: flags.max_heap_size,
+                kill: flags.max_heap_size_kill,
+                include_shared_binaries: flags.max_heap_size_include_shared_binaries,
+                off_heap_mailbox: flags.message_queue_data_off_heap,
+                check_minor_before_full: false,
+            };
+            let Ok(Some(allocation)) =
+                heap.prepare_retired_persistent_literal_allocation(&source, policy)
+            else {
+                return (false, None, None, false, false);
+            };
+            let exceeded = allocation.total_words > allocation.limit;
+            let report = (exceeded && !max_heap_reported).then_some((
+                allocation.total_words,
+                allocation.limit,
+                flags.max_heap_size_error_logger,
+                allocation.kill,
+            ));
+            if exceeded {
+                process.set_persistent_literal_release_native_phase(Phase::Copy {
+                    max_heap_reported: true,
+                });
+                if allocation.kill {
+                    process.transition_to_exiting(dreamvm_process::ExitStatusReason {
+                        is_normal: false,
+                    });
+                    return (false, None, report, false, false);
+                }
+            }
+            let plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state.gc_root_authorities(),
+                store: store.reborrow(),
+            };
+            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(scope, plan);
+            let mut zero_roots = None;
+            let copied = heap.copy_retired_persistent_literals(
+                term_lease,
+                &source,
+                allocation,
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                    zero_roots = Some(zero);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post))
+                },
+            );
+            drop(zero_roots);
+            match copied {
+                Ok(commit) => (
+                    true,
+                    Some(
+                        process
+                            .take_ready_persistent_literal_release()
+                            .unwrap()
+                            .source,
+                    ),
+                    report,
+                    false,
+                    commit.retirement_incident,
+                ),
+                Err(
+                    dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                    )
+                    | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                    ),
+                ) => (false, None, report, false, false),
+                Err(failure) => panic!(
+                    "native literal copy preserves the complete mature root owner: {failure:?}"
+                ),
+            }
+        });
+        lease
+            .restore_origin()
+            .expect("native literal release restores exact membership");
+        let (completed, source, report, major, incident) = attempted.map_err(|_| ())?;
+        if let Some(source) = source {
+            super::signals::retire_persistent_literal_release(source);
+        }
+        if incident {
+            tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");
+        }
+        if let Some((total, limit, error_logger, kill)) = report {
+            if error_logger {
+                tracing::error!(
+                    total_heap_words = total,
+                    limit_words = limit,
+                    kill,
+                    "max_heap_size limit reached"
+                );
+            }
+            if kill {
+                self.exit_process(pid, ExitReason::Killed);
+            }
+        }
+        if major {
+            self.collect_rust_host_heap(pid, true);
+        }
+        if completed { Ok(true) } else { Err(()) }
+    }
+
     /// Reclaim consumed host messages under the canonical complete root owner.
     /// A refused collection leaves the process request intact and never invokes
     /// a user callback. This runs only after the attachment drive borrow ends.
     #[cfg(feature = "beam")]
     fn collect_drained_rust_host_heap(&mut self, pid: &DreamPid) {
+        self.collect_rust_host_heap(pid, false);
+    }
+
+    #[cfg(feature = "beam")]
+    fn collect_rust_host_heap(&mut self, pid: &DreamPid, literal_release: bool) {
         let accounting = Arc::clone(&self.gc_accounting);
         let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
             return;
@@ -2978,7 +3186,9 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let collected = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
             if process.flags.gc_request.is_none()
-                || process.inbox.message_len() != 0
+                || (!literal_release
+                    && (process.inbox.message_len() != 0
+                        || process.ready_persistent_literal_release().is_some()))
                 || process.has_deferred_message_builders()
                 || matches!(
                     process.status,
@@ -3026,6 +3236,13 @@ impl ProcessKernel {
                 }
             };
             let _ = process.take_gc_request();
+            if literal_release {
+                process.set_persistent_literal_release_native_phase(
+                    dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
+                        max_heap_reported: false,
+                    },
+                );
+            }
             let observation = heap.observation();
             let max_heap = process.flags.max_heap_size.and_then(|limit| {
                 let excluded = commit.excluded;
@@ -3066,7 +3283,8 @@ impl ProcessKernel {
                     0
                 };
                 let mut total = reservation.max(logical);
-                // The admitted drain has no mailbox roots or message cells.
+                // Literal Major also retains unread mailbox roots through
+                // this same complete inventory and its original exclusions.
                 if process.flags.max_heap_size_include_shared_binaries {
                     let shared = observation
                         .bin_vheap

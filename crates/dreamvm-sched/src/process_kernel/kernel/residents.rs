@@ -192,13 +192,19 @@ impl ProcessKernel {
     /// phase completes or a proven terminal discards its retained marks.
     #[cfg(feature = "beam")]
     pub(crate) fn gc_source_is_frozen(&self, pid: &DreamPid) -> bool {
-        self.with_beam_task(pid, |task| {
-            task.pending_post_dispatch_gc
-                .as_ref()
-                .and_then(|seat| seat[0].as_ref())
-                .is_some_and(crate::run_loop::PendingGc::freezes_source)
-        })
+        self.with_resident(
+            pid,
+            dreamvm_process::Process::persistent_literal_release_freezes_source,
+        )
         .unwrap_or(false)
+            || self
+                .with_beam_task(pid, |task| {
+                    task.pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .is_some_and(crate::run_loop::PendingGc::freezes_source)
+                })
+                .unwrap_or(false)
     }
 
     #[cfg(feature = "beam")]

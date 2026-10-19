@@ -297,14 +297,7 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> ResidentStagedDrainOutcome {
-        let frozen_gc = self
-            .with_beam_task(target, |task| {
-                task.pending_post_dispatch_gc
-                    .as_ref()
-                    .and_then(|seat| seat[0].as_ref())
-                    .is_some_and(crate::run_loop::PendingGc::freezes_source)
-            })
-            .unwrap_or(false);
+        let frozen_gc = self.gc_source_is_frozen(target);
         if frozen_gc {
             let terminal = matches!(intent, ResidentStagedDrainIntent::OwnerExit)
                 || self.resident_has_staged_high_priority_signal(target)

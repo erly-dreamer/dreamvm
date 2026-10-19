@@ -11898,7 +11898,7 @@ impl ActiveBeamResidentScope<'_> {
         ) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         self.with_peer_body_mut(pid, |_, peer| {
-            if matches!(&peer.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source)) {
+            if peer.process.persistent_literal_release_freezes_source() || matches!(&peer.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source)) {
                 return (None, PeerDisposition::Restore);
             }
             let stopped_stack_words = match &peer.execution {
@@ -11955,7 +11955,8 @@ impl ActiveBeamResidentScope<'_> {
                 .members
                 .contains(&address.slot);
         let body = peer.body_mut();
-        if matches!(&body.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source))
+        if body.process.persistent_literal_release_freezes_source()
+            || matches!(&body.execution, ResidentExecution::Active(ActiveExecution::Beam(task)) if task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()).is_some_and(crate::run_loop::PendingGc::freezes_source))
         {
             // Drop restores the untouched peer and leaves the original Action
             // for owned Inbox publication after the collection phase.

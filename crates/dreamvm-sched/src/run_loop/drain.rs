@@ -2165,7 +2165,11 @@ impl Scheduler {
                 && !self.kernel.resident_has_staged_high_priority_signal(pid)
                 && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
             {
-                self.service_selected_parked_system_tasks(pid)
+                if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
+                    self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
+                } else {
+                    self.service_selected_parked_system_tasks(pid)
+                }
             } else { match self
                 .kernel
                 .drain_selected_resident_staging_with_tracer_context(
@@ -2264,7 +2268,7 @@ impl Scheduler {
                 }
             }};
 
-            if completed
+            if (completed || self.kernel.with_resident(pid, |process| process.ready_persistent_literal_release().is_some()).unwrap_or(false))
                 && matches!(
                     self.kernel.resident_execution_kind(pid),
                     Some(crate::resident_store::ResidentExecutionKind::RustHost)

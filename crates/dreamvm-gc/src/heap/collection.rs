@@ -284,6 +284,57 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetLiteralReleaseCommit,
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        self.copy_retired_persistent_literals_inner(
+            lease,
+            Some(capability),
+            source,
+            allocation,
+            build,
+        )
+    }
+
+    /// Copy retired literals under the original complete native root owner.
+    ///
+    /// The owner keeps the completed Major heap quiescent through retries.
+    /// This relocates literals without another collection or binary credit.
+    ///
+    /// # Errors
+    /// Returns domain, inventory or prepublication storage refusal unchanged.
+    #[doc(hidden)]
+    pub fn copy_retired_persistent_literals<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        allocation: ProcessRegionMaxHeapAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralReleaseCommit,
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        self.copy_retired_persistent_literals_inner(lease, None, source, allocation, build)
+    }
+
+    fn copy_retired_persistent_literals_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        source: &dreamvm_term::ResidentPersistentTermRelease,
+        allocation: ProcessRegionMaxHeapAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralReleaseCommit,
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
         let identity = self
             .heap
             .region_set
@@ -311,7 +362,7 @@ impl ProcessTermScope<'_> {
         self.heap.cold_collection_baseline_words =
             self.heap.region_set.occupied_cold_record_words();
         roots.publish_rewritten(&self.heap.region_set, lease, &words);
-        post.run(&self.heap.region_set, lease, Some(capability), &words);
+        post.run(&self.heap.region_set, lease, capability, &words);
         Ok(commit)
     }
 

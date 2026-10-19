@@ -7457,6 +7457,226 @@ fn native_literal_release_without_references_finishes_without_collection() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
+    use crate::root_inventory::{
+        RootCountPlan, RootScope, RustHostResidentRootAuthorities, RustHostRootInventory,
+    };
+    use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
+
+    struct Host(Arc<AtomicUsize>);
+    impl dreamvm_rust_process::RustProcess for Host {
+        fn handle_message_owned(&mut self, _: OwnedTerm) -> Vec<OwnedTerm> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    for kill in [false, true] {
+        let mut kernel = claimed_kernel();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let pid = kernel
+            .admit_root_rust_host(
+                Host(callbacks.clone()),
+                RootRustHostConfig::new(SpawnOpts::default(), "literal-dictionary"),
+            )
+            .unwrap();
+        let initial = kernel.pending_resident_service_due(u64::MAX).unwrap();
+        assert!(kernel.complete_pending_resident_service(&initial).unwrap());
+        let term_lease = kernel.state.term_domain_lease();
+        let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
+        let value = source_heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let mut root = scope.nil();
+            let (built, _, _, incident) = scope
+                .prepare_term_build(
+                    term_lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts();
+            assert!(!incident);
+            built.publish_into(&mut root);
+            scope.detach_owned_term(term_lease, root).unwrap()
+        });
+        let key = || OwnedTerm::portable_small(1).unwrap();
+        let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
+            kernel.state.identity_domain().clone(),
+        )
+        .put(key(), value)
+        .unwrap()
+        .into_version()
+        .unwrap();
+        let value = version.lookup(key()).unwrap().unwrap();
+        let (directory, attachment) = kernel.host_attachments.active_identity(&pid).unwrap();
+        let (state, residents, native) = kernel
+            .split_rust_host_gc_owner(
+                &pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+            )
+            .unwrap();
+        let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_rust_host_gc_scope(attachment, |process, mut heap, mut store| {
+                process.prepare_native_process_dictionary().unwrap();
+                let mut root = heap.nil();
+                let dictionary_key = heap.small(1).unwrap();
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(&roots[0])?;
+                    builder.select_result(value)
+                })
+                .unwrap();
+                let counts = RootCountPlan::rust_host(process);
+                let scope = RootScope::split_rust_host(
+                    process,
+                    RustHostResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store: store.reborrow(),
+                    },
+                    native.reborrow(),
+                );
+                let inventory = RustHostRootInventory::new(scope, counts);
+                let mut zero = None;
+                let prepared = heap
+                    .prepare_same_vm_owned_term_term_build(
+                        state.term_domain_lease(),
+                        vec![value],
+                        plan,
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, retained) = inventory.into_process_region_install_parts();
+                            zero = Some(retained);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    )
+                    .unwrap();
+                let (built, _, _, incident) = prepared.install().unwrap().into_parts();
+                assert!(!incident);
+                drop(zero);
+                built.publish_into(&mut root);
+                process
+                    .restore_native_process_dictionary(vec![(dictionary_key, root), (root, root)]);
+                // Literal release must dominate an already queued Minor request.
+                process.request_gc(dreamvm_process::GcRequest::Minor);
+            })
+            .unwrap();
+        lease.restore_origin().unwrap();
+        let (empty, source) = version.erase(key()).unwrap().into_parts();
+        let source = source.unwrap();
+        source.retire();
+        drop((version, empty, source_heap));
+        let delivery = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_persistent_term_release_request(source.clone())
+            .unwrap();
+        assert!(
+            kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })
+                .unwrap()
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        let before = kernel.gc_accounting.totals();
+        kernel.drain_native_process_signals_with_service(&pid, true, None, None, None);
+        assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+        assert!(kernel.gc_source_is_frozen(&pid));
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process
+                .persistent_literal_release_native_phase()),
+            Some(Some(Phase::Copy {
+                max_heap_reported: false
+            }))
+        );
+        let after_major = kernel
+            .residents
+            .process_heap_observation(&pid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_major.old_len, 0);
+        assert_eq!(after_major.young_survivor_len, after_major.young_len);
+        // A subsequent drained-GC pass cannot repeat the completed Major.
+        kernel.collect_drained_rust_host_heaps();
+        assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+        if kill {
+            kernel.with_resident_mut(&pid, |process| {
+                process.flags.max_heap_size = Some(1);
+                process.flags.max_heap_size_kill = true;
+                process.flags.max_heap_size_error_logger = false;
+            });
+            assert!(
+                kernel
+                    .complete_rust_host_persistent_literal_release(&pid)
+                    .is_err()
+            );
+            assert!(
+                !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
+            );
+        } else {
+            assert_eq!(
+                kernel.complete_rust_host_persistent_literal_release(&pid),
+                Ok(true)
+            );
+            assert!(!kernel.gc_source_is_frozen(&pid));
+            assert_eq!(
+                kernel.with_resident(&pid, |process| process
+                    .has_pending_persistent_literal_release()),
+                Some(false)
+            );
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .with_rust_host_gc_scope(attachment, |process, mut heap, _| {
+                    let roots = process.native_process_dictionary();
+                    assert_eq!(roots.len(), 2);
+                    assert_eq!(roots[0].1, roots[1].0);
+                    assert_eq!(roots[0].1, roots[1].1);
+                    heap.with_term_ref(roots[0].1, |value| {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                        assert_eq!(
+                            value.with_tuple_element(0, |item| item.as_small()).unwrap(),
+                            Some(Some(7))
+                        );
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        heap.contains_retired_persistent_literals(
+                            kernel.state.term_domain_lease(),
+                            &source
+                        ),
+                        Ok(false)
+                    );
+                    assert!(heap.observation().old_len > 0);
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+    }
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn native_host_service_retains_accepted_cold_introspection() {
     struct Host;
     impl dreamvm_rust_process::RustProcess for Host {

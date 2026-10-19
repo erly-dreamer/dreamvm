@@ -3147,6 +3147,7 @@ impl Inbox {
                     crate::PendingPersistentLiteralRelease {
                         source,
                         dependency: crate::PersistentLiteralReleaseDependency::Uncaptured,
+                        native_phase: crate::PersistentLiteralReleaseNativePhase::Major,
                         public_predecessors: usize::MAX,
                     },
                 )

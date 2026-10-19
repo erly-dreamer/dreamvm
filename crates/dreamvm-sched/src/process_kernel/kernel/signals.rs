@@ -114,6 +114,9 @@ impl ProcessKernel {
             retire_persistent_literal_release(source);
             return Ok(true);
         }
+        if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::RustHost) {
+            return self.complete_rust_host_persistent_literal_release(pid);
+        }
         debug_assert_ne!(
             self.resident_execution_kind(pid),
             Some(ResidentExecutionKind::Beam)

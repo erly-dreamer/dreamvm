@@ -1064,10 +1064,12 @@ impl PendingInternalSystemTask {
                 let PendingPersistentLiteralRelease {
                     source,
                     dependency,
+                    native_phase,
                     public_predecessors,
                 } = request;
                 let _: &dreamvm_term::ResidentPersistentTermRelease = source;
                 let _: &PersistentLiteralReleaseDependency = dependency;
+                let _: &PersistentLiteralReleaseNativePhase = native_phase;
                 let _: &usize = public_predecessors;
             }
         }
@@ -1086,6 +1088,19 @@ pub enum PersistentLiteralReleaseDependency {
     Ready,
 }
 
+/// Progress retained by the original native literal-release request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PersistentLiteralReleaseNativePhase {
+    /// No collection has completed for this request.
+    Major,
+    /// The original Major completed; keep its source quiescent until copying.
+    Copy {
+        /// The original prospective allocation has already been reported.
+        max_heap_reported: bool,
+    },
+}
+
 /// Source custody retained by the original internal system-task queue.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -1094,6 +1109,7 @@ pub struct PendingPersistentLiteralRelease {
     pub source: dreamvm_term::ResidentPersistentTermRelease,
     /// Captured once by the original execution owner before any marking.
     pub dependency: PersistentLiteralReleaseDependency,
+    pub(crate) native_phase: PersistentLiteralReleaseNativePhase,
     pub(crate) public_predecessors: usize,
 }
 
@@ -10075,6 +10091,51 @@ impl Process {
             }
             _ => None,
         }
+    }
+
+    /// Native progress of the same ready request, without moving its source.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_native_phase(
+        &self,
+    ) -> Option<PersistentLiteralReleaseNativePhase> {
+        self.ready_persistent_literal_release()?;
+        let PendingInternalSystemTask::LiteralRelease(request) =
+            self.rare_opt()?.pending_internal_system_tasks.first()?
+        else {
+            unreachable!("the ready source belongs to the same literal request")
+        };
+        Some(request.native_phase)
+    }
+
+    /// Publish progress only on the original ready native request.
+    #[doc(hidden)]
+    pub fn set_persistent_literal_release_native_phase(
+        &mut self,
+        phase: PersistentLiteralReleaseNativePhase,
+    ) {
+        assert!(self.ready_persistent_literal_release().is_some());
+        let PendingInternalSystemTask::LiteralRelease(request) = self
+            .rare_opt_mut()
+            .unwrap()
+            .pending_internal_system_tasks
+            .first_mut()
+            .unwrap()
+        else {
+            unreachable!("the ready source belongs to the same literal request")
+        };
+        request.native_phase = phase;
+    }
+
+    /// A native Major has completed and its following literal copy must retain
+    /// the original mature heap, including across allocation refusal.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_freezes_source(&self) -> bool {
+        matches!(
+            self.persistent_literal_release_native_phase(),
+            Some(PersistentLiteralReleaseNativePhase::Copy { .. })
+        )
     }
 
     /// Move the ready original source into its scheduler-owned collection seat.
