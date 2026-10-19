@@ -719,13 +719,17 @@ impl ClassicPortResource {
         }
     }
 
-    /// Whether the original ordinary output still owns accepted bytes.
+    /// Whether this already closed source still owns accepted output bytes.
     #[doc(hidden)]
     #[must_use]
     pub fn output_flush_pending(&self) -> bool {
         match &self.resource {
             ClassicResource::Connected(resource) => resource
-                .with_value(|state| state.inner().stats.pending_output_bytes() != 0)
+                .with_value(|state| {
+                    let inner = state.inner();
+                    inner.closed.load(std::sync::atomic::Ordering::Acquire)
+                        && inner.stats.pending_output_bytes() != 0
+                })
                 .unwrap_or(false),
             _ => false,
         }
