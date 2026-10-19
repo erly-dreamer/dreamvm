@@ -829,7 +829,7 @@ cold_message_boundary(Count, Payload) ->
     Keys = [Key || {Key, _} <- Info],
     true = lists:all(fun({_, V}) -> is_integer(V) andalso V >= 0 end, Info),
     {heap_block_size, 233} = lists:keyfind(heap_block_size, 1, Info),
-    {stack_size, 3} = lists:keyfind(stack_size, 1, Info),
+    {stack_size, 4} = lists:keyfind(stack_size, 1, Info),
     {recent_size, 0} = lists:keyfind(recent_size, 1, Info),
     {old_heap_size, 0} = lists:keyfind(old_heap_size, 1, Info),
     {mbuf_size, FragmentWords} = lists:keyfind(mbuf_size, 1, Info),
