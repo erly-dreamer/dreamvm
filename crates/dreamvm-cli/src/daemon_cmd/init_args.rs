@@ -351,18 +351,28 @@ pub(super) fn has_erl_remsh_arg(
         return Ok(false);
     }
 
-    if let Some(path) = effective_vm_args
-        && read_vm_args(path)?.flags.iter().any(|flag| {
-            flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()
-        })
+    let is_remsh = |flag: &erly_config::VmFlag| {
+        flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()
+    };
+
+    if let Some(loaded) = &args.loaded_vm_args {
+        if loaded.flags.iter().any(is_remsh) {
+            return Ok(true);
+        }
+    } else if let Some(path) = effective_vm_args
+        && read_vm_args(path)?.flags.iter().any(is_remsh)
     {
         return Ok(true);
+    }
+
+    if let Some(parsed) = &args.parsed_erl_flags {
+        return Ok(parsed.flags.iter().any(is_remsh));
     }
 
     Ok(erl_flags_to_vm_args(&args.erl_flags)
         .flags
         .iter()
-        .any(|flag| flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()))
+        .any(is_remsh))
 }
 
 /// The name DREAM was invoked as, for `init:get_argument(progname)`.
@@ -419,10 +429,14 @@ pub(super) fn configure_init_args(
     // shows it maps to `Args`, not `Flags`).
     let mut plain_args: Vec<String> = Vec::new();
 
-    if let Some(path) = effective_vm_args {
-        // read_vm_args expands nested -args_file chains so init:get_argument/1
-        // sees all flags from the full include tree, not just the top-level file.
-        let parsed = read_vm_args(path)?;
+    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
+        Some(loaded.clone())
+    } else if let Some(path) = effective_vm_args {
+        Some(read_vm_args(path)?)
+    } else {
+        None
+    };
+    if let Some(parsed) = &parsed_file {
         for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
@@ -436,8 +450,15 @@ pub(super) fn configure_init_args(
             }
         }
     }
-    if !args.erl_flags.is_empty() {
-        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
+    let erl_flags = if let Some(parsed) = &args.parsed_erl_flags {
+        Some(parsed.clone())
+    } else if !args.erl_flags.is_empty() {
+        Some(erl_flags_to_vm_args(&args.erl_flags))
+    } else {
+        None
+    };
+    if let Some(parsed) = &erl_flags {
+        for flag in &parsed.flags {
             if flag.name == "-heart" {
                 heart_seen = true;
                 if cfg!(unix) {

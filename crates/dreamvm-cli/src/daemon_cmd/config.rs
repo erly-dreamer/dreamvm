@@ -565,10 +565,14 @@ pub(super) fn effective_otp_logger_level(
 ) -> Result<Option<String>, DaemonError> {
     let mut effective = effective_sys_config_logger_level(args, release_layout, loaded_sys_config)?;
 
-    if let Some(path) = effective_vm_args {
+    if let Some(loaded) = &args.loaded_vm_args {
+        effective = command_logger_level(loaded, "vm.args")?.or(effective);
+    } else if let Some(path) = effective_vm_args {
         effective = command_logger_level(&read_vm_args(path)?, "vm.args")?.or(effective);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        effective = command_logger_level(parsed, "inline Erlang flags")?.or(effective);
+    } else if !args.erl_flags.is_empty() {
         effective = command_logger_level(
             &erl_flags_to_vm_args(&args.erl_flags),
             "inline Erlang flags",
@@ -701,9 +705,9 @@ pub(super) fn prepare_vm_clock(
 /// means no vm.args file (inline erl_flags only).
 ///
 /// This is a lightweight parse for config-resolution time (before the
-/// scheduler is built). The same flags are re-parsed later by
-/// `configure_vm_flags` for live wiring; parsing twice is cheap and avoids
-/// threading a `VmFlags` through every intermediate caller.
+/// scheduler is built). The parsed vm.args and erl flags are cached so
+/// later consumers such as `configure_vm_flags` reuse them without re-reading
+/// or re-parsing.
 pub(super) fn collect_vm_args_flags(
     args: &DaemonArgs,
     vm_args_path: Option<&Path>,
@@ -712,12 +716,16 @@ pub(super) fn collect_vm_args_flags(
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = vm_args_path
+    if let Some(loaded) = &args.loaded_vm_args {
+        collected.extend(loaded.flags.clone());
+    } else if let Some(path) = vm_args_path
         && let Ok(parsed) = read_vm_args(path)
     {
         collected.extend(parsed.flags);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        collected.extend(parsed.flags.clone());
+    } else if !args.erl_flags.is_empty() {
         collected.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
@@ -789,7 +797,11 @@ pub(super) fn projected_vm_args(
 ) -> Result<CliOverrides, DaemonError> {
     let mut overrides = CliOverrides::default();
 
-    if let Some(path) = vm_args_path {
+    if let Some(loaded) = &args.loaded_vm_args {
+        validate_mode_flag(loaded)
+            .map_err(|e| DaemonError::usage(format!("vm.args -mode: {e}")))?;
+        overrides = CliOverrides::from_vm_args(loaded);
+    } else if let Some(path) = vm_args_path {
         // Use the recursive reader so -args_file chains inside the file are
         // followed (with cycle detection).
         let parsed = read_vm_args(path)?;
@@ -800,7 +812,11 @@ pub(super) fn projected_vm_args(
         overrides = CliOverrides::from_vm_args(&parsed);
     }
 
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        validate_mode_flag(parsed)
+            .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
+        overrides = CliOverrides::from_vm_args(parsed).merge_over(overrides);
+    } else if !args.erl_flags.is_empty() {
         // The trailing argv tokens are command-line flags, not a vm.args file:
         // group `-flag val...` runs into the typed model directly (the lossy
         // text round-trip cannot represent values with embedded newlines).

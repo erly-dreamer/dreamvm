@@ -52,8 +52,10 @@ impl SelectedPgService {
             return Some(notification);
         }
         if events.source.is_empty() {
-            let received = events.receiver.drain();
-            events.source.extend(received);
+            let SelectedPgEventState {
+                receiver, source, ..
+            } = &mut *events;
+            receiver.drain_into(source);
         }
         loop {
             let event = events.source.front()?;
@@ -99,9 +101,11 @@ impl SelectedPgService {
 
     fn flush_notifications(&self, reference: &Ref) {
         let mut events = self.events.lock().expect("pg event queue poisoned");
-        let received = events.receiver.drain();
-        events.source.extend(received);
-        events.source.retain(|event| {
+        let SelectedPgEventState {
+            receiver, source, ..
+        } = &mut *events;
+        receiver.drain_into(source);
+        source.retain(|event| {
             selected_notification_reference(&event.notification, &self.identity_domain)
                 .is_none_or(|queued| &queued != reference)
         });
@@ -250,6 +254,7 @@ enum PgResumeTerminal {
     Demonitor(Ref),
     Badarg,
     Host(HostRuntimeError),
+    Compiled { demonitor: Option<Ref> },
 }
 
 struct PgResumeRecipe {
@@ -288,21 +293,33 @@ impl ResumeRecipe for PgResumeRecipe {
         let mut this = self;
         if matches!(
             this.terminal,
-            PgResumeTerminal::Term(_) | PgResumeTerminal::Demonitor(_)
+            PgResumeTerminal::Term(_)
+                | PgResumeTerminal::Demonitor(_)
+                | PgResumeTerminal::Compiled { .. }
         ) {
             if this.recipe.is_none() {
                 let domain = this
                     .identity_domain
                     .as_ref()
                     .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?;
-                let ok = etf_atom("ok");
-                let source = match &this.terminal {
-                    PgResumeTerminal::Term(term) => term,
-                    PgResumeTerminal::Demonitor(_) => &ok,
+                let recipe_res = match &this.terminal {
+                    PgResumeTerminal::Term(term) => selected_recipe(term, domain),
+                    PgResumeTerminal::Demonitor(_) => {
+                        let ok = etf_atom("ok");
+                        selected_recipe(&ok, domain)
+                    }
                     _ => unreachable!(),
                 };
-                match selected_recipe(source, domain) {
-                    Ok(recipe) => this.recipe = Some(recipe),
+                match recipe_res {
+                    Ok(recipe) => {
+                        this.recipe = Some(recipe);
+                        let demonitor = match &this.terminal {
+                            PgResumeTerminal::Demonitor(reference) => Some(reference.clone()),
+                            _ => None,
+                        };
+                        this.terminal = PgResumeTerminal::Compiled { demonitor };
+                        this.identity_domain = None;
+                    }
                     Err(dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation) => {
                         return context.return_prepared_term_or_retry(
                             this,
@@ -318,6 +335,7 @@ impl ResumeRecipe for PgResumeRecipe {
                 .expect("compiled PG result")
                 .prepare_plan();
             let reference = match &this.terminal {
+                PgResumeTerminal::Compiled { demonitor } => demonitor.clone(),
                 PgResumeTerminal::Demonitor(reference) => Some(reference.clone()),
                 _ => None,
             };
@@ -327,7 +345,9 @@ impl ResumeRecipe for PgResumeRecipe {
             };
         }
         match this.terminal {
-            PgResumeTerminal::Term(_) | PgResumeTerminal::Demonitor(_) => unreachable!(),
+            PgResumeTerminal::Term(_)
+            | PgResumeTerminal::Demonitor(_)
+            | PgResumeTerminal::Compiled { .. } => unreachable!(),
             PgResumeTerminal::Badarg => context.raise_term(Class::Error, |builder, roots| {
                 debug_assert!(roots.is_empty());
                 let reason = builder.atom(Atom::known("badarg"))?;

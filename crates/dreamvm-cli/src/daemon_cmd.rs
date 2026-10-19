@@ -474,6 +474,14 @@ pub struct DaemonArgs {
         value_name = "ERL_FLAGS"
     )]
     pub erl_flags: Vec<String>,
+
+    /// Loaded and parsed `vm.args` cached for reuse across boot resolution.
+    #[arg(skip)]
+    pub(crate) loaded_vm_args: Option<erly_config::VmArgs>,
+
+    /// Parsed inline `erl_flags` cached for reuse across boot resolution.
+    #[arg(skip)]
+    pub(crate) parsed_erl_flags: Option<erly_config::VmArgs>,
 }
 
 impl DaemonArgs {
@@ -826,6 +834,19 @@ fn run_inner(
     } else {
         None
     };
+
+    // vm.args and inline erl_flags are parsed once and cached on DaemonArgs
+    // so downstream configuration, resource, and environment resolvers reuse them.
+    let effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+    if let Some(path) = effective_vm_args {
+        args.loaded_vm_args = Some(read_vm_args(path)?);
+    }
+    if !args.erl_flags.is_empty() {
+        args.parsed_erl_flags = Some(erl_flags_to_vm_args(&args.erl_flags));
+    }
 
     // Configuration descriptors are one-shot process resources. Read and
     // close them once, before any dry-run or runtime consumer inspects the

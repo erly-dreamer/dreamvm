@@ -722,6 +722,14 @@ pub struct PgHostEvents {
 impl PgHostEvents {
     /// Drain all currently-buffered membership notifications. Never blocks.
     ///
+    /// Drain all currently-buffered membership notifications directly into an existing collection.
+    /// Never blocks.
+    pub fn drain_into(&self, target: &mut std::collections::VecDeque<HostEvent>) {
+        while let Ok(event) = self.rx.try_recv() {
+            target.push_back(event);
+        }
+    }
+
     /// Returns the events in arrival order. An empty `Vec` means no
     /// notifications are pending (or the host task has stopped).
     pub fn drain(&self) -> Vec<HostEvent> {

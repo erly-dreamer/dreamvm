@@ -44,14 +44,18 @@ pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedI
             let TermRefWalkEvent::Enter { edge, value } = event else {
                 return RegionSetTermWalkControl::Skip;
             };
-            match value.as_binary_bytes() {
-                Ok(Some(bytes)) => {
-                    if out.try_reserve(bytes.len()).is_err() {
-                        failure = Some(SelectedIolistFailure::Allocation);
-                        return RegionSetTermWalkControl::Stop;
-                    }
-                    out.extend_from_slice(&bytes);
-                    RegionSetTermWalkControl::Skip
+            match value.with_binary_bytes(|bytes| {
+                if out.try_reserve(bytes.len()).is_err() {
+                    Err(SelectedIolistFailure::Allocation)
+                } else {
+                    out.extend_from_slice(bytes);
+                    Ok(())
+                }
+            }) {
+                Ok(Some(Ok(()))) => RegionSetTermWalkControl::Skip,
+                Ok(Some(Err(err))) => {
+                    failure = Some(err);
+                    RegionSetTermWalkControl::Stop
                 }
                 Ok(None) if value.is_nil() => RegionSetTermWalkControl::Skip,
                 Ok(None) => {

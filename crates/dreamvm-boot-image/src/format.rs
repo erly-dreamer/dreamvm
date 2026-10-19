@@ -491,14 +491,14 @@ fn encode_image(
     sources.sort();
     let mut locators = BTreeSet::new();
     for source in &sources {
-        if !locators.insert(source.locator().clone()) {
+        if !locators.insert(source.locator()) {
             return Err(FormatError::DuplicateSource(source.locator().clone()));
         }
     }
-    let source_by_locator: BTreeMap<_, _> = sources
+    let source_by_locator: BTreeMap<&SourceLocator, _> = sources
         .iter()
         .enumerate()
-        .map(|(index, source)| (source.locator().clone(), (index, source)))
+        .map(|(index, source)| (source.locator(), (index, source)))
         .collect();
 
     if modules.len() > limits.max_modules {
@@ -542,80 +542,113 @@ fn encode_image(
         }
     }
 
-    let mut metadata = Encoder::default();
-    metadata.u32(header.schemas.ir_wire);
-    metadata.u32(header.schemas.lowering_semantics);
-    metadata.u32(header.schemas.atom_plan);
-    metadata.u32(header.schemas.bif_binding);
-    metadata.u32(header.schemas.literal_etf);
-    metadata.u32(header.schemas.type_facts);
-    metadata.string(&header.otp_release);
-
-    let mut source_section = Encoder::default();
-    source_section.u64(sources.len() as u64);
-    for source in &sources {
-        source_section.u32(source.locator().role().wire_tag());
-        source_section.string(source.locator().virtual_root().as_str());
-        source_section.fixed(source.archive_sha256().as_bytes());
-    }
-
-    let mut directory = Encoder::default();
-    let mut payloads = Encoder::default();
-    directory.u64(modules_with_ordinals.len() as u64);
-    for (source_ordinal, _, module) in modules_with_ordinals {
-        let payload_offset = payloads.len() as u64;
-        let payload_len = module.payload.len() as u64;
-        let payload_sha: [u8; 32] = Sha256::digest(&module.payload).into();
-        directory.u64(source_ordinal);
-        directory.string(module.entry.as_str());
-        directory.fixed(module.raw_beam_sha256.as_bytes());
-        directory.atom(&module.loaded.name);
-        directory.fixed(&module.loaded.md5);
-        directory.option_mfa(module.loaded.on_load.as_ref());
-        directory.option_u32(module.type_chunk_version);
-        directory.u64(module.atom_plan.len() as u64);
-        for atom in module.atom_plan.atoms() {
-            directory.atom(atom);
-        }
-        directory.u64(payload_offset);
-        directory.u64(payload_len);
-        directory.fixed(&payload_sha);
-        payloads.fixed(&module.payload);
-    }
-
-    for (name, len) in [
-        ("metadata section", metadata.len()),
-        ("source section", source_section.len()),
-        ("module directory", directory.len()),
-    ] {
-        if len > limits.max_metadata_bytes {
-            return Err(limit(name, len, limits.max_metadata_bytes));
-        }
-    }
-    if payloads.len() > limits.max_payload_bytes {
-        return Err(limit(
-            "payload section",
-            payloads.len(),
-            limits.max_payload_bytes,
-        ));
-    }
-
-    let mut body = Encoder::default();
-    body.sized_section(metadata);
-    body.sized_section(source_section);
-    body.sized_section(directory);
-    body.sized_section(payloads);
-    if body.len() > limits.max_body_bytes {
-        return Err(limit("body bytes", body.len(), limits.max_body_bytes));
-    }
-    let body_sha: [u8; 32] = Sha256::digest(body.as_slice()).into();
     let mut envelope = Encoder::default();
     envelope.fixed(MAGIC);
     envelope.u32(BOOT_IMAGE_SCHEMA_VERSION);
     envelope.u32(0);
-    envelope.u64(body.len() as u64);
-    envelope.fixed(&body_sha);
-    envelope.fixed(body.as_slice());
+    let body_len_offset = envelope.len();
+    envelope.u64(0);
+    let body_sha_offset = envelope.len();
+    envelope.fixed(&[0u8; 32]);
+    let body_start = envelope.len();
+
+    let metadata_len_offset = envelope.len();
+    envelope.u64(0);
+    let metadata_start = envelope.len();
+    envelope.u32(header.schemas.ir_wire);
+    envelope.u32(header.schemas.lowering_semantics);
+    envelope.u32(header.schemas.atom_plan);
+    envelope.u32(header.schemas.bif_binding);
+    envelope.u32(header.schemas.literal_etf);
+    envelope.u32(header.schemas.type_facts);
+    envelope.string(&header.otp_release);
+    let metadata_len = envelope.len() - metadata_start;
+    if metadata_len > limits.max_metadata_bytes {
+        return Err(limit(
+            "metadata section",
+            metadata_len,
+            limits.max_metadata_bytes,
+        ));
+    }
+    envelope.patch_u64(metadata_len_offset, metadata_len as u64);
+
+    let source_section_len_offset = envelope.len();
+    envelope.u64(0);
+    let source_section_start = envelope.len();
+    envelope.u64(sources.len() as u64);
+    for source in &sources {
+        envelope.u32(source.locator().role().wire_tag());
+        envelope.string(source.locator().virtual_root().as_str());
+        envelope.fixed(source.archive_sha256().as_bytes());
+    }
+    let source_section_len = envelope.len() - source_section_start;
+    if source_section_len > limits.max_metadata_bytes {
+        return Err(limit(
+            "source section",
+            source_section_len,
+            limits.max_metadata_bytes,
+        ));
+    }
+    envelope.patch_u64(source_section_len_offset, source_section_len as u64);
+
+    let directory_len_offset = envelope.len();
+    envelope.u64(0);
+    let directory_start = envelope.len();
+    envelope.u64(modules_with_ordinals.len() as u64);
+    let mut total_payload_bytes: u64 = 0;
+    for (source_ordinal, _, module) in &modules_with_ordinals {
+        let payload_offset = total_payload_bytes;
+        let payload_len = module.payload.len() as u64;
+        total_payload_bytes = total_payload_bytes
+            .checked_add(payload_len)
+            .ok_or_else(|| limit("payload section", usize::MAX, limits.max_payload_bytes))?;
+        let payload_sha: [u8; 32] = Sha256::digest(&module.payload).into();
+        envelope.u64(*source_ordinal);
+        envelope.string(module.entry.as_str());
+        envelope.fixed(module.raw_beam_sha256.as_bytes());
+        envelope.atom(&module.loaded.name);
+        envelope.fixed(&module.loaded.md5);
+        envelope.option_mfa(module.loaded.on_load.as_ref());
+        envelope.option_u32(module.type_chunk_version);
+        envelope.u64(module.atom_plan.len() as u64);
+        for atom in module.atom_plan.atoms() {
+            envelope.atom(atom);
+        }
+        envelope.u64(payload_offset);
+        envelope.u64(payload_len);
+        envelope.fixed(&payload_sha);
+    }
+    let directory_len = envelope.len() - directory_start;
+    if directory_len > limits.max_metadata_bytes {
+        return Err(limit(
+            "module directory",
+            directory_len,
+            limits.max_metadata_bytes,
+        ));
+    }
+    envelope.patch_u64(directory_len_offset, directory_len as u64);
+
+    let payload_section_len = usize::try_from(total_payload_bytes)
+        .map_err(|_| limit("payload section", usize::MAX, limits.max_payload_bytes))?;
+    if payload_section_len > limits.max_payload_bytes {
+        return Err(limit(
+            "payload section",
+            payload_section_len,
+            limits.max_payload_bytes,
+        ));
+    }
+    envelope.u64(total_payload_bytes);
+    for (_, _, module) in modules_with_ordinals {
+        envelope.fixed(&module.payload);
+    }
+
+    let body_len = envelope.len() - body_start;
+    if body_len > limits.max_body_bytes {
+        return Err(limit("body bytes", body_len, limits.max_body_bytes));
+    }
+    envelope.patch_u64(body_len_offset, body_len as u64);
+    let body_sha: [u8; 32] = Sha256::digest(&envelope.as_slice()[body_start..]).into();
+    envelope.patch_fixed(body_sha_offset, &body_sha);
     if envelope.len() > limits.max_image_bytes {
         return Err(limit("image bytes", envelope.len(), limits.max_image_bytes));
     }
@@ -667,7 +700,7 @@ fn decode_sources(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<SourceIdenti
             kind: "source role",
             tag,
         })?;
-        let root = VirtualRoot::new(cursor.string("virtual root", limits.max_string_bytes)?)?;
+        let root = VirtualRoot::new(cursor.text("virtual root", limits.max_string_bytes)?)?;
         let locator = SourceLocator::new(role, root);
         if !locators.insert(locator.clone()) {
             return Err(FormatError::DuplicateSource(locator));
@@ -701,7 +734,7 @@ fn decode_modules(
             .get(source_index)
             .ok_or(FormatError::SourceOrdinal(source_ordinal))?
             .clone();
-        let entry = EntryPath::new(cursor.string("module entry", limits.max_string_bytes)?)?;
+        let entry = EntryPath::new(cursor.text("module entry", limits.max_string_bytes)?)?;
         let locator = ModuleLocator::new(source.locator().clone(), entry);
         if let Some(previous) = modules.last() {
             if previous.metadata.locator == locator {
@@ -856,9 +889,12 @@ impl Encoder {
         }
     }
 
-    fn sized_section(&mut self, section: Encoder) {
-        self.u64(section.len() as u64);
-        self.fixed(section.as_slice());
+    fn patch_fixed(&mut self, offset: usize, bytes: &[u8]) {
+        self.0[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn patch_u64(&mut self, offset: usize, value: u64) {
+        self.patch_fixed(offset, &value.to_le_bytes());
     }
 }
 

@@ -831,7 +831,7 @@ fn rsa_sign_pss_custom(
     salt_len: usize,
 ) -> Result<Vec<u8>, PkeyFailure> {
     use rand::RngCore;
-    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    use rsa::traits::PublicKeyParts;
     let n = key.n();
     let em_bits = n.bits() - 1;
     let em_len = em_bits.div_ceil(8);
@@ -868,7 +868,9 @@ fn rsa_sign_pss_custom(
     if &value >= n {
         return Err(PkeyFailure::Badarg);
     }
-    let signature = value.modpow(key.d(), n).to_bytes_be();
+    let signature = rsa::hazmat::rsa_decrypt(Option::<&mut rand::rngs::OsRng>::None, key, &value)
+        .map_err(|_| PkeyFailure::Badarg)?
+        .to_bytes_be();
     let mut output = vec![0; key.size()];
     if signature.len() > output.len() {
         return Err(PkeyFailure::Badarg);

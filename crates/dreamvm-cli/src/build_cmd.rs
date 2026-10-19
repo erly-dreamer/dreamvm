@@ -2360,12 +2360,14 @@ fn generate_static_artifact_catalog(
 }
 
 fn rust_byte_array(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
     let mut source = String::from("[");
     for (index, byte) in bytes.iter().enumerate() {
         if index != 0 {
             source.push_str(", ");
         }
-        source.push_str(&format!("0x{byte:02x}"));
+        let _ = write!(source, "0x{byte:02x}");
     }
     source.push(']');
     source

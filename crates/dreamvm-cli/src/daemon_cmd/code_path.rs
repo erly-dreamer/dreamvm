@@ -28,15 +28,24 @@ pub(super) fn configure_code_path(
     let mut pa: Vec<PathBuf> = Vec::new();
     let mut pz: Vec<PathBuf> = Vec::new();
 
-    if let Some(path) = effective_vm_args {
-        // read_vm_args follows any nested -args_file directives with cycle
-        // detection, so the code-path assembly sees the fully-expanded flag set.
-        let parsed = read_vm_args(path)?;
-        let dirs = vm_args_code_dirs(&parsed);
+    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
+        Some(loaded.clone())
+    } else if let Some(path) = effective_vm_args {
+        Some(read_vm_args(path)?)
+    } else {
+        None
+    };
+    if let Some(parsed) = &parsed_file {
+        let dirs = vm_args_code_dirs(parsed);
         pa.extend(dirs.pa);
         pz.extend(dirs.pz);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        let mut dirs = vm_args_code_dirs(parsed);
+        dirs.pa.append(&mut pa);
+        pa = dirs.pa;
+        pz.extend(dirs.pz);
+    } else if !args.erl_flags.is_empty() {
         let parsed = erl_flags_to_vm_args(&args.erl_flags);
         let mut dirs = vm_args_code_dirs(&parsed);
         dirs.pa.append(&mut pa);

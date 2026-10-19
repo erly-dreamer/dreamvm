@@ -1550,11 +1550,7 @@ enum InspectWhat {
 /// is set, an embedded OTP boot image is found, but `bundle` was not built
 /// with an OTP runtime profile (`with_otp_boot_image` requires one); this
 /// path only runs under the internal boot-image comparison tooling.
-pub fn run() -> ExitCode {
-    if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
-        return exit;
-    }
-
+fn default_runtime_bundle() -> RuntimeBundle {
     let profile = if cfg!(feature = "embedded-elixir") {
         RuntimeProfile::Elixir
     } else if cfg!(feature = "embedded-otp") {
@@ -1571,7 +1567,12 @@ pub fn run() -> ExitCode {
             .with_otp_boot_image(image, dreamvm_interp::pinned_otp_version())
             .expect("the internal boot-image comparison requires an OTP runtime profile");
     }
-    run_with_bundle(bundle)
+    bundle
+}
+
+/// Run the command-line application using the default runtime bundle.
+pub fn run() -> ExitCode {
+    run_with_bundle_provider(RuntimeBundleProvider::LazyDefault(None))
 }
 
 /// Bind a profile to the runtime archives compiled into this executable.
@@ -1772,29 +1773,58 @@ fn initialize_runtime_support() {
 }
 
 /// Run the command-line application with an immutable runtime payload.
-///
-/// Generated `dreamvm build` executables pass their bundle here by value. The
-/// bundle is installed only into VMs created by this invocation; no
-/// process-global bundle registry is used.
-fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
-    let input = dreamvm_jit_cranelift::execution_word_jit_is_compiled().then(|| {
-        let provenance = bundle.provenance();
-        dreamvm_native_code::VmNativeTextPlanInput::from_runtime(
-            dreamvm_native_code::PartialRuntimeIdentity::new(
-                dreamvm_interp::pinned_otp_version(),
-                provenance.profile().as_str(),
-                provenance
-                    .runtime_archives()
-                    .iter()
-                    .map(|(name, digest)| {
-                        (name.clone(), dreamvm_native_code::Fingerprint::new(*digest))
-                    })
-                    .collect(),
-                native_text_runtime_features(),
-            ),
-        )
-    });
-    run_with_bundle_inner(bundle, input)
+enum RuntimeBundleProvider {
+    Supplied(
+        RuntimeBundle,
+        Option<dreamvm_native_code::VmNativeTextPlanInput>,
+    ),
+    LazyDefault(
+        Option<(
+            RuntimeBundle,
+            Option<dreamvm_native_code::VmNativeTextPlanInput>,
+        )>,
+    ),
+}
+
+impl RuntimeBundleProvider {
+    fn resolve(
+        &mut self,
+    ) -> (
+        RuntimeBundle,
+        Option<dreamvm_native_code::VmNativeTextPlanInput>,
+    ) {
+        match self {
+            Self::Supplied(bundle, input) => (bundle.clone(), input.clone()),
+            Self::LazyDefault(slot) => {
+                let (bundle, input) = slot.get_or_insert_with(|| {
+                    let bundle = default_runtime_bundle();
+                    let input =
+                        dreamvm_jit_cranelift::execution_word_jit_is_compiled().then(|| {
+                            let provenance = bundle.provenance();
+                            dreamvm_native_code::VmNativeTextPlanInput::from_runtime(
+                                dreamvm_native_code::PartialRuntimeIdentity::new(
+                                    dreamvm_interp::pinned_otp_version(),
+                                    provenance.profile().as_str(),
+                                    provenance
+                                        .runtime_archives()
+                                        .iter()
+                                        .map(|(name, digest)| {
+                                            (
+                                                name.clone(),
+                                                dreamvm_native_code::Fingerprint::new(*digest),
+                                            )
+                                        })
+                                        .collect(),
+                                    native_text_runtime_features(),
+                                ),
+                            )
+                        });
+                    (bundle, input)
+                });
+                (bundle.clone(), input.clone())
+            }
+        }
+    }
 }
 
 /// Run a generated executable with its exact retained runtime expectation.
@@ -1808,7 +1838,7 @@ pub fn run_with_bundle_and_runtime_identity(
     expected: dreamvm_native_code::RuntimeIdentity,
 ) -> ExitCode {
     let input = native_text_plan_input_for_bundle(&bundle, expected);
-    run_with_bundle_inner(bundle, Some(input))
+    run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle, Some(input)))
 }
 
 fn native_text_plan_input_for_bundle(
@@ -1848,10 +1878,7 @@ fn native_text_runtime_features() -> std::collections::BTreeSet<String> {
     .collect()
 }
 
-fn run_with_bundle_inner(
-    bundle: RuntimeBundle,
-    native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
-) -> ExitCode {
+fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
     if GLOBAL.observe_global().is_err() {
         eprintln!("cannot observe the installed allocation provider");
         return ExitCode::FAILURE;
@@ -1864,11 +1891,17 @@ fn run_with_bundle_inner(
         return exit;
     }
 
-    if let Some(exit) = dispatch_compat_tool_with_bundle_and_native_text_plan(
-        &bundle,
-        native_text_plan_input.clone(),
-    ) {
-        return exit;
+    if let Some(argv0) = std::env::args().next() {
+        let tool = argv0_basename(&argv0);
+        if link_cmd::COMPAT_BASENAMES.contains(&tool) {
+            let (bundle, native_text_plan_input) = provider.resolve();
+            if let Some(exit) = dispatch_compat_tool_with_bundle_and_native_text_plan(
+                &bundle,
+                native_text_plan_input,
+            ) {
+                return exit;
+            }
+        }
     }
 
     if let Some(exit) = compat_help::dispatch() {
@@ -1891,11 +1924,12 @@ fn run_with_bundle_inner(
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if is_emulator_self_exec(&args) {
+            let (bundle, native_text_plan_input) = provider.resolve();
             return daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
                 "erl",
                 args,
-                bundle.clone(),
-                native_text_plan_input.clone(),
+                bundle,
+                native_text_plan_input,
             );
         }
     }
@@ -1914,75 +1948,86 @@ fn run_with_bundle_inner(
             pz,
             config,
             log_level,
-        } => cmd_run(
-            beam_file,
-            &mfa,
-            &args,
-            RunCodeSources {
-                pa,
-                pz,
-                bundle: bundle.clone(),
-            },
-            config,
-            log_level,
-            native_text_plan_input.clone(),
-        ),
+        } => {
+            let (bundle, native_text_plan_input) = provider.resolve();
+            cmd_run(
+                beam_file,
+                &mfa,
+                &args,
+                RunCodeSources { pa, pz, bundle },
+                config,
+                log_level,
+                native_text_plan_input,
+            )
+        }
         Command::Inspect { what } => cmd_inspect(what),
         Command::Crashdump(args) => crashdump_cmd::run(&args.file),
-        Command::Daemon(args) => daemon_cmd::run_with_bundle_and_native_text_plan(
-            args,
-            bundle.clone(),
-            native_text_plan_input.clone(),
-        ),
+        Command::Daemon(args) => {
+            let (bundle, native_text_plan_input) = provider.resolve();
+            daemon_cmd::run_with_bundle_and_native_text_plan(args, bundle, native_text_plan_input)
+        }
         Command::Cluster(args) => cluster_cmd::run(args),
-        Command::Doctor(args) => doctor_cmd::run(args, &bundle),
+        Command::Doctor(args) => {
+            let (bundle, _) = provider.resolve();
+            doctor_cmd::run(args, &bundle)
+        }
         Command::Erl(args) => {
             let (args, launch_state) = match daemon_cmd::prepare_erl_tool_daemon_args("erl", args) {
                 Ok(pair) => pair,
                 Err(code) => return code,
             };
+            let (bundle, native_text_plan_input) = provider.resolve();
             daemon_cmd::run_with_bundle_and_launch_state_and_native_text_plan(
                 args,
                 launch_state,
                 bundle,
-                native_text_plan_input.clone(),
+                native_text_plan_input,
             )
         }
         Command::Erlc { args } => {
-            dispatch_named_erl_tool("erlc", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("erlc", args, &bundle, native_text_plan_input)
         }
         Command::Escript { args } => {
-            dispatch_named_erl_tool("escript", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("escript", args, &bundle, native_text_plan_input)
         }
         Command::CtRun { args } => {
-            dispatch_named_erl_tool("ct_run", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("ct_run", args, &bundle, native_text_plan_input)
         }
         Command::Dialyzer { args } => {
-            dispatch_named_erl_tool("dialyzer", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("dialyzer", args, &bundle, native_text_plan_input)
         }
         Command::Typer { args } => {
-            dispatch_named_erl_tool("typer", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("typer", args, &bundle, native_text_plan_input)
         }
         Command::Elixir { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixir", &args) {
                 return exit;
             }
-            dispatch_named_erl_tool("elixir", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("elixir", args, &bundle, native_text_plan_input)
         }
         Command::Elixirc { args } => {
             if let Some(exit) = maybe_launch_pipe_to("elixirc", &args) {
                 return exit;
             }
-            dispatch_named_erl_tool("elixirc", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("elixirc", args, &bundle, native_text_plan_input)
         }
         Command::Iex { args } => {
             if let Some(exit) = maybe_launch_pipe_to("iex", &args) {
                 return exit;
             }
-            dispatch_named_erl_tool("iex", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("iex", args, &bundle, native_text_plan_input)
         }
         Command::Mix { args } => {
-            dispatch_named_erl_tool("mix", args, &bundle, native_text_plan_input.clone())
+            let (bundle, native_text_plan_input) = provider.resolve();
+            dispatch_named_erl_tool("mix", args, &bundle, native_text_plan_input)
         }
         Command::Link(args) => link_cmd::run(&args),
         Command::Build(args) => build_cmd::run(args),

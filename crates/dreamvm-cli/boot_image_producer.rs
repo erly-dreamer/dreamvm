@@ -19,7 +19,7 @@ where
     let source = SourceIdentity::new(
         SourceLocator::new(
             SourceRole::OtpRuntime,
-            VirtualRoot::new(dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned())
+            VirtualRoot::new(dreamvm_code_server::EMBEDDED_OTP_ROOT)
                 .expect("embedded OTP root is canonical"),
         ),
         ArchiveSha256::digest(archive_bytes),
@@ -96,7 +96,7 @@ pub(crate) fn verify_otp_boot_image(
     let expected_source = SourceIdentity::new(
         SourceLocator::new(
             SourceRole::OtpRuntime,
-            VirtualRoot::new(dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned())
+            VirtualRoot::new(dreamvm_code_server::EMBEDDED_OTP_ROOT)
                 .expect("embedded OTP root is canonical"),
         ),
         ArchiveSha256::digest(archive_bytes),

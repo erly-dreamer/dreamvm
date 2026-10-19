@@ -87,28 +87,39 @@ type Aes256Ctr = Ctr128BE<aes::Aes256>;
 // AES block encrypt helper (used by CFB/OFB/CCM)
 // ---------------------------------------------------------------------------
 
-/// Encrypt a single 16-byte AES block in-place using the given key.
-fn aes_ecb_encrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<(), ()> {
-    use aes::cipher::generic_array::GenericArray;
-    match key.len() {
-        16 => {
-            use aes::cipher::KeyInit;
-            let c = aes::Aes128::new_from_slice(key).map_err(|_| ())?;
-            c.encrypt_block(GenericArray::from_mut_slice(block));
+/// Pre-expanded AES block cipher schedule (128, 192, or 256 bits).
+#[derive(Clone)]
+enum AesBlockCipher {
+    Aes128(aes::Aes128),
+    Aes192(aes::Aes192),
+    Aes256(aes::Aes256),
+}
+
+impl AesBlockCipher {
+    fn new(key: &[u8]) -> Result<Self, ()> {
+        match key.len() {
+            16 => aes::Aes128::new_from_slice(key)
+                .map(Self::Aes128)
+                .map_err(|_| ()),
+            24 => aes::Aes192::new_from_slice(key)
+                .map(Self::Aes192)
+                .map_err(|_| ()),
+            32 => aes::Aes256::new_from_slice(key)
+                .map(Self::Aes256)
+                .map_err(|_| ()),
+            _ => Err(()),
         }
-        24 => {
-            use aes::cipher::KeyInit;
-            let c = aes::Aes192::new_from_slice(key).map_err(|_| ())?;
-            c.encrypt_block(GenericArray::from_mut_slice(block));
-        }
-        32 => {
-            use aes::cipher::KeyInit;
-            let c = aes::Aes256::new_from_slice(key).map_err(|_| ())?;
-            c.encrypt_block(GenericArray::from_mut_slice(block));
-        }
-        _ => return Err(()),
     }
-    Ok(())
+
+    fn encrypt_block(&self, block: &mut [u8; 16]) {
+        use aes::cipher::generic_array::GenericArray;
+        let ga = GenericArray::from_mut_slice(block);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(ga),
+            Self::Aes192(c) => c.encrypt_block(ga),
+            Self::Aes256(c) => c.encrypt_block(ga),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +367,7 @@ impl Clone for ChaCha20State {
 /// This is the standard AES-CFB8 mode OTP exposes via OpenSSL EVP_aes_*_cfb8.
 #[derive(Clone)]
 struct Cfb8State {
-    key: Vec<u8>,
+    cipher: AesBlockCipher,
     /// 16-byte shift register.
     sr: [u8; 16],
     encrypt: bool,
@@ -367,7 +378,7 @@ impl Cfb8State {
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
             let mut enc = self.sr;
-            aes_ecb_encrypt_block(&self.key, &mut enc).map_err(|_| CipherFailure::Badarg)?;
+            self.cipher.encrypt_block(&mut enc);
             let ks_byte = enc[0];
             let out_byte = b ^ ks_byte;
             // Shift register left by 1, append the byte fed back.
@@ -392,7 +403,7 @@ impl Cfb8State {
 /// true)` returns 3 bytes, not `badarg`).
 #[derive(Clone)]
 struct Cfb128State {
-    key: Vec<u8>,
+    cipher: AesBlockCipher,
     reg: [u8; 16],
     ks: [u8; 16],
     num: usize,
@@ -405,8 +416,7 @@ impl Cfb128State {
         for &inb in data {
             if self.num == 0 {
                 self.ks = self.reg;
-                aes_ecb_encrypt_block(&self.key, &mut self.ks)
-                    .map_err(|_| CipherFailure::Badarg)?;
+                self.cipher.encrypt_block(&mut self.ks);
             }
             let cb = self.ks[self.num] ^ inb;
             // Feed the ciphertext byte back (encrypt) or the input byte (decrypt).
@@ -429,7 +439,7 @@ impl Cfb128State {
 /// Probed live vs OTP 29.0.5 (sub-block input returns that many bytes).
 #[derive(Clone)]
 struct OfbState {
-    key: Vec<u8>,
+    cipher: AesBlockCipher,
     reg: [u8; 16],
     num: usize,
 }
@@ -439,8 +449,7 @@ impl OfbState {
         let mut out = Vec::with_capacity(data.len());
         for &inb in data {
             if self.num == 0 {
-                aes_ecb_encrypt_block(&self.key, &mut self.reg)
-                    .map_err(|_| CipherFailure::Badarg)?;
+                self.cipher.encrypt_block(&mut self.reg);
             }
             out.push(self.reg[self.num] ^ inb);
             self.num = (self.num + 1) % 16;
@@ -1269,10 +1278,11 @@ fn build_cipher_state(
             if key.len() != expected_key || iv.len() != 16 {
                 return Err(CipherFailure::Badarg);
             }
+            let cipher = AesBlockCipher::new(key).map_err(|_| CipherFailure::Badarg)?;
             let mut sr = [0u8; 16];
             sr.copy_from_slice(iv);
             Ok(CipherStateInner::Cfb8(Cfb8State {
-                key: key.to_vec(),
+                cipher,
                 sr,
                 encrypt,
             }))
@@ -1287,10 +1297,11 @@ fn build_cipher_state(
             if key.len() != expected_key || iv.len() != 16 {
                 return Err(CipherFailure::Badarg);
             }
+            let cipher = AesBlockCipher::new(key).map_err(|_| CipherFailure::Badarg)?;
             let mut iv_arr = [0u8; 16];
             iv_arr.copy_from_slice(iv);
             Ok(CipherStateInner::Cfb128(Cfb128State {
-                key: key.to_vec(),
+                cipher,
                 reg: iv_arr,
                 ks: [0u8; 16],
                 num: 0,
@@ -1307,10 +1318,11 @@ fn build_cipher_state(
             if key.len() != expected_key || iv.len() != 16 {
                 return Err(CipherFailure::Badarg);
             }
+            let cipher = AesBlockCipher::new(key).map_err(|_| CipherFailure::Badarg)?;
             let mut iv_arr = [0u8; 16];
             iv_arr.copy_from_slice(iv);
             Ok(CipherStateInner::Ofb(OfbState {
-                key: key.to_vec(),
+                cipher,
                 reg: iv_arr,
                 num: 0,
             }))
@@ -1520,8 +1532,13 @@ impl StreamState {
                 } else {
                     whole
                 };
-                let mut out = std::mem::take(&mut self.rejected_pkcs_plaintext);
-                out.extend(self.inner.update(&combined[..process_len])?);
+                let out = if self.rejected_pkcs_plaintext.is_empty() {
+                    self.inner.update(&combined[..process_len])?
+                } else {
+                    let mut out = std::mem::take(&mut self.rejected_pkcs_plaintext);
+                    out.extend(self.inner.update(&combined[..process_len])?);
+                    out
+                };
                 self.residual = combined[process_len..].to_vec();
                 Ok(out)
             }

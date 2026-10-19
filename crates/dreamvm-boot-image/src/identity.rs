@@ -41,10 +41,10 @@ impl VirtualRoot {
     /// Returns [`LocatorError::UnsafeVirtualRoot`] when the value is empty,
     /// contains a backslash or `NUL`, is not absolute, equals `/`, or contains
     /// an empty, `.`, or `..` component.
-    pub fn new(value: impl Into<String>) -> Result<Self, LocatorError> {
-        let value = value.into();
-        if !is_normalized_path(&value, true) || value == "/" {
-            return Err(LocatorError::UnsafeVirtualRoot(value));
+    pub fn new(value: impl AsRef<str>) -> Result<Self, LocatorError> {
+        let value = value.as_ref();
+        if !is_normalized_path(value, true) || value == "/" {
+            return Err(LocatorError::UnsafeVirtualRoot(value.to_owned()));
         }
         Ok(Self(Arc::from(value)))
     }
@@ -67,10 +67,10 @@ impl EntryPath {
     /// Returns [`LocatorError::UnsafeEntryPath`] when the value is empty,
     /// contains a backslash or `NUL`, is absolute, ends with `/`, or contains
     /// an empty, `.`, or `..` component.
-    pub fn new(value: impl Into<String>) -> Result<Self, LocatorError> {
-        let value = value.into();
-        if !is_normalized_path(&value, false) {
-            return Err(LocatorError::UnsafeEntryPath(value));
+    pub fn new(value: impl AsRef<str>) -> Result<Self, LocatorError> {
+        let value = value.as_ref();
+        if !is_normalized_path(value, false) {
+            return Err(LocatorError::UnsafeEntryPath(value.to_owned()));
         }
         Ok(Self(Arc::from(value)))
     }

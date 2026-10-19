@@ -125,12 +125,16 @@ pub(super) fn daemon_sys_config_sources(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
-    if let Some(path) = effective_vm_args
+    if let Some(loaded) = &args.loaded_vm_args {
+        append_vm_config_sources(&mut sources, loaded)?;
+    } else if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
     {
         append_vm_config_sources(&mut sources, &parsed)?;
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        append_vm_config_sources(&mut sources, parsed)?;
+    } else if !args.erl_flags.is_empty() {
         append_vm_config_sources(&mut sources, &erl_flags_to_vm_args(&args.erl_flags))?;
     }
 
@@ -484,14 +488,21 @@ pub(super) fn collect_daemon_env_tuples(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
-    if let Some(path) = effective_vm_args {
+    if let Some(loaded) = &args.loaded_vm_args {
+        let display = effective_vm_args
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "vm.args".to_owned());
+        tuples.extend(collect_command_env_tuples(loaded, &display)?);
+    } else if let Some(path) = effective_vm_args {
         let parsed = read_vm_args(path)?;
         tuples.extend(collect_command_env_tuples(
             &parsed,
             &path.display().to_string(),
         )?);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        tuples.extend(collect_command_env_tuples(parsed, "inline Erlang flags")?);
+    } else if !args.erl_flags.is_empty() {
         tuples.extend(collect_command_env_tuples(
             &erl_flags_to_vm_args(&args.erl_flags),
             "inline Erlang flags",

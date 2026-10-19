@@ -611,9 +611,14 @@ pub(super) fn collect_shim_entries(
 ) -> Result<Vec<(String, Vec<String>)>, DaemonError> {
     let mut s_entries: Vec<(String, Vec<String>)> = Vec::new(); // (kind, raw_args)
 
-    if let Some(path) = effective_vm_args {
-        // Expand -args_file chains so nested includes are processed in order.
-        let parsed = read_vm_args(path)?;
+    let parsed_file = if let Some(loaded) = &args.loaded_vm_args {
+        Some(loaded.clone())
+    } else if let Some(path) = effective_vm_args {
+        Some(read_vm_args(path)?)
+    } else {
+        None
+    };
+    if let Some(parsed) = &parsed_file {
         for flag in &parsed.flags {
             if matches!(
                 flag.name.as_str(),
@@ -623,8 +628,15 @@ pub(super) fn collect_shim_entries(
             }
         }
     }
-    if !args.erl_flags.is_empty() {
-        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
+    let erl_flags = if let Some(parsed) = &args.parsed_erl_flags {
+        Some(parsed.clone())
+    } else if !args.erl_flags.is_empty() {
+        Some(erl_flags_to_vm_args(&args.erl_flags))
+    } else {
+        None
+    };
+    if let Some(parsed) = &erl_flags {
+        for flag in &parsed.flags {
             if matches!(
                 flag.name.as_str(),
                 "-s" | "-run" | "++S" | "-eval" | "-noshell"

@@ -46,9 +46,10 @@ fn operation_branch_targets(
     ordinary: [Block; 9],
     source_blocks: &[Block],
 ) -> Result<Vec<(u32, Block)>, TermControlRejection> {
+    let successors: Vec<u32> = plan.selection_successors(ordinal).collect();
     let count = ordinary
         .len()
-        .checked_add(plan.selection_successors(ordinal).count())
+        .checked_add(successors.len())
         .ok_or(TermControlRejection::Storage)?;
     let mut targets = Vec::new();
     targets
@@ -60,10 +61,12 @@ fn operation_branch_targets(
             .enumerate()
             .map(|(tag, block)| (tag as u32, block)),
     );
-    for target in plan.selection_successors(ordinal) {
+    for target in successors {
+        let outcome = target
+            .checked_add(9)
+            .ok_or(TermControlRejection::Semantic)?;
         targets.push((
-            plan.selection_outcome(ordinal, target)
-                .ok_or(TermControlRejection::Semantic)?,
+            outcome,
             *source_blocks
                 .get(target as usize)
                 .ok_or(TermControlRejection::Semantic)?,

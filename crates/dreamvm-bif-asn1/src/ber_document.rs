@@ -333,12 +333,11 @@ impl<'a> Parser<'a> {
     fn parse_one(&mut self) -> Result<BerNodeId, BerDecodeFailure> {
         let source_len = self.source.len();
         let (root, root_frame) = self.start_node(0, source_len)?;
-        let mut frames = Vec::with_capacity(32);
-        if let Some(frame) = root_frame {
-            frames.push(frame);
-        } else {
+        let Some(frame) = root_frame else {
             return Ok(root);
-        }
+        };
+        let mut frames = Vec::with_capacity(32);
+        frames.push(frame);
         let mut completed = None;
 
         loop {

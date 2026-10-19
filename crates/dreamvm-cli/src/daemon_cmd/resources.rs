@@ -188,12 +188,16 @@ pub(super) fn extract_async_threads(
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = effective_vm_args
+    if let Some(loaded) = &args.loaded_vm_args {
+        collected_flags.extend(loaded.flags.clone());
+    } else if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
     {
         collected_flags.extend(parsed.flags);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        collected_flags.extend(parsed.flags.clone());
+    } else if !args.erl_flags.is_empty() {
         collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
@@ -279,12 +283,16 @@ pub(super) fn extract_atom_table_size(
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = effective_vm_args
+    if let Some(loaded) = &args.loaded_vm_args {
+        collected_flags.extend(loaded.flags.clone());
+    } else if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
     {
         collected_flags.extend(parsed.flags);
     }
-    if !args.erl_flags.is_empty() {
+    if let Some(parsed) = &args.parsed_erl_flags {
+        collected_flags.extend(parsed.flags.clone());
+    } else if !args.erl_flags.is_empty() {
         collected_flags.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
@@ -356,7 +364,9 @@ pub(super) fn configure_vm_flags(
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
-    if let Some(path) = effective_vm_args {
+    if let Some(loaded) = &args.loaded_vm_args {
+        collected_flags.extend(loaded.flags.clone());
+    } else if let Some(path) = effective_vm_args {
         // Expand nested -args_file chains so all +flags from the full tree are
         // visible to parse_vm_flags (same expansion every other vm.args reader
         // uses above).

@@ -42,7 +42,7 @@ use crate::{
 };
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 
-use crate::iolist::flatten_iolist_ref;
+use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
 /// The integer error code `encode_per_complete` surfaces in the
 /// `{error, Code}` tuple on a malformed instruction stream.
@@ -66,18 +66,33 @@ pub fn encode_per_complete_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let bytes = match args.with_term_ref(0, flatten_iolist_ref) {
-        Ok(Ok(bytes)) => bytes,
+    let outcome = args.with_term_ref(0, |term| {
+        match term.with_binary_bytes(|bytes| {
+            if bytes.is_empty() {
+                Ok(Vec::new())
+            } else {
+                per_complete(bytes)
+            }
+        }) {
+            Ok(Some(result)) => Ok(result),
+            Ok(None) => match flatten_iolist_ref(term) {
+                Ok(bytes) => {
+                    if bytes.is_empty() {
+                        Ok(Ok(Vec::new()))
+                    } else {
+                        Ok(per_complete(&bytes))
+                    }
+                }
+                Err(failure) => Err(failure),
+            },
+            Err(rejection) => Err(SelectedIolistFailure::Projection(rejection)),
+        }
+    });
+    let output = match outcome {
+        Ok(Ok(Ok(output))) => output,
+        Ok(Ok(Err(()))) => return selected_error_code(call, args, PER_ASN1_ERROR_CODE),
         Ok(Err(failure)) => return selected_iolist_failure(call, failure),
         Err(failure) => return selected_access_failure(call, failure),
-    };
-    let output = if bytes.is_empty() {
-        Vec::new()
-    } else {
-        match per_complete(&bytes) {
-            Ok(output) => output,
-            Err(()) => return selected_error_code(call, args, PER_ASN1_ERROR_CODE),
-        }
     };
     call.return_binary(args, output)
         .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
@@ -177,16 +192,16 @@ impl PerWriter {
     }
 
     /// Pad `no_bits` zero bits. C source: `per_pad_bits`.
-    fn pad_bits(&mut self, mut no_bits: u32) {
-        while no_bits > 0 {
-            if self.unused == 1 {
-                self.unused = 8;
-                self.next_byte();
-            } else {
-                self.unused -= 1;
-            }
-            no_bits -= 1;
+    fn pad_bits(&mut self, no_bits: u32) {
+        if no_bits == 0 {
+            return;
         }
+        let total = (8 - self.unused as u64) + u64::from(no_bits);
+        let zero_bytes = (total / 8) as usize;
+        if zero_bytes > 0 {
+            self.out.resize(self.out.len() + zero_bytes, 0x00);
+        }
+        self.unused = (8 - (total % 8)) as i32;
     }
 
     /// Insert the most-significant `no_bits` bits of `val`.

@@ -841,12 +841,14 @@ fn execute(
     let artifact = binding.binding.artifact.as_ref().ok_or(())?;
     let packet = artifact.integer_packet().ok_or(())?;
     let module = request.callable().module().module();
-    let Some(head) = module.functions.iter().find(|function| {
-        module.label_offsets.get(&function.entry) == Some(&request.entry_ip())
-            && function.arity == request.arity()
-    }) else {
+    let Some(head) = module.function_at_ip(request.entry_ip()) else {
         return Ok(NativeExit::Bytecode);
     };
+    if head.arity != request.arity()
+        || module.label_offsets.get(&head.entry) != Some(&request.entry_ip())
+    {
+        return Ok(NativeExit::Bytecode);
+    }
     let identity = dreamvm_native_code::NativeFunctionIdentity::new(
         head.entry.0,
         dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,

@@ -385,6 +385,18 @@ syscall paths against baseline complexity:
   reading bounded `< 64 KiB` passive TCP receives directly into destination binary
   storage reduce idle memory and intermediate copies.
 
+## Direct MAC and streaming cipher binary data borrowing behind `borrow-direct-binary-data`
+
+`dreamvm-bif-crypto` copies MAC message payloads and streaming cipher updates into owned buffers during BIF execution. The crate already contains a default-off feature `borrow-direct-binary-data` that explores borrowing contiguous aligned binaries directly across the lexical invocation via `with_binary_bytes`. However, borrowing binary arguments introduces a two-loan lifetime trade-off when multiple binary operands (such as key, IV, and data) are inspected simultaneously or when fallback unaligned projections occur. This change requires matched release A/A and seven pinned interleaved A/B benchmark measurements across aligned, unaligned, and sub-binary slices before promoting or removing the feature gate.
+
+## ChaCha20-Poly1305 single-pass AEAD decryption
+
+In `dreamvm-bif-crypto`, `crypto_one_time_aead_selected` for ChaCha20-Poly1305 currently performs a separate Poly1305 tag computation or verification pass before decrypting ciphertext into plaintext. Modern AEAD implementations often combine tag calculation and decryption in a single streaming pass. Adopting single-pass decryption requires handling truncated authentication tags (supported by OTP's crypto API) and maintaining exact failure semantics without leaking unauthenticated plaintext on MAC mismatch. Verify parity against OTP oracle test cases and measure throughput across 64 B to 64 KiB payload sweeps before adopting.
+
+## Native parent-record scratch pool across cold invocations
+
+`dreamvm-jit-cranelift::execution_word_invocation::Scratch::new` allocates two vectors (`parents` of capacity $2N$ words, zeroed, and `typed_parents` of capacity $N$) for every cold native entry. While scratch is preserved across reduction yields on the active continuation, non-yielding calls and bytecode exits drop the scratch upon return. A process that repeatedly invokes short native functions pays heap allocation and zero-fill overhead on each entry. Recycling `Scratch` through a thread-local pool or scheduler-owned free list would eliminate per-entry allocation, but introduces shared or thread-local state. Measure memory footprint and CPU instructions on tight native loop benchmarks before scheduling.
+
 ## Earlier rejections to re-verify
 
 These changes were rejected before 2026-10-13, mostly for missing a fixed
