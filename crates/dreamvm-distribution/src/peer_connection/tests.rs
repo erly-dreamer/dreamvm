@@ -2452,6 +2452,55 @@ fn priority_alias_send_sets_wire_prio_flag() {
     }
 }
 
+#[tokio::test]
+async fn inbound_pid_monitor_reservation_refusal_retries_without_publication() {
+    let (mut peer, server_connection) = connected_test_peer().await;
+    let atom_table = Arc::new(AtomTable::default());
+    let domain = distributed_identity("client@127.0.0.1", 1);
+    let target = domain.mint_pid(51, 0).expect("local monitored pid");
+    let watcher = ErlPid::new("server@127.0.0.1".parse().unwrap(), 52, 0, 2);
+    let reference = ErlRef::new("server@127.0.0.1".parse().unwrap(), 1, &[53]).unwrap();
+    let (inbox, receiver) = DistInbox::new_in_domain(domain.clone());
+    peer.bind_inbound_domain(&domain).unwrap();
+
+    let monitor = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: watcher.clone(),
+        to: MonitorTarget::Pid(target.to_erly()),
+        ref_: reference.clone(),
+    }));
+    super::INBOUND_PRECOMMIT_RESERVATION_REFUSAL.with(|fault| fault.set(true));
+    let failure = peer
+        .route_events_to_inbox(vec![monitor], &inbox, &atom_table)
+        .await
+        .err()
+        .expect("prepared monitor admission can be refused before publication");
+    assert!(matches!(failure.error, DistError::InboundStorageCapacity));
+    assert!(failure.unadmitted_events.is_empty());
+    assert!(receiver.drain().is_empty(), "the refused monitor was not published");
+    assert!(peer.dist_monitors.is_empty(), "the refused monitor was not committed");
+    assert!(peer.retained_head.is_some(), "the exact inbound frame is retained");
+    assert!(peer.retained_projection.as_ref().unwrap().event.is_some());
+
+    let retried = peer
+        .route_events_to_inbox(Vec::new(), &inbox, &atom_table)
+        .await
+        .expect("retry the retained monitor after admission capacity returns");
+    assert_eq!(retried.routed, 1);
+    assert!(retried.closed.is_none());
+    assert!(matches!(
+        receiver.drain().as_slice(),
+        [DreamDistEvent::MonitorP { to, ref_, by, .. }]
+            if to == &target
+                && ref_.to_erly() == reference
+                && by.to_erly() == watcher
+    ));
+    assert!(peer.dist_monitors.contains(&reference));
+    assert_eq!(peer.dist_monitors.len(), 1);
+
+    drop(peer);
+    drop(server_connection);
+}
+
 /// EEP-76 `exit(RemotePriorityAlias, R, [priority])`: the frame
 /// `PeerConnection::send_exit2_alias` emits for a `[priority]` remote
 /// alias-exit is `DOP_ALTACT_SIG_SEND` (op 37) with

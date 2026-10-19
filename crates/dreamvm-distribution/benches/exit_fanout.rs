@@ -8,13 +8,18 @@
 //! or allocation metric. Link exits carry the same valid five-field sequence
 //! trace token; monitor exits remain tokenless.
 //!
-//! The `monitor-bind-exit`, `monitor-noproc`, and
-//! `monitor-duplicate-noproc` modes send actual loopback `MONITOR_P` frames
-//! through a real `PeerConnection`, decode and admit them to the inbox, then
-//! use the ordinary bind, noproc, or local-exit path and validate terminal
-//! loopback frames. Their `population` argument is the complete number of
-//! inbound rows. The external command includes connection setup, frame sends,
-//! inbox publication, frame validation, and peer teardown.
+//! The inbound-monitor modes send real loopback `MONITOR_P` frames through a
+//! `PeerConnection`, decode and admit them to the inbox, then use ordinary
+//! binding, demonitor, noproc, or local-exit paths and validate terminal
+//! frames. `monitor-steady-bind-exit` reuses one established peer pair for
+//! multiple cohorts. The external command includes connection setup, frame
+//! sends, inbox publication, frame validation, and peer teardown.
+//! `monitor-pid-demonitor-exit <population>` admits PID-target rows, sends a
+//! real inbound `DEMONITOR_P` for the middle row, then exits the target and
+//! validates the remaining ordered monitor exits. The steady mode accepts
+//! `<population> <cohorts>` and reuses the same refs and peer pair; aggregate
+//! admitted rows are bounded at 16,384. Inbound populations are bounded at
+//! 4,096. Both modes print one fixed work-count line and one exact digest line.
 
 #![allow(missing_docs)]
 
@@ -25,7 +30,9 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistServer, PeerConnection};
 use dreamvm_process::DistMonitorTarget;
-use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox, DistInboxReceiver};
+use dreamvm_resources::{
+    DistEvent as DreamDistEvent, DistInbox, DistInboxReceiver, DistInboxSender,
+};
 use dreamvm_term::{NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::{DistEvent, DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
@@ -40,6 +47,8 @@ const MAX_ROUNDS: u32 = 256;
 const READ_WINDOW: Duration = Duration::from_millis(50);
 const WORKLOAD_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_INBOUND_MONITORS: usize = 4096;
+const MAX_MONITOR_COHORTS: u32 = 64;
+const MAX_MONITOR_OPERATIONS: usize = 16_384;
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -355,9 +364,38 @@ async fn verify_wire(
 
 struct InboundMonitorFixture {
     records: Vec<(ErlRef, ErlPid)>,
-    target: DreamPid,
-    _inbox: DistInboxReceiver,
     digest: u64,
+}
+
+struct InboundMonitorContext {
+    target: DreamPid,
+    inbox_sender: DistInboxSender,
+    inbox: DistInboxReceiver,
+    atom_table: Arc<AtomTable>,
+}
+
+fn inbound_monitor_context(receiver: &mut PeerConnection) -> InboundMonitorContext {
+    let domain = VmIdentityDomain::new();
+    let owner = domain
+        .begin_distribution_incarnation()
+        .expect("fresh loopback receiver domain");
+    let server_node = NodeName::parse("fanout_server@127.0.0.1").expect("valid server node");
+    let mut reservation = NodeIdentityReservation::exact(server_node, 1)
+        .expect("loopback receiver identity is unique");
+    domain
+        .activate_distribution(&owner, &mut reservation)
+        .expect("activate loopback receiver identity");
+    let target = domain.mint_pid(500, 0).expect("fixed local monitor target");
+    let (inbox_sender, inbox) = DistInbox::new_in_domain(domain.clone());
+    receiver
+        .bind_inbound_domain(&domain)
+        .expect("bind real peer to the inbox's VM domain");
+    InboundMonitorContext {
+        target,
+        inbox_sender,
+        inbox,
+        atom_table: Arc::new(AtomTable::new(1024)),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +403,8 @@ enum InboundMonitorWorkload {
     BindThenExit,
     MissingNameReply,
     DuplicateNameReply,
+    PidDemonitorThenExit,
+    SteadyNameBindThenExit,
 }
 
 impl InboundMonitorWorkload {
@@ -373,7 +413,13 @@ impl InboundMonitorWorkload {
             Self::BindThenExit => "name-bind-exit",
             Self::MissingNameReply => "name-noproc",
             Self::DuplicateNameReply => "name-duplicate-noproc",
+            Self::PidDemonitorThenExit => "pid-demonitor-exit",
+            Self::SteadyNameBindThenExit => "name-steady-bind-exit",
         }
+    }
+
+    fn is_pid_target(self) -> bool {
+        matches!(self, Self::PidDemonitorThenExit)
     }
 }
 
@@ -399,34 +445,24 @@ fn inbound_monitor_records(
         .collect()
 }
 
-async fn admit_inbound_name_monitors(
+async fn admit_inbound_monitors(
     sender: &mut PeerConnection,
     receiver: &mut PeerConnection,
     ids: &PeerIds,
+    context: &mut InboundMonitorContext,
     population: usize,
     duplicates: bool,
+    pid_target: bool,
 ) -> InboundMonitorFixture {
-    let domain = VmIdentityDomain::new();
-    let owner = domain
-        .begin_distribution_incarnation()
-        .expect("fresh loopback receiver domain");
-    let server_node = NodeName::parse("fanout_server@127.0.0.1").expect("valid server node");
-    let mut reservation = NodeIdentityReservation::exact(server_node, 1)
-        .expect("loopback receiver identity is unique");
-    domain
-        .activate_distribution(&owner, &mut reservation)
-        .expect("activate loopback receiver identity");
-    let target = domain.mint_pid(500, 0).expect("fixed local monitor target");
-    let (inbox_sender, inbox) = DistInbox::new_in_domain(domain.clone());
-    receiver
-        .bind_inbound_domain(&domain)
-        .expect("bind real peer to the inbox's VM domain");
-    let atom_table = Arc::new(AtomTable::new(1024));
     let records = inbound_monitor_records(ids, population, duplicates);
     let name = Atom::known("selected_inbound_worker");
-    let wire_target = DistMonitorTarget::Name {
-        node: Atom::known("fanout_server@127.0.0.1"),
-        name: name.clone(),
+    let wire_target = if pid_target {
+        DistMonitorTarget::Pid(context.target.clone())
+    } else {
+        DistMonitorTarget::Name {
+            node: Atom::known("fanout_server@127.0.0.1"),
+            name: name.clone(),
+        }
     };
     for (reference, watcher) in &records {
         sender
@@ -452,47 +488,118 @@ async fn admit_inbound_name_monitors(
             continue;
         }
         let outcome = receiver
-            .route_events_to_inbox(events, &inbox_sender, &atom_table)
+            .route_events_to_inbox(events, &context.inbox_sender, &context.atom_table)
             .await
             .expect("admit decoded inbound monitor relationships");
         assert!(outcome.closed.is_none(), "inbound peer remains connected");
         routed += outcome.routed;
     }
-    assert_eq!(routed, population, "exact name-monitor admission count");
+    assert_eq!(routed, population, "exact monitor admission count");
 
     let mut digest = 0xcbf2_9ce4_8422_2325;
     for (reference, watcher) in &records {
-        let Some(DreamDistEvent::MonitorPName {
-            name: actual_name,
-            ref_: actual_ref,
-            by,
-            ..
-        }) = inbox.take_front()
-        else {
-            panic!("inbound name monitor reaches the scheduler inbox");
-        };
-        assert_eq!(actual_name, name.as_str(), "registered name is retained");
-        assert_eq!(actual_ref.to_erly(), *reference, "wire ref is retained");
-        assert_eq!(by.to_erly(), *watcher, "remote watcher is retained");
+        let event = context
+            .inbox
+            .take_front()
+            .expect("inbound monitor reaches the scheduler inbox");
+        match (pid_target, event) {
+            (
+                true,
+                DreamDistEvent::MonitorP {
+                    to, ref_, by, ..
+                },
+            ) => {
+                assert_eq!(to, context.target, "local pid target is retained");
+                assert_eq!(ref_.to_erly(), *reference, "wire ref is retained");
+                assert_eq!(by.to_erly(), *watcher, "remote watcher is retained");
+            }
+            (
+                false,
+                DreamDistEvent::MonitorPName {
+                    name: actual_name,
+                    ref_,
+                    by,
+                    ..
+                },
+            ) => {
+                assert_eq!(actual_name, name.as_str(), "registered name is retained");
+                assert_eq!(ref_.to_erly(), *reference, "wire ref is retained");
+                assert_eq!(by.to_erly(), *watcher, "remote watcher is retained");
+            }
+            (true, other) => panic!("expected inbound pid monitor event, got {other:?}"),
+            (false, other) => panic!("expected inbound name monitor event, got {other:?}"),
+        }
         digest_ref(&mut digest, reference);
         digest_pid(&mut digest, watcher);
     }
-    assert!(inbox.take_front().is_none(), "exact inbound event count");
+    assert!(
+        context.inbox.take_front().is_none(),
+        "exact inbound event count"
+    );
     assert_eq!(receiver.dist_monitors.len(), population);
 
-    InboundMonitorFixture {
-        records,
-        target,
-        _inbox: inbox,
-        digest,
+    InboundMonitorFixture { records, digest }
+}
+
+async fn demonitor_inbound_monitor(
+    sender: &mut PeerConnection,
+    receiver: &mut PeerConnection,
+    context: &mut InboundMonitorContext,
+    reference: &ErlRef,
+    watcher: &ErlPid,
+    population_after: usize,
+) {
+    let target = DistMonitorTarget::Pid(context.target.clone());
+    sender
+        .send_demonitor_p_target(
+            &DreamPid::external(watcher.clone()),
+            &target,
+            &DreamRef::external(reference.clone()),
+        )
+        .await
+        .expect("send a real loopback DEMONITOR_P request");
+    flush_pending(sender, Instant::now() + WORKLOAD_DEADLINE).await;
+
+    let deadline = Instant::now() + WORKLOAD_DEADLINE;
+    let mut routed = 0;
+    while routed == 0 {
+        assert!(Instant::now() < deadline, "inbound demonitor timed out");
+        let events = receiver
+            .poll_events(READ_WINDOW)
+            .await
+            .expect("decode inbound DEMONITOR_P frame from loopback peer");
+        if events.is_empty() {
+            continue;
+        }
+        let outcome = receiver
+            .route_events_to_inbox(events, &context.inbox_sender, &context.atom_table)
+            .await
+            .expect("admit decoded inbound demonitor");
+        assert!(outcome.closed.is_none(), "demonitor peer remains connected");
+        routed += outcome.routed;
     }
+    assert_eq!(routed, 1, "one DEMONITOR_P event was routed");
+    assert!(
+        matches!(
+            context.inbox.take_front(),
+            Some(DreamDistEvent::DemonitorP { to, ref_ })
+                if to == context.target && ref_.to_erly() == *reference
+        ),
+        "the PID target and ref reach the inbox in order"
+    );
+    assert!(context.inbox.take_front().is_none(), "one demonitor event only");
+    assert_eq!(receiver.dist_monitors.len(), population_after);
+    assert!(
+        !receiver.dist_monitors.contains(reference),
+        "the routed demonitor removed exactly its reference"
+    );
 }
 
 fn verify_monitor_exit(
     message: &DistMessage,
     reference: &ErlRef,
     watcher: &ErlPid,
-    name: &Atom,
+    target: &MonitorTarget,
     reason: &EtfTerm,
     digest: &mut u64,
 ) {
@@ -511,7 +618,7 @@ fn verify_monitor_exit(
         } => (from, to, ref_, reason),
         other => panic!("expected monitor-exit response, received {other:?}"),
     };
-    assert_eq!(from, &MonitorTarget::Name(name.clone()), "original target name");
+    assert_eq!(from, target, "original pid-or-name target");
     assert_eq!(to, watcher, "remote watcher identity");
     assert_eq!(actual_ref, reference, "monitor ref identity");
     verify_reason(actual_reason, reason, digest);
@@ -522,13 +629,12 @@ fn verify_monitor_exit(
 async fn receive_monitor_exits(
     sender: &mut PeerConnection,
     ids: &PeerIds,
-    target: &DreamPid,
+    barrier_from: &ErlPid,
     responses: &[(ErlRef, ErlPid)],
-    name: &Atom,
+    monitor_target: &MonitorTarget,
     reason: &EtfTerm,
     digest: &mut u64,
 ) {
-    let barrier_from = target.to_erly();
     let deadline = Instant::now() + WORKLOAD_DEADLINE;
     let mut received = 0;
     let mut barrier_seen = false;
@@ -546,7 +652,7 @@ async fn receive_monitor_exits(
                         &message,
                         reference,
                         watcher,
-                        name,
+                        monitor_target,
                         reason,
                         digest,
                     );
@@ -557,12 +663,12 @@ async fn receive_monitor_exits(
                         matches!(
                             &*message,
                             DistMessage::Link { from, to }
-                                if from == &barrier_from && to == &ids.local_wire
+                                if from == barrier_from && to == &ids.local_wire
                         ),
                         "expected terminal inbound-monitor barrier, received {message:?}"
                     );
                     digest_bytes(digest, &[9]);
-                    digest_pid(digest, &barrier_from);
+                    digest_pid(digest, barrier_from);
                     digest_pid(digest, &ids.local_wire);
                     barrier_seen = true;
                 }
@@ -574,124 +680,233 @@ async fn receive_monitor_exits(
     assert_eq!(received, responses.len(), "exact monitor-exit frame count");
 }
 
-async fn run_inbound_monitor_workload(workload: InboundMonitorWorkload, population: usize) {
+async fn run_inbound_monitor_workload(
+    workload: InboundMonitorWorkload,
+    population: usize,
+    rounds: u32,
+) {
     assert!(
         population <= MAX_INBOUND_MONITORS,
         "population must be in 0..={MAX_INBOUND_MONITORS}"
     );
+    assert!(
+        rounds > 0 && rounds <= MAX_MONITOR_COHORTS,
+        "cohorts must be in 1..={MAX_MONITOR_COHORTS}"
+    );
+    assert!(
+        population.saturating_mul(rounds as usize) <= MAX_MONITOR_OPERATIONS,
+        "population times cohorts must be at most {MAX_MONITOR_OPERATIONS}"
+    );
+    if !matches!(workload, InboundMonitorWorkload::SteadyNameBindThenExit) {
+        assert_eq!(rounds, 1, "only the steady mode accepts multiple cohorts");
+    }
     if matches!(workload, InboundMonitorWorkload::DuplicateNameReply) {
         assert!(population > 0, "duplicate monitor workload needs one row");
     }
+    if matches!(workload, InboundMonitorWorkload::PidDemonitorThenExit) {
+        assert!(population > 0, "PID demonitor workload needs one row");
+    }
+    if matches!(workload, InboundMonitorWorkload::SteadyNameBindThenExit) {
+        assert!(population > 0, "steady monitor workload needs one row");
+    }
 
     let (mut sender, mut receiver, ids) = connected_peers().await;
-    let fixture = admit_inbound_name_monitors(
-        &mut sender,
-        &mut receiver,
-        &ids,
-        population,
-        matches!(workload, InboundMonitorWorkload::DuplicateNameReply),
-    )
-    .await;
-    let mut digest = fixture.digest;
+    let mut context = inbound_monitor_context(&mut receiver);
     let name = Atom::known("selected_inbound_worker");
-    let reason = match workload {
-        InboundMonitorWorkload::BindThenExit => Atom::known("normal"),
-        InboundMonitorWorkload::MissingNameReply | InboundMonitorWorkload::DuplicateNameReply => {
-            Atom::known("noproc")
-        }
+    let monitor_target = if workload.is_pid_target() {
+        MonitorTarget::Pid(context.target.to_erly())
+    } else {
+        MonitorTarget::Name(name.clone())
     };
-    let reason = EtfTerm::Atom(reason);
+    let mut digest = 0xcbf2_9ce4_8422_2325;
+    let mut total_admitted = 0usize;
+    let mut total_bound = 0usize;
+    let mut total_demonitored = 0usize;
+    let mut total_completed = 0usize;
 
-    let responses = match workload {
-        InboundMonitorWorkload::BindThenExit => {
-            if fixture.records.is_empty() {
-                let missing = ErlRef::new(ids.local_wire.node().clone(), 1, &[u32::MAX])
-                    .expect("valid absent monitor ref");
-                assert!(
-                    !receiver.bind_inbound_name_monitor(&missing, fixture.target.clone()),
-                    "an empty table does not bind an absent name monitor"
-                );
-            }
-            for (reference, _) in &fixture.records {
-                assert!(
-                    receiver.bind_inbound_name_monitor(reference, fixture.target.clone()),
-                    "the scheduler-selected name ref binds through PeerConnection"
-                );
-            }
-            receiver
-                .notify_local_exit(&fixture.target, &reason, None)
-                .await
-                .expect("notify bound monitor owners on local exit");
-            assert!(receiver.dist_monitors.is_empty(), "local exit retires bound rows");
-            fixture.records.clone()
-        }
-        InboundMonitorWorkload::MissingNameReply => {
-            for (reference, _) in &fixture.records {
-                assert!(
-                    receiver
-                        .send_queued_monitor_noproc(&DreamRef::external(reference.clone()))
-                        .await
-                        .expect("send queued name noproc reply"),
-                    "the queued monitor ref is removed exactly once"
-                );
-            }
-            assert!(receiver.dist_monitors.is_empty(), "noproc replies retire rows");
-            fixture.records.clone()
-        }
-        InboundMonitorWorkload::DuplicateNameReply => {
-            let mut remaining = fixture.records.clone();
-            let mut responses = Vec::with_capacity(remaining.len());
-            while !remaining.is_empty() {
-                let (reference, watcher) = remaining.swap_remove(0);
-                assert!(
-                    receiver
-                        .send_queued_monitor_noproc(&DreamRef::external(reference.clone()))
-                        .await
-                        .expect("send queued duplicate name noproc reply"),
-                    "each appended duplicate is removed once"
-                );
-                responses.push((reference, watcher));
-            }
-            assert!(receiver.dist_monitors.is_empty(), "duplicate replies retire all rows");
-            responses
-        }
-    };
-
-    let barrier_target = DreamPid::external(ids.local_wire.clone());
-    receiver
-        .send_link(&fixture.target, &barrier_target)
-        .await
-        .expect("send final monitor workload barrier");
-    flush_pending(&mut receiver, Instant::now() + WORKLOAD_DEADLINE).await;
-    receiver.dist_links.remove_local(&fixture.target);
-    assert!(receiver.dist_links.is_empty(), "barrier link is retired");
-    receive_monitor_exits(
-        &mut sender,
-        &ids,
-        &fixture.target,
-        &responses,
-        &name,
-        &reason,
-        &mut digest,
-    )
-    .await;
-
-    println!(
-        "row={} population={} admitted={} bound={} completed={}",
-        workload.label(),
-        population,
-        population,
-        if matches!(workload, InboundMonitorWorkload::BindThenExit) {
-            population
+    for round in 0..rounds {
+        let fixture = admit_inbound_monitors(
+            &mut sender,
+            &mut receiver,
+            &ids,
+            &mut context,
+            population,
+            matches!(workload, InboundMonitorWorkload::DuplicateNameReply),
+            workload.is_pid_target(),
+        )
+        .await;
+        total_admitted += fixture.records.len();
+        if rounds == 1 {
+            digest = fixture.digest;
         } else {
-            0
-        },
-        responses.len()
-    );
-    println!(
-        "work_digest=inbound-monitor-{}-{population}-{digest:016x}",
-        workload.label()
-    );
+            digest_u32(&mut digest, round);
+            digest_bytes(&mut digest, &fixture.digest.to_be_bytes());
+        }
+
+        let reason = match workload {
+            InboundMonitorWorkload::BindThenExit
+            | InboundMonitorWorkload::PidDemonitorThenExit
+            | InboundMonitorWorkload::SteadyNameBindThenExit => Atom::known("normal"),
+            InboundMonitorWorkload::MissingNameReply
+            | InboundMonitorWorkload::DuplicateNameReply => Atom::known("noproc"),
+        };
+        let reason = EtfTerm::Atom(reason);
+
+        let responses = match workload {
+            InboundMonitorWorkload::BindThenExit
+            | InboundMonitorWorkload::SteadyNameBindThenExit => {
+                if fixture.records.is_empty() {
+                    let missing = ErlRef::new(ids.local_wire.node().clone(), 1, &[u32::MAX])
+                        .expect("valid absent monitor ref");
+                    assert!(
+                        !receiver.bind_inbound_name_monitor(&missing, context.target.clone()),
+                        "an empty table does not bind an absent name monitor"
+                    );
+                }
+                for (reference, _) in &fixture.records {
+                    assert!(
+                        receiver.bind_inbound_name_monitor(reference, context.target.clone()),
+                        "the scheduler-selected name ref binds through PeerConnection"
+                    );
+                }
+                total_bound += fixture.records.len();
+                receiver
+                    .notify_local_exit(&context.target, &reason, None)
+                    .await
+                    .expect("notify bound monitor owners on local exit");
+                assert!(
+                    receiver.dist_monitors.is_empty(),
+                    "local exit retires bound rows"
+                );
+                fixture.records.clone()
+            }
+            InboundMonitorWorkload::PidDemonitorThenExit => {
+                let removed_index = fixture.records.len() / 2;
+                let (reference, watcher) = &fixture.records[removed_index];
+                demonitor_inbound_monitor(
+                    &mut sender,
+                    &mut receiver,
+                    &mut context,
+                    reference,
+                    watcher,
+                    population - 1,
+                )
+                .await;
+                total_demonitored += 1;
+                digest_bytes(&mut digest, &[0xd]);
+                digest_ref(&mut digest, reference);
+                let responses: Vec<_> = fixture
+                    .records
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != removed_index)
+                    .map(|(_, record)| record.clone())
+                    .collect();
+                receiver
+                    .notify_local_exit(&context.target, &reason, None)
+                    .await
+                    .expect("exit the remaining PID-monitored target");
+                assert!(
+                    receiver.dist_monitors.is_empty(),
+                    "local exit retires remaining PID monitor rows"
+                );
+                responses
+            }
+            InboundMonitorWorkload::MissingNameReply => {
+                for (reference, _) in &fixture.records {
+                    assert!(
+                        receiver
+                            .send_queued_monitor_noproc(&DreamRef::external(reference.clone()))
+                            .await
+                            .expect("send queued name noproc reply"),
+                        "the queued monitor ref is removed exactly once"
+                    );
+                }
+                assert!(receiver.dist_monitors.is_empty(), "noproc replies retire rows");
+                fixture.records.clone()
+            }
+            InboundMonitorWorkload::DuplicateNameReply => {
+                let mut remaining = fixture.records.clone();
+                let mut responses = Vec::with_capacity(remaining.len());
+                while !remaining.is_empty() {
+                    let (reference, watcher) = remaining.swap_remove(0);
+                    assert!(
+                        receiver
+                            .send_queued_monitor_noproc(&DreamRef::external(reference.clone()))
+                            .await
+                            .expect("send queued duplicate name noproc reply"),
+                        "each appended duplicate is removed once"
+                    );
+                    responses.push((reference, watcher));
+                }
+                assert!(receiver.dist_monitors.is_empty(), "duplicate replies retire all rows");
+                responses
+            }
+        };
+
+        total_completed += responses.len();
+        let barrier_target = DreamPid::external(ids.local_wire.clone());
+        receiver
+            .send_link(&context.target, &barrier_target)
+            .await
+            .expect("send final monitor workload barrier");
+        flush_pending(&mut receiver, Instant::now() + WORKLOAD_DEADLINE).await;
+        receiver.dist_links.remove_local(&context.target);
+        assert!(receiver.dist_links.is_empty(), "barrier link is retired");
+        receive_monitor_exits(
+            &mut sender,
+            &ids,
+            &context.target.to_erly(),
+            &responses,
+            &monitor_target,
+            &reason,
+            &mut digest,
+        )
+        .await;
+        assert!(receiver.dist_monitors.is_empty(), "cohort leaves no receiver rows");
+        assert!(
+            sender.local_monitors.len() <= population,
+            "reused refs keep sender-side bookkeeping bounded across cohorts"
+        );
+    }
+
+    if matches!(workload, InboundMonitorWorkload::SteadyNameBindThenExit) {
+        println!(
+            "row={} population={} rounds={} admitted={} bound={} completed={}",
+            workload.label(),
+            population,
+            rounds,
+            total_admitted,
+            total_bound,
+            total_completed
+        );
+        println!(
+            "work_digest=inbound-monitor-{}-{population}-{rounds}-{digest:016x}",
+            workload.label()
+        );
+    } else if matches!(workload, InboundMonitorWorkload::PidDemonitorThenExit) {
+        println!(
+            "row={} population={} admitted={} demonitored={} completed={}",
+            workload.label(), population, total_admitted, total_demonitored, total_completed
+        );
+        println!(
+            "work_digest=inbound-monitor-{}-{population}-{digest:016x}",
+            workload.label()
+        );
+    } else {
+        println!(
+            "row={} population={} admitted={} bound={} completed={}",
+            workload.label(),
+            population,
+            total_admitted,
+            total_bound,
+            total_completed
+        );
+        println!(
+            "work_digest=inbound-monitor-{}-{population}-{digest:016x}",
+            workload.label()
+        );
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -702,6 +917,8 @@ async fn main() {
         "monitor-bind-exit" => Some(InboundMonitorWorkload::BindThenExit),
         "monitor-noproc" => Some(InboundMonitorWorkload::MissingNameReply),
         "monitor-duplicate-noproc" => Some(InboundMonitorWorkload::DuplicateNameReply),
+        "monitor-pid-demonitor-exit" => Some(InboundMonitorWorkload::PidDemonitorThenExit),
+        "monitor-steady-bind-exit" => Some(InboundMonitorWorkload::SteadyNameBindThenExit),
         _ => None,
     };
     if let Some(workload) = monitor_workload {
@@ -709,8 +926,12 @@ async fn main() {
             .next()
             .map(|value| value.parse::<usize>().expect("monitor population is an integer"))
             .expect("monitor workloads require a population argument");
+        let rounds = args
+            .next()
+            .map(|value| value.parse::<u32>().expect("cohort count is an integer"))
+            .unwrap_or(1);
         assert!(args.next().is_none(), "unexpected inbound-monitor arguments");
-        run_inbound_monitor_workload(workload, population).await;
+        run_inbound_monitor_workload(workload, population, rounds).await;
         return;
     }
 

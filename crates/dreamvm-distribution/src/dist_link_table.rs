@@ -1435,6 +1435,9 @@ mod tests {
         let should_insert = monitors
             .try_reserve_insert(&request_ref)
             .expect("one monitor seat is admitted");
+        assert!(should_insert);
+        assert_eq!(monitors.len(), 0, "reservation does not publish a row");
+        assert!(!monitors.contains(&request_ref));
         monitors.insert_prepared(
             request_ref.clone(),
             child.clone(),

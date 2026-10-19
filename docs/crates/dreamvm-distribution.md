@@ -181,7 +181,12 @@ retirement, swap-remove order, and wire fan-out order remain defined by the
 `Vec`. Prepared insertions reserve both containers before inbox publication;
 stable removals rebuild the derived map while retaining its existing capacity.
 This direct-crate comparison is maintainer-only and does not change the product
-default.
+default. Its fixed-work `exit_fanout` consumer exercises loopback name- and
+PID-target monitor admission, inbound `DEMONITOR_P` against a populated table,
+and repeated name-monitor cohorts on one peer pair. Each row validates inbox
+order, terminal frames, and an empty receiver table at the cohort barrier. The
+consumer measures the full command and covers one peer; it is not a TLS or
+cross-peer contention comparison.
 
 The per-peer local-origin link table uses a small vector and promotes to an
 ordered index set at 32 entries, then attempts to demote at two or fewer.
