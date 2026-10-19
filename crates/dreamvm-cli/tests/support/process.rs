@@ -37,6 +37,11 @@ pub struct BoundedChild {
 }
 
 impl BoundedChild {
+    /// The child's pid, which is also its process group.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     fn kill_group(&self) {
         let _ = rustix::process::kill_process_group(self.group, rustix::process::Signal::KILL);
     }
