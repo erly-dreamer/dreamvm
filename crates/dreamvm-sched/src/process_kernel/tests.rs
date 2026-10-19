@@ -11429,8 +11429,10 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 .residents
                 .publish_runtime_mailbox(&mut kernel.state, &pid, reservation)
         );
-        assert_eq!(kernel.with_resident(&pid, |process|
-            process.flags.message_queue_data_off_heap), Some(false));
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.flags.message_queue_data_off_heap),
+            Some(false)
+        );
         let term_lease = kernel.state.term_domain_lease();
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
         let value = source_heap.with_term_scope(|mut scope| {
@@ -11609,11 +11611,20 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                     drop(authority);
                     heap.with_term_ref(payload.unwrap(), |outer| {
                         assert_eq!(outer.tuple_arity().unwrap(), Some(1));
-                        outer.with_tuple_element(0, |inner| {
-                            assert_eq!(inner.tuple_arity().unwrap(), Some(1));
-                            assert_eq!(inner.with_tuple_element(0, |value| value.as_small()).unwrap(), Some(Some(7)));
-                        }).unwrap().unwrap();
-                    }).unwrap();
+                        outer
+                            .with_tuple_element(0, |inner| {
+                                assert_eq!(inner.tuple_arity().unwrap(), Some(1));
+                                assert_eq!(
+                                    inner
+                                        .with_tuple_element(0, |value| value.as_small())
+                                        .unwrap(),
+                                    Some(Some(7))
+                                );
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap();
                     assert!(heap.observation().old_len > 0);
                     assert!(!heap.has_persistent_literal_origins());
                 })

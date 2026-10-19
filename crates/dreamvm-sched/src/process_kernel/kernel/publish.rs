@@ -1797,14 +1797,9 @@ impl ProcessKernel {
                             disposition,
                         }
                     })
-                    .unwrap_or_else(|block| match block {
-                        crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease => Transaction::Retry {
-                            failure: ResidentMailboxPublicationFailure::RootInventory,
-                        },
-                        crate::resident_store::ResidentRootAuthorityBlock::Execution(_) => Transaction::Fatal {
-                            failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
-                            retirement_incident: false,
-                        },
+                    .unwrap_or(Transaction::Fatal {
+                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
+                        retirement_incident: false,
                     })
             }
             ResidentExecutionKind::Taskless => {
@@ -1895,13 +1890,17 @@ impl ProcessKernel {
                         }
                     })
                     .unwrap_or_else(|block| match block {
-                        crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease => Transaction::Retry {
-                            failure: ResidentMailboxPublicationFailure::RootInventory,
-                        },
-                        crate::resident_store::ResidentRootAuthorityBlock::Execution(_) => Transaction::Fatal {
-                            failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
-                            retirement_incident: false,
-                        },
+                        crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease => {
+                            Transaction::Retry {
+                                failure: ResidentMailboxPublicationFailure::RootInventory,
+                            }
+                        }
+                        crate::resident_store::ResidentRootAuthorityBlock::Execution(_) => {
+                            Transaction::Fatal {
+                                failure: ResidentMailboxPublicationFailure::UnsupportedExecution,
+                                retirement_incident: false,
+                            }
+                        }
                     })
             }
             ResidentExecutionKind::Fiber
