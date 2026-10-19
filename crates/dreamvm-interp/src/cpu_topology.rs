@@ -104,7 +104,7 @@ fn adjust_processor_nodes(coords: &mut [CpuCoord], no_nodes: usize) {
     if no_nodes <= 1 || coords.is_empty() {
         return;
     }
-    coords.sort_by(pn_cmp);
+    coords.sort_unstable_by(pn_cmp);
 
     let mut processor = -1;
     let mut node = -1;
@@ -177,7 +177,7 @@ impl CpuTopology {
     /// `adjust_processor_nodes`, sort into `cpu_cmp` order, numerate threads.
     fn from_raw(mut coords: Vec<CpuCoord>, no_nodes: usize) -> Self {
         adjust_processor_nodes(&mut coords, no_nodes);
-        coords.sort_by(cpu_cmp);
+        coords.sort_unstable_by(cpu_cmp);
         numerate_threads(&mut coords);
         CpuTopology { coords }
     }

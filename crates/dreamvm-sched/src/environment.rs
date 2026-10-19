@@ -266,11 +266,14 @@ impl SharedHaltCell {
         kind: HaltKind,
     ) -> bool {
         use dreamvm_bif_erlang::lifecycle::HaltAction;
-        let dreamvm_interp::SelectedInitStopPublication {
-            action,
-            heart_source,
-            heart,
-        } = publication;
+        let dreamvm_interp::SelectedInitStopPublication { action, heart } = publication;
+        let (heart_pid, heart_source) = match heart {
+            Some((pid, recipe)) => (
+                Some(pid),
+                Some(dreamvm_node_substrate::SelectedHostSendSource::from_prepared_etf(recipe)),
+            ),
+            None => (None, None),
+        };
         let code = match &action {
             HaltAction::ExitCode(code) => *code,
             HaltAction::Abort | HaltAction::SloganExit(_) => 1,
@@ -286,10 +289,8 @@ impl SharedHaltCell {
         *retained = Some(PendingInitStop {
             init,
             action,
-            heart_source: Some(
-                dreamvm_node_substrate::SelectedHostSendSource::from_prepared_etf(heart_source),
-            ),
-            heart,
+            heart_source,
+            heart: heart_pid,
             heart_sent: false,
         });
         self.published
@@ -1390,9 +1391,11 @@ mod tests {
     ) -> dreamvm_interp::SelectedInitStopPublication {
         dreamvm_interp::SelectedInitStopPublication {
             action: dreamvm_bif_erlang::HaltAction::ExitCode(code),
-            heart_source: dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(init)
-                .expect("fixed original-init EXIT recipe"),
-            heart: None,
+            heart: Some((
+                init.clone(),
+                dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(init)
+                    .expect("fixed original-init EXIT recipe"),
+            )),
         }
     }
 

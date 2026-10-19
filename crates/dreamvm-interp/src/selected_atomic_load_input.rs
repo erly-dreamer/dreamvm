@@ -3,30 +3,26 @@
 use super::selected_atomic_load::AtomicLoadPart;
 use super::{ResidentStatelessBifFailure, with_selected_resident_term};
 use dreamvm_process::ProcessTermContext;
-use dreamvm_term::{ExecutionWord, LexicalTermClass, OwnedTermRolePath, RegionSetTermRef};
+use dreamvm_term::{ExecutionWord, LexicalTermClass, RegionSetTermRef};
 
 type Failure = ResidentStatelessBifFailure;
 
 pub(super) fn decode_part(
     context: &ProcessTermContext<'_>,
     word: ExecutionWord,
-    path: OwnedTermRolePath,
     mut charge: impl FnMut(usize),
 ) -> Result<Option<AtomicLoadPart>, Failure> {
     charge(1);
-    with_selected_resident_term(context, word, |item| {
-        Ok(decode_part_ref(item, path, &mut charge))
-    })
-    .map_err(|_| Failure::ForeignOperand)?
+    with_selected_resident_term(context, word, |item| Ok(decode_part_ref(item, &mut charge)))
+        .map_err(|_| Failure::ForeignOperand)?
 }
 
 fn decode_part_ref(
     item: RegionSetTermRef<'_>,
-    path: OwnedTermRolePath,
     charge: &mut impl FnMut(usize),
 ) -> Result<Option<AtomicLoadPart>, Failure> {
     if let Some(module) = item.as_atom().map_err(|_| Failure::ForeignOperand)? {
-        return Ok(Some(AtomicLoadPart::Module { module, path }));
+        return Ok(Some(AtomicLoadPart::Module { module }));
     }
     if item.tuple_arity().map_err(|_| Failure::ForeignOperand)? != Some(3) {
         return Ok(None);
@@ -74,11 +70,8 @@ fn decode_part_ref(
     bytes
         .try_reserve_exact(binary_len)
         .map_err(|_| Failure::HolderAllocation)?;
-    let filename = path.tuple_field(1).map_err(|_| Failure::HolderAllocation)?;
     Ok(Some(AtomicLoadPart::Binary {
         module,
-        path,
-        filename,
         binary_len,
         bytes,
     }))

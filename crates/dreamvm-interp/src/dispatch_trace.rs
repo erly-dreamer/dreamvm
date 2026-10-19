@@ -312,22 +312,25 @@ pub(crate) fn trace_selected_send(site: &str, from: u64, args: BifArgs<'_>) {
         .with_term_ref_pair(0, 1, |to, msg| {
             (send_target_summary(to), payload_summary(msg))
         })
-        .unwrap_or_else(|_| ("term".to_owned(), "term".to_owned()));
+        .unwrap_or((
+            std::borrow::Cow::Borrowed("term"),
+            std::borrow::Cow::Borrowed("term"),
+        ));
     tracing::trace!(target: "dreamvm_interp::send", site, from, to = %to, msg = %msg, "send");
 }
 
-fn send_target_summary(to: TermRef<'_>) -> String {
+fn send_target_summary(to: TermRef<'_>) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match to.class() {
         Ok(LexicalTermClass::Pid) => to
             .with_pid(|pid| format!("pid<{}>", pid.id()))
             .ok()
             .flatten()
-            .unwrap_or_else(|| "pid".to_owned()),
-        Ok(LexicalTermClass::Atom) => to
-            .as_atom()
-            .ok()
-            .flatten()
-            .map_or_else(|| "term".to_owned(), |atom| format!("name:{atom}")),
+            .map_or_else(|| Cow::Borrowed("pid"), Cow::Owned),
+        Ok(LexicalTermClass::Atom) => to.as_atom().ok().flatten().map_or_else(
+            || Cow::Borrowed("term"),
+            |atom| Cow::Owned(format!("name:{atom}")),
+        ),
         Ok(LexicalTermClass::Tuple { arity: 2 }) => {
             let name = to
                 .with_tuple_element(0, |value| value.as_atom())
@@ -342,30 +345,30 @@ fn send_target_summary(to: TermRef<'_>) -> String {
                 .and_then(Result::ok)
                 .flatten();
             match (name, node) {
-                (Some(name), Some(node)) => format!("name:{name}@{node}"),
-                _ => "tuple/2".to_owned(),
+                (Some(name), Some(node)) => Cow::Owned(format!("name:{name}@{node}")),
+                _ => Cow::Borrowed("tuple/2"),
             }
         }
-        Ok(LexicalTermClass::Reference) => "alias".to_owned(),
-        Ok(LexicalTermClass::Port) => "port".to_owned(),
+        Ok(LexicalTermClass::Reference) => Cow::Borrowed("alias"),
+        Ok(LexicalTermClass::Port) => Cow::Borrowed("port"),
         _ => payload_summary(to),
     }
 }
 
-fn payload_summary(value: TermRef<'_>) -> String {
+fn payload_summary(value: TermRef<'_>) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match value.class() {
-        Ok(LexicalTermClass::Integer) => "integer".to_owned(),
-        Ok(LexicalTermClass::Float) => "float".to_owned(),
-        Ok(LexicalTermClass::Atom) => value
-            .as_atom()
-            .ok()
-            .flatten()
-            .map_or_else(|| "term".to_owned(), |atom| format!("atom:{atom}")),
-        Ok(LexicalTermClass::Reference) => "ref".to_owned(),
-        Ok(LexicalTermClass::Function) => "fun".to_owned(),
-        Ok(LexicalTermClass::Port) => "port".to_owned(),
-        Ok(LexicalTermClass::Resource) => "resource".to_owned(),
-        Ok(LexicalTermClass::Pid) => "pid".to_owned(),
+        Ok(LexicalTermClass::Integer) => Cow::Borrowed("integer"),
+        Ok(LexicalTermClass::Float) => Cow::Borrowed("float"),
+        Ok(LexicalTermClass::Atom) => value.as_atom().ok().flatten().map_or_else(
+            || Cow::Borrowed("term"),
+            |atom| Cow::Owned(format!("atom:{atom}")),
+        ),
+        Ok(LexicalTermClass::Reference) => Cow::Borrowed("ref"),
+        Ok(LexicalTermClass::Function) => Cow::Borrowed("fun"),
+        Ok(LexicalTermClass::Port) => Cow::Borrowed("port"),
+        Ok(LexicalTermClass::Resource) => Cow::Borrowed("resource"),
+        Ok(LexicalTermClass::Pid) => Cow::Borrowed("pid"),
         Ok(LexicalTermClass::Tuple { arity }) => {
             let head = if arity == 0 {
                 None
@@ -378,17 +381,17 @@ fn payload_summary(value: TermRef<'_>) -> String {
                     .flatten()
             };
             head.map_or_else(
-                || format!("tuple/{arity}"),
-                |head| format!("tuple/{arity}:{head}"),
+                || Cow::Owned(format!("tuple/{arity}")),
+                |head| Cow::Owned(format!("tuple/{arity}:{head}")),
             )
         }
-        Ok(LexicalTermClass::Map { .. }) => "map".to_owned(),
-        Ok(LexicalTermClass::Nil) => "[]".to_owned(),
-        Ok(LexicalTermClass::ListCell) => "list".to_owned(),
+        Ok(LexicalTermClass::Map { .. }) => Cow::Borrowed("map"),
+        Ok(LexicalTermClass::Nil) => Cow::Borrowed("[]"),
+        Ok(LexicalTermClass::ListCell) => Cow::Borrowed("list"),
         Ok(LexicalTermClass::Binary { bit_len }) if bit_len % 8 == 0 => {
-            format!("binary/{}", bit_len / 8)
+            Cow::Owned(format!("binary/{}", bit_len / 8))
         }
-        _ => "term".to_owned(),
+        _ => Cow::Borrowed("term"),
     }
 }
 

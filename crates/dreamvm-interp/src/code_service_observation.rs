@@ -551,8 +551,10 @@ impl CodeServiceObservation {
         let row = self.row(kind);
         self.add(&row.submissions, 1);
         self.add(&row.requested_modules, requested_modules);
-        row.max_requested_module_batch
-            .fetch_max(requested_modules, Ordering::Relaxed);
+        if requested_modules > 0 {
+            row.max_requested_module_batch
+                .fetch_max(requested_modules, Ordering::Relaxed);
+        }
         CodeServiceObservationTicket {
             kind,
             whole: self.start_timer(),
@@ -620,8 +622,10 @@ impl CodeServiceObservation {
         self.record_duration(&row.preparation_ns, &row.max_preparation_ns, timer);
         let prepared_modules = usize_u64(prepared_modules);
         self.add(&row.prepared_modules, prepared_modules);
-        row.max_prepared_module_batch
-            .fetch_max(prepared_modules, Ordering::Relaxed);
+        if prepared_modules > 0 {
+            row.max_prepared_module_batch
+                .fetch_max(prepared_modules, Ordering::Relaxed);
+        }
         if failed {
             self.add(&row.preparation_failures, 1);
         }
@@ -690,6 +694,9 @@ impl CodeServiceObservation {
     }
 
     fn add(&self, value: &AtomicU64, amount: u64) {
+        if amount == 0 {
+            return;
+        }
         if value
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 old.checked_add(amount).or(Some(u64::MAX))

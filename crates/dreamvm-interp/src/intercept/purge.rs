@@ -317,17 +317,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.callable_purge_token.take();
             return Some(PurgeStart::Busy);
         }
+        let mut next_pending = 0usize;
         let future: dreamvm_process::TrapFuture = Box::pin(async move {
             std::future::poll_fn(move |context| {
                 use std::future::Future;
-                if poll_cells
-                    .iter_mut()
-                    .all(|wait| Future::poll(std::pin::Pin::new(wait), context).is_ready())
-                {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
+                while next_pending < poll_cells.len() {
+                    let wait = &mut poll_cells[next_pending];
+                    if Future::poll(std::pin::Pin::new(wait), context).is_pending() {
+                        return std::task::Poll::Pending;
+                    }
+                    next_pending += 1;
                 }
+                std::task::Poll::Ready(())
             })
             .await;
             dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(|builder| {
@@ -698,7 +699,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         exit_watch.retain_live(&mut completion.in_flight);
 
         if completion.in_flight.is_empty() && !completion.waiting.is_empty() {
-            let mut batch = Vec::with_capacity(MAX_OUTSTANDING_KILLS);
+            let mut batch = std::mem::take(&mut completion.in_flight);
+            if batch.capacity() < MAX_OUTSTANDING_KILLS {
+                batch.reserve(MAX_OUTSTANDING_KILLS - batch.len());
+            }
             while batch.len() < MAX_OUTSTANDING_KILLS {
                 let Some(pid) = completion.waiting.pop_front() else {
                     break;
@@ -716,9 +720,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                     Err(()) => {
-                        for pid in batch.iter().rev() {
-                            completion.waiting.push_front(pid.clone());
+                        while let Some(pid) = batch.pop() {
+                            completion.waiting.push_front(pid);
                         }
+                        completion.in_flight = batch;
                         assert!(ctx.resident_ops.install_pending_purge_scan(&self_erl, scan));
                         return Err(Self::selected_purge_retry_future());
                     }

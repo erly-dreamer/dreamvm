@@ -536,16 +536,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.resident_put_record.is_some() {
             return Err(PutRecordMaterializationFailure::StaleRequest.into());
         }
-        let activated_count = activated.len();
-        let mut exact_activated = Vec::new();
-        exact_activated
-            .try_reserve_exact(activated_count)
-            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        if exact_activated.capacity() != activated_count {
+        if existing_inputs.capacity() != existing_inputs.len()
+            || activated.capacity() != activated.len()
+        {
             return Err(PutRecordMaterializationFailure::HolderAllocation.into());
         }
-        exact_activated.extend(activated);
-        let activated = exact_activated;
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| PutRecordMaterializationFailure::DestinationReservation)?;
@@ -553,19 +548,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ip
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::DestinationReservation)?;
-        let existing_input_count = existing_inputs.len();
-        let value_count = existing_input_count
-            .checked_add(1)
+        let existing_input_count = existing_inputs
+            .len()
+            .checked_sub(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(value_count)
-            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        values.extend(existing_inputs);
-        values.push(self.nil_word);
-        if values.capacity() != value_count {
-            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-        }
         let generation = self
             .next_resident_put_record_generation
             .ok_or(PutRecordMaterializationFailure::GenerationExhausted)?;
@@ -583,7 +569,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             definition_owner: definition_owner.as_ref().map(|owner| owner.shared()),
             existing_input_count,
             kind,
-            values: values.into_boxed_slice(),
+            values: existing_inputs.into_boxed_slice(),
             ready: false,
         });
         Err(InterpError::PutRecordMaterializationRequested {

@@ -178,9 +178,8 @@ pub use intercept::service_intercepts::{
     InitArgs, InitStartedGate, ProcessCodeScan, scan_process_code,
 };
 use intercept::service_intercepts::{
-    InitGetArgumentAnswer, NetKernelResultAnswer, SelectedInitStopDecodeFailure,
-    SystemInfoSequentialTracerAnswer, do_hibernate0, do_hibernate3, resolve_dream_root,
-    resolve_hibernate3, runtime_bif_may_intercept,
+    InitGetArgumentAnswer, NetKernelResultAnswer, SystemInfoSequentialTracerAnswer, do_hibernate0,
+    do_hibernate3, resolve_dream_root, resolve_hibernate3, runtime_bif_may_intercept,
 };
 #[cfg(test)]
 use intercept::service_intercepts::{code_module_status, read_module_for_code_api};
@@ -5051,27 +5050,8 @@ enum HibernateSetup {
 pub struct SelectedInitStopPublication {
     /// Original validated final halt action.
     pub action: dreamvm_bif_erlang::HaltAction,
-    /// Fixed heart EXIT source admitted before any stop effect.
-    pub heart_source: dreamvm_etf::SelectedEtfTermBuildRecipe,
-    /// Exact kernel heart identity recorded by the real boot driver.
-    pub heart: Option<dreamvm_term::Pid>,
-}
-
-fn selected_init_stop_heart_source(
-    init: &dreamvm_term::Pid,
-    domain: &dreamvm_term::VmIdentityDomain,
-) -> Result<dreamvm_etf::SelectedEtfTermBuildRecipe, SelectedInitStopDecodeFailure> {
-    if init.local_parts(domain).is_none() {
-        return Err(SelectedInitStopDecodeFailure::Projection);
-    }
-    dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(init).map_err(
-        |failure| match failure {
-            dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation => {
-                SelectedInitStopDecodeFailure::Allocation
-            }
-            _ => SelectedInitStopDecodeFailure::Projection,
-        },
-    )
+    /// Exact kernel heart identity and fixed shutdown recipe recorded by the real boot driver.
+    pub heart: Option<(dreamvm_term::Pid, dreamvm_etf::SelectedEtfTermBuildRecipe)>,
 }
 
 /// Root-free answer for an interpreter compatibility route which needs one
@@ -5095,7 +5075,7 @@ enum ResidentCompatibilityBuildAnswer {
     TupleAtomNil(erly_symbols::Atom),
     OkStringList(Arc<[String]>),
     LoaderStringList(Option<Arc<[String]>>),
-    FileBytes(Option<Arc<[u8]>>),
+    FileBytes(Option<Arc<Vec<u8>>>),
     VirtualFileInfo {
         info: Option<dreamvm_bif_file::VirtualFileInfo>,
         bare_error: bool,
@@ -8202,7 +8182,8 @@ impl ModuleDispatchTable {
                 .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
         }
 
-        let mut next = self.clone();
+        let mut staged: [Option<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
+            MODULE_DISPATCH_SHARD_COUNT] = std::array::from_fn(|_| None);
         for shard in 0..MODULE_DISPATCH_SHARD_COUNT {
             if !changed[shard] {
                 continue;
@@ -8223,22 +8204,37 @@ impl ModuleDispatchTable {
                         .map(|(module, owner)| (module.clone(), Arc::clone(owner))),
                 );
             }
-            for (module, owner) in additions
-                .iter()
-                .filter(|(module, _)| dispatch_shard(module) == shard)
-            {
-                if bucket.insert(module.clone(), Arc::clone(owner)).is_none() {
-                    next.len = next
-                        .len
-                        .checked_add(1)
-                        .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
-                }
-            }
-            next.buckets[shard] = Some(
-                triomphe::Arc::try_new(bucket).map_err(|_| ModuleDispatchTableError::Allocation)?,
-            );
+            staged[shard] = Some(bucket);
         }
-        Ok(next)
+
+        let mut next_len = self.len;
+        for (module, owner) in additions {
+            let shard = dispatch_shard(module);
+            let bucket = staged[shard].as_mut().expect("staged bucket initialized");
+            if bucket.insert(module.clone(), Arc::clone(owner)).is_none() {
+                next_len = next_len
+                    .checked_add(1)
+                    .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
+            }
+        }
+
+        let mut next_buckets: [Option<ModuleDispatchBucket>; MODULE_DISPATCH_SHARD_COUNT] =
+            std::array::from_fn(|_| None);
+        for shard in 0..MODULE_DISPATCH_SHARD_COUNT {
+            if let Some(bucket) = staged[shard].take() {
+                next_buckets[shard] = Some(
+                    triomphe::Arc::try_new(bucket)
+                        .map_err(|_| ModuleDispatchTableError::Allocation)?,
+                );
+            } else {
+                next_buckets[shard] = self.buckets[shard].clone();
+            }
+        }
+
+        Ok(Self {
+            buckets: next_buckets,
+            len: next_len,
+        })
     }
 
     /// Build the removal successor used after CodeServer has committed a
@@ -8253,14 +8249,21 @@ impl ModuleDispatchTable {
         if bucket.remove(module).is_none() {
             return self.clone();
         }
-        let mut next = self.clone();
-        next.len -= 1;
-        next.buckets[shard] = if bucket.is_empty() {
-            None
-        } else {
-            Some(triomphe::Arc::new(bucket))
-        };
-        next
+        let mut next_buckets: [Option<ModuleDispatchBucket>; MODULE_DISPATCH_SHARD_COUNT] =
+            std::array::from_fn(|s| {
+                if s == shard {
+                    None
+                } else {
+                    self.buckets[s].clone()
+                }
+            });
+        if !bucket.is_empty() {
+            next_buckets[shard] = Some(triomphe::Arc::new(bucket));
+        }
+        Self {
+            buckets: next_buckets,
+            len: self.len - 1,
+        }
     }
 }
 
@@ -9096,8 +9099,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let mut dump = Vec::new();
         let mut written = 0;
-        let mut append = |frame: Option<(Atom, Atom, u32)>| -> Result<(), InterpError> {
-            if written == dreamvm_error::DEFAULT_BACKTRACE_SIZE {
+        let mut append = |written: &mut usize,
+                          frame: Option<(Atom, Atom, u32)>|
+         -> Result<(), InterpError> {
+            if *written == dreamvm_error::DEFAULT_BACKTRACE_SIZE {
                 return Ok(());
             }
             if let Some((module, function, arity)) = frame {
@@ -9125,13 +9130,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     resume_ip: self.ip,
                     allocation_retry: true,
                 })?;
-                written += 1;
+                *written += 1;
             }
             Ok(())
         };
-        append(mfa(current, self.ip))?;
+        append(&mut written, mfa(current, self.ip))?;
         let mut active = None;
         for frame in self.call_stack.iter().rev() {
+            if written >= dreamvm_error::DEFAULT_BACKTRACE_SIZE && (!tail_call || caller.is_some())
+            {
+                break;
+            }
             if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
                 || frame
                     .return_trace
@@ -9168,7 +9177,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if tail_call && caller.is_none() {
                 caller = frame.clone();
             }
-            append(frame)?;
+            append(&mut written, frame)?;
+            if written >= dreamvm_error::DEFAULT_BACKTRACE_SIZE && (!tail_call || caller.is_some())
+            {
+                break;
+            }
         }
         Ok((caller, dump))
     }
@@ -13822,19 +13835,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     allocation_retry: true,
                 })?;
             let mut stack_depth = 0;
+            let mut has_program = false;
             for route in &routes {
                 if let dreamvm_trace::registry::SelectedCallTracePattern::Program(program) =
                     &route.pattern
                 {
+                    has_program = true;
                     let program = program
                         .downcast_arc::<SelectedTraceMatchProgram>()
                         .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
                     stack_depth = stack_depth.max(program.backtrace_depth());
                 }
             }
-            let (caller_line, stack_frames) =
-                self.capture_selected_call_frames(tail_call, stack_depth)?;
-            let (caller_mfa, process_dump) = self.capture_selected_call_context(tail_call)?;
+            let (caller_line, stack_frames) = if has_program {
+                self.capture_selected_call_frames(tail_call, stack_depth)?
+            } else {
+                (None, Vec::new())
+            };
+            let (caller_mfa, process_dump) = if has_program {
+                self.capture_selected_call_context(tail_call)?
+            } else {
+                (None, Vec::new())
+            };
             let generation = self
                 .process
                 .next_selected_call_trace_generation
@@ -15357,58 +15379,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else if matches!(func_name, "add_paths" | "add_pathsa" | "add_pathsz") {
                 // Invalid directory elements are handled by code.beam's
                 // normalize_paths; improper outer lists retain its exact frame.
-                let paths = decode_selected_code_paths(terms, self.process.x_regs[0]).ok()??;
-                let count = paths.len();
-                let mut paths = paths.into_iter();
-                let mut normalized = Vec::new();
-                normalized.try_reserve_exact(count).ok()?;
-                with_selected_resident_term(terms, self.process.x_regs[0], |list| {
-                    let mut failed = false;
-                    let visit = list
-                        .visit_list(usize::MAX, |item| {
-                            let RegionSetListItem::Element(value) = item else {
-                                return false;
-                            };
-                            let Some(path) = paths.next() else {
-                                failed = true;
-                                return false;
-                            };
-                            let path = match value.as_atom() {
-                                Ok(Some(_)) => path,
-                                Ok(None) => match path
-                                    .into_os_string()
-                                    .into_string()
-                                    .ok()
-                                    .and_then(normalize_directory)
-                                {
-                                    Some(path) => path,
-                                    None => {
-                                        failed = true;
-                                        return false;
-                                    }
-                                },
-                                Err(_) => {
-                                    failed = true;
-                                    return false;
-                                }
-                            };
-                            normalized.push(path);
-                            true
-                        })
-                        .map_err(|_| ())?;
-                    if failed
-                        || !matches!(visit, RegionSetListVisit::Proper { .. })
-                        || paths.next().is_some()
-                    {
-                        return Err(());
-                    }
-                    Ok(())
-                })
-                .ok()?;
-                CodeServiceOperation::AddPaths {
-                    paths: normalized,
-                    prepend,
-                }
+                let paths =
+                    decode_selected_code_paths(terms, self.process.x_regs[0], normalize_directory)
+                        .ok()??;
+                CodeServiceOperation::AddPaths { paths, prepend }
             } else {
                 // Single-directory public guards accept lists, not atoms or binaries.
                 let path = decode_selected_charlist(terms, self.process.x_regs[0]).ok()?;
@@ -15472,8 +15446,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 // OTP normalize_paths/3 walks the entire proper list. Invalid
                 // directory elements return a value without contacting the
-                // code server; an improper outer list stays in code.beam.
-                Some(decode_selected_code_paths(terms, self.process.x_regs[0]).ok()?)
+                Some(
+                    decode_selected_code_paths(terms, self.process.x_regs[0], |path| {
+                        Some(std::path::PathBuf::from(path))
+                    })
+                    .ok()?,
+                )
             } else {
                 None
             };

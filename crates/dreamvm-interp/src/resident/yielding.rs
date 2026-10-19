@@ -443,21 +443,20 @@ impl ResidentYieldingMapSnapshotSlab {
                     .map(|generation| (index, generation))
             })
         {
-            self.slots[index] = ResidentYieldingMapSnapshotSlot {
-                generation,
-                map: Some(map),
-                direction,
-                role,
-                checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial(),
-                position: 0,
-                order,
-                semantic_roots: Vec::new(),
-                semantic_root_admission: None,
-                semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
-                ready_entry: None,
-                ready_has_more: None,
-                postcollection_source_category_ordinal: None,
-            };
+            let slot = &mut self.slots[index];
+            slot.generation = generation;
+            slot.map = Some(map);
+            slot.direction = direction;
+            slot.role = role;
+            slot.checkpoint = dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint::initial();
+            slot.position = 0;
+            slot.order = order;
+            slot.semantic_roots.clear();
+            slot.semantic_root_admission = None;
+            slot.semantics.clear();
+            slot.ready_entry = None;
+            slot.ready_has_more = None;
+            slot.postcollection_source_category_ordinal = None;
             return Ok(dreamvm_error::YieldingMapSnapshotId::from_resident_parts(
                 self.wrapper_generation,
                 index,

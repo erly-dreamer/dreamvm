@@ -1369,6 +1369,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(result.and_then(|()| self.finish_resident_stateless_bif_replay()));
             }
             if func_name == "code_path_choice" && arity == 0 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
                 // init.erl accepts only one occurrence with one exact value.
                 let relaxed = self
                     .proc_ctx
@@ -1385,19 +1401,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         "strict"
                     }));
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-                let site = if is_tail {
-                    ResidentStatelessBifSite::CallExtOnly
-                } else {
-                    ResidentStatelessBifSite::CallExt
-                };
                 return Some(
                     self.process
-                        .prepare_selected_compatibility_build(
-                            site,
-                            is_tail,
-                            self.cur_module.owner().dispatch_borrow(),
-                            answer,
-                        )
+                        .prepare_selected_compatibility_build(site, is_tail, owner, answer)
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
                 );
             }
@@ -1521,6 +1527,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
             if query_name == "get_plain_arguments" && arity == 0 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
                 // The private relay reply keeps the original binary-string
                 // protocol; the public bare fallback returns final charlists.
                 let arguments: Arc<[String]> =
@@ -1529,17 +1551,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         |args| Arc::from(args.plain_arguments.clone()),
                     );
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-                let site = if is_tail {
-                    ResidentStatelessBifSite::CallExtOnly
-                } else {
-                    ResidentStatelessBifSite::CallExt
-                };
                 return Some(
                     self.process
                         .prepare_selected_compatibility_build(
                             site,
                             is_tail,
-                            self.cur_module.owner().dispatch_borrow(),
+                            owner,
                             if private_query.is_some() {
                                 ResidentCompatibilityBuildAnswer::InitPlainArguments(arguments)
                             } else {
@@ -1550,6 +1567,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
             if query_name == "get_arguments" && arity == 0 {
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                if self
+                    .process
+                    .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
+                {
+                    return Some(
+                        self.process
+                            .replay_selected_compatibility_build(site, is_tail, owner)
+                            .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                    );
+                }
                 let entries = {
                     let ctx = self.proc_ctx.as_deref()?;
                     let root = ctx
@@ -1570,17 +1603,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )
                 };
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-                let site = if is_tail {
-                    ResidentStatelessBifSite::CallExtOnly
-                } else {
-                    ResidentStatelessBifSite::CallExt
-                };
                 return Some(
                     self.process
                         .prepare_selected_compatibility_build(
                             site,
                             is_tail,
-                            self.cur_module.owner().dispatch_borrow(),
+                            owner,
                             ResidentCompatibilityBuildAnswer::InitGetArguments(entries),
                         )
                         .and_then(|()| self.finish_resident_stateless_bif_replay()),
@@ -1588,6 +1616,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             if query_name != "get_argument" || arity != 1 {
                 return None;
+            }
+            let site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if self
+                .process
+                .selected_init_get_argument_replay_ready(site, is_tail, &owner.0)
+            {
+                return Some(
+                    self.process
+                        .replay_selected_init_get_argument(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
             }
             let answer = {
                 let ctx = self.proc_ctx.as_deref()?;
@@ -1618,19 +1662,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             };
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-            let site = if is_tail {
-                ResidentStatelessBifSite::CallExtOnly
-            } else {
-                ResidentStatelessBifSite::CallExt
-            };
             Some(
                 self.process
-                    .prepare_selected_init_get_argument(
-                        site,
-                        is_tail,
-                        self.cur_module.owner().dispatch_borrow(),
-                        answer,
-                    )
+                    .prepare_selected_init_get_argument(site, is_tail, owner, answer)
                     .and_then(|()| self.finish_resident_stateless_bif_replay()),
             )
         }
@@ -1874,9 +1908,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             } else {
                 ResidentCompatibilityBuildAnswer::FileBytes(
-                    code_path
-                        .embedded_read_file(virtual_path)
-                        .map(Arc::<[u8]>::from),
+                    code_path.embedded_read_file(virtual_path).map(Arc::new),
                 )
             }
         };
@@ -1965,9 +1997,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .read_file_from_primary_archive(virtual_path)
                             .or_else(|| code_path.embedded_read_file(virtual_path))
                     });
-                bytes.map(|bytes| {
-                    ResidentCompatibilityBuildAnswer::FileBytes(Some(Arc::<[u8]>::from(bytes)))
-                })
+                bytes
+                    .map(|bytes| ResidentCompatibilityBuildAnswer::FileBytes(Some(Arc::new(bytes))))
             }
             ("list_dir", 1) => {
                 let path = path.as_deref()?;
@@ -2250,6 +2281,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "application_controller" {
             return None;
         }
+        if !matches!((func_name, arity), ("get_env", 2 | 3)) {
+            return None;
+        }
         // Only intercept when ac_tab is NOT registered. When it is registered,
         // fall through to application_controller.beam for the real ETS lookup.
 
@@ -2337,15 +2371,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        let selected_answer = match (func_name, arity) {
-            ("set_cmd", 1) | ("clear_cmd", 0) => {
-                ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("ok"))
-            }
-            ("get_cmd", 0) => {
-                ResidentCompatibilityBuildAnswer::TupleAtomNil(erly_symbols::Atom::known("ok"))
-            }
-            _ => return None,
-        };
+        if !matches!(
+            (func_name, arity),
+            ("set_cmd", 1) | ("clear_cmd", 0) | ("get_cmd", 0)
+        ) {
+            return None;
+        }
 
         {
             let site = if is_tail {
@@ -2382,6 +2413,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         trace_call_ext_intercept(is_tail, module_name, func_name, arity);
+
+        let selected_answer = match (func_name, arity) {
+            ("set_cmd", 1) | ("clear_cmd", 0) => {
+                ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("ok"))
+            }
+            ("get_cmd", 0) => {
+                ResidentCompatibilityBuildAnswer::TupleAtomNil(erly_symbols::Atom::known("ok"))
+            }
+            _ => unreachable!(),
+        };
 
         {
             let site = if is_tail {
@@ -2884,22 +2925,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         };
-        // Both controls use the same preadmitted fixed source and action seat.
-        // Reboot has no Heart target, so completion retires that unused source
-        // outside the action guard without sending SHUT_DOWN.
-        let heart_source = match selected_init_stop_heart_source(
-            current.pid,
-            context.services.identity_domain(),
-        ) {
-            Ok(source) => source,
-            Err(SelectedInitStopDecodeFailure::Allocation) => {
-                self.save_dispatch_module();
-                self.process.fcalls = 0;
-                return Some(Err(InterpError::Yielded {
-                    resume_ip: self.process.ip,
-                }));
-            }
-            Err(_) => return Some(Err(ResidentStatelessBifFailure::Dispatch.into())),
+        if current
+            .pid
+            .local_parts(context.services.identity_domain())
+            .is_none()
+        {
+            return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+        }
+        let heart_pair = if let Some(heart_pid) = heart {
+            let recipe =
+                match dreamvm_etf::SelectedEtfTermBuildRecipe::for_shutdown_exit(current.pid) {
+                    Ok(recipe) => recipe,
+                    Err(dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation) => {
+                        self.save_dispatch_module();
+                        self.process.fcalls = 0;
+                        return Some(Err(InterpError::Yielded {
+                            resume_ip: self.process.ip,
+                        }));
+                    }
+                    Err(_) => return Some(Err(ResidentStatelessBifFailure::Dispatch.into())),
+                };
+            Some((heart_pid, recipe))
+        } else {
+            None
         };
         let prepared = self.process.prepare_selected_compatibility_build(
             resident_site,
@@ -2907,8 +2955,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             owner,
             ResidentCompatibilityBuildAnswer::InitStop(Some(SelectedInitStopPublication {
                 action,
-                heart_source,
-                heart,
+                heart: heart_pair,
             })),
         );
         if matches!(

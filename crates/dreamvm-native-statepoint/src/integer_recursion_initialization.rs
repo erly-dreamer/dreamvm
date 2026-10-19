@@ -1,7 +1,7 @@
 //! Shared bounded initialization authority for the real integer recursion compiler.
 use dreamvm_ir::{
-    CompilerExecutionIr, DreamModule, FrameTransfer, FunctionIr, Instruction, InstructionOffset,
-    InstructionSource, Operand, Register, XRegisterClobber,
+    CompilerExecutionIr, DreamModule, FrameTransfer, FunctionFacts, FunctionIr, Instruction,
+    InstructionOffset, InstructionSource, Operand, Register, XRegisterClobber,
 };
 use std::collections::VecDeque;
 use thiserror::Error;
@@ -125,6 +125,28 @@ impl IntegerRecursionInitialization {
     }
 }
 
+/// Borrowed initialization proof tied to an existing execution IR and facts.
+#[derive(Debug)]
+pub(crate) struct BorrowedIntegerRecursionInitialization<'a> {
+    execution: &'a CompilerExecutionIr,
+    states: Vec<Option<InitializedIntegerWords>>,
+}
+
+impl<'a> BorrowedIntegerRecursionInitialization<'a> {
+    /// Resolve only an exact source from this proof's original member.
+    pub fn at(&self, source: InstructionSource) -> Option<InitializedIntegerWords> {
+        let node = self.execution.instruction(source.offset)?;
+        if node.source != source {
+            return None;
+        }
+        let local = source
+            .offset
+            .index()
+            .checked_sub(self.execution.instruction_range().start.index())?;
+        self.states.get(local).copied().flatten()
+    }
+}
+
 /// Prove real term initialization using the module's exact outcome transfers.
 /// New Y frames are cleared even though Allocate declares syntactic definitions.
 ///
@@ -150,6 +172,7 @@ pub fn prove_integer_recursion_initialization(
 ///
 /// # Panics
 /// Panics only if an internal queued worklist node lacks its admitted state.
+#[cfg(test)]
 pub(crate) fn prove_term_control_initialization(
     module: &DreamModule,
     function: &FunctionIr,
@@ -157,12 +180,50 @@ pub(crate) fn prove_term_control_initialization(
     prove_initialization(module, function, true)
 }
 
+pub(crate) fn prove_term_control_initialization_with_facts<'a>(
+    module: &DreamModule,
+    function: &FunctionIr,
+    facts: &FunctionFacts,
+    execution: &'a CompilerExecutionIr,
+) -> Result<BorrowedIntegerRecursionInitialization<'a>, IntegerRecursionInitializationRejection> {
+    let canonical = module
+        .functions
+        .iter()
+        .find(|candidate| {
+            candidate.entry == function.entry
+                && candidate.name == function.name
+                && candidate.arity == function.arity
+        })
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let states = prove_initialization_dataflow(module, canonical, facts, true)?;
+    Ok(BorrowedIntegerRecursionInitialization { execution, states })
+}
+
+pub(crate) fn prove_integer_recursion_initialization_with_facts<'a>(
+    module: &DreamModule,
+    function: &FunctionIr,
+    facts: &FunctionFacts,
+    execution: &'a CompilerExecutionIr,
+) -> Result<BorrowedIntegerRecursionInitialization<'a>, IntegerRecursionInitializationRejection> {
+    let canonical = module
+        .functions
+        .iter()
+        .find(|candidate| {
+            candidate.entry == function.entry
+                && candidate.name == function.name
+                && candidate.arity == function.arity
+        })
+        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
+    let states = prove_initialization_dataflow(module, canonical, facts, false)?;
+    Ok(BorrowedIntegerRecursionInitialization { execution, states })
+}
+
 fn prove_initialization(
     module: &DreamModule,
     function: &FunctionIr,
     term_control: bool,
 ) -> Result<IntegerRecursionInitialization, IntegerRecursionInitializationRejection> {
-    let function = module
+    let canonical = module
         .functions
         .iter()
         .find(|candidate| {
@@ -172,8 +233,21 @@ fn prove_initialization(
         })
         .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
     let facts = module
-        .analyze_function(function)
+        .analyze_function(canonical)
         .map_err(|_| IntegerRecursionInitializationRejection::Semantic)?;
+    let states = prove_initialization_dataflow(module, canonical, &facts, term_control)?;
+    Ok(IntegerRecursionInitialization {
+        execution: facts.compiler_execution_ir(),
+        states,
+    })
+}
+
+fn prove_initialization_dataflow(
+    module: &DreamModule,
+    function: &FunctionIr,
+    facts: &FunctionFacts,
+    term_control: bool,
+) -> Result<Vec<Option<InitializedIntegerWords>>, IntegerRecursionInitializationRejection> {
     let range = facts.instruction_range();
     let start = range.start.index();
     let count = facts.instructions().len();
@@ -358,10 +432,7 @@ fn prove_initialization(
             }
         }
     }
-    Ok(IntegerRecursionInitialization {
-        execution: facts.compiler_execution_ir(),
-        states,
-    })
+    Ok(states)
 }
 
 #[cfg(test)]

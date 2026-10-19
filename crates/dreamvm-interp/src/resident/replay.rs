@@ -48,6 +48,40 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             })
     }
 
+    pub(crate) fn selected_init_get_argument_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &Arc<ExecutionModuleOwnerRecord>,
+    ) -> bool {
+        self.selected_init_get_argument_request_retained(site, tail, owner)
+            && self
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .is_some_and(|holder| holder.terminal.is_some())
+    }
+
+    pub(crate) fn replay_selected_init_get_argument(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+    ) -> Result<(), InterpError> {
+        self.reserve_resident_stateless_bif(
+            ResidentBifTarget::InitGetArgument,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
     pub(crate) fn selected_system_info_sequential_tracer_replay_ready(
         &self,
         site: ResidentStatelessBifSite,

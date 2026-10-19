@@ -9,12 +9,9 @@ use erly_symbols::Atom;
 pub(super) enum AtomicLoadPart {
     Module {
         module: Atom,
-        path: OwnedTermRolePath,
     },
     Binary {
         module: Atom,
-        path: OwnedTermRolePath,
-        filename: OwnedTermRolePath,
         bytes: Vec<u8>,
         binary_len: usize,
     },
@@ -22,7 +19,7 @@ pub(super) enum AtomicLoadPart {
 
 pub(super) enum AtomicLoadInvalid {
     Element,
-    Partition { tail: OwnedTermRolePath },
+    Partition { tail_depth: usize },
 }
 
 pub(super) struct AtomicLoadInputs {
@@ -44,7 +41,6 @@ pub(super) struct AtomicLoadCall {
     pub(super) inputs: AtomicLoadInputs,
     pub(super) cursor: dreamvm_term::ExecutionWord,
     pub(super) head: dreamvm_term::ExecutionWord,
-    pub(super) tail_path: OwnedTermRolePath,
     pub(super) depth: usize,
     pub(super) head_pending: bool,
     pub(super) pending_part: Option<AtomicLoadPart>,
@@ -80,7 +76,6 @@ impl AtomicLoadCallOwner {
             inputs,
             cursor,
             head: nil,
-            tail_path: OwnedTermRolePath::root(),
             depth: 0,
             head_pending: false,
             pending_part: None,
@@ -235,10 +230,7 @@ impl AtomicLoadCall {
                 }
                 RegionSetResidentListCell::Improper => {
                     self.inputs.invalid = Some(AtomicLoadInvalid::Partition {
-                        tail: self
-                            .tail_path
-                            .try_clone()
-                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                        tail_depth: self.depth,
                     });
                     self.scan_done = true;
                     return Ok(true);
@@ -247,17 +239,11 @@ impl AtomicLoadCall {
             }
         }
         if self.pending_part.is_none() {
-            let path = self
-                .tail_path
-                .cons_head()
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
             let context = dreamvm_process::ProcessTermContext::new(scope);
-            self.pending_part = super::selected_atomic_load_input::decode_part(
-                &context,
-                self.head,
-                path,
-                |work| *charged = charged.saturating_add(work),
-            )?;
+            self.pending_part =
+                super::selected_atomic_load_input::decode_part(&context, self.head, |work| {
+                    *charged = charged.saturating_add(work)
+                })?;
             if self.pending_part.is_none() {
                 self.inputs.invalid = Some(AtomicLoadInvalid::Element);
                 self.scan_done = true;
@@ -297,16 +283,11 @@ impl AtomicLoadCall {
             .parts
             .try_reserve(1)
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        let next = self
-            .tail_path
-            .cons_tail()
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         self.inputs.parts.push(
             self.pending_part
                 .take()
                 .expect("the current item remains prepared"),
         );
-        self.tail_path = next;
         self.depth = self
             .depth
             .checked_add(1)
@@ -346,19 +327,29 @@ impl AtomicLoadCall {
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
             match invalid {
                 AtomicLoadInvalid::Element => paths.push(OwnedTermRolePath::root()),
-                AtomicLoadInvalid::Partition { tail } => {
-                    paths.push(
-                        tail.try_clone()
-                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
-                    );
-                    for part in &self.inputs.parts {
-                        paths.push(match part {
-                            AtomicLoadPart::Module { path, .. }
-                            | AtomicLoadPart::Binary { path, .. } => path
-                                .try_clone()
-                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
-                        });
+                AtomicLoadInvalid::Partition { tail_depth } => {
+                    paths.push(OwnedTermRolePath::root());
+                    let mut tail_path = OwnedTermRolePath::root();
+                    let mut current_depth = 0usize;
+                    for depth in 0..self.inputs.parts.len() {
+                        while current_depth < depth {
+                            tail_path = tail_path
+                                .cons_tail()
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                            current_depth += 1;
+                        }
+                        let head = tail_path
+                            .cons_head()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        paths.push(head);
                     }
+                    while current_depth < *tail_depth {
+                        tail_path = tail_path
+                            .cons_tail()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        current_depth += 1;
+                    }
+                    paths[0] = tail_path;
                 }
             }
             let roles = source
@@ -469,13 +460,23 @@ impl AtomicLoadCall {
         paths
             .try_reserve_exact(binaries)
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        for part in &self.inputs.parts {
-            if let AtomicLoadPart::Binary { filename, .. } = part {
-                paths.push(
-                    filename
-                        .try_clone()
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
-                );
+        if binaries > 0 {
+            let mut tail_path = OwnedTermRolePath::root();
+            let mut current_depth = 0usize;
+            for (depth, part) in self.inputs.parts.iter().enumerate() {
+                if let AtomicLoadPart::Binary { .. } = part {
+                    while current_depth < depth {
+                        tail_path = tail_path
+                            .cons_tail()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        current_depth += 1;
+                    }
+                    let filename = tail_path
+                        .cons_head()
+                        .and_then(|head| head.tuple_field(1))
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    paths.push(filename);
+                }
             }
         }
         let mut filenames = if paths.is_empty() {
@@ -503,7 +504,7 @@ impl AtomicLoadCall {
             .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
         for part in std::mem::take(&mut self.inputs.parts) {
             inputs.push(match part {
-                AtomicLoadPart::Module { module, .. } => AtomicLoadInput::Module(module),
+                AtomicLoadPart::Module { module } => AtomicLoadInput::Module(module),
                 AtomicLoadPart::Binary { module, bytes, .. } => AtomicLoadInput::Binary {
                     module,
                     filename: dreamvm_code_server::LoadedFilename::Term(
@@ -546,7 +547,6 @@ impl AtomicLoadCallOwner {
             inputs,
             cursor: _,
             head: _,
-            tail_path: _,
             depth: _,
             head_pending: _,
             pending_part,
@@ -606,7 +606,6 @@ impl AtomicLoadCancellation {
         for part in self.inputs.parts {
             retire!(part);
         }
-        retire!(self.inputs.invalid);
         retire!(self.service);
         retire!(self.code);
         first.map_or(Ok(()), Err)
@@ -621,7 +620,6 @@ pub(crate) struct AtomicLoadCallOwnerFlight {
     inputs: AtomicLoadInputs,
     cursor: dreamvm_term::ExecutionWord,
     head: dreamvm_term::ExecutionWord,
-    tail_path: OwnedTermRolePath,
     depth: usize,
     head_pending: bool,
     pending_part: Option<AtomicLoadPart>,
@@ -699,7 +697,6 @@ impl crate::resident_owner_transfer::Custody for AtomicLoadCall {
             inputs,
             cursor,
             head,
-            tail_path,
             depth,
             head_pending,
             pending_part,
@@ -708,7 +705,7 @@ impl crate::resident_owner_transfer::Custody for AtomicLoadCall {
             source,
             error_build,
         } = self;
-        AtomicLoadCallOwnerFlight { code, frame_ip, service, caller, inputs, cursor, head, tail_path, depth, head_pending, pending_part, scan_done, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(error_build, error_build_storage) }
+        AtomicLoadCallOwnerFlight { code, frame_ip, service, caller, inputs, cursor, head, depth, head_pending, pending_part, scan_done, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(error_build, error_build_storage) }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (detach_storage, error_build_storage) = storage;
@@ -720,7 +717,6 @@ impl crate::resident_owner_transfer::Custody for AtomicLoadCall {
             inputs,
             cursor,
             head,
-            tail_path,
             depth,
             head_pending,
             pending_part,
@@ -729,7 +725,7 @@ impl crate::resident_owner_transfer::Custody for AtomicLoadCall {
             source,
             error_build,
         } = source;
-        AtomicLoadCall { code, frame_ip, service, caller, inputs, cursor, head, tail_path, depth, head_pending, pending_part, scan_done, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(error_build, error_build_storage) }
+        AtomicLoadCall { code, frame_ip, service, caller, inputs, cursor, head, depth, head_pending, pending_part, scan_done, detach: <Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), source, error_build: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(error_build, error_build_storage) }
     }
 }
 

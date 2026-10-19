@@ -183,14 +183,15 @@ pub fn verify_integer_recursion_parent_schema<'execution>(
                 let target = action
                     .target
                     .ok_or(IntegerRecursionParentRejection::Semantic)?;
-                let target_node = execution
-                    .iter()
-                    .flat_map(|ir| ir.instructions())
-                    .find(|node| node.source == target.source())
+                if target.source().function != node.source.function {
+                    return Err(IntegerRecursionParentRejection::Semantic);
+                }
+                let target_node = ir
+                    .instruction(target.offset())
+                    .filter(|candidate| candidate.source == target.source())
                     .ok_or(IntegerRecursionParentRejection::Semantic)?;
                 if !matches!(target_node.reachability,
                     InstructionReachability::Reachable(state) if state.frame == (FrameState::Open { slots: 1 }) && state.active_handler.is_none())
-                    || target.source().function != node.source.function
                 {
                     return Err(IntegerRecursionParentRejection::Semantic);
                 }

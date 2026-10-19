@@ -17,9 +17,10 @@ use dreamvm_ir::{
 use dreamvm_term::BifSymbolizer;
 use sha2::{Digest, Sha256};
 
+use crate::integer_recursion_initialization::prove_integer_recursion_initialization_with_facts;
 use crate::{
     InitializedIntegerWords, IntegerRecursionInitializationRejection,
-    canonical_encoding::term_control_execution_fingerprint, prove_integer_recursion_initialization,
+    canonical_encoding::term_control_execution_fingerprint,
 };
 
 const INSTRUCTION_LIMIT: usize = 4096;
@@ -116,10 +117,6 @@ impl PreparedEffectLoopRegisterState {
         for index in 0..usize::from(slots).min(Y_REGISTER_LIMIT) {
             self.values[X_REGISTER_LIMIT + index] = None;
         }
-    }
-
-    fn resource_is_present(&self, resource: PreparedEffectLoopValue) -> bool {
-        self.values.contains(&Some(resource))
     }
 }
 
@@ -363,8 +360,13 @@ pub fn prepare_prepared_effect_loop_plan(
     let binding = execution
         .bind(module)
         .map_err(|_| PreparedEffectLoopRejection::Semantic)?;
-    let initialization = prove_integer_recursion_initialization(module, canonical_function)
-        .map_err(map_initialization_rejection)?;
+    let initialization = prove_integer_recursion_initialization_with_facts(
+        module,
+        canonical_function,
+        &facts,
+        &execution,
+    )
+    .map_err(map_initialization_rejection)?;
     if execution.instructions().len() > INSTRUCTION_LIMIT {
         return Err(PreparedEffectLoopRejection::Storage);
     }
@@ -1358,11 +1360,7 @@ fn validate_resource_root_recipe(
         .iter()
         .filter(|site| site.ordinal >= shape.effect_call && site.ordinal <= shape.backedge)
     {
-        if !site
-            .registers_before
-            .resource_is_present(PreparedEffectLoopValue::Argument(resource_argument))
-            || !register_state_has_initialized_root(site, resource_argument)
-        {
+        if !register_state_has_initialized_root(site, resource_argument) {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
     }

@@ -8,7 +8,7 @@ use dreamvm_ir::{
     InstructionReachability, InstructionSource, InstructionSubsite, ResumeKind,
 };
 
-use crate::integer_recursion_initialization::prove_term_control_initialization;
+use crate::integer_recursion_initialization::prove_term_control_initialization_with_facts;
 
 /// Exact primitive family the scoped runtime must consume without redispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,15 +259,16 @@ pub fn prepare_term_control_plan(
         .bind(module)
         .map_err(|_| TermControlRejection::Semantic)?;
     let initialization =
-        prove_term_control_initialization(module, function).map_err(|error| match error {
-            crate::IntegerRecursionInitializationRejection::Storage => {
-                TermControlRejection::Storage
-            }
-            crate::IntegerRecursionInitializationRejection::Semantic => {
-                TermControlRejection::Semantic
-            }
-            _ => TermControlRejection::Initialization,
-        })?;
+        prove_term_control_initialization_with_facts(module, function, &facts, &execution)
+            .map_err(|error| match error {
+                crate::IntegerRecursionInitializationRejection::Storage => {
+                    TermControlRejection::Storage
+                }
+                crate::IntegerRecursionInitializationRejection::Semantic => {
+                    TermControlRejection::Semantic
+                }
+                _ => TermControlRejection::Initialization,
+            })?;
     let entry_ip = *module
         .label_offsets
         .get(&function.entry)

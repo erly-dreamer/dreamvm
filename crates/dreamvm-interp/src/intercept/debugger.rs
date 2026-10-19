@@ -465,83 +465,93 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let verdict = match self.debugger_loaded_module(&m_atom) {
                 None if arity == 1 => ErlDebuggerBreakpointEnumeration::ModuleMissing,
                 None => ErlDebuggerBreakpointEnumeration::FunctionModuleMissing(m_atom),
-                Some(module) => {
-                    let snapshot_lines = |index: u32| {
-                        let mut lines: Vec<u32> = module
-                            .module()
-                            .breakpoint_lines
-                            .lines_for_function(index)
-                            .collect();
-                        lines.sort_unstable();
-                        lines.dedup();
+                Some(module) => match target {
+                    None => {
+                        let functions = &module.module().functions;
                         let mut snapshots = Vec::new();
-                        snapshots
-                            .try_reserve_exact(lines.len())
-                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                        for line in lines {
-                            snapshots.push(ErlDebuggerBreakpointLineSnapshot {
-                                line,
-                                armed: dreamvm_bif_erlang::debugger::is_line_breakpoint(
-                                    &m_atom, line,
-                                ),
-                            });
+                        if snapshots.try_reserve_exact(functions.len()).is_err() {
+                            return Some(Err(ResidentStatelessBifFailure::HolderAllocation.into()));
                         }
-                        Ok::<_, ResidentStatelessBifFailure>(snapshots)
-                    };
-                    match target {
-                        None => {
-                            let functions = &module.module().functions;
-                            let mut snapshots = Vec::new();
-                            if snapshots.try_reserve_exact(functions.len()).is_err() {
+                        for (index, function) in functions.iter().enumerate() {
+                            if u32::try_from(index).is_err() {
                                 return Some(Err(
                                     ResidentStatelessBifFailure::HolderAllocation.into()
                                 ));
                             }
-                            for (index, function) in functions.iter().enumerate() {
-                                let index = match u32::try_from(index) {
-                                    Ok(index) => index,
-                                    Err(_) => {
-                                        return Some(Err(
-                                            ResidentStatelessBifFailure::HolderAllocation.into(),
-                                        ));
-                                    }
-                                };
-                                let lines = match snapshot_lines(index) {
-                                    Ok(lines) => lines,
-                                    Err(error) => return Some(Err(error.into())),
-                                };
-                                snapshots.push(ErlDebuggerBreakpointFunctionSnapshot {
-                                    function: module
-                                        .atom(function.name)
-                                        .expect("a debugger function name was activated")
-                                        .atom()
-                                        .clone(),
-                                    arity: function.arity,
-                                    lines,
+                            snapshots.push(ErlDebuggerBreakpointFunctionSnapshot {
+                                function: module
+                                    .atom(function.name)
+                                    .expect("a debugger function name was activated")
+                                    .atom()
+                                    .clone(),
+                                arity: function.arity,
+                                lines: Vec::new(),
+                            });
+                        }
+                        for (func_idx, line) in module.module().breakpoint_lines.entries() {
+                            if let Some(snapshot) = snapshots.get_mut(func_idx as usize) {
+                                if snapshot.lines.try_reserve(1).is_err() {
+                                    return Some(Err(
+                                        ResidentStatelessBifFailure::HolderAllocation.into(),
+                                    ));
+                                }
+                                snapshot
+                                    .lines
+                                    .push(ErlDebuggerBreakpointLineSnapshot { line, armed: false });
+                            }
+                        }
+                        for snapshot in &mut snapshots {
+                            snapshot.lines.sort_unstable_by_key(|entry| entry.line);
+                            snapshot.lines.dedup_by_key(|entry| entry.line);
+                            for entry in &mut snapshot.lines {
+                                entry.armed = dreamvm_bif_erlang::debugger::is_line_breakpoint(
+                                    &m_atom, entry.line,
+                                );
+                            }
+                        }
+                        ErlDebuggerBreakpointEnumeration::Module(snapshots)
+                    }
+                    Some((function, function_arity)) => {
+                        let snapshot_lines = |index: u32| {
+                            let mut lines: Vec<u32> = module
+                                .module()
+                                .breakpoint_lines
+                                .lines_for_function(index)
+                                .collect();
+                            lines.sort_unstable();
+                            lines.dedup();
+                            let mut snapshots = Vec::new();
+                            snapshots
+                                .try_reserve_exact(lines.len())
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                            for line in lines {
+                                snapshots.push(ErlDebuggerBreakpointLineSnapshot {
+                                    line,
+                                    armed: dreamvm_bif_erlang::debugger::is_line_breakpoint(
+                                        &m_atom, line,
+                                    ),
                                 });
                             }
-                            ErlDebuggerBreakpointEnumeration::Module(snapshots)
-                        }
-                        Some((function, function_arity)) => {
-                            let found = module.module().functions.iter().position(|candidate| {
-                                module
-                                    .atom(candidate.name)
-                                    .is_some_and(|name| name.atom() == &function)
-                                    && candidate.arity == function_arity
-                            });
-                            match found.and_then(|index| u32::try_from(index).ok()) {
-                                Some(index) => match snapshot_lines(index) {
-                                    Ok(lines) => ErlDebuggerBreakpointEnumeration::Function(lines),
-                                    Err(error) => return Some(Err(error.into())),
-                                },
-                                None => ErlDebuggerBreakpointEnumeration::FunctionMissing {
-                                    function,
-                                    arity: function_arity,
-                                },
-                            }
+                            Ok::<_, ResidentStatelessBifFailure>(snapshots)
+                        };
+                        let found = module.module().functions.iter().position(|candidate| {
+                            module
+                                .atom(candidate.name)
+                                .is_some_and(|name| name.atom() == &function)
+                                && candidate.arity == function_arity
+                        });
+                        match found.and_then(|index| u32::try_from(index).ok()) {
+                            Some(index) => match snapshot_lines(index) {
+                                Ok(lines) => ErlDebuggerBreakpointEnumeration::Function(lines),
+                                Err(error) => return Some(Err(error.into())),
+                            },
+                            None => ErlDebuggerBreakpointEnumeration::FunctionMissing {
+                                function,
+                                arity: function_arity,
+                            },
                         }
                     }
-                }
+                },
             };
             let verdict = ErlDebuggerBreakpointVerdict::Enumeration(verdict);
             Some(

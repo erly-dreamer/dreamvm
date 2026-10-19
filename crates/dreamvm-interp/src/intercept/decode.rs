@@ -113,6 +113,7 @@ pub(crate) fn decode_selected_integer_list_ref(
 pub(crate) fn decode_selected_code_paths(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
+    mut normalize_charlist: impl FnMut(String) -> Option<std::path::PathBuf>,
 ) -> Result<Option<Vec<std::path::PathBuf>>, ()> {
     with_selected_resident_term(context, word, |list| {
         let mut paths = Vec::new();
@@ -124,9 +125,15 @@ pub(crate) fn decode_selected_code_paths(
                     return false;
                 };
                 let path = match path.as_atom() {
-                    Ok(Some(atom)) => atom.as_str().to_owned(),
+                    Ok(Some(atom)) => std::path::PathBuf::from(atom.as_str()),
                     Ok(None) => match decode_selected_charlist_ref(path) {
-                        Ok(path) => path,
+                        Ok(path) => match normalize_charlist(path) {
+                            Some(normalized) => normalized,
+                            None => {
+                                allocation_failed = true;
+                                return false;
+                            }
+                        },
                         Err(()) => {
                             bad_directory = true;
                             return true;
@@ -141,7 +148,7 @@ pub(crate) fn decode_selected_code_paths(
                     allocation_failed = true;
                     return false;
                 }
-                paths.push(std::path::PathBuf::from(path));
+                paths.push(path);
                 true
             })
             .map_err(|_| ())?;

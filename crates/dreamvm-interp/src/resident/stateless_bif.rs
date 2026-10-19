@@ -605,6 +605,7 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call> {
     pub(crate) terminal: Option<ResidentStatelessBifStagedTerminal>,
     pub(crate) direct_fixed_atoms: bool,
     prepared_fixed_atom: Option<erly_symbols::Atom>,
+    next_handle_slot: usize,
 }
 
 impl<'call> ResidentStatelessBifCallBackend<'call> {
@@ -617,6 +618,7 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
             terminal: None,
             direct_fixed_atoms,
             prepared_fixed_atom: None,
+            next_handle_slot: 0,
         }
     }
 
@@ -635,6 +637,7 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
             terminal: None,
             direct_fixed_atoms: false,
             prepared_fixed_atom,
+            next_handle_slot: 0,
         }
     }
 }
@@ -691,6 +694,7 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
         rows.try_reserve_exact(count)
             .map_err(|_| NativeCallBackendRejection::Allocation)?;
         rows.resize_with(count, Default::default);
+        self.next_handle_slot = 0;
         Ok(())
     }
 
@@ -700,6 +704,7 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
             std::sync::Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>,
         >,
     ) -> Result<(), NativeCallBackendRejection> {
+        let next_handle_slot = self.next_handle_slot;
         let rows = if self.trace_session_retirement.is_some() {
             self.trace_session_retirement
                 .as_deref_mut()
@@ -710,10 +715,16 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
                 .0
         };
         let slot = rows
-            .iter_mut()
-            .find(|source| source.handle.is_none())
+            .get_mut(next_handle_slot)
             .ok_or(NativeCallBackendRejection::Invariant)?;
-        slot.handle = resolve();
+        if slot.handle.is_some() {
+            return Err(NativeCallBackendRejection::Invariant);
+        }
+        let handle = resolve();
+        if handle.is_some() {
+            slot.handle = handle;
+            self.next_handle_slot += 1;
+        }
         Ok(())
     }
 

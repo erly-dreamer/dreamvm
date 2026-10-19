@@ -294,6 +294,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if fields.capacity() != updates.len() || sources.capacity() != updates.len() {
             return Err(PutRecordMaterializationFailure::HolderAllocation.into());
         }
+        let mut existing_update_count = 0usize;
         for (field, value) in updates {
             let Operand::Literal(field) = field else {
                 return Err(PutRecordMaterializationFailure::InvalidRecordId.into());
@@ -314,6 +315,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             reg: Register::X(*index),
                         });
                     };
+                    existing_update_count += 1;
                     ResidentRecordFieldSource::Existing(word)
                 }
                 Operand::Register(Register::Y(index)) => {
@@ -323,6 +325,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             reg: Register::Y(*index),
                         });
                     }
+                    existing_update_count += 1;
                     ResidentRecordFieldSource::Existing(
                         self.process.y_stack[self.process.y_top - 1 - index_usize],
                     )
@@ -335,11 +338,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             sources.push(source);
         }
 
-        let existing_update_count = sources
-            .iter()
-            .filter(|source| matches!(source, ResidentRecordFieldSource::Existing(_)))
-            .count();
         let existing_count = existing_update_count
+            .checked_add(1)
+            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+        let existing_values_count = existing_count
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
         let activated_count = sources.len() - existing_update_count;
@@ -347,7 +349,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut activated = Vec::new();
         let mut recipe_updates = Vec::new();
         existing
-            .try_reserve_exact(existing_count)
+            .try_reserve_exact(existing_values_count)
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
         activated
             .try_reserve_exact(activated_count)
@@ -355,7 +357,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         recipe_updates
             .try_reserve_exact(updates.len())
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        if existing.capacity() != existing_count
+        if existing.capacity() != existing_values_count
             || activated.capacity() != activated_count
             || recipe_updates.capacity() != updates.len()
         {
@@ -423,13 +425,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         match observation {
             Observation::NotRecord => {
-                existing.truncate(1);
+                let mut not_record_existing = Vec::new();
+                not_record_existing
+                    .try_reserve_exact(2)
+                    .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+                if not_record_existing.capacity() != 2 {
+                    return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+                }
+                not_record_existing.push(source_word);
+                not_record_existing.push(self.process.nil_word);
                 self.process.request_put_record_materialization(
                     destination,
                     execution_owner.shared(),
                     None,
                     PutRecordMaterializationKind::Exception,
-                    existing,
+                    not_record_existing,
                     Vec::new(),
                     PutRecordBuildRecipe::BadRecord,
                 )
@@ -452,22 +462,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 name,
                 is_exported,
                 field_count,
-            } => self.process.request_put_record_materialization(
-                destination,
-                execution_owner.shared(),
-                None,
-                PutRecordMaterializationKind::Record,
-                existing,
-                activated,
-                PutRecordBuildRecipe::RecordUpdate {
-                    module,
-                    name,
-                    is_exported,
-                    field_count,
-                    updates: recipe_updates.into_boxed_slice(),
-                    local_root_count: sources.len() + 1,
-                },
-            ),
+            } => {
+                existing.push(self.process.nil_word);
+                self.process.request_put_record_materialization(
+                    destination,
+                    execution_owner.shared(),
+                    None,
+                    PutRecordMaterializationKind::Record,
+                    existing,
+                    activated,
+                    PutRecordBuildRecipe::RecordUpdate {
+                        module,
+                        name,
+                        is_exported,
+                        field_count,
+                        updates: recipe_updates.into_boxed_slice(),
+                        local_root_count: sources.len() + 1,
+                    },
+                )
+            }
         }
     }
 
@@ -482,16 +495,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                          id_value: ModuleValue,
                          owner: ExecutionModuleDispatchBorrow|
          -> Result<DispatchStep, InterpError> {
+            let mut existing = Vec::new();
+            existing
+                .try_reserve_exact(1)
+                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+            if existing.capacity() != 1 {
+                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+            }
+            existing.push(process.nil_word);
+            let mut activated = Vec::new();
+            activated
+                .try_reserve_exact(1)
+                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+            if activated.capacity() != 1 {
+                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+            }
+            activated.push(ResidentActivatedOperandCoordinate {
+                owner: ResidentActivatedOperandOwner::Execution,
+                value: id_value,
+            });
             process.request_put_record_materialization(
                 destination,
                 owner,
                 None,
                 PutRecordMaterializationKind::Exception,
-                Vec::new(),
-                vec![ResidentActivatedOperandCoordinate {
-                    owner: ResidentActivatedOperandOwner::Execution,
-                    value: id_value,
-                }],
+                existing,
+                activated,
                 PutRecordBuildRecipe::BadRecord,
             )
         };
@@ -583,6 +612,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         sources
             .try_reserve_exact(definition.fields.len())
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        let mut existing_count = 0usize;
         for field in &definition.fields {
             let field_name = definition_owner
                 .activated_module()
@@ -600,6 +630,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .ok_or(InterpError::RegisterOutOfBounds {
                                 reg: Register::X(*index),
                             })?;
+                        existing_count += 1;
                         ResidentRecordFieldSource::Existing(word)
                     }
                     Operand::Register(Register::Y(index)) => {
@@ -609,6 +640,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 reg: Register::Y(*index),
                             });
                         }
+                        existing_count += 1;
                         ResidentRecordFieldSource::Existing(
                             self.process.y_stack[self.process.y_top - 1 - index_usize],
                         )
@@ -652,8 +684,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
         }
 
+        let existing_values_count = existing_count
+            .checked_add(1)
+            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+        let activated_count = sources.len() - existing_count;
         let mut existing = Vec::new();
         let mut activated = Vec::new();
+        existing
+            .try_reserve_exact(existing_values_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        activated
+            .try_reserve_exact(activated_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        if existing.capacity() != existing_values_count || activated.capacity() != activated_count {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
         for source in &sources {
             match source {
                 ResidentRecordFieldSource::Existing(word) => existing.push(*word),
@@ -665,7 +710,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
         }
-        let existing_count = existing.len();
+        existing.push(self.process.nil_word);
         let mut recipe_fields = Vec::new();
         recipe_fields
             .try_reserve_exact(definition.fields.len())
@@ -726,12 +771,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         execution_owner: ExecutionModuleDispatchBorrow,
         definition_owner: Option<ExecutionModuleDispatchBorrow>,
     ) -> Result<DispatchStep, InterpError> {
+        let mut existing = Vec::new();
+        existing
+            .try_reserve_exact(1)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        if existing.capacity() != 1 {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        existing.push(self.process.nil_word);
         self.process.request_put_record_materialization(
             destination,
             execution_owner,
             definition_owner,
             PutRecordMaterializationKind::Exception,
-            Vec::new(),
+            existing,
             Vec::new(),
             PutRecordBuildRecipe::FieldException {
                 tag: Atom::known(tag),

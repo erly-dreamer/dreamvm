@@ -1218,6 +1218,45 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         fun_register: Option<Register>,
         kind: ResidentCallFunExceptionKind,
     ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        if argument_count > self.x_regs.len() {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        if let Some(register) = fun_register {
+            let available = match register {
+                Register::X(index) => usize::from(index) < self.x_regs.len(),
+                Register::Y(index) => usize::from(index) < self.y_top,
+            };
+            if !available {
+                return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+            }
+        }
+        if matches!(kind, ResidentCallFunExceptionKind::BadFun) {
+            let (roots, root_count) = match fun_register {
+                Some(register) => (ResidentExceptionRootSelection::register(register), 1),
+                None => (ResidentExceptionRootSelection::x_prefix(0), 0),
+            };
+            let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                let fun = if root_count > 0 {
+                    builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?
+                } else {
+                    builder.nil()?
+                };
+                let tag = builder.atom(Atom::known("badfun"))?;
+                let reason = builder.tuple(&[tag, fun])?;
+                let roles = builder.tuple(&[reason])?;
+                builder.select_result(roles)
+            })
+            .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+            return self.request_resident_exception_materialization(
+                roots,
+                plan,
+                ResidentExceptionInstallMetadata::call_fun_badfun(),
+            );
+        }
         let fun_local_root = match fun_register {
             Some(Register::X(index)) if usize::from(index) < argument_count => {
                 Some(usize::from(index))
@@ -1240,42 +1279,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )?,
                 None => builder.nil()?,
             };
-            let reason = match kind {
-                ResidentCallFunExceptionKind::BadFun => {
-                    let tag = builder.atom(Atom::known("badfun"))?;
-                    builder.tuple(&[tag, fun])?
-                }
-                ResidentCallFunExceptionKind::BadArity => {
-                    let mut arguments = builder.nil()?;
-                    for ordinal in (0..argument_count).rev() {
-                        let value = builder.existing(
-                            roots
-                                .get(ordinal)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?;
-                        arguments = builder.cons(value, arguments)?;
-                    }
-                    let call = builder.tuple(&[fun, arguments])?;
-                    let tag = builder.atom(Atom::known("badarity"))?;
-                    builder.tuple(&[tag, call])?
-                }
-            };
+            let mut arguments = builder.nil()?;
+            for ordinal in (0..argument_count).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                arguments = builder.cons(value, arguments)?;
+            }
+            let call = builder.tuple(&[fun, arguments])?;
+            let tag = builder.atom(Atom::known("badarity"))?;
+            let reason = builder.tuple(&[tag, call])?;
             let roles = builder.tuple(&[reason])?;
             builder.select_result(roles)
         })
         .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
-        let metadata = match kind {
-            ResidentCallFunExceptionKind::BadFun => {
-                ResidentExceptionInstallMetadata::call_fun_badfun()
-            }
-            ResidentCallFunExceptionKind::BadArity => {
-                ResidentExceptionInstallMetadata::call_fun_badarity()
-            }
-        };
         self.request_resident_exception_materialization(
             ResidentExceptionRootSelection::call_fun(argument_count, fun_register),
             plan,
-            metadata,
+            ResidentExceptionInstallMetadata::call_fun_badarity(),
         )
     }
 
