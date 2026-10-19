@@ -36,6 +36,7 @@ fn compare_entry(entry: &str, expected: &str) {
             | "introspection_reply_limit"
             | "message_fit_boundaries"
             | "cold_message_edges"
+            | "cold_message_edges_raw"
     ) {
         // CP_SIZE and S_REDZONE vary with the OTP build. These boundaries pin
         // the selected native-stack JIT without frame pointers, not all builds.
@@ -263,4 +264,13 @@ fn ordinary_cold_message_edges_match_otp() {
 #[ignore = "generated port DOWN Message imports retain repeated cold reason aliases"]
 fn generated_port_down_copies_cold_reason_edges() {
     compare_entry("cold_port_monitor_reason", "{true,false,9}");
+}
+
+#[test]
+#[ignore = "cold Message numeric occupancy awaits the original copy and snapshot join"]
+fn ordinary_cold_message_numeric_rows_match_otp() {
+    compare_entry(
+        "cold_message_edges_raw",
+        "[{108,true,false,9,false,[{old_heap_block_size,0},{heap_block_size,233},{mbuf_size,0},{recent_size,0},{stack_size,4},{old_heap_size,0},{heap_size,225},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}]},{109,true,false,9,true,[{old_heap_block_size,0},{heap_block_size,233},{mbuf_size,9},{recent_size,0},{stack_size,4},{old_heap_size,0},{heap_size,218},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}]},{110,true,false,9,true,[{old_heap_block_size,0},{heap_block_size,233},{mbuf_size,9},{recent_size,0},{stack_size,4},{old_heap_size,0},{heap_size,220},{bin_vheap_size,0},{bin_vheap_block_size,46422},{bin_old_vheap_size,0},{bin_old_vheap_block_size,46422}]}]",
+    );
 }
