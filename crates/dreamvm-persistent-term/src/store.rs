@@ -7,8 +7,7 @@ use dreamvm_term::{
     OwnedTerm, OwnedTermCohort, Pid, ResidentPersistentTermCohortMutationFailure,
     ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
-    ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermRejection, ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
     ResidentPersistentTermStoreVersion, VmIdentityDomain,
 };
 
@@ -654,7 +653,7 @@ mod tests {
                 TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
             )
             .unwrap();
-            let mut heap = RegionSetOwner::build_empty(&lease).unwrap();
+            let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
             let built = heap
                 .install_prepared_term_build(
                     &lease,
@@ -672,7 +671,7 @@ mod tests {
                 .into_terms()
                 .next()
                 .unwrap();
-            heap.close();
+            drop(heap);
             value
         };
         // A missing lookup releases its query only after the read snapshot.
