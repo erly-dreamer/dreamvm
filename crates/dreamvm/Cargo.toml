@@ -128,5 +128,9 @@ harness = false
 name = "cold_start"
 harness = false
 
+[[bench]]
+name = "raw_context_send"
+harness = false
+
 [lints]
 workspace = true
