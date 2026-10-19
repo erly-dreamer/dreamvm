@@ -1511,13 +1511,14 @@ impl HeapParts<'_> {
         match kind {
             RegionSetCollectionKind::Minor => {
                 size_limits_after_minor(
-                    young_before,
+                    semantic_young_before,
                     &mut self.policy.young_limit,
                     &mut self.policy.old_limit,
                     report.reachable_young_words,
                     old_before,
                     old_after,
                     min_heap_size,
+                    capacity,
                 );
                 self.policy.binary_vheap_policy = self
                     .policy

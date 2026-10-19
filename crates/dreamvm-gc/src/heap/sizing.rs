@@ -473,14 +473,36 @@ pub(super) fn grow_to_fit(current: usize, need: usize) -> usize {
     next_heap_size(need, 0).max(current)
 }
 
-/// Resize the physical RegionSet direct-space collection budgets.
+/// Resize the physical RegionSet direct-space collection budgets after a Minor.
 ///
-/// `kept` is reachable source-young direct storage, including both fresh
-/// survivors and promotions. Cold integer occupancy is separate. These
-/// physical budgets retain their existing growth policy; the semantic block
-/// transition below owns observable max-heap sizes and original maturity.
-/// A physical old budget is needed only when retained direct old storage
-/// appears, rather than for OTP's potential allocation before tracing.
+/// The young limit follows OTP's `minor_collection` (erl_gc.c:1366-1527):
+/// the replacement heap is `next_heap_size(stack + MAX(size_before, need))`
+/// where `size_before` is the young usage before tracing, garbage included
+/// (erl_gc.c:1459-1463). A heap that filled to its limit therefore asks for the
+/// next table size whenever the stack and the triggering allocation no longer
+/// fit beside it, which is how a process churning small garbage grows its heap
+/// until a collection no longer comes every few calls. Afterwards the heap
+/// shrinks when it is over 3000 words and the live data plus the request fills
+/// under a quarter of it (erl_gc.c:1496-1519) and grows to fit them when they
+/// do not (erl_gc.c:1520-1523).
+///
+/// A minor that kept at least half of what it traced takes the narrower rule
+/// of fitting the survivors. A BIF commits its whole build after allocating
+/// where OTP's `lists:seq` and friends allocate and collect in chunks, so
+/// growing eagerly on live data steps DREAM's heap and old-space timeline away
+/// from OTP's and shifts the max-heap verdicts that depend on it. Garbage
+/// dominated churn is where the per-call collections came from, and where the
+/// growth rule matches OTP.
+///
+/// `size_before` is the semantic young usage before tracing, `kept` the young
+/// words that survived, and `old_capacity` the old block that remains for
+/// OTP's `HEAP_SIZE > old heap size` shrink guard. Callers pass `capacity`
+/// from the allocation that caused the collection. The old limit and the
+/// semantic max-heap quantities below keep their own transitions.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one minor collection settles both physical budgets from its original observations"
+)]
 pub(super) fn size_limits_after_minor(
     size_before: usize,
     young_limit: &mut usize,
@@ -489,11 +511,49 @@ pub(super) fn size_limits_after_minor(
     old_before: usize,
     old_after: usize,
     min_heap_size: usize,
+    capacity: ProcessRegionCollectionCapacity,
 ) {
-    *young_limit = (*young_limit).max(min_heap_size);
-    if kept >= *young_limit {
-        *young_limit = grow_to_fit(*young_limit, kept);
+    if kept.saturating_mul(2) >= size_before {
+        // Mostly live: the heap only has to fit what survived. See above.
+        *young_limit = (*young_limit).max(min_heap_size);
+        if kept >= *young_limit {
+            *young_limit = grow_to_fit(*young_limit, kept);
+        }
+        if old_before == 0 && old_after > 0 {
+            *old_limit = next_heap_size(size_before, 1);
+        }
+        return;
     }
+    let stack = capacity
+        .stack_and_guard_words
+        .saturating_sub(crate::STACK_HEAP_RESERVED_WORDS);
+    let need = capacity
+        .additional_words
+        .saturating_add(crate::STACK_HEAP_RESERVED_WORDS);
+    let replacement = next_heap_size(stack.saturating_add(size_before.max(need)), 0);
+    let need_after = kept.saturating_add(need).saturating_add(stack);
+    let mut heap = replacement.max(min_heap_size);
+    if heap > 3000
+        && need_after.saturating_mul(4) < heap
+        && (heap > 8000 || heap > (*old_limit).max(old_after))
+    {
+        let mut wanted = need_after.saturating_mul(3);
+        let old_heap = (*old_limit).max(old_after);
+        if wanted.saturating_mul(9) < old_heap {
+            wanted = wanted.max(old_heap / 8);
+        }
+        let wanted = if wanted < min_heap_size {
+            min_heap_size
+        } else {
+            next_heap_size(wanted, 0)
+        };
+        if wanted < heap {
+            heap = wanted;
+        }
+    } else if need_after > heap {
+        heap = next_heap_size(need_after, 0);
+    }
+    *young_limit = heap;
     if old_before == 0 && old_after > 0 {
         *old_limit = next_heap_size(size_before, 1);
     }
@@ -876,5 +936,61 @@ mod selected_max_heap_limit_tests {
             );
             assert_eq!(limits.young, expected, "live={young_after}");
         }
+    }
+}
+
+#[cfg(test)]
+mod young_heap_growth_tests {
+    use super::*;
+
+    fn minor(size_before: usize, kept: usize, young: usize) -> usize {
+        let mut young_limit = young;
+        let mut old_limit = 0;
+        size_limits_after_minor(
+            size_before,
+            &mut young_limit,
+            &mut old_limit,
+            kept,
+            0,
+            0,
+            INITIAL_HEAP_SIZE,
+            ProcessRegionCollectionCapacity::new(crate::STACK_HEAP_RESERVED_WORDS + 20, 26, 2),
+        );
+        young_limit
+    }
+
+    #[test]
+    fn a_heap_filled_with_garbage_takes_the_next_table_size() {
+        // OTP: the replacement is next_heap_size(stack + MAX(size_before, need)),
+        // so a full 233-word heap with 20 stack words becomes 376 though nothing survived.
+        assert_eq!(minor(233, 0, 233), 376);
+        assert_eq!(minor(376, 0, 376), 610);
+    }
+
+    #[test]
+    fn a_large_heap_with_little_live_data_shrinks() {
+        assert!(minor(5_000, 10, 6_765) < 5_000);
+    }
+}
+
+#[cfg(test)]
+mod live_heap_growth_tests {
+    use super::*;
+
+    #[test]
+    fn a_mostly_live_heap_only_grows_to_fit_its_survivors() {
+        let mut young = 233;
+        let mut old = 0;
+        size_limits_after_minor(
+            233,
+            &mut young,
+            &mut old,
+            200,
+            0,
+            0,
+            INITIAL_HEAP_SIZE,
+            ProcessRegionCollectionCapacity::new(crate::STACK_HEAP_RESERVED_WORDS + 20, 26, 2),
+        );
+        assert_eq!(young, 233);
     }
 }
