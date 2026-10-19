@@ -284,10 +284,7 @@ fn native_record_consumer_fixture_lowers_to_put_record_update_and_create() {
                 Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Image(_))
             ));
         } else {
-            assert!(matches!(
-                &record_updates[0][0].1,
-                Operand::Register(_)
-            ));
+            assert!(matches!(&record_updates[0][0].1, Operand::Register(_)));
         }
     }
 
