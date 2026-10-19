@@ -553,21 +553,24 @@ both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
 capacities. Qualified semantic occupancy includes direct objects and normalized
-boxed integers, whose header and magnitude limbs contribute once per original
-object. A transient directory walk uses each cold integer's allocation age;
+boxed integers and finite floats. Their header, magnitude limbs or float payload
+contribute once per original object. A transient directory walk uses each
+numeric record's allocation age;
 reference aliases add no second box. Remaining cold families, opaque map
 payloads and immutable literal provenance do not yet have a complete semantic
 occupancy contract. The generic heap observation remains a direct-header
-snapshot; the semantic walk runs at stopped collection boundaries. The
-observation's young survivor length reads the original direct mature-prefix
-ordinal from that same descriptor. It does not scan cold records or reconstruct
-maturity from current young usage. Growth preserves the ordinal, fresh appends
-leave it unchanged, and successful collection publishes the new prefix.
+snapshot; the semantic walk runs for selected GC-info requests and at stopped
+collection boundaries. The header observation's young survivor length reads the
+original direct mature-prefix ordinal from that same descriptor, without
+scanning cold records or reconstructing maturity from current young usage. The
+qualified observation additionally counts numeric survivor slots. Growth
+preserves their original ages, fresh appends leave the mature prefix unchanged,
+and successful collection publishes the new prefix.
 
 The scheduler installs a process's current young occupancy, logical BEAM-stack
 words, and limit on context-in, then clears them on context-out. DREAM keeps the
 Y stack in separate Rust storage, but capacity checks still charge its slots,
-one saved continuation word per Allocate frame, and OTP's one-word heap/stack
+one saved continuation word per Allocate frame, and the selected OTP heap/stack
 guard against the same logical block. The stack quantity changes at frame
 boundaries; term allocation reads it in O(1). The heap seeds occupancy from
 physical words.
@@ -921,11 +924,11 @@ block and a prospective young block. The original young unused interval,
 including stack and gap, participates in the hard max check. Actual destination
 sizing instead uses the stopped stack. Potential old allocation and old-space
 admission use the original survivor prefix, including objects that tracing
-will drop. Direct and normalized integer ages supply that prefix; post-sweep
+will drop. Direct and qualified numeric ages supply that prefix; post-sweep
 promotion counts cannot replace it. Successful Minor semantic sizing follows
 the original need and shrink conditions. Both scheduler consumers use the
-same transient collection result. Exact mailbox exclusions include integer
-words once per descriptor while preserving ordinary shared roots and the
+same transient collection result. Exact mailbox exclusions include integer and
+float words once per descriptor while preserving ordinary shared roots and the
 independent binary-payload policy.
 
 The original discarded small-list and boxed-boundary churn controls agree

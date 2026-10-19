@@ -205,8 +205,9 @@ plan without allocation; it supplies no destination root map or installation
 authority. Ordinary preparation still seals the complete destination inventory.
 
 The plan's existing committed-allocation census includes normalized integer
-boxes as one BEAM header plus Eterm-sized magnitude digits. Small-normalized
-integers contribute no allocated words. Physical cold record sizes and spare
+boxes as one BEAM header plus Eterm-sized magnitude digits, and finite floats
+as one header plus one payload word. Small-normalized integers contribute no
+allocated words. Physical cold record sizes and spare
 limb capacity do not define this quantity. Remaining unqualified cold families
 still contribute no census cost, so this partial report cannot serve as a
 generic successful heap-capacity proof. A sealed plan exposes a complete
@@ -217,7 +218,7 @@ and publication, without converting cumulative construction totals into live
 occupancy.
 
 At stopped collection boundaries, the original owner separately observes
-current direct words and normalized boxed-integer words. It reads each live
+current direct, normalized boxed-integer and finite-float words. It reads each live
 slot once and uses Fresh, Survivor or Old allocation age, including original
 survivors that may be unreachable in the next sweep. The collector's existing
 reachability traversal supplies the matching exclusive-root subtraction.
