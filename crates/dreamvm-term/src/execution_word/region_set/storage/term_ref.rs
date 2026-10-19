@@ -714,8 +714,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                 })
             }
             (Some(ResidentDescriptorView::Port(left)), Some(ResidentDescriptorView::Port(right))) => {
-                left.identity.exact_local_identity_key().is_some_and(|identity| {
-                    right.identity.exact_local_identity_key().as_ref() == Some(&identity)
+                left.identity.internal_domain().is_some_and(|domain| {
+                    right.identity.local_parts(domain) == Some(left.identity.id())
                 })
             }
             _ => false,
