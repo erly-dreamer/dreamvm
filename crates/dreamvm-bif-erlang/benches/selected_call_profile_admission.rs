@@ -3,8 +3,10 @@
 //! Every row drives the same allocating `work/2` recursion through ordinary
 //! scheduler dispatch. Session setup, profile inspection, destruction, worker
 //! stop/reap, and scheduler drain remain inside the command. The threaded row
-//! drives one shared VM through four `SchedulerSet` homes; it is a controlled
-//! registry-contention input, not an application-throughput claim.
+//! uses DREAM's selected `spawn_opt/4` scheduler option to place one worker on
+//! each of four `SchedulerSet` homes and checks each worker's reported home. It
+//! is a controlled registry-contention input, not an application-throughput
+//! claim.
 
 #![allow(missing_docs)]
 
@@ -145,7 +147,11 @@ mod linux {
             .expect("activate fixed call-profile fixture")
     }
 
-    fn entry(scheduler: &Scheduler, module: &Arc<ActivatedExecutionModule>, row: Row) -> EtfTerm {
+    fn entry(
+        scheduler: &mut Scheduler,
+        module: &Arc<ActivatedExecutionModule>,
+        row: Row,
+    ) -> EtfTerm {
         let args = vec![
             OwnedTerm::portable_atom(Atom::known(row.mode)),
             OwnedTerm::portable_small(ITERATIONS as i64).expect("fixed iteration count is small"),
@@ -172,7 +178,9 @@ mod linux {
         pin(cpu);
         let mut scheduler = new_scheduler();
         let module = activate_fixture(&mut scheduler);
-        entry(&scheduler, &module, row)
+        let result = entry(&mut scheduler, &module, row);
+        require_final_drain(&mut scheduler, "single scheduler");
+        result
     }
 
     fn run_threaded(row: Row, cpus: &[usize]) -> EtfTerm {
@@ -206,12 +214,8 @@ mod linux {
                                 scheduler.park_for_io_public(1);
                             }
                         }
-                        for _ in 0..100_000 {
-                            if matches!(scheduler.run_one(), RunResult::Drained) {
-                                return id;
-                            }
-                        }
-                        panic!("scheduler {id} did not drain after fixture completion");
+                        require_final_drain(&mut scheduler, &format!("scheduler {id}"));
+                        id
                     })
                     .expect("spawn SchedulerSet driver")
             })
@@ -224,7 +228,7 @@ mod linux {
         assert_eq!(sibling_ids, [2, 3, 4]);
 
         let module = activate_fixture(&mut primary);
-        let result = entry(&primary, &module, row);
+        let result = entry(&mut primary, &module, row);
         stop.store(true, Ordering::Release);
         let mut final_ids = drivers
             .into_iter()
@@ -232,8 +236,25 @@ mod linux {
             .collect::<Vec<_>>();
         final_ids.sort_unstable();
         assert_eq!(final_ids, [2, 3, 4]);
-        assert!(matches!(primary.run_one(), RunResult::Drained));
+        require_final_drain(&mut primary, "SchedulerSet primary");
         result
+    }
+
+    fn require_final_drain(scheduler: &mut Scheduler, context: &str) {
+        match scheduler.run_one() {
+            RunResult::Drained => assert_eq!(
+                scheduler.process_count(),
+                0,
+                "{context}: scheduler drained with live BEAM tasks"
+            ),
+            RunResult::Exited(pid, reason, _) => {
+                panic!("{context}: unexpected exit after fixture completion: {pid:?} {reason:?}")
+            }
+            RunResult::Exception(pid, error) => {
+                panic!("{context}: unexpected exception after fixture completion: {pid:?} {error:?}")
+            }
+            other => panic!("{context}: expected a clean final drain, got {other:?}"),
+        }
     }
 
     fn expect_atom(term: &EtfTerm, expected: &str, context: &str) {
@@ -253,6 +274,7 @@ mod linux {
 
     fn proper_list<'a>(term: &'a EtfTerm, context: &str) -> &'a [EtfTerm] {
         match term {
+            EtfTerm::Nil => &[],
             EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
             other => panic!("{context}: expected proper list, got {other:?}"),
         }
@@ -303,7 +325,10 @@ mod linux {
         )
     }
 
-    fn validate(result: EtfTerm, row: Row) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<bool>, usize) {
+    fn validate(
+        result: EtfTerm,
+        row: Row,
+    ) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<bool>, usize) {
         let EtfTerm::Tuple(fields) = &result else {
             panic!("profile fixture must return a tuple, got {result:?}");
         };
@@ -316,17 +341,25 @@ mod linux {
         let results = proper_list(&fields[4], "worker results");
         assert_eq!(results.len(), row.workers, "one result per worker");
         let mut worker_pids = HashSet::with_capacity(row.workers);
+        let mut homes = Vec::with_capacity(row.workers);
         for (index, term) in results.iter().enumerate() {
             let EtfTerm::Tuple(values) = term else {
                 panic!("worker result must be a tuple, got {term:?}");
             };
-            assert_eq!(values.len(), 3, "worker result tuple arity");
+            assert_eq!(values.len(), 4, "worker result tuple arity");
             assert_eq!(integer(&values[0], "worker index"), (index + 1) as i64);
             let EtfTerm::Pid(pid) = &values[1] else {
                 panic!("worker identity must be a PID, got {:?}", values[1]);
             };
             assert!(worker_pids.insert(pid.clone()), "each worker PID is unique");
-            assert_eq!(integer(&values[2], "worker result"), ITERATIONS as i64);
+            let home = integer(&values[2], "worker scheduler home");
+            assert_eq!(
+                home,
+                (index + 1) as i64,
+                "each worker executes on its requested SchedulerSet home"
+            );
+            homes.push(home);
+            assert_eq!(integer(&values[3], "worker result"), ITERATIONS as i64);
         }
 
         let (expected_count, expected_time, expected_memory, expected_positive, destroyed) =
@@ -339,7 +372,7 @@ mod linux {
         assert_eq!(integer(&fields[9], "destroyed sessions"), destroyed as i64);
         expect_atom(&fields[10], "true", "normal worker exits");
         assert_eq!(results.len(), row.workers, "completed workers");
-        (count, time, memory, memory_positive, destroyed)
+        (homes, count, time, memory, memory_positive, destroyed)
     }
 
     fn list_values(values: &[i64]) -> String {
@@ -379,7 +412,7 @@ mod linux {
         } else {
             run_threaded(row, &cpus)
         };
-        let (count, time, memory, memory_positive, destroyed) = validate(result, row);
+        let (homes, count, time, memory, memory_positive, destroyed) = validate(result, row);
         let work_calls = row.workers * (ITERATIONS + 1);
         let completed = row.workers;
         let count_text = list_values(&count);
@@ -387,11 +420,12 @@ mod linux {
         let memory_text = list_values(&memory);
         let positive_text = list_bools(&memory_positive);
         println!(
-            "schema=dreamvm-perf-v1 workload=selected-call-profile-admission row={} iterations={} workers={} completed={} work_calls={} count_calls={} time_calls={} memory_calls={} memory_positive={} sessions_destroyed={} normal_exits={} scheduler_threads={}",
+            "schema=dreamvm-perf-v1 workload=selected-call-profile-admission row={} iterations={} workers={} completed={} worker_homes={} work_calls={} count_calls={} time_calls={} memory_calls={} memory_positive={} sessions_destroyed={} normal_exits={} scheduler_threads={}",
             row.name,
             ITERATIONS,
             row.workers,
             completed,
+            list_values(&homes),
             work_calls,
             count_text,
             time_text,

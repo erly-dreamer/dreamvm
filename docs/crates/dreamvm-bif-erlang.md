@@ -150,10 +150,12 @@ The private `selected-call-profile-demand-marks` selector compares return-mark
 reservation against actual profile-class matches. The harness-free
 `selected_call_profile_admission` consumer drives the same allocating
 `work/2` fixture through off, count-only, unassociated time/memory, associated
-time, associated memory, and mixed-session rows. Its threaded row drives four
-workers on one `SchedulerSet` VM; every call-count session observes all four
-workers, while each time/memory session is associated with its own worker. The
-consumer checks exact call totals, positive allocated words, session
+time, associated memory, and mixed-session rows. Its threaded row places one
+worker on each of four `SchedulerSet` homes with DREAM's selected `spawn_opt/4`
+scheduler option and checks each worker's reported `system_info(scheduler_id)`.
+Every call-count session observes all four workers, while each time/memory
+session is associated with its own worker. The consumer checks exact call
+totals, positive allocated words, session
 destruction, and normal worker exit. Command costs include VM/module setup,
 session setup/readback/destruction, worker shutdown, and scheduler drain; the
 rows do not isolate allocator activity or claim application throughput.

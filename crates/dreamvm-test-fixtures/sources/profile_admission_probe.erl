@@ -6,9 +6,10 @@
 %% call totals, destroys the sessions, and observes normal worker termination.
 %% call_count is deliberately process-agnostic; call_time and call_memory
 %% require the worker's session-scoped call association. The threaded row uses
-%% four workers in one VM, each with its own mixed set of sessions, so every
-%% work call scans the same shared session registry while only two time/memory
-%% sessions select that caller.
+%% DREAM's selected spawn_opt/4 scheduler option to place four workers on four
+%% homes. Each worker checks and reports its actual scheduler ID. Every work
+%% call scans the same shared session registry while each worker's time/memory
+%% sessions select only that caller.
 %%
 %% OTP source: lib/kernel/src/trace.erl (session-scoped trace APIs) and
 %% erts/emulator/beam/beam_bp.c (trace_info call_time/call_memory tuples).
@@ -60,13 +61,19 @@ supported_shape(_, _) -> false.
 spawn_workers(Index, Count, _Parent, _Mode, _N, Acc) when Index > Count ->
     reverse(Acc, []);
 spawn_workers(Index, Count, Parent, Mode, N, Acc) ->
-    {Pid, Ref} = spawn_monitor(?MODULE, worker, [Parent, Mode, N, Index]),
+    Options = case Mode of
+        threaded_mixed -> [monitor, {scheduler, Index}];
+        _ -> [monitor]
+    end,
+    {Pid, Ref} = spawn_opt(?MODULE, worker, [Parent, Mode, N, Index], Options),
     spawn_workers(Index + 1, Count, Parent, Mode, N,
                   [{Index, Pid, Ref} | Acc]).
 
 worker(Parent, Mode, N, Index) ->
+    Home = erlang:system_info(scheduler_id),
+    true = Home =:= expected_home(Mode, Index),
     Sessions = open_sessions(Parent, Mode, Index),
-    Parent ! {profile_ready, self(), Index, Sessions},
+    Parent ! {profile_ready, self(), Index, Home, Sessions},
     receive
         {profile_run, Parent} -> ok
     after ?WAIT_MS ->
@@ -74,7 +81,7 @@ worker(Parent, Mode, N, Index) ->
     end,
     Result = work(N, []),
     stop_process_traces(Sessions),
-    Parent ! {profile_done, self(), Index, Result},
+    Parent ! {profile_done, self(), Index, Home, Result},
     receive
         {profile_stop, Parent} -> ok
     after ?WAIT_MS ->
@@ -105,6 +112,9 @@ session_specs(mixed) ->
     [{call_count, false}, {call_time, true}, {call_memory, true}];
 session_specs(threaded_mixed) -> session_specs(mixed).
 
+expected_home(threaded_mixed, Index) -> Index;
+expected_home(_Mode, _Index) -> 1.
+
 session_name(call_count, 1) -> profile_admission_count_1;
 session_name(call_count, 2) -> profile_admission_count_2;
 session_name(call_count, 3) -> profile_admission_count_3;
@@ -128,11 +138,11 @@ stop_process_traces([_ | Rest]) ->
 collect_ready(_Workers, 0, Acc) -> Acc;
 collect_ready(Workers, Remaining, Acc) ->
     receive
-        {profile_ready, Pid, Index, Sessions} ->
+        {profile_ready, Pid, Index, Home, Sessions} ->
             true = worker_known(Workers, Pid, Index),
             false = ready_seen(Acc, Pid),
             collect_ready(Workers, Remaining - 1,
-                          [{Index, Pid, Sessions} | Acc]);
+                          [{Index, Pid, Home, Sessions} | Acc]);
         {'DOWN', Ref, process, Pid, Reason} ->
             erlang:error({worker_failed_before_ready, Pid, Ref, Reason})
     after ?WAIT_MS ->
@@ -140,18 +150,18 @@ collect_ready(Workers, Remaining, Acc) ->
     end.
 
 send_run([], _Parent) -> ok;
-send_run([{_Index, Pid, _Sessions} | Rest], Parent) ->
+send_run([{_Index, Pid, _Home, _Sessions} | Rest], Parent) ->
     Pid ! {profile_run, Parent},
     send_run(Rest, Parent).
 
 collect_done(_Workers, 0, Acc) -> Acc;
 collect_done(Workers, Remaining, Acc) ->
     receive
-        {profile_done, Pid, Index, Result} ->
+        {profile_done, Pid, Index, Home, Result} ->
             true = worker_known(Workers, Pid, Index),
             false = done_seen(Acc, Pid),
             collect_done(Workers, Remaining - 1,
-                         [{Index, Pid, Result} | Acc]);
+                         [{Index, Pid, Home, Result} | Acc]);
         {'DOWN', Ref, process, Pid, Reason} ->
             erlang:error({worker_failed_before_done, Pid, Ref, Reason})
     after ?WAIT_MS ->
@@ -163,11 +173,11 @@ worker_known([{Index, Pid, _Ref} | _], Pid, Index) -> true;
 worker_known([_ | Rest], Pid, Index) -> worker_known(Rest, Pid, Index).
 
 ready_seen([], _Pid) -> false;
-ready_seen([{_Index, Pid, _Sessions} | _], Pid) -> true;
+ready_seen([{_Index, Pid, _Home, _Sessions} | _], Pid) -> true;
 ready_seen([_ | Rest], Pid) -> ready_seen(Rest, Pid).
 
 done_seen([], _Pid) -> false;
-done_seen([{_Index, Pid, _Result} | _], Pid) -> true;
+done_seen([{_Index, Pid, _Home, _Result} | _], Pid) -> true;
 done_seen([_ | Rest], Pid) -> done_seen(Rest, Pid).
 
 sort_ready(Ready) -> insertion_sort_ready(Ready, []).
@@ -177,7 +187,7 @@ insertion_sort_ready([Item | Rest], Acc) ->
     insertion_sort_ready(Rest, insert_ready(Item, Acc)).
 
 insert_ready(Item, []) -> [Item];
-insert_ready({Index, _, _} = Item, [{Next, _, _} = Head | Rest])
+insert_ready({Index, _, _, _} = Item, [{Next, _, _, _} = Head | Rest])
   when Index < Next -> [Item, Head | Rest];
 insert_ready(Item, [Head | Rest]) -> [Head | insert_ready(Item, Rest)].
 
@@ -188,7 +198,7 @@ insertion_sort_results([Item | Rest], Acc) ->
     insertion_sort_results(Rest, insert_result(Item, Acc)).
 
 insert_result(Item, []) -> [Item];
-insert_result({Index, _, _} = Item, [{Next, _, _} = Head | Rest])
+insert_result({Index, _, _, _} = Item, [{Next, _, _, _} = Head | Rest])
   when Index < Next -> [Item, Head | Rest];
 insert_result(Item, [Head | Rest]) -> [Head | insert_result(Item, Rest)].
 
@@ -196,7 +206,7 @@ profile_values(Ready, Class) ->
     profile_values(Ready, Class, []).
 
 profile_values([], _Class, Acc) -> reverse(Acc, []);
-profile_values([{_Index, _Pid, Sessions} | Rest], Class, Acc) ->
+profile_values([{_Index, _Pid, _Home, Sessions} | Rest], Class, Acc) ->
     Next = profile_values_in_row(Sessions, Class, Acc),
     profile_values(Rest, Class, Next).
 
@@ -227,7 +237,7 @@ profile_hits(Session, call_memory) ->
 memory_positive(Ready) -> memory_positive(Ready, []).
 
 memory_positive([], Acc) -> reverse(Acc, []);
-memory_positive([{_Index, _Pid, Sessions} | Rest], Acc) ->
+memory_positive([{_Index, _Pid, _Home, Sessions} | Rest], Acc) ->
     Next = memory_positive_in_row(Sessions, Acc),
     memory_positive(Rest, Next).
 
@@ -304,7 +314,7 @@ memory_session_count(_Mode, _Workers) -> 0.
 all_sessions(Ready) -> all_sessions(Ready, []).
 
 all_sessions([], Acc) -> reverse(Acc, []);
-all_sessions([{_Index, _Pid, Sessions} | Rest], Acc) ->
+all_sessions([{_Index, _Pid, _Home, Sessions} | Rest], Acc) ->
     all_sessions(Rest, append(Sessions, Acc)).
 
 append([], Acc) -> Acc;
@@ -316,7 +326,7 @@ destroy_sessions([{_Class, Session, _Associated} | Rest]) ->
     1 + destroy_sessions(Rest).
 
 send_stop([], _Parent) -> ok;
-send_stop([{_Index, Pid, _Sessions} | Rest], Parent) ->
+send_stop([{_Index, Pid, _Home, _Sessions} | Rest], Parent) ->
     Pid ! {profile_stop, Parent},
     send_stop(Rest, Parent).
 

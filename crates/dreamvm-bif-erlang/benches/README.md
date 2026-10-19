@@ -127,14 +127,16 @@ Run one fixed row per invocation, with one CPU per scheduler driver in
 | `time` | One worker, one associated `call_time` session. |
 | `memory` | One worker, one associated `call_memory` session. |
 | `mixed` | One worker, associated time and memory plus an unassociated call-count session. |
-| `threaded-mixed` | Four Erlang workers in one four-home `SchedulerSet` VM, each with its own mixed sessions and scheduler thread. |
+| `threaded-mixed` | Four Erlang workers with mixed sessions in one four-home `SchedulerSet` VM. DREAM's selected `spawn_opt/4` `{scheduler, N}` option places one worker on each home; each reports and checks its actual scheduler ID. |
 
 Every row makes exactly 4,097 calls to the same allocating `work/2` recursion
 per worker. The fixture checks the complete worker results, exact profile call
 counts, positive memory words for associated memory sessions, session
 destruction, and normal worker exits. In the threaded row, each call-count
 session observes all four workers, while each time/memory session observes its
-associated worker. The command prints exact stable profile-count arrays and a
+associated worker. Each worker reports its `system_info(scheduler_id)` result,
+which the Rust receipt checks against its requested SchedulerSet home. The
+command prints exact stable profile-count arrays and a
 count-only `work_digest`; it omits volatile PIDs, elapsed time, and allocated
 word totals. Setup, profile readback/destruction, stop/reap, VM construction,
 fixture activation, and scheduler drain remain included in child CPU and RSS.
