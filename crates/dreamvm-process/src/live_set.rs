@@ -1910,6 +1910,7 @@ impl PreparedProcessPublication {
         let _ = self.try_publish();
     }
 
+    #[cfg(test)]
     pub(crate) fn try_publish(&mut self) -> bool {
         self.try_publish_if(&mut || true)
     }
