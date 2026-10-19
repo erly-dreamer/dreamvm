@@ -1668,6 +1668,11 @@ impl InetDriverPort {
                     }
                 }
                 InetDriverSetoptsStep::Kernel(option) => {
+                    if self.protocol == InetDriverProtocol::Tcp
+                        && let crate::tcp::ConnectKernelOpt::Linger(on, seconds) = &option
+                    {
+                        self.tcp_callback.set_linger_zero(*on && *seconds == 0);
+                    }
                     if let Some(socket) = self.socket.as_ref()
                         && socket.apply_option(&option).is_err()
                         && option.propagates_setopt_error()
@@ -1807,6 +1812,25 @@ mod linked_setopts_tests {
             InetDriverBindEffectResult::Stale
         ));
         assert_eq!(driver.local_options.header, 4);
+
+        // The original driver flag is authored before a later invalid option
+        // rejects the callback; it is not reconstructed from current SO_LINGER.
+        let rejected = driver
+            .prepare_setopts_request(&[3, 0, 0, 0, 1, 0, 0, 0, 0, 255, 0, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(
+            driver.setopts_after_admission(rejected, || panic!("no numeric notice")),
+            InetDriverBindEffectResult::Finished(Err(InetDriverBindError::Invalid))
+        ));
+        assert!(driver.tcp_callback.linger_zero());
+        let reset = driver
+            .prepare_setopts_request(&[3, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(
+            driver.setopts_after_admission(reset, || panic!("no numeric notice")),
+            InetDriverBindEffectResult::Finished(Ok(_))
+        ));
+        assert!(!driver.tcp_callback.linger_zero());
     }
 }
 

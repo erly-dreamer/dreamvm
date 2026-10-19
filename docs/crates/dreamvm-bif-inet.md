@@ -123,8 +123,17 @@ The old worker cannot write after that revocation or debit a replacement.
 Prepared drain retirement and notices use their original independent incident
 containment after guards end. Borrowed linger-zero queue discard does not
 imply donor shutdown; native Resource close retains its physical-completion
-contract. Exact sticky linger inheritance across FDOPEN, sendfile and kill
-flush dispositions remain unfinished alongside the full role and alarm gaps.
+contract. LINGER_ZERO now lives in the original callback lifetime alongside
+its alarm and Closed claim. Raw setup and backed SETOPTS author it before the
+kernel call, including an accepted prefix before a rejected suffix. Direct
+birth derives it from the authored option recipe; accepted children copy the
+parent's flag. FDOPEN does not reconstruct it from current SO_LINGER. The
+original physical control qualifies normal flushing across a replacement whose
+kernel option requests zero linger, followed by both donors' survival. Native
+Resource close retains its kernel policy and common durable close signal;
+canonical queue retirement uses only the original driver flag and logical
+write interest. Other linger/state combinations, sendfile and kill flush
+dispositions remain unfinished alongside the full role and alarm gaps.
 
 
 Canonical classic weak publication borrows the already reserved empty slot.

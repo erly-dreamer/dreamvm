@@ -2910,6 +2910,7 @@ async fn classic_close_flushes_only_with_original_write_interest() {
         )
         .unwrap()
         .clone_inner();
+        inner.tcp_callback.set_linger_zero(linger_zero);
         if selected {
             let mut filled = 0;
             loop {
@@ -2942,5 +2943,55 @@ async fn classic_close_flushes_only_with_original_write_interest() {
         let mut byte = [0];
         donor.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"d");
+    }
+}
+
+#[tokio::test]
+async fn canonical_owned_close_uses_driver_linger_and_native_close_keeps_kernel_policy() {
+    for (canonical, kernel_zero, driver_zero) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, false),
+    ] {
+        let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
+        socket_set_linger(&sender, kernel_zero, 0);
+        let inner = SocketState::new(
+            AcceptedStream::Unix(sender),
+            None,
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .clone_inner();
+        assert!(!inner.socket_fd.prebound());
+        assert_eq!(inner.socket_fd.abortive(), kernel_zero);
+        inner.tcp_callback.set_linger_zero(driver_zero);
+        let mut filled = 0;
+        loop {
+            match inner.socket_fd.try_write(&[7; 4096]) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    filled += n;
+                    assert!(filled <= 1 << 20);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                result => panic!("bounded physical fill: {result:?}"),
+            }
+        }
+        let pending = PendingSocketSend::admit(&inner, 3).unwrap();
+        if canonical {
+            socket_close_classic(&inner);
+        } else {
+            socket_close(&inner);
+        }
+        assert_eq!(pending.cohort.is_revoked(), canonical && driver_zero);
+        assert_eq!(
+            inner
+                .discard_output
+                .load(std::sync::atomic::Ordering::Acquire),
+            !canonical && kernel_zero,
+        );
+        assert!(inner.closed.load(std::sync::atomic::Ordering::Acquire));
+        drop(pending);
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
     }
 }

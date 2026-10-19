@@ -1702,6 +1702,10 @@ pub fn socket_close(inner: &SocketInner) {
             .discard_output
             .store(true, std::sync::atomic::Ordering::Release);
     }
+    signal_socket_closed(inner);
+}
+
+fn signal_socket_closed(inner: &SocketInner) {
     // Set the durable state BEFORE broadcasting: a waiter that registers after
     // the notification reads the flag instead, so no order of the two loses the
     // close. See `SocketInner::closed`.
@@ -1891,8 +1895,8 @@ pub(crate) fn prepare_send_timeout(
 /// Native Resource close retains its separate completion contract.
 pub(crate) fn socket_close_classic(inner: &SocketInner) {
     let clear = PreparedSocketOutputClear::prepare(inner);
-    socket_close(inner);
-    clear.clear_if(|socket| !socket.has_write_interest() || socket.abortive());
+    signal_socket_closed(inner);
+    clear.clear_if(|socket| !socket.has_write_interest() || inner.tcp_callback.linger_zero());
 }
 
 /// Close a socket and discard any output still queued behind a stalled peer.

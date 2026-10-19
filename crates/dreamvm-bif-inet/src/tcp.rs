@@ -679,6 +679,17 @@ impl ClassicTcpBirthPlan {
                     SelectedTcpConnectReply::Stream(stream) => {
                         match selected_tcp_accept_completion(meta, Ok(stream)) {
                             SelectedTcpAcceptCompletion::Ready(value) => {
+                                value
+                                    .resource
+                                    .as_ref()
+                                    .expect("a fresh TCP birth retains its private resource")
+                                    .with_value(|state| {
+                                        state
+                                            .inner()
+                                            .tcp_callback
+                                            .set_linger_zero(options.linger_zero())
+                                    })
+                                    .expect("a fresh TCP birth remains open");
                                 ClassicTcpBirthReady(ClassicTcpBirthResult::Connected(value))
                             }
                             SelectedTcpAcceptCompletion::Error(value) if value == atom_einval() => {
@@ -1491,6 +1502,17 @@ impl SelectedTcpListenOptions {
         Ok(Some(SocketAddr::new(ip, self.port)))
     }
 
+    fn linger_zero(&self) -> bool {
+        self.kernel
+            .iter()
+            .rev()
+            .find_map(|option| match option {
+                ConnectKernelOpt::Linger(on, seconds) => Some(*on && *seconds == 0),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     fn push_kernel(&mut self, option: ConnectKernelOpt) -> Result<(), ExceptionSpec> {
         self.kernel
             .try_reserve(1)
@@ -1881,6 +1903,7 @@ fn prepare_canonical_tcp_listener(
     })?;
     let descriptor = crate::socket_descriptor::ClassicSocket::owned(socket)
         .map_err(|error| crate::ClassicBirthFailure::Error(classic_error_atom(&error)))?;
+    context.tcp_callback.set_linger_zero(config.linger_zero());
     let mut ready = prepare_linked_stream(
         AcceptedStream::External(descriptor),
         context,
@@ -5106,7 +5129,15 @@ fn tcp_setopt_from_original(
         SelectedInetSetOpt::Kernel(kernel, soft) => {
             if let Some(socket) = socket {
                 let fd = socket
-                    .with_value(|state| state.inner().socket_fd.clone())
+                    .with_value(|state| {
+                        if let ConnectKernelOpt::Linger(on, seconds) = kernel {
+                            state
+                                .inner()
+                                .tcp_callback
+                                .set_linger_zero(*on && *seconds == 0);
+                        }
+                        state.inner().socket_fd.clone()
+                    })
                     .map_err(|_| atom_einval())?;
                 let applied = fd.apply_option(kernel);
                 if applied.is_err() && kernel.propagates_setopt_error() {

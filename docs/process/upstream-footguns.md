@@ -172,6 +172,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   output, while `erl_inet_close` withdraws current interest but retains the
   descriptor and Connected state. A passive timeout-close can therefore be
   followed by another send on the same Port.
+  LINGER_ZERO also belongs to the original driver lifetime. SETOPTS authors
+  that flag independently of the kernel option, and FDOPEN preserves it. A
+  replacement donor can report zero SO_LINGER while the wrapper still flushes
+  its accepted queue according to its earlier normal flush disposition.
 - **Mitigation:** retain actual selected events across replacement and dispatch
   their callbacks through the current driver state. Do not reinterpret a
   successful callback by adding a peername check. A queued TCP write alone is
@@ -180,7 +184,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Authority:** pinned OTP 29.0.5 `inet_drv.c`, `inet_ctl_fdopen`,
   `tcp_inet_output`'s Connecting branch, `TCP_REQ_CONNECT`,
   `tcp_inet_timeout`, `add_multi_timer`, `tcp_inet_send_timeout`,
-  `tcp_desc_close`, and `erl_inet_close`.
+  `tcp_desc_close`, `erl_inet_close`, `inet_set_opts`'s LINGER option,
+  `tcp_inet_copy`, and `tcp_inet_flush`.
 - **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
   stream write and varies only whether its peer drains it. A fresh IPv4
   CONNECT on the same Port times out with the old event unready, but returns
@@ -193,6 +198,9 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `timeout_close/0` control checks the retained descriptor and status, then
   same-Port reuse with an exact physical prefix and marker that excludes the
   discarded logical tail, followed by donor reuse after wrapper close.
+  Its `linger_flush/0` control authors normal flush before replacement with
+  a zero-linger donor, requires every accepted byte after wrapper close, and
+  checks both donors independently.
 
 ## Modern socket counters
 

@@ -22,6 +22,7 @@ struct CallbackState {
     runtime: Option<tokio::runtime::Handle>,
     caller: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     closed_sent: bool,
+    linger_zero: bool,
 }
 
 struct MultiTimer {
@@ -203,6 +204,22 @@ impl ClassicTcpCallback {
     pub(crate) fn claim_closed_notice(&self) -> bool {
         let mut state = self.state.lock().expect("TCP callback mutex poisoned");
         !std::mem::replace(&mut state.closed_sent, true)
+    }
+
+    // inet_set_opts authors LINGER_ZERO before setsockopt. FDOPEN does not
+    // replace this driver flag with the newly borrowed socket's option.
+    pub(crate) fn set_linger_zero(&self, enabled: bool) {
+        self.state
+            .lock()
+            .expect("TCP callback mutex poisoned")
+            .linger_zero = enabled;
+    }
+
+    pub(crate) fn linger_zero(&self) -> bool {
+        self.state
+            .lock()
+            .expect("TCP callback mutex poisoned")
+            .linger_zero
     }
 
     pub(crate) fn bind_runtime(&self, runtime: &tokio::runtime::Handle) {

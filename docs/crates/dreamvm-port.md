@@ -1222,3 +1222,10 @@ FDOPEN reuse; the second borrowed timeout cannot repeat the lifetime Closed
 claim. With exit enabled, the original normal exit unlinks the connected owner
 and preserves independently linked observers. These controls do not qualify
 other pending-role, alarm, FORCE or sendfile flush combinations.
+
+The driver's LINGER_ZERO flag stays in its original callback across FDOPEN.
+Canonical close consults it and logical FD_WRITE behind the original output
+history fence, independently of the replacement donor's kernel SO_LINGER.
+The original real linger control requires the full accepted output after
+wrapper close and verifies both overwritten and current donor survival.
+Native Resource abortive closure keeps its existing kernel-based disposition.

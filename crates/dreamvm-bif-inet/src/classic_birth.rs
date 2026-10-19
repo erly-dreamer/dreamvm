@@ -264,11 +264,12 @@ impl ClassicTcpAcceptRequest {
         port: Port,
         activity: dreamvm_resources::port_profile::PortActivitySource,
     ) -> Result<PreparedClassicBirth, ClassicBirthFailure> {
-        let soft = self
+        let (soft, linger_zero) = self
             .listener
-            .with_value(crate::resource::SocketState::soft_opts)
+            .with_value(|state| (state.soft_opts(), state.inner().tcp_callback.linger_zero()))
             .map_err(|_| ClassicBirthFailure::Error(erly_symbols::Atom::known("closed")))?;
         let mut context = self.context;
+        context.tcp_callback.set_linger_zero(linger_zero);
         context.identity = Some(dreamvm_resources::socket_delivery::SocketIdentity::Port(
             port,
         ));

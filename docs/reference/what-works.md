@@ -254,6 +254,12 @@ Port remains reusable after physical EOF; a later borrowed timeout does not
 repeat `tcp_closed`. With it enabled, the Port exits normally, unlinks its
 connected owner and notifies independently linked observers.
 
+FDOPEN also preserves the original driver's linger disposition. A Port set
+to `{linger, {false, 0}}` still flushes its accepted output after attaching a
+borrowed donor with kernel `{linger, {true, 0}}`. Reading back the donor's
+kernel option does not replace that original close policy. Both donors remain
+usable after the wrapper closes.
+
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
 `enotconn`, matching OTP. Closing the wrapper discards its remaining queued
