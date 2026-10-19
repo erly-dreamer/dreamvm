@@ -15,8 +15,6 @@ map-update-effective-operands-consumer = []
 boolean-guard-short-circuit-consumer = []
 # Private fixed-work real-ETS consumer for selected match-spec And/Or evaluation.
 selected-call-trace-and-or-bench = []
-# Private default-off experiment reusing exact caller-owned put_record buffers.
-native-record-admission-buffer-reuse = []
 # Shared Harness consumer for the native-record admission comparison.
 native-record-admission-buffer-reuse-bench = []
 # Private owning-Harness consumer for the stacktrace-cap comparison.

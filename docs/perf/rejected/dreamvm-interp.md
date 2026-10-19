@@ -629,3 +629,53 @@
   projection errors. Measure that implementation against the current eager
   baseline on these same workload classes; these measurements do not reject
   all possible one-projection implementations.
+
+## Native-record admission buffer reuse
+
+- **Idea:** In the private direct Interp preparation path, reuse the caller's activated-record vector and input-root vector when their capacities happen to match the admitted sizes. The candidate keeps exact-allocation fallbacks for every other capacity.
+- **Verdict:** not worth its complexity. The tiny literal-update and creation rows each showed a paired CPU reduction, which this result credits. The 4,096-update steady rows and creation control did not establish a consistent effect: the final A/B intervals for instructions, cycles, child CPU, and peak RSS cross zero on the two N14 rows and the N7 creation row. This rejects the capacity-branch implementation, not the underlying F17 observation that admission copies buffers; that finding remains open.
+- **Evidence:** Measured 2026-10-19 with Rust 1.95.0 against the same clean DREAM source, Cargo.lock, and Erly checkout in both ordinary optimized Interp benchmark builds. Candidate B enabled only the direct default-off feature native-record-admission-buffer-reuse. The maintained native_record_admission benchmark loads the committed native_records BEAM fixture through the scheduled ETF harness and verifies every full result. Its six rows exercise one and 4,096 updates from a register value, one and 4,096 updates from a compound module literal, and one and 4,096 record creations. The fixture was generated and verified against OTP 29.0.5; the focused native-record tests and strict Interp Clippy passed with the feature off and on.
+
+  A and B used these build commands; the complete compiler-artifact graphs differed only by the direct Interp feature:
+
+  ~~~~sh
+  cargo build --release --locked -p dreamvm-interp --bench native_record_admission --features native-record-admission-buffer-reuse-bench --message-format=json-render-diagnostics
+  cargo build --release --locked -p dreamvm-interp --bench native_record_admission --features native-record-admission-buffer-reuse,native-record-admission-buffer-reuse-bench --message-format=json-render-diagnostics
+  ~~~~
+
+  The frozen benchmark executables were A (fa97deb375e528ce3bba6f8459e73a55a6ea528a8ee17120cd28b469119a85a2, 77,596,408 bytes) and B (50d7bea2351f9599f5432016385ffafc00579016c13e995309bf5b02c023e8c8, 77,585,360 bytes). All 12 functional legs (six rows on each peer) exited successfully with empty stderr and exact expected two-line output.
+
+  Timed invocations used comparator flags --cpu 2 --reps 7 --peak-rss --task-cpu wait4-total, with a separate CPU 6 observer, a two-second quiet gate, and 250 ms host sampling. Each block had two warm invocations and seven repetitions per phase. For each row the controller ran seven same-peer A/A pairs and seven baseline/candidate A/B pairs. The two 4,096-update rows were repeated for a second seven-pair block, giving 240 raw records, 16 warm records, 224 measured records, and 56 pairs in each phase. The exact row command was:
+
+  ~~~~sh
+  python3 /home/dhedlund/audrey/dreamvm/orchestration/interp-f0017-native-record-admission-buffer-reuse-2026-10-19/release-comparison/run-row.py ROW initial-7
+  ~~~~
+
+  The register-steady and literal-steady rows also used a confirm-7 run. Every invocation was checked against the complete row output. Host monitoring collected 813 samples with a maximum 257 ms gap, load average 0.09–1.14 and PSI some avg10 0.00–0.63. No builders or workload CPU-steal ticks were observed. Quiet-gate busy fractions were at most 1.96%; this is a quiet-gate measurement, not workload busy time.
+
+  Each cell reports the two absolute medians followed by the median of paired percentage changes, 100 × (second/first − 1), and the final paired 95% interval. The intervals use 10,000 paired percentile-bootstrap resamples with Random(20261018).choices, reset for each metric and phase; the reported endpoints are zero-based sorted elements 249 and 9,749. For the two N14 rows, the seven confirm pairs were pooled before the seven initial pairs. In A/A both executions use baseline A; in A/B the first uses baseline A and the second candidate B. Instructions and cycles include the common RSS shim/C supervisor and benchmark ELF, excluding the outer row comparator. Child CPU and peak RSS are direct benchmark-child wait4 measurements.
+
+  **A/A control**
+
+  | Row | Instructions (count) | Cycles (count) | Child CPU (ms) | Peak RSS (KiB) |
+| --- | --- | --- | --- | --- |
+| register-tiny | 174,650,962 → 174,649,349; -0.0099% [-0.0527%, +0.0099%] | 99,053,380 → 98,977,746; +0.0820% [-0.1051%, +1.4257%] | 11.383 → 11.399; +0.3557% [-1.7240%, +4.4562%] | 54,092 → 53,924; -0.1854% [-0.7290%, +0.3788%] |
+| register-steady | 15,624,025,097 → 15,631,130,892; +0.0688% [-0.1000%, +0.1161%] | 6,514,416,073.5 → 6,511,617,756.5; +0.0112% [-0.4867%, +0.5138%] | 1,225.3435 → 1,219.6435; -0.1045% [-1.1901%, +0.5512%] | 56,444 → 55,668; -0.6742% [-1.7362%, -0.1456%] |
+| literal-tiny | 174,716,491 → 174,682,835; -0.0282% [-0.0589%, -0.0089%] | 98,698,923 → 98,902,005; +0.0327% [-0.4023%, +0.3246%] | 11.244 → 11.253; -0.1601% [-0.7637%, +0.7160%] | 53,492 → 53,824; +0.6207% [-0.1487%, +0.8382%] |
+| literal-steady | 17,350,261,722.5 → 17,347,410,241.5; -0.0204% [-0.0735%, +0.0611%] | 6,689,007,922.5 → 6,693,698,458.5; -0.0091% [-0.1904%, +0.2824%] | 1,260.1785 → 1,262.9205; +0.2496% [-0.2074%, +0.5376%] | 55,276 → 55,462; +0.3977% [-0.1410%, +0.8558%] |
+| create-tiny | 174,552,030 → 174,678,751; +0.0726% [-0.0150%, +0.1138%] | 98,575,884 → 99,050,404; +0.2901% [+0.0111%, +0.8677%] | 11.163 → 11.175; +0.5489% [-0.7751%, +2.3536%] | 54,180 → 53,776; -0.5401% [-1.2765%, -0.1924%] |
+| create-steady | 16,290,490,163 → 16,286,066,530; -0.1065% [-0.1653%, +0.1733%] | 6,629,165,277 → 6,624,921,634; -0.1172% [-0.2946%, +0.0805%] | 1,244.707 → 1,239.107; -0.4781% [-0.6170%, +0.3500%] | 55,764 → 55,392; -0.3024% [-1.6877%, +0.3274%] |
+
+  **A/B comparison**
+
+  | Row | Instructions (count) | Cycles (count) | Child CPU (ms) | Peak RSS (KiB) |
+| --- | --- | --- | --- | --- |
+| register-tiny | 174,741,055 → 174,687,932; -0.0074% [-0.0550%, +0.0248%] | 99,415,422 → 99,324,782; +0.5448% [-0.8574%, +0.7116%] | 11.332 → 11.194; -0.9972% [-2.6215%, +0.6142%] | 54,068 → 54,452; +0.5169% [-0.0816%, +1.4722%] |
+| register-steady | 15,638,957,280 → 15,599,235,308.5; -0.1893% [-0.3785%, +0.0525%] | 6,512,756,473 → 6,500,824,912.5; -0.1228% [-0.9534%, +0.1445%] | 1,219.9385 → 1,220.7685; -0.0812% [-0.7503%, +0.6088%] | 56,420 → 56,124; -0.5583% [-1.2939%, +0.8934%] |
+| literal-tiny | 174,702,283 → 174,693,727; -0.0049% [-0.1107%, +0.0884%] | 99,145,387 → 98,696,529; -0.2932% [-0.9612%, -0.1437%] | 11.423 → 11.181; -3.5039% [-4.0882%, -0.6519%] | 53,860 → 53,972; +0.1639% [-0.0149%, +1.4406%] |
+| literal-steady | 17,340,920,992 → 17,342,538,988; -0.0050% [-0.0647%, +0.0667%] | 6,707,830,478.5 → 6,706,959,217.5; +0.0555% [-0.3633%, +0.4058%] | 1,259.113 → 1,257.295; +0.2840% [-0.2283%, +0.5992%] | 55,252 → 55,594; +0.8640% [-0.0506%, +1.6379%] |
+| create-tiny | 174,636,369 → 174,618,936; -0.0082% [-0.0377%, +0.0328%] | 98,645,888 → 98,751,260; -0.2566% [-0.7495%, +0.9818%] | 11.159 → 11.05; -0.5191% [-2.4786%, -0.0540%] | 54,108 → 54,292; +0.3401% [-0.6196%, +1.1699%] |
+| create-steady | 16,285,274,882 → 16,291,779,670; +0.0205% [-0.0575%, +0.1441%] | 6,622,792,125 → 6,614,378,895; +0.0744% [-0.2500%, +0.1786%] | 1,245.993 → 1,244.543; -0.4264% [-0.8432%, +0.7602%] | 55,424 → 56,152; +1.2874% [-0.3708%, +2.7019%] |
+
+- **Source:** The candidate reused the activated vector only when capacity equaled the admitted count. It reused the input-root vector only when its capacity matched and reserving the final nil slot produced the exact requested capacity; other cases allocated and copied into exact-sized vectors. Those capacity tests and fallback branches have been removed, and direct_prepare.rs is restored to the original exact-buffer preparation. The candidate feature is removed; the shared fixed-work benchmark, fixture, OTP comparison, and baseline tests remain.
+- **Reopen when:** A simpler complete ownership change demonstrates a worthwhile CPU or resource benefit on the same real update and creation consumers without adding capacity-selection branches.

@@ -2139,20 +2139,14 @@ definition is `badrecord`, an unknown supplied field overrides a delayed
 failure is a `ResidentException`; a committed record retries the same IP and
 writes its destination once. Record update remains on its existing path.
 
-The direct default-off `native-record-admission-buffer-reuse` candidate uses
-exact-capacity caller vectors as the admitted activated and root buffers,
-growing the root vector for its final nil seat after destination reservation.
-Non-exact caller vectors retain the ordinary exact-buffer preparation. This
-private experiment changes no public contract. The maintainer-only
-`native_record_admission` Harness bench drives repeated updates of a live
-OTP 29 native record: one update supplies a changing register value, another
-supplies a compound module literal, and repeated creation is the adjacent
-control. The `native_records` integration test compares tiny and steady loop
-results with pinned OTP and pins the committed fixture's lowered shape: both
-updates must reach `PutRecord` from an existing-record register, the register
-case must source its changed value from a register, the literal case from a
-module-image literal, and the creation control from `nil`. The candidate
-remains unqualified until the matched real-fixture comparison is complete.
+The `native_record_admission` Harness benchmark is a fixed-work consumer for
+native-record update and creation. It loads the committed `native_records`
+BEAM fixture through the ordinary scheduled ETF harness and checks full row
+results: register updates use a changing register value, literal updates use
+a compound module literal, and repeated creation is the adjacent control. The
+`native_records` integration test compares tiny and steady results against pinned
+OTP 29.0.5 and pins the lowered update and creation opcode paths. This remains
+a baseline workload and does not select a runtime implementation.
 
 ## Exceptions and stack traces
 

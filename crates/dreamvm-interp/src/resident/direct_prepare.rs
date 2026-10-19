@@ -536,32 +536,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(PutRecordMaterializationFailure::StaleRequest.into());
         }
         let activated_count = activated.len();
-        #[cfg(feature = "native-record-admission-buffer-reuse")]
-        let activated = if activated.capacity() == activated_count {
-            activated.into_boxed_slice()
-        } else {
-            let mut exact_activated = Vec::new();
-            exact_activated
-                .try_reserve_exact(activated_count)
-                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-            if exact_activated.capacity() != activated_count {
-                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-            }
-            exact_activated.extend(activated);
-            exact_activated.into_boxed_slice()
-        };
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
-        let activated = {
-            let mut exact_activated = Vec::new();
-            exact_activated
-                .try_reserve_exact(activated_count)
-                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-            if exact_activated.capacity() != activated_count {
-                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-            }
-            exact_activated.extend(activated);
-            exact_activated.into_boxed_slice()
-        };
+        let mut exact_activated = Vec::new();
+        exact_activated
+            .try_reserve_exact(activated_count)
+            .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
+        if exact_activated.capacity() != activated_count {
+            return Err(PutRecordMaterializationFailure::HolderAllocation.into());
+        }
+        exact_activated.extend(activated);
+        let activated = exact_activated;
         let prepared_destination = self
             .reserve_operand_destination(destination)
             .map_err(|_| PutRecordMaterializationFailure::DestinationReservation)?;
@@ -573,47 +556,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let value_count = existing_input_count
             .checked_add(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
-        #[cfg(feature = "native-record-admission-buffer-reuse")]
-        let values = if existing_inputs.capacity() == existing_input_count {
-            let mut values = existing_inputs;
-            if values.try_reserve_exact(1).is_ok() && values.capacity() == value_count {
-                values.push(self.nil_word);
-                values
-            } else {
-                let mut exact_values = Vec::new();
-                exact_values
-                    .try_reserve_exact(value_count)
-                    .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-                if exact_values.capacity() != value_count {
-                    return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-                }
-                exact_values.extend(values);
-                exact_values.push(self.nil_word);
-                exact_values
-            }
-        } else {
-            let mut exact_values = Vec::new();
-            exact_values
-                .try_reserve_exact(value_count)
-                .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-            if exact_values.capacity() != value_count {
-                return Err(PutRecordMaterializationFailure::HolderAllocation.into());
-            }
-            exact_values.extend(existing_inputs);
-            exact_values.push(self.nil_word);
-            exact_values
-        };
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
         let mut values = Vec::new();
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
         values
             .try_reserve_exact(value_count)
             .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
         values.extend(existing_inputs);
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
         values.push(self.nil_word);
-        #[cfg(not(feature = "native-record-admission-buffer-reuse"))]
         if values.capacity() != value_count {
             return Err(PutRecordMaterializationFailure::HolderAllocation.into());
         }
@@ -646,7 +594,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 definition_owner,
                 existing_input_count,
                 kind,
-                activated,
+                activated: activated.into_boxed_slice(),
                 recipe,
                 _thread_bound: core::marker::PhantomData,
             },
