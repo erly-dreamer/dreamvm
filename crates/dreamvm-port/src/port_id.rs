@@ -687,7 +687,10 @@ mod tests {
         assert_eq!(ids.selected_port_name_home(&port, &domain), Some(7));
         assert_eq!(ids.selected_port_parallelism(id), Some(false));
         assert_eq!(ids.selected_port_count(), 1);
-        assert_eq!(ids.selected_port_identities().unwrap(), [port.clone()]);
+        assert_eq!(
+            ids.selected_port_identities().unwrap().as_slice(),
+            std::slice::from_ref(&port)
+        );
         drop(retirement);
         assert_eq!(ids.selected_port_count(), 0);
         assert!(ids.selected_port_identities().unwrap().is_empty());

@@ -267,8 +267,8 @@ still determines the physical prefix delivered before peer EOF.
 
 During literal-`killed` flushing, `erlang:ports/0` still lists the same owned TCP
 Port and `port_info/1,2` exposes its metadata and queued bytes. New commands
-fail. The Port disappears after accepted output drains and the peer observes
-EOF; exit and monitor messages can arrive before that flush finishes.
+fail. Once accepted output drains, the Port disappears. The peer receives the
+complete payload followed by EOF; exit and monitor messages can arrive earlier.
 
 A retained old writable event can complete CONNECT against the current
 FDOPEN descriptor. This can report `ok` even when `peername` still reports
