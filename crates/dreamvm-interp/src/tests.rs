@@ -4089,8 +4089,8 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
                     1,
                 )
                 .unwrap();
-            let step = Err(InterpError::ProcessBifSettlementReady {
-                completion: ResidentProcessBifCompletion {
+            let step = Err(dispatcher.process.publish_process_bif_completion(
+                ResidentProcessBifCompletion {
                     call,
                     invocation: ResidentStatelessBifInvocation::Synchronous {
                         terminal: ResidentStatelessBifStagedTerminal::ReturnArgument(0),
@@ -4098,7 +4098,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
                     },
                     effect: None,
                 },
-            });
+            ));
             assert!(!selected_dynamic_mfa_requires_register_restore(&step));
             dispatcher.finish_selected_dynamic_apply_outer(&step);
             dispatcher.save_dispatch_module();
@@ -4107,9 +4107,12 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
         assert!(process.pending_dynamic_apply_replay);
         assert_eq!(process.pending_dynamic_apply_outer.len(), 1);
         assert_eq!(process.x_regs[0], target);
-        let Err(InterpError::ProcessBifSettlementReady { completion }) = step else {
+        let Err(InterpError::ProcessBifSettlementReady) = step else {
             unreachable!("the original direct completion is retained");
         };
+        let completion = process
+            .take_process_bif_completion()
+            .expect("the stop names its completion");
         assert_eq!(
             process
                 .direct_process_bif_argument_word(&completion.call, 0)

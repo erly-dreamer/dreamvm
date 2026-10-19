@@ -320,6 +320,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "heap_need_probe",
     "guards",
     "ring",
+    // Gen_server-shaped call, ring hop, self-send, alias reply and monitor loops
+    // whose settlement and stop counts the inline-effect laws bound.
+    // Source: sources/inline_effect_probes.erl. OTP 29.0.5.
+    "inline_effect_probes",
     "nested_receive_saveptr",
     "ref_reply_match",
     // Benchmark fixtures.

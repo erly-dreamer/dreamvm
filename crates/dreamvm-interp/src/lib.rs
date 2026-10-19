@@ -3244,6 +3244,33 @@ impl ResidentProcessBifCompletion {
     }
 }
 
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Park the completed process BIF for the scheduler and return the stop
+    /// that names it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier completion was never taken: one process completes
+    /// one process BIF at a time.
+    pub(crate) fn publish_process_bif_completion(
+        &mut self,
+        completion: ResidentProcessBifCompletion,
+    ) -> InterpError {
+        assert!(
+            self.pending_process_bif_completion.is_none(),
+            "a process BIF completion is taken before the next one is published"
+        );
+        self.pending_process_bif_completion = Some(completion);
+        InterpError::ProcessBifSettlementReady
+    }
+
+    /// Take the completion that a `ProcessBifSettlementReady` stop names.
+    #[doc(hidden)]
+    pub fn take_process_bif_completion(&mut self) -> Option<ResidentProcessBifCompletion> {
+        self.pending_process_bif_completion.take()
+    }
+}
+
 /// Destroy one unpublished inline-continuation payload without allowing a
 /// hostile host destructor to unwind through the running process.
 ///
@@ -4788,6 +4815,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Suspended X/Y extents retain every argument root and the X0 destination.
     parked_direct_process_bif_trap: Option<ParkedResidentProcessBifTrap>,
 
+    /// The completed process BIF whose `ProcessBifSettlementReady` stop is on
+    /// its way to the scheduler. The stop is a bare token: carrying this
+    /// package inline made every stop and every `?` frame 728 bytes wide.
+    /// Exactly one completion exists at a time; the scheduler takes it before
+    /// the process runs again.
+    pending_process_bif_completion: Option<ResidentProcessBifCompletion>,
+
     /// Next nonwrapping identity for selected stateless-BIF dispatch.
     next_resident_stateless_bif_generation: Option<core::num::NonZeroU64>,
 
@@ -6123,6 +6157,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             stateless_vacant: _,
 
             parked_direct_process_bif_trap: _parked_direct_process_bif_trap,
+            pending_process_bif_completion: _pending_process_bif_completion,
             resident_port_source: _resident_port_source,
             parked_port_request: _parked_port_request,
             completed_return: _completed_return,
@@ -6185,6 +6220,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
 
         let _: &Option<ParkedResidentProcessBifTrap> = _parked_direct_process_bif_trap;
+        let _: &Option<ResidentProcessBifCompletion> = _pending_process_bif_completion;
 
         if let Some(holder) = _parked_direct_process_bif_trap.as_ref() {
             holder.assert_detached_root_contract();
@@ -6564,6 +6600,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             stateless_vacant: None,
 
             parked_direct_process_bif_trap: None,
+            pending_process_bif_completion: None,
 
             next_resident_stateless_bif_generation: Some(core::num::NonZeroU64::MIN),
 
@@ -6626,6 +6663,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(
             self.parked_direct_process_bif_trap.is_none(),
             "hibernate cannot hand off while a direct process BIF trap is parked"
+        );
+        assert!(
+            self.pending_process_bif_completion.is_none(),
+            "hibernate cannot hand off while a process BIF completion awaits settlement"
         );
     }
 
@@ -7956,6 +7997,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.withdraw_resident_init_notification();
         self.clear_resident_stateless_bif();
         self.parked_direct_process_bif_trap = None;
+        contain_inline_owned_drop(self.pending_process_bif_completion.take());
         contain_inline_owned_drop(self.resident_rustler_call.take());
         self.resident_lexical_semantic.clear();
         self.cancel_current_ets_holder();
@@ -17991,8 +18033,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .process
             .replay_resident_rustler_call(call, &current_owner)?
         {
-            return Err(InterpError::ProcessBifSettlementReady {
-                completion: ResidentProcessBifCompletion {
+            return Err(self.process.publish_process_bif_completion(
+                ResidentProcessBifCompletion {
                     call: retained
                         .take()
                         .expect("the completed process call retains its owner"),
@@ -18006,21 +18048,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         selected,
                     )),
                 },
-            });
+            ));
         }
         if let Some((invocation, effect)) = self
             .process
             .take_remote_flag_completion(call, &current_owner)?
         {
-            return Err(InterpError::ProcessBifSettlementReady {
-                completion: ResidentProcessBifCompletion {
+            return Err(self.process.publish_process_bif_completion(
+                ResidentProcessBifCompletion {
                     call: retained
                         .take()
                         .expect("the completed process call retains its owner"),
                     invocation,
                     effect: Some(effect),
                 },
-            });
+            ));
         }
         // Ready terminals above already own their invocation. Only the
         // original not-yet-invoked call can become a prebody continuation.
@@ -18214,15 +18256,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         route.into_capability(),
                     )?;
                 }
-                Err(InterpError::ProcessBifSettlementReady {
-                    completion: ResidentProcessBifCompletion {
+                Err(self
+                    .process
+                    .publish_process_bif_completion(ResidentProcessBifCompletion {
                         call: retained
                             .take()
                             .expect("the completed process call retains its owner"),
                         invocation,
                         effect,
-                    },
-                })
+                    }))
             }
             Err(failure) => Err(InterpError::ProcessBifPrepublicationFailed { failure }),
         }

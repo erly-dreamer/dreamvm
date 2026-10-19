@@ -1,0 +1,296 @@
+//! How often an effect leaves the dispatcher, as laws on real bytecode.
+//!
+//! Each probe from `inline_effect_probes` runs a loop of one effect shape on a
+//! single scheduler. Two runs of different length are measured and the
+//! difference is divided by the extra rounds, so the one-off cost of spawning
+//! the probe cancels. The measured quantities are the ones ADR 0061 moves:
+//!
+//! - **dispatcher runs**: one per slot entry and one per re-entry after a
+//!   stop the scheduler settles;
+//! - **settlement stops**: `*Requested`, `*SettlementReady` and `*Ready`
+//!   stops, each an effect handed to the scheduler;
+//! - **mallocs**: allocations made on the scheduler thread.
+//!
+//! The bounds below are today's measured values with a small margin. They are
+//! upper bounds: a change that makes an effect cheaper tightens them in the
+//! same commit, and a change that loosens one is a regression.
+
+#![cfg(all(feature = "beam", feature = "test-observability"))]
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::lower;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, effect_counters};
+use dreamvm_term::OwnedTerm;
+
+#[global_allocator]
+static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
+
+/// What one probe run did on this thread.
+#[derive(Clone, Debug, Default)]
+struct Run {
+    counts: effect_counters::EffectCounts,
+    mallocs: u64,
+}
+
+fn run_probe(entry: &str, args: &[i64]) -> Run {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let primary = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
+    // One scheduler of a set, as the daemon runs: pid routes and the shared
+    // alias and name registries exist.
+    let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
+    let scheduler = &mut schedulers[0];
+    let table = scheduler.arc_environment().bifs.bif_table.clone();
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("inline_effect_probes"))
+            .expect("parse the effect probes");
+    let module = lower(&repr, table.as_ref()).expect("lower the effect probes");
+    let module = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate the effect probes");
+    let function = scheduler.atom_table().intern(entry).expect("probe entry");
+    let args = args
+        .iter()
+        .map(|n| OwnedTerm::portable_small(*n).expect("a small integer argument"))
+        .collect();
+    drop(effect_counters::take());
+    let before = dreamvm_alloc::thread_allocations();
+    let pid = scheduler.spawn_activated_module(
+        module,
+        EntryPoint { function, args },
+        SpawnOpts::default(),
+    );
+    let mut finished = false;
+    let mut trail = Vec::new();
+    let mut drained = 0_u32;
+    for _ in 0..2_000_000 {
+        let step = scheduler.run_one();
+        if trail.len() < 12 {
+            trail.push(format!("{step:?}").chars().take(160).collect::<String>());
+        }
+        match step {
+            RunResult::Exited(exited, _, value) if exited == pid => {
+                let value = dreamvm_etf::owned_to_etf(value).expect("probe result exports");
+                assert_eq!(value, erly_etf::Term::Atom(erly_symbols::Atom::known("ok")));
+                finished = true;
+                break;
+            }
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (_, _, reason, stack) = exception.into_parts();
+                panic!(
+                    "{entry} raised {:?} at {:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stack)
+                )
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("{entry} failed: {error:?}")
+            }
+            RunResult::Drained => {
+                drained += 1;
+                if drained > 1000 {
+                    break;
+                }
+            }
+            _ => drained = 0,
+        }
+    }
+    assert!(
+        finished,
+        "{entry} did not finish; first results: {trail:#?}"
+    );
+    Run {
+        mallocs: dreamvm_alloc::thread_allocations() - before,
+        counts: effect_counters::take(),
+    }
+}
+
+/// Per-round cost of one probe: two run lengths, difference over the extra
+/// rounds. `shape` builds the probe's arguments from the round count.
+fn per_round(entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync) -> Cost {
+    const SHORT: i64 = 200;
+    const LONG: i64 = 600;
+    let (short, long) = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                (
+                    run_probe(entry, &shape(SHORT)),
+                    run_probe(entry, &shape(LONG)),
+                )
+            })
+            .expect("start the scheduler thread")
+            .join()
+            .expect("the probe thread finishes")
+    });
+    let rounds = (LONG - SHORT) as f64;
+    let per = |long: u64, short: u64| (long as f64 - short as f64) / rounds;
+    let mut stops = std::collections::BTreeMap::new();
+    for kind in long.counts.stops.keys().chain(short.counts.stops.keys()) {
+        stops.insert(
+            *kind,
+            per(long.counts.stops_of(kind), short.counts.stops_of(kind)),
+        );
+    }
+    Cost {
+        dispatcher_runs: per(long.counts.dispatcher_runs, short.counts.dispatcher_runs),
+        settlement_stops: per(
+            long.counts.settlement_stops(),
+            short.counts.settlement_stops(),
+        ),
+        mallocs: per(long.mallocs, short.mallocs),
+        stops,
+    }
+}
+
+#[derive(Debug)]
+struct Cost {
+    dispatcher_runs: f64,
+    settlement_stops: f64,
+    mallocs: f64,
+    stops: std::collections::BTreeMap<&'static str, f64>,
+}
+
+impl Cost {
+    fn report(&self, label: &str) {
+        eprintln!(
+            "LAW {label}: dispatcher_runs={:.2} settlement_stops={:.2} mallocs={:.1} stops={:?}",
+            self.dispatcher_runs,
+            self.settlement_stops,
+            self.mallocs,
+            self.stops
+                .iter()
+                .filter(|(_, count)| **count > 0.01)
+                .map(|(kind, count)| format!("{kind}={count:.2}"))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+/// Upper bounds on one round of a probe, with the measured value they allow
+/// for in the comment. A change that lowers a cost lowers its bound in the
+/// same commit.
+struct Bound {
+    dispatcher_runs: f64,
+    settlement_stops: f64,
+    mallocs: f64,
+}
+
+fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: Bound) {
+    let cost = per_round(entry, shape);
+    cost.report(label);
+    assert!(
+        cost.dispatcher_runs <= bound.dispatcher_runs,
+        "{label}: {:.2} dispatcher runs per round exceed {}",
+        cost.dispatcher_runs,
+        bound.dispatcher_runs
+    );
+    assert!(
+        cost.settlement_stops <= bound.settlement_stops,
+        "{label}: {:.2} settlement stops per round exceed {}",
+        cost.settlement_stops,
+        bound.settlement_stops
+    );
+    assert!(
+        cost.mallocs <= bound.mallocs,
+        "{label}: {:.1} mallocs per round exceed {}",
+        cost.mallocs,
+        bound.mallocs
+    );
+}
+
+#[test]
+fn a_ring_hop_stays_inside_one_dispatcher_run() {
+    // Measured 1.02 runs, 0 settlement stops, 4.5 mallocs.
+    law(
+        "ring_hop",
+        "ring_hops",
+        |n| vec![8, n],
+        Bound {
+            dispatcher_runs: 1.1,
+            settlement_stops: 0.1,
+            mallocs: 5.0,
+        },
+    );
+}
+
+#[test]
+fn a_self_send_costs_one_send_and_one_bif_settlement() {
+    // Measured 2.02 runs, 2.00 stops (SelectedSendRequested, ProcessBifSettlementReady),
+    // 68.5 mallocs.
+    law(
+        "self_send",
+        "self_sends",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 2.1,
+            settlement_stops: 2.1,
+            mallocs: 75.0,
+        },
+    );
+}
+
+#[test]
+fn an_alias_reply_costs_one_send_and_one_signal_boundary() {
+    // Measured 2.02 runs, 2.00 stops (SelectedSendRequested,
+    // ResidentSignalServiceBoundary), 53.6 mallocs.
+    law(
+        "alias_reply",
+        "alias_replies",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 2.1,
+            settlement_stops: 2.1,
+            mallocs: 60.0,
+        },
+    );
+}
+
+#[test]
+fn a_monitor_and_demonitor_cost_two_bif_settlements() {
+    // Measured 2.00 runs, 2.00 stops (ProcessBifSettlementReady twice), 15.1 mallocs.
+    law(
+        "monitor_demonitor",
+        "monitor_cycles",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 2.1,
+            settlement_stops: 2.1,
+            mallocs: 17.0,
+        },
+    );
+    // The alias option adds a reservation, not a stop. Measured 16.1 mallocs.
+    law(
+        "monitor_alias_demonitor",
+        "monitor_alias_cycles",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 2.1,
+            settlement_stops: 2.1,
+            mallocs: 18.0,
+        },
+    );
+}
+
+#[test]
+fn a_gen_call_round_trip_settles_each_effect_once() {
+    // Monitor with alias, request send, reply send, demonitor, and the two
+    // receives. Measured 7.13 runs, 5.07 settlement stops, 216 mallocs.
+    law(
+        "gen_call",
+        "gen_calls",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 7.5,
+            settlement_stops: 5.5,
+            mallocs: 235.0,
+        },
+    );
+}

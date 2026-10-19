@@ -8145,6 +8145,8 @@ impl Scheduler {
                                                     .with_slot_steps(resuming_slot
                                                         .as_ref()
                                                         .map_or(0, |state| state.5));
+                                                    #[cfg(all(feature = "beam", feature = "test-observability"))]
+                                                    crate::effect_counters::record_dispatcher_run();
                                                     match run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
@@ -8183,6 +8185,8 @@ impl Scheduler {
                                             .with_slot_steps(resuming_slot
                                                 .as_ref()
                                                 .map_or(0, |state| state.5));
+                                            #[cfg(all(feature = "beam", feature = "test-observability"))]
+                                            crate::effect_counters::record_dispatcher_run();
                                             match run_dispatcher_with_lazy_native_term_workspace(
                                                 &mut dispatcher,
                                                 slot.env.native_executor.as_deref(),
@@ -8329,6 +8333,8 @@ impl Scheduler {
                             let _ = active_kernel.complete_receive_removal_service();
                         }
 
+                        #[cfg(all(feature = "beam", feature = "test-observability"))]
+                        crate::effect_counters::record_stop(&iteration_result);
                         match iteration_result {
                             Err(
                                 error @ (InterpError::OperandMaterializationRequested { .. }
@@ -9480,7 +9486,11 @@ impl Scheduler {
                                     }
                                 }
                             }
-                            Err(InterpError::ProcessBifSettlementReady { completion }) => {
+                            Err(InterpError::ProcessBifSettlementReady) => {
+                                let completion = task
+                                    .interp
+                                    .take_process_bif_completion()
+                                    .expect("a ProcessBifSettlementReady stop names its completion");
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
                                 *slot.deleted_modules_scratch = iteration_deleted_modules;

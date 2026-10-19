@@ -245,6 +245,67 @@ pub use spawn_child::{
     SpawnChildRequest, StartupCloseClaim, TestStartupCompletionObservation, resident_runtime_slot,
 };
 
+/// Per-thread counts of how dispatcher runs ended, for the laws that bound how
+/// often an effect leaves the dispatcher and re-enters through settlement.
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+pub mod effect_counters {
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    /// What this thread's scheduler did since the last [`take`].
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct EffectCounts {
+        /// Dispatcher entries. A slot is entered once and re-entered once per
+        /// settlement or same-slot resumption.
+        pub dispatcher_runs: u64,
+        /// How each dispatcher run ended: the `InterpError` variant name, or
+        /// `Ok` for a normal return.
+        pub stops: BTreeMap<&'static str, u64>,
+    }
+
+    impl EffectCounts {
+        /// Stops of one variant.
+        #[must_use]
+        pub fn stops_of(&self, kind: &str) -> u64 {
+            self.stops.get(kind).copied().unwrap_or(0)
+        }
+
+        /// Stops that hand an effect to the scheduler for settlement: every
+        /// `*Requested`, `*SettlementReady`, and `*Ready` stop.
+        #[must_use]
+        pub fn settlement_stops(&self) -> u64 {
+            self.stops
+                .iter()
+                .filter(|(kind, _)| {
+                    kind.ends_with("Requested")
+                        || kind.ends_with("SettlementReady")
+                        || kind.ends_with("Ready")
+                })
+                .map(|(_, count)| count)
+                .sum()
+        }
+    }
+
+    thread_local! { static COUNTS: RefCell<EffectCounts> = RefCell::new(EffectCounts::default()); }
+
+    /// Returns and clears this thread's counts.
+    #[must_use]
+    pub fn take() -> EffectCounts {
+        COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
+    }
+
+    pub(crate) fn record_dispatcher_run() {
+        COUNTS.with(|counts| counts.borrow_mut().dispatcher_runs += 1);
+    }
+
+    pub(crate) fn record_stop<T>(result: &Result<T, dreamvm_interp::InterpError>) {
+        let kind = result
+            .as_ref()
+            .err()
+            .map_or("Ok", dreamvm_interp::InterpError::kind);
+        COUNTS.with(|counts| *counts.borrow_mut().stops.entry(kind).or_default() += 1);
+    }
+}
+
 /// Scheduler-thread observer types used by the stopped runtime packet.
 ///
 /// The scheduler already owns both dependency edges. Re-exporting this narrow

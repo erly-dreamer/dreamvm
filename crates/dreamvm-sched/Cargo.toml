@@ -106,6 +106,7 @@ fault-inject = [
 # Observation preserves the selected engine: optional BEAM dependencies receive
 # observers only when another feature already enables them.
 test-observability = [
+    "dreamvm-alloc/count-allocations",
     "native-processes",
     "dreamvm-bif-erlang?/test-observability",
     "dreamvm-bif-inet?/test-observability",

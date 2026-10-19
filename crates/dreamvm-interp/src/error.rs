@@ -596,12 +596,14 @@ pub enum InterpError {
     ///
     /// The scheduler consumes the already validated terminal and optional
     /// post-call effect under the withdrawn slot. The body is never replayed.
+    ///
+    /// The completion is not carried by the stop: it waits in the process,
+    /// where [`ProcessImpl::take_process_bif_completion`] hands it to the
+    /// scheduler. A stop that held it inline made every error type in the
+    /// dispatcher 728 bytes wide.
     #[doc(hidden)]
     #[error("process BIF requires direct resident settlement")]
-    ProcessBifSettlementReady {
-        /// Purpose-neutral terminal and effect package.
-        completion: ResidentProcessBifCompletion,
-    },
+    ProcessBifSettlementReady,
 
     /// One stateless callback already ran under the original lexical lender.
     #[doc(hidden)]
@@ -949,3 +951,138 @@ impl From<ResidentStatelessBifFailure> for InterpError {
         Self::StatelessBifDispatchFailed(failure)
     }
 }
+
+// A stop travels by value through every `?` frame between the dispatcher and
+// the scheduler, so its width is a cost of every stop. Moving the process-BIF
+// completion into the process took it from 728 to 576 bytes. The widest
+// remaining variant is `StatelessBifSettlementReady` (a 192-byte request and a
+// 384-byte invocation); each variant over 56 bytes is a candidate for the same
+// treatment, with the target of 64 bytes. Lower this bound with each one.
+const _: () = assert!(std::mem::size_of::<InterpError>() <= 576);
+
+impl InterpError {
+    /// The variant's name, for stop counters and diagnostics. Allocation-free.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NativeLocalCallEntryRequested(..) => "NativeLocalCallEntryRequested",
+            Self::InstructionPointerOutOfRange { .. } => "InstructionPointerOutOfRange",
+            Self::UnsupportedInstruction { .. } => "UnsupportedInstruction",
+            Self::ForeignActivatedOperand => "ForeignActivatedOperand",
+            Self::MissingLexicalTermLender => "MissingLexicalTermLender",
+            Self::LexicalSemanticWorkspaceRequested { .. } => "LexicalSemanticWorkspaceRequested",
+            Self::MalformedLexicalOperand => "MalformedLexicalOperand",
+            Self::LexicalSemanticService { .. } => "LexicalSemanticService",
+            Self::LexicalSemanticRootRequested { .. } => "LexicalSemanticRootRequested",
+            Self::LexicalSemanticFailure(..) => "LexicalSemanticFailure",
+            Self::GetMapElementsSettlementRequested { .. } => "GetMapElementsSettlementRequested",
+            Self::GetMapElementsSettlementFailed(..) => "GetMapElementsSettlementFailed",
+            Self::MapUpdateSettlementRequested { .. } => "MapUpdateSettlementRequested",
+            Self::MapUpdateSettlementFailed(..) => "MapUpdateSettlementFailed",
+            Self::ResidentNifInitSettlementRequested { .. } => "ResidentNifInitSettlementRequested",
+            Self::ResidentNifInitSettlementFailed(..) => "ResidentNifInitSettlementFailed",
+            Self::WritableConstructionSettlementRequested { .. } => {
+                "WritableConstructionSettlementRequested"
+            }
+            Self::WritableConstructionSettlementFailed(..) => {
+                "WritableConstructionSettlementFailed"
+            }
+            Self::WritableInitializationRequested { .. } => "WritableInitializationRequested",
+            Self::WritableInitializationFailed(..) => "WritableInitializationFailed",
+            Self::SelectedTracePatternSourceRequested { .. } => {
+                "SelectedTracePatternSourceRequested"
+            }
+            Self::SelectedCallTraceEmissionRequested { .. } => "SelectedCallTraceEmissionRequested",
+            Self::SelectedSendRequested { .. } => "SelectedSendRequested",
+            Self::SelectedSendOptionsPending { .. } => "SelectedSendOptionsPending",
+            Self::RuntimeDebuggerSendRequested { .. } => "RuntimeDebuggerSendRequested",
+            Self::SelectedInetControlRequested { .. } => "SelectedInetControlRequested",
+            Self::SelectedTraceSemanticService { .. } => "SelectedTraceSemanticService",
+            Self::SelectedTracePatternSourceFailed(..) => "SelectedTracePatternSourceFailed",
+            Self::SelectedMatchSpecSourceFailed(..) => "SelectedMatchSpecSourceFailed",
+            Self::SelectedCallTraceEmissionFailed(..) => "SelectedCallTraceEmissionFailed",
+            Self::SelectedSendFailed(..) => "SelectedSendFailed",
+            Self::InlineApplyContinuationRequired => "InlineApplyContinuationRequired",
+            Self::InvalidLabel(..) => "InvalidLabel",
+            Self::GuardFailedNoBranch => "GuardFailedNoBranch",
+            Self::OwnedUncaughtException(..) => "OwnedUncaughtException",
+            Self::RegisterOutOfBounds { .. } => "RegisterOutOfBounds",
+            Self::FunctionNotFound { .. } => "FunctionNotFound",
+            Self::WaitingForMessage { .. } => "WaitingForMessage",
+            Self::Yielded { .. } => "Yielded",
+            Self::ResidentSourceRetirementRequired { .. } => "ResidentSourceRetirementRequired",
+            Self::ResidentYieldingBifReady => "ResidentYieldingBifReady",
+            Self::OperandMaterializationRequested { .. } => "OperandMaterializationRequested",
+            Self::OperandMaterializationFailed(..) => "OperandMaterializationFailed",
+            Self::ListDeconstructionRequested { .. } => "ListDeconstructionRequested",
+            Self::ListDeconstructionFailed(..) => "ListDeconstructionFailed",
+            Self::TupleElementProjectionRequested { .. } => "TupleElementProjectionRequested",
+            Self::TupleElementProjectionFailed(..) => "TupleElementProjectionFailed",
+            Self::UpdateRecordMaterializationRequested { .. } => {
+                "UpdateRecordMaterializationRequested"
+            }
+            Self::UpdateRecordMaterializationFailed(..) => "UpdateRecordMaterializationFailed",
+            Self::PersistentTermSettlementRequested { .. } => "PersistentTermSettlementRequested",
+            Self::PersistentTermSettlementFailed(..) => "PersistentTermSettlementFailed",
+            Self::EtsSettlementRequested { .. } => "EtsSettlementRequested",
+            Self::EtsSettlementFailed(..) => "EtsSettlementFailed",
+            Self::ResidentReceiveRemovalRequested { .. } => "ResidentReceiveRemovalRequested",
+            Self::ResidentReceiveService { .. } => "ResidentReceiveService",
+            Self::ResidentReceiveFailed(..) => "ResidentReceiveFailed",
+            Self::SelectValMaterializationRequested { .. } => "SelectValMaterializationRequested",
+            Self::SelectValMaterializationFailed(..) => "SelectValMaterializationFailed",
+            Self::PutRecordMaterializationRequested { .. } => "PutRecordMaterializationRequested",
+            Self::PutRecordMaterializationFailed(..) => "PutRecordMaterializationFailed",
+            Self::ModuleInfoMaterializationRequested { .. } => "ModuleInfoMaterializationRequested",
+            Self::ModuleInfoMaterializationFailed(..) => "ModuleInfoMaterializationFailed",
+            Self::ResidentExceptionMaterializationRequested { .. } => {
+                "ResidentExceptionMaterializationRequested"
+            }
+            Self::ResidentExceptionMaterializationFailed(..) => {
+                "ResidentExceptionMaterializationFailed"
+            }
+            Self::ResidentExceptionUnwindRequested { .. } => "ResidentExceptionUnwindRequested",
+            Self::ResidentExceptionUnwindFailed(..) => "ResidentExceptionUnwindFailed",
+            Self::ResidentExceptionUncaughtReady { .. } => "ResidentExceptionUncaughtReady",
+            Self::ResidentExceptionReady => "ResidentExceptionReady",
+            Self::StatelessBifDispatchRequested { .. } => "StatelessBifDispatchRequested",
+            Self::PutListConstructionRequested { .. } => "PutListConstructionRequested",
+            Self::PutTupleConstructionRequested { .. } => "PutTupleConstructionRequested",
+            Self::BinaryMatchConstructionRequested { .. } => "BinaryMatchConstructionRequested",
+            Self::ProcessBifSettlementReady => "ProcessBifSettlementReady",
+            Self::StatelessBifSettlementReady { .. } => "StatelessBifSettlementReady",
+            Self::ProcessBifPrepublicationFailed { .. } => "ProcessBifPrepublicationFailed",
+            Self::ProcessBifNotHandled => "ProcessBifNotHandled",
+            Self::ResidentPortSettlementRequested { .. } => "ResidentPortSettlementRequested",
+            Self::ResidentPortPrepublicationFailed { .. } => "ResidentPortPrepublicationFailed",
+            Self::StatelessBifDispatchFailed(..) => "StatelessBifDispatchFailed",
+            Self::ResidentIntrospectAdmissionFailed => "ResidentIntrospectAdmissionFailed",
+            Self::ResidentInternalSystemTaskAdmissionFailed => {
+                "ResidentInternalSystemTaskAdmissionFailed"
+            }
+            Self::ResidentInternalSystemTaskServiceBoundary => {
+                "ResidentInternalSystemTaskServiceBoundary"
+            }
+            Self::ResidentIntrospectServiceBoundary => "ResidentIntrospectServiceBoundary",
+            Self::ResidentSignalServiceBoundary => "ResidentSignalServiceBoundary",
+            Self::WaitingForTimeout { .. } => "WaitingForTimeout",
+            Self::Trapped { .. } => "Trapped",
+            Self::CallablePurgePending { .. } => "CallablePurgePending",
+            Self::ModuleActivationPending { .. } => "ModuleActivationPending",
+            Self::ModuleActivationRetryInstallFailed => "ModuleActivationRetryInstallFailed",
+            Self::Hibernate { .. } => "Hibernate",
+            Self::ModuleNotLoaded { .. } => "ModuleNotLoaded",
+            Self::HaltCalled => "HaltCalled",
+            Self::OwnedExit { .. } => "OwnedExit",
+        }
+    }
+}
+
+// A stop travels by value through every `?` frame between the dispatcher and
+// the scheduler, so its width is a cost of every stop. Moving the process-BIF
+// completion into the process took it from 728 to 576 bytes. The widest
+// remaining variant is `StatelessBifSettlementReady` (a 192-byte request and a
+// 384-byte invocation); each variant over 56 bytes is a candidate for the same
+// treatment, with the target of 64 bytes. Lower this bound with each one.
+const _: () = assert!(std::mem::size_of::<InterpError>() <= 576);
