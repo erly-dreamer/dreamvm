@@ -72,8 +72,10 @@ scheduler shutdown. The measurement includes runtime and service setup and
 teardown rather than timing envelope parsing alone.
 
 The direct default-off `selected-metadata-list-tail-cursor` feature is a
-private implementation comparison for selected node and pg list decoding.
-Its maintained pg consumer is in `dreamvm-bif-pg`: real `PgHost` join/leave
+private implementation comparison for selected pg member-list decoding.
+NodeInfo proplist decoding keeps its existing role-path walk and is outside this
+comparison. Its maintained pg consumer is in `dreamvm-bif-pg`: real `PgHost`
+join/leave
 notifications pass through the installed `SelectedPgService`, scheduler
 mailbox delivery, and `Fiber::recv`, with fixed batches of 1, 64, 1,024, and
 4,096 members. The experiment does not alter message vocabulary, budgets,

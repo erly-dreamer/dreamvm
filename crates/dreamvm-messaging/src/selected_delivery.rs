@@ -629,8 +629,6 @@ enum NodeReasonDraft {
     SendNetTickFailed,
     ConnectionClosed,
     Foreign(usize),
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    ForeignOwned(OwnedTerm),
 }
 
 #[derive(Debug, Default)]
@@ -651,8 +649,6 @@ impl NodeInfoDraft {
             Some(NodeReasonDraft::Foreign(role)) => {
                 Some(NodeDownReason::Foreign(roles.get_mut(role)?.take()?))
             }
-            #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            Some(NodeReasonDraft::ForeignOwned(reason)) => Some(NodeDownReason::Foreign(reason)),
         };
         Some(NodeInfo {
             connection_id: self.connection_id,
@@ -703,9 +699,7 @@ enum DraftKind<T> {
     },
 }
 
-/// Selected delivery draft detached from the original root owner.
-///
-/// A draft may retain same-backing owners for selected child values.
+/// Source-free selected delivery draft returned by the typed decoder.
 #[doc(hidden)]
 pub struct SelectedDeliveryDraft<T> {
     roles: Vec<OwnedTermRolePath>,
@@ -1029,10 +1023,6 @@ enum MetadataTask {
     NodeStart(OwnedTermRolePath),
     NodeList(OwnedTermRolePath),
     NodePair(OwnedTermRolePath),
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    NodeListCursor(OwnedTerm),
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    NodePairCursor(OwnedTerm),
     NodeMap {
         root: OwnedTermRolePath,
         index: usize,
@@ -1042,19 +1032,9 @@ enum MetadataTask {
         key: OwnedTermRolePath,
         value: OwnedTermRolePath,
     },
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    NodeKeyCursor {
-        pair: OwnedTerm,
-        key: OwnedTerm,
-    },
     NodeValue {
         key: Atom,
         value: OwnedTermRolePath,
-    },
-    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-    NodeValueCursor {
-        key: Atom,
-        value: OwnedTerm,
     },
     PgList(OwnedTermRolePath),
     PgHead(OwnedTermRolePath),
@@ -1142,12 +1122,7 @@ impl SelectedMetadata {
             MetadataTask::NodeValue { value, .. } => Some(value.clone()),
             MetadataTask::NodeMap { .. } => None,
             #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            MetadataTask::NodeListCursor(_)
-            | MetadataTask::NodePairCursor(_)
-            | MetadataTask::NodeKeyCursor { .. }
-            | MetadataTask::NodeValueCursor { .. }
-            | MetadataTask::PgListCursor(_)
-            | MetadataTask::PgHeadCursor(_) => None,
+            MetadataTask::PgListCursor(_) | MetadataTask::PgHeadCursor(_) => None,
         };
         let header = if let Some(path) = path {
             match read_metadata_header(source, path).map_err(|()| MetadataRejection::Projection)? {
@@ -1158,15 +1133,8 @@ impl SelectedMetadata {
             match &task {
                 MetadataTask::NodeMap { .. } => None,
                 #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataTask::NodeListCursor(owner)
-                | MetadataTask::NodePairCursor(owner)
-                | MetadataTask::PgListCursor(owner)
-                | MetadataTask::PgHeadCursor(owner) => Some(read_metadata_root_header(owner)?),
-                #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataTask::NodeKeyCursor { key, .. } => Some(read_metadata_root_header(key)?),
-                #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                MetadataTask::NodeValueCursor { value, .. } => {
-                    Some(read_metadata_root_header(value)?)
+                MetadataTask::PgListCursor(owner) | MetadataTask::PgHeadCursor(owner) => {
+                    Some(read_metadata_root_header(owner)?)
                 }
                 _ => unreachable!("metadata task without a source path has an owned cursor"),
             }
@@ -1194,18 +1162,8 @@ impl SelectedMetadata {
             MetadataTask::NodeList(root) => match header.unwrap() {
                 EnvelopeHeader::Nil => {}
                 EnvelopeHeader::Cons => {
-                    #[cfg(feature = "selected-metadata-list-tail-cursor")]
-                    {
-                        let tail_path = root.cons_tail().map_err(storage)?;
-                        let [tail] = select_metadata_roles(source, [tail_path])?;
-                        next.push(MetadataTask::NodeListCursor(tail));
-                        next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
-                    }
-                    #[cfg(not(feature = "selected-metadata-list-tail-cursor"))]
-                    {
-                        next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
-                        next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
-                    }
+                    next.push(MetadataTask::NodeList(root.cons_tail().map_err(storage)?));
+                    next.push(MetadataTask::NodePair(root.cons_head().map_err(storage)?));
                 }
                 _ => return Ok(MetadataStep::Mismatch),
             },
@@ -1217,32 +1175,6 @@ impl SelectedMetadata {
                     key: root.tuple_field(0).map_err(storage)?,
                     value: root.tuple_field(1).map_err(storage)?,
                 });
-            }
-            #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            MetadataTask::NodeListCursor(root) => match header.unwrap() {
-                EnvelopeHeader::Nil => {}
-                EnvelopeHeader::Cons => {
-                    let root_path = OwnedTermRolePath::root();
-                    let [head, tail] = select_metadata_roles(
-                        &root,
-                        [
-                            root_path.cons_head().map_err(storage)?,
-                            root_path.cons_tail().map_err(storage)?,
-                        ],
-                    )?;
-                    next.push(MetadataTask::NodeListCursor(tail));
-                    next.push(MetadataTask::NodePairCursor(head));
-                }
-                _ => return Ok(MetadataStep::Mismatch),
-            },
-            #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            MetadataTask::NodePairCursor(pair) => {
-                if !matches!(header.unwrap(), EnvelopeHeader::Tuple(2)) {
-                    return Ok(MetadataStep::Mismatch);
-                }
-                let key_path = OwnedTermRolePath::root().tuple_field(0).map_err(storage)?;
-                let [key] = select_metadata_roles(&pair, [key_path])?;
-                next.push(MetadataTask::NodeKeyCursor { pair, key });
             }
             MetadataTask::NodeMap { root, index, count } => {
                 if index < count {
@@ -1265,23 +1197,6 @@ impl SelectedMetadata {
                 {
                     next.push(MetadataTask::NodeValue { key, value });
                 }
-            }
-            #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            MetadataTask::NodeKeyCursor { pair, key } => {
-                if let EnvelopeHeader::Atom(key_name) = header.unwrap()
-                    && matches!(
-                        key_name.as_str(),
-                        "connection_id" | "node_type" | "nodedown_reason"
-                    )
-                {
-                    let value_path = OwnedTermRolePath::root().tuple_field(1).map_err(storage)?;
-                    let [value] = select_metadata_roles(&pair, [value_path])?;
-                    next.push(MetadataTask::NodeValueCursor {
-                        key: key_name,
-                        value,
-                    });
-                }
-                drop(key);
             }
             MetadataTask::NodeValue { key, value } => {
                 let MetadataKind::Node { info, .. } = &mut self.kind else {
@@ -1326,51 +1241,6 @@ impl SelectedMetadata {
                                 self.roles.push(value);
                                 NodeReasonDraft::Foreign(role)
                             }
-                        })
-                    }
-                    _ => unreachable!("selected metadata key"),
-                }
-            }
-            #[cfg(feature = "selected-metadata-list-tail-cursor")]
-            MetadataTask::NodeValueCursor { key, value } => {
-                let MetadataKind::Node { info, .. } = &mut self.kind else {
-                    unreachable!("node metadata task");
-                };
-                match key.as_str() {
-                    "connection_id" => {
-                        info.connection_id = match header.unwrap() {
-                            EnvelopeHeader::Small(value) => u64::try_from(value).ok(),
-                            _ => None,
-                        }
-                    }
-                    "node_type" => {
-                        info.node_type = match header.unwrap() {
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "visible" => {
-                                Some(NodeType::Visible)
-                            }
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "hidden" => {
-                                Some(NodeType::Hidden)
-                            }
-                            _ => None,
-                        }
-                    }
-                    "nodedown_reason" => {
-                        info.reason = Some(match header.unwrap() {
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "disconnect" => {
-                                NodeReasonDraft::Disconnect
-                            }
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "net_tick_timeout" => {
-                                NodeReasonDraft::NetTickTimeout
-                            }
-                            EnvelopeHeader::Atom(atom)
-                                if atom.as_str() == "send_net_tick_failed" =>
-                            {
-                                NodeReasonDraft::SendNetTickFailed
-                            }
-                            EnvelopeHeader::Atom(atom) if atom.as_str() == "connection_closed" => {
-                                NodeReasonDraft::ConnectionClosed
-                            }
-                            _ => NodeReasonDraft::ForeignOwned(value),
                         })
                     }
                     _ => unreachable!("selected metadata key"),
