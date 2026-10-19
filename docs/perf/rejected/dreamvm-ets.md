@@ -14,16 +14,15 @@ consistent benefit that pays for the extra path.
 
 **Evidence:** Measured 2026-10-19 against the ordinary selected ordered-table
 traversal using the real `ets_slot_rank` same-VM SchedulerSet consumer and its
-shared named/public table. The workload covered ordinary reads, full key walks,
-hash controls and natural mutation churn. Matched normal-library builds
-differed only in the direct `dreamvm-ets/traversal-seat-first` feature. The
-host was an Intel Core Ultra 9 285HX running Linux; one-home work was pinned to
-CPU 2 and four-home work to CPUs 2–5. The initial comparison used warmup, seven
-A/A pairs and seven interleaved A/B pairs; an authorized follow-up is included
-in the final summaries. Percentages are reported A/B changes against the
-baseline. CPU is child user+system time, instructions and cycles are process
-counters, and peak RSS covers the whole process. Separate A/A controls are
-shown rather than subtracted.
+shared named/public table. The quickscreen compared a combined B arm containing
+seven candidate changes against A; it did not isolate the ETS change, so these
+results cannot be attributed to ETS alone. The two reported rows were the
+1024-key full walk with one and four homes. Each had three initial and four
+follow-up A/B pairs. The empty-lookup control had three initial A/B pairs only.
+These values are the combined arms' reported A/B changes. CPU is child
+user+system time, instructions and cycles are process counters, and peak RSS
+covers the whole process. Separate A/A controls are shown rather than
+subtracted.
 
 | Homes | Instructions | Cycles | CPU | Whole-process peak RSS |
 | --- | ---: | ---: | ---: | ---: |
