@@ -24,6 +24,7 @@
 //! - `fiber_recv_refs_resolves_on_watched_reply`: a `MailboxRefs` park resolved
 //!   through the A5 machinery, with the `{ok, Msg}` wrap unwrapped at the boundary.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -32,7 +33,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::TrapCompletion;
-use dreamvm_fiber::{Desire, FiberFuture, Resume, TestCoroutine, channel};
+use dreamvm_fiber::{
+    DEFAULT_STACK_BYTES, Desire, FiberBuild, FiberFuture, Resume, TestCoroutine, channel,
+};
 use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
@@ -467,6 +470,81 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
         DROPS.load(Ordering::SeqCst),
         1,
         "killing the parked fiber must force-unwind its stack and run the DropProbe"
+    );
+}
+
+#[test]
+fn killing_a_fiber_that_catches_unwind_in_a_loop_does_not_spin_scheduler() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_body = Arc::clone(&entered);
+    let build = FiberBuild {
+        label: "catch-unwind-worker-loop".to_owned(),
+        stack_bytes: DEFAULT_STACK_BYTES,
+        on_init_ack: None,
+        on_pre_ack_fault: None,
+    };
+    let future = FiberFuture::from_body(build, move |fiber| {
+        entered_body.store(true, Ordering::SeqCst);
+        loop {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                fiber.sleep(Duration::from_secs(100));
+            }));
+        }
+    })
+    .expect("the fiber stack allocates");
+
+    let fiber_pid = spawn_fiber(&mut sched, future);
+
+    // Drive until the fiber has run and parked in sleep.
+    let mut ready = false;
+    for _ in 0..2_000 {
+        let _ = sched.run_one();
+        let body_ran = entered.load(Ordering::SeqCst);
+        let parked = sched
+            .test_with_resident(&fiber_pid, |p| {
+                p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some()
+            })
+            .unwrap_or(false);
+        if body_ran && parked {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "fiber never reached parked state in sleep");
+
+    // Terminating the fiber via kill drops pending_trap. The fiber body swallows
+    // teardown unwinds in a loop, but FiberFuture::drop bounds re-park attempts,
+    // leaks the coroutine stack, and returns rather than spinning the scheduler thread.
+    sched.terminate_process(&fiber_pid, ExitReason::Kill);
+
+    // The scheduler must cleanly reclaim the process and continue scheduling the sibling.
+    let mut sibling_ran_after_kill = false;
+    for _ in 0..200_000 {
+        if !sched.test_contains_resident(&fiber_pid) {
+            match sched.run_one() {
+                RunResult::Yielded(pid) if pid == sibling => {
+                    sibling_ran_after_kill = true;
+                    break;
+                }
+                RunResult::Waiting(pid) if pid == sibling => {}
+                RunResult::Drained => std::thread::yield_now(),
+                _ => {}
+            }
+        } else {
+            let _ = sched.run_one();
+        }
+    }
+
+    assert!(
+        !sched.test_contains_resident(&fiber_pid),
+        "process must be gone after exit_process"
+    );
+    assert!(
+        sibling_ran_after_kill,
+        "the sibling process must keep scheduling after rogue fiber teardown"
     );
 }
 

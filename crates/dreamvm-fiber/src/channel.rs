@@ -9,7 +9,7 @@
 //! is no perf case for raw pointers here, and the slot is empty except
 //! inside a fiber poll on the owning scheduler thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use dreamvm_messaging::{
     ProcessApplyArguments, ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig,
@@ -341,6 +341,8 @@ thread_local! {
     /// The per-poll slot. `None` outside a fiber poll; `Some` only between
     /// the poller's install and clear on the owning scheduler thread.
     static FIBER_CHANNEL: RefCell<Option<ChannelState>> = const { RefCell::new(None) };
+    /// Verbs executed during fiber teardown outside an installed channel.
+    static TEARDOWN_VERB_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Debug)]
@@ -426,12 +428,33 @@ pub fn take_down() -> Option<Desire> {
 /// bug, never user error.
 pub fn take_resume() -> Resume {
     FIBER_CHANNEL.with(|c| {
-        c.borrow_mut()
+        let mut slot = c.borrow_mut();
+        let state = slot
             .as_mut()
-            .expect("fiber verb ran outside an installed fiber channel")
+            .expect("fiber verb ran outside an installed fiber channel");
+        state
             .resume
             .take()
             .expect("resume payload already taken this poll")
+    })
+}
+
+/// Maximum number of fiber verbs allowed during teardown before the fiber is
+/// considered to be caught in a cancellation-swallowing loop.
+pub(crate) const MAX_TEARDOWN_VERBS: usize = 32;
+
+/// Replace the teardown verb counter and return the previous value.
+pub(crate) fn replace_teardown_counter(new: usize) -> usize {
+    TEARDOWN_VERB_COUNT.with(|c| c.replace(new))
+}
+
+/// Increment the teardown verb counter and return whether the teardown limit
+/// has been exceeded.
+pub(crate) fn step_teardown_verbs() -> bool {
+    TEARDOWN_VERB_COUNT.with(|c| {
+        let count = c.get().saturating_add(1);
+        c.set(count);
+        count > MAX_TEARDOWN_VERBS
     })
 }
 

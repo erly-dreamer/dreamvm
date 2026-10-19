@@ -86,16 +86,16 @@ fn retire_contained<T>(value: T) {
 
 /// A fiber verb reached while the fiber is being torn down.
 ///
-/// Dropping a parked fiber force-unwinds its stack outside any scheduler poll,
-/// so no resume channel is installed and a verb called from a destructor has
-/// nothing to park on.
+/// Dropping a parked fiber drives cancellation outside an installed channel;
+/// a verb returning a `Result` reports its refusal via this token, and a verb
+/// with no refusal to return raises [`FiberCancelled`] to continue the unwind.
 struct Cancelled;
 
 /// Private unwind payload for a verb with no value to return during teardown.
 struct FiberCancelled;
 
 /// Continue the teardown unwind from a verb that cannot report a refusal.
-fn unwind_cancelled() -> ! {
+pub(crate) fn unwind_cancelled() -> ! {
     std::panic::resume_unwind(Box::new(FiberCancelled))
 }
 
@@ -482,16 +482,27 @@ impl<'y> Fiber<'y> {
         }
     }
 
+    fn check_live(&self) -> Result<(), Cancelled> {
+        if !channel::is_installed() {
+            if channel::step_teardown_verbs() {
+                self.yielder.suspend(());
+            }
+            return Err(Cancelled);
+        }
+        Ok(())
+    }
+
     /// Record `desire`, yield to the poller, and return its completion.
     ///
     /// Fails only while the fiber is being cancelled: a destructor running in
     /// the forced unwind calls a verb with no channel installed.
     fn park(&self, desire: Desire) -> Result<Resume, Cancelled> {
-        if !channel::is_installed() {
-            return Err(Cancelled);
-        }
+        self.check_live()?;
         channel::record_desire(desire);
         self.yielder.suspend(());
+        if !channel::is_installed() {
+            unwind_cancelled();
+        }
         Ok(channel::take_resume())
     }
 
@@ -714,7 +725,7 @@ impl<'y> Fiber<'y> {
         }
         channel::record_desire(Desire::StartupTerminal);
         self.yielder.suspend(());
-        true
+        channel::is_installed()
     }
 
     /// This fiber's own pid.
@@ -756,6 +767,7 @@ impl<'y> Fiber<'y> {
         dest: impl IntoDest,
         msg: T,
     ) -> Result<(), ProcessEffectError> {
+        self.check_live()?;
         let msg = self.prepare_encode_recipe(msg)?;
         let destination = match dest.into_dest() {
             Dest::Global(name) => self.resolve_send_destination(Atom::known("global"), name)?,
@@ -812,6 +824,7 @@ impl<'y> Fiber<'y> {
     /// Returns a reply-scope rejection, encoding refusal, or scheduler routing
     /// failure.
     pub fn reply<T: Encode>(&mut self, to: ReplyTo, value: T) -> Result<(), ProcessEffectError> {
+        self.check_live()?;
         let result = match channel::reply_scope() {
             Some(scope) => dreamvm_messaging::runtime::into_scoped_reply_parts(to, &scope, value),
             None => to.into_unscoped_reply_recipe(value),
@@ -973,6 +986,7 @@ impl<'y> Fiber<'y> {
         msg: T,
         wrapped: bool,
     ) -> Result<Ref, ProcessEffectError> {
+        self.check_live()?;
         let dest = match dest.into_dest() {
             dest @ (Dest::Pid(_) | Dest::Name(_) | Dest::NameOnNode(..)) => dest,
             Dest::Alias(_) | Dest::Global(_) | Dest::Via(..) => {
@@ -1069,6 +1083,7 @@ impl<'y> Fiber<'y> {
     /// Returns an encoding refusal or `RemoteUnsupported` when remote exits
     /// cannot be routed.
     pub fn exit<T: Encode>(&mut self, target: Pid, reason: T) -> Result<(), ProcessEffectError> {
+        self.check_live()?;
         let reason = self.prepare_encode_recipe(reason)?;
         match self.park(Desire::Exit { target, reason })? {
             Resume::EffectDone => Ok(()),
@@ -1094,6 +1109,7 @@ impl<'y> Fiber<'y> {
     /// freshly-allocated counter value, which always produces a valid word
     /// count for [`VmIdentityDomain::mint_ref`].
     pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
+        self.check_live()?;
         let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = self
             .identity_domain()
@@ -1144,6 +1160,7 @@ impl<'y> Fiber<'y> {
         req: R,
         timeout: impl Into<Timeout>,
     ) -> Result<R::Reply, CallError> {
+        self.check_live()?;
         let req = self
             .prepare_encode_recipe(req)
             .map_err(|_| CallError::EncodingUnavailable)?;
@@ -1225,6 +1242,9 @@ impl<'y> Fiber<'y> {
         req: R,
         timeout: impl Into<Timeout>,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
+        if self.check_live().is_err() {
+            unwind_cancelled();
+        }
         let req = match self.prepare_encode_recipe(req) {
             Ok(req) => req,
             Err(_) => {
@@ -1428,6 +1448,7 @@ impl<'y> Fiber<'y> {
         args: &[A],
         timeout: Duration,
     ) -> Result<T, EvalError> {
+        self.check_live()?;
         let args = args
             .iter()
             .map(|arg| {
@@ -1457,6 +1478,7 @@ impl<'y> Fiber<'y> {
         args: &[A],
         timeout: Duration,
     ) -> Result<T, EvalError> {
+        self.check_live()?;
         validate_mfa_arity(target, args.len())?;
         let args = args
             .iter()
@@ -1493,6 +1515,7 @@ impl<'y> Fiber<'y> {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
+        self.check_live()?;
         let args = args
             .into_iter()
             .map(|arg| {
@@ -1515,6 +1538,7 @@ impl<'y> Fiber<'y> {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
+        self.check_live()?;
         validate_mfa_arity(target, args.len())?;
         let args = args
             .into_iter()
@@ -1584,6 +1608,7 @@ impl<'y> Fiber<'y> {
         group: impl Encode,
         timeout: impl Into<Timeout>,
     ) -> Result<(Ref, Vec<Pid>), CallError> {
+        self.check_live()?;
         self.arm_pg_mask();
         let request = self
             .prepare_encode_recipe((

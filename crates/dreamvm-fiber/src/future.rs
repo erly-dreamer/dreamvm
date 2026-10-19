@@ -125,6 +125,23 @@ pub fn selected_protocol_fault_completion() -> TrapCompletion {
 
 type FiberCoroutine = Coroutine<(), (), TrapCompletion>;
 
+/// A yielder wrapper for scheduler integration tests that unwinds when cancelled.
+#[doc(hidden)]
+pub struct TestYielder<'y>(&'y corosensei::Yielder<(), ()>);
+
+impl TestYielder<'_> {
+    /// Yield execution back to the caller.
+    ///
+    /// If resumed during teardown outside an installed channel, this unwinds the
+    /// coroutine stack.
+    pub fn suspend(&self, (): ()) {
+        self.0.suspend(());
+        if !channel::is_installed() {
+            crate::handle::unwind_cancelled();
+        }
+    }
+}
+
 /// A raw coroutine body for scheduler integration tests.
 ///
 /// The private inner type keeps corosensei out of the public process facade,
@@ -140,9 +157,12 @@ impl TestCoroutine {
     /// Build a selected raw test coroutine returning one direct terminal.
     pub fn new<F>(body: F) -> Self
     where
-        F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> TrapCompletion + Send + 'static,
+        F: FnOnce(&TestYielder<'_>, ()) -> TrapCompletion + Send + 'static,
     {
-        Self(Coroutine::new(body))
+        Self(Coroutine::new(move |yielder, ()| {
+            let test_yielder = TestYielder(yielder);
+            body(&test_yielder, ())
+        }))
     }
 }
 
@@ -154,17 +174,20 @@ impl TestCoroutine {
 /// # Cancellation
 ///
 /// Dropping a parked `FiberFuture` is the cancellation path. On its owning
-/// scheduler thread, drop force-unwinds the suspended coroutine so Rust
-/// destructors run, and any in-flight remote call is removed from the
-/// distribution monitor and request queues; once a call has been sent,
-/// ordinary process-exit cleanup demonitors the target. A wrong-thread drop
-/// (a safe-caller lifecycle violation) deliberately leaks the coroutine stack
-/// rather than run thread-affine destructors on the wrong thread.
+/// scheduler thread, drop drives cancellation by resuming the parked
+/// coroutine outside an installed channel so Rust destructors run, and any
+/// in-flight remote call is removed from the distribution monitor and request
+/// queues; once a call has been sent, ordinary process-exit cleanup demonitors
+/// the target. A wrong-thread drop (a safe-caller lifecycle violation)
+/// deliberately leaks the coroutine stack rather than run thread-affine
+/// destructors on the wrong thread.
 ///
 /// A destructor that calls a fiber verb during that unwind has no scheduler
 /// poll to park on. A verb returning `Result` reports its closed-process
-/// refusal; a verb with no refusal to return continues the unwind. A body
-/// must not catch the unwind and keep running.
+/// refusal; a verb with no refusal to return continues the unwind. If a fiber
+/// body catches cancellation in a loop and repeatedly calls verbs,
+/// `Fiber::check_live` bounds the teardown verb calls and suspends to leak the
+/// coroutine stack (`std::mem::forget`), keeping the scheduler thread alive.
 pub struct FiberFuture {
     /// `Option` lets `Drop` take and leak a suspended coroutine if a safe caller
     /// violates the runtime's thread-home lifecycle. It is `Some` for every
@@ -382,18 +405,59 @@ impl Future for FiberFuture {
 
 impl Drop for FiberFuture {
     fn drop(&mut self) {
-        // The runtime drops pending fibers on their owning scheduler thread,
-        // where dropping the coroutine force-unwinds the suspended stack and
-        // runs its destructors. `FiberFuture: Send` is also a public safe
-        // capability, though, so memory safety cannot depend solely on that
-        // lifecycle convention. A wrong-thread drop must not touch a stack
-        // containing arbitrary `!Send` locals; leak it instead. This is an
-        // invariant-break fallback, not the normal teardown path.
+        let Some(mut coroutine) = self.coroutine.take() else {
+            return;
+        };
+
+        // A wrong-thread drop must not touch a stack containing arbitrary
+        // `!Send` locals; leak it instead. This is an invariant-break fallback,
+        // not the normal teardown path.
         if let Some(pinned) = self.pinned_to
             && pinned != std::thread::current().id()
-            && let Some(coroutine) = self.coroutine.take()
         {
             std::mem::forget(coroutine);
+            return;
+        }
+
+        // An unstarted coroutine has no live user stack frames to unwind.
+        // Dropping it runs `drop_initial_obj`, which frees captured resources
+        // and reclaims the unstarted stack without running user code.
+        // A coroutine that has already finished executing is likewise safe to
+        // drop immediately.
+        if !coroutine.started() || coroutine.done() {
+            drop(coroutine);
+            return;
+        }
+
+        // The coroutine is suspended on its owning scheduler thread. Drive its
+        // teardown by resuming it outside an installed channel.
+        //
+        // When the coroutine resumes, `Fiber::park` (or `TestYielder::suspend`)
+        // observes `!channel::is_installed()` and initiates unwinding.
+        // If the body catches cancellation in a loop and attempts to call verbs
+        // repeatedly while tearing down, `Fiber::check_live` bounds the teardown verbs
+        // (`channel::MAX_TEARDOWN_VERBS`) and suspends via `yielder.suspend(())`.
+        // That yields control back here with `coroutine.done() == false`. In that
+        // case, we leak the coroutine stack (`std::mem::forget`) rather than
+        // delegating to corosensei's unbounded `force_unwind`, keeping the
+        // scheduler thread alive.
+        struct TeardownGuard(usize);
+        impl Drop for TeardownGuard {
+            fn drop(&mut self) {
+                channel::replace_teardown_counter(self.0);
+            }
+        }
+        let _guard = TeardownGuard(channel::replace_teardown_counter(0));
+
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let result = coroutine.resume(());
+            drop(result);
+        }));
+
+        if !coroutine.done() {
+            std::mem::forget(coroutine);
+        } else {
+            drop(coroutine);
         }
     }
 }
@@ -544,5 +608,142 @@ mod selected_tests {
             outcome.lock().unwrap().take(),
             Some(Err(ProcessEffectError::ProcessGone))
         ));
+    }
+
+    #[test]
+    fn fiber_body_that_catches_unwind_in_a_loop_terminates_drop_in_bounded_time() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let loop_entered = Arc::new(AtomicBool::new(false));
+        let loop_iterations = Arc::new(AtomicUsize::new(0));
+        let body_entered = Arc::clone(&loop_entered);
+        let body_iterations = Arc::clone(&loop_iterations);
+
+        let build = FiberBuild {
+            label: "catch-loop".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future = FiberFuture::from_body(build, move |fiber| {
+            body_entered.store(true, Ordering::SeqCst);
+            loop {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let _: dreamvm_messaging::Delivery<u64> = fiber.recv();
+                }));
+                body_iterations.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .expect("the selected test stack allocates");
+
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut future).poll(&mut context).is_pending());
+        assert!(channel::take_down().is_some(), "the fiber parks in recv");
+        assert!(loop_entered.load(Ordering::SeqCst));
+
+        // Dropping the future must complete in bounded time rather than spinning forever:
+        // it bounds the re-park attempts and leaks the coroutine stack.
+        drop(future);
+
+        assert!(
+            loop_iterations.load(Ordering::SeqCst) >= 1,
+            "the catch loop must have re-entered at least once during teardown"
+        );
+    }
+
+    #[test]
+    fn dropping_a_fiber_parked_in_a_result_verb_unwinds_and_never_runs_code_after_verb() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let domain = VmIdentityDomain::new();
+        let to = domain.mint_pid(1, 0).unwrap();
+        let destructor_ran = Arc::new(AtomicBool::new(false));
+        let code_after_ran = Arc::new(AtomicBool::new(false));
+        let body_destructor = Arc::clone(&destructor_ran);
+        let body_after = Arc::clone(&code_after_ran);
+
+        let build = FiberBuild {
+            label: "result-verb-cancel".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future = FiberFuture::from_body(build, move |fiber| {
+            let _guard = Guard(body_destructor);
+            let _ = fiber.send(to, 42_u64);
+            body_after.store(true, Ordering::SeqCst);
+            selected_normal_completion()
+        })
+        .expect("stack allocates");
+        future.identity_domain_setter()(domain);
+
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut future).poll(&mut context).is_pending());
+        assert!(channel::take_down().is_some(), "fiber parked in send");
+
+        drop(future);
+
+        assert!(
+            destructor_ran.load(Ordering::SeqCst),
+            "destructors on the stack must run when cancelling a fiber parked in a Result verb"
+        );
+        assert!(
+            !code_after_ran.load(Ordering::SeqCst),
+            "code after a Result verb must never execute during cancellation"
+        );
+    }
+
+    #[test]
+    fn fiber_body_that_catches_unwind_around_send_in_a_loop_terminates_drop_in_bounded_time() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let domain = VmIdentityDomain::new();
+        let to = domain.mint_pid(1, 0).unwrap();
+        let loop_entered = Arc::new(AtomicBool::new(false));
+        let loop_iterations = Arc::new(AtomicUsize::new(0));
+        let body_entered = Arc::clone(&loop_entered);
+        let body_iterations = Arc::clone(&loop_iterations);
+
+        let build = FiberBuild {
+            label: "catch-send-loop".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future = FiberFuture::from_body(build, move |fiber| {
+            body_entered.store(true, Ordering::SeqCst);
+            loop {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let _ = fiber.send(to.clone(), 123_u64);
+                }));
+                body_iterations.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .expect("the selected test stack allocates");
+        future.identity_domain_setter()(domain);
+
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut future).poll(&mut context).is_pending());
+        assert!(channel::take_down().is_some(), "the fiber parks in send");
+        assert!(loop_entered.load(Ordering::SeqCst));
+
+        // Dropping the future must complete in bounded time:
+        // after MAX_TEARDOWN_VERBS, park calls yielder.suspend(()) and the coroutine is leaked.
+        drop(future);
+
+        assert!(
+            loop_iterations.load(Ordering::SeqCst) >= 1,
+            "the catch loop must have re-entered during teardown"
+        );
     }
 }

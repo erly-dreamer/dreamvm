@@ -109,7 +109,7 @@ pub use dreamvm_messaging::ProcessApplyError;
 
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, TestCoroutine};
 #[doc(hidden)]
-pub use future::{selected_normal_completion, selected_protocol_fault_completion};
+pub use future::{TestYielder, selected_normal_completion, selected_protocol_fault_completion};
 pub use handle::{
     CallError, EvalError, Fiber, MultiCallOutcome, RecvTimeout, Timeout, UnroutableDest,
 };
