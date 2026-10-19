@@ -1277,6 +1277,7 @@ impl ProcessKernel {
                 fibers,
                 vm_registries,
                 persistent_term_table,
+                code_server: None,
                 terminal: &mut terminal,
             };
             resident.drive_selected_mailbox_await(task, &mut heap_scope)

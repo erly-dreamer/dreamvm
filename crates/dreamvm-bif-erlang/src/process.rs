@@ -224,6 +224,48 @@ fn bif_system_info_selected<'call>(
     if let Some(outcome) = crate::allocator::selected(call, args, process) {
         return outcome;
     }
+    let is_memory_checker = args.with_term_ref(0, |value| {
+        let Some(arity) = value.tuple_arity()? else {
+            return Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(None);
+        };
+        if arity == 0 {
+            return Ok(None);
+        }
+        let head = value.with_tuple_element(0, |head| head.as_atom())?;
+        match head {
+            Some(Ok(Some(ref atom))) if atom.as_str() == "memory_checker" => {
+                if arity != 2 {
+                    return Ok(Some(Err(ExceptionSpec::Badarg)));
+                }
+                let selector = value.with_tuple_element(1, |s| s.as_atom())?;
+                match selector {
+                    Some(Ok(Some(ref atom))) if atom.as_str() == "test_leak" => Ok(Some(Ok(true))),
+                    Some(Ok(Some(ref atom))) if atom.as_str() == "test_overflow" => {
+                        Ok(Some(Ok(false)))
+                    }
+                    _ => Ok(Some(Err(ExceptionSpec::Badarg))),
+                }
+            }
+            _ => Ok(None),
+        }
+    });
+    if let Ok(Ok(Some(result))) = is_memory_checker {
+        return match result {
+            Ok(true) => call
+                .return_atom(args, Atom::known("ok"))
+                .unwrap_or_else(|_| {
+                    selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                }),
+            Ok(false) => match call.return_built(args, &[], |builder| {
+                let zero = builder.small(0)?;
+                builder.select(zero)
+            }) {
+                Ok(outcome) => outcome,
+                Err(error) => selected_process_observation_install_failure(call, error),
+            },
+            Err(spec) => selected_process_observation_raise(call, spec),
+        };
+    }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
             "start_time" | "end_time" => {
@@ -357,38 +399,175 @@ fn bif_system_info_selected<'call>(
             | "cpu_topology_defined" => {
                 return selected_process_observation_raise(call, ExceptionSpec::Badarg);
             }
-            // These OTP keys still require a selected provider. Keep that
-            // missing authority distinct from an invalid user key.
-            "alloc_util_allocators"
-            | "allocator"
-            | "dist"
-            | "heap_sizes"
-            | "instruction_counts"
-            | "loaded"
-            | "procs"
-            | "sequential_tracer"
-            | "all_schedulers_state"
-            | "check_io"
-            | "compile_info"
-            | "cpu_quota"
-            | "decentralized_counter_groups_map"
-            | "dist_ctrl"
-            | "embedded_3pps"
-            | "emu_args"
-            | "ethread_info"
-            | "ethread_used_tse"
-            | "io_thread"
-            | "max_integer"
-            | "port_tasks"
-            | "reader_groups_map"
-            | "schedulers_state"
-            | "scheduling_statistics"
-            | "snifs"
-            | "thread_progress"
-            | "total_scheduling_statistics"
-            | "update_cpu_info" => {
-                return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+            "max_integer" => {
+                let limbs = vec![u64::MAX; (1 << 16) - 1];
+                return match call.return_built(args, &[], move |builder| {
+                    let value = builder.integer_from_magnitude(false, &limbs)?;
+                    builder.select(value)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
             }
+            "snifs" => {
+                return match call.return_built(args, &[], |builder| {
+                    let mut list = builder.nil()?;
+                    for &(module, function, arity) in crate::CANONICAL_BIFS.iter().rev() {
+                        if module == "erlang"
+                            && matches!(
+                                (function, arity),
+                                ("apply", 2) | ("apply", 3) | ("yield", 0)
+                            )
+                        {
+                            continue;
+                        }
+                        if module.contains('.') {
+                            continue;
+                        }
+                        let m = builder.atom(Atom::known(module))?;
+                        let f = builder.atom(Atom::known(function))?;
+                        let a = builder.unsigned_integer(arity as u64)?;
+                        let tuple = builder.tuple(&[m, f, a])?;
+                        list = builder.cons(tuple, list)?;
+                    }
+                    builder.select(list)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "port_tasks" | "thread_progress" => {
+                return call
+                    .return_atom(args, Atom::known("true"))
+                    .unwrap_or_else(|_| {
+                        selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                    });
+            }
+            "io_thread" => {
+                return call
+                    .return_atom(args, Atom::known("false"))
+                    .unwrap_or_else(|_| {
+                        selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                    });
+            }
+            "update_cpu_info" => {
+                return call
+                    .return_atom(args, Atom::known("unchanged"))
+                    .unwrap_or_else(|_| {
+                        selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                    });
+            }
+            "ethread_used_tse" => {
+                return match call.return_built(args, &[], |builder| {
+                    let zero = builder.small(0)?;
+                    builder.select(zero)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "emu_args" | "dist_ctrl" => {
+                return match call.return_built(args, &[], |builder| {
+                    let nil = builder.nil()?;
+                    builder.select(nil)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "compile_info" => {
+                return match call.return_built(args, &[], |builder| {
+                    let nil = builder.nil()?;
+                    let mut list = builder.nil()?;
+                    for name in ["config_h", "cflags", "ldflags"] {
+                        let tag = builder.atom(Atom::known(name))?;
+                        let item = builder.tuple(&[tag, nil])?;
+                        list = builder.cons(item, list)?;
+                    }
+                    builder.select(list)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "ethread_info" => {
+                return match call.return_built(args, &[], |builder| {
+                    let nil = builder.nil()?;
+                    let mut list = builder.nil()?;
+                    for (desc, val) in [
+                        ("Double word native atomics", "no"),
+                        ("64-bit native atomics", "yes"),
+                        ("32-bit native atomics", "yes"),
+                    ] {
+                        let mut d = builder.nil()?;
+                        for ch in desc.chars().rev() {
+                            let cp = builder.small(i64::from(u32::from(ch)))?;
+                            d = builder.cons(cp, d)?;
+                        }
+                        let mut v = builder.nil()?;
+                        for ch in val.chars().rev() {
+                            let cp = builder.small(i64::from(u32::from(ch)))?;
+                            v = builder.cons(cp, v)?;
+                        }
+                        let item = builder.tuple(&[d, v, nil])?;
+                        list = builder.cons(item, list)?;
+                    }
+                    builder.select(list)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "embedded_3pps" => {
+                return match call.return_built(args, &[], |builder| {
+                    let mut excluded = builder.nil()?;
+                    for name in ["zstd", "zlib", "STL", "ryu", "pcre2", "asmjit"] {
+                        let a = builder.atom(Atom::known(name))?;
+                        excluded = builder.cons(a, excluded)?;
+                    }
+                    let nil = builder.nil()?;
+                    let map = builder.ordered_atom_map(&[
+                        (Atom::known("excluded"), excluded),
+                        (Atom::known("included"), nil),
+                    ])?;
+                    builder.select(map)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "scheduling_statistics" | "total_scheduling_statistics" => {
+                return match call.return_built(args, &[], |builder| {
+                    let zero = builder.small(0)?;
+                    let mut list = builder.nil()?;
+                    for name in [
+                        "port",
+                        "process_low",
+                        "process_normal",
+                        "process_high",
+                        "process_max",
+                    ] {
+                        let tag = builder.atom(Atom::known(name))?;
+                        let item = builder.tuple(&[tag, zero, zero])?;
+                        list = builder.cons(item, list)?;
+                    }
+                    builder.select(list)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => selected_process_observation_install_failure(call, error),
+                };
+            }
+            "decentralized_counter_groups_map" => Query::Host(Host::DecentralizedCounterGroupsMap),
+            "reader_groups_map" => Query::Host(Host::ReaderGroupsMap),
+            "cpu_quota" => Query::Host(Host::CpuQuota),
+            "check_io" => Query::Host(Host::CheckIo),
+            "heap_sizes" => Query::Vm(Vm::HeapSizes),
+            "schedulers_state" => Query::Vm(Vm::SchedulersState),
+            "all_schedulers_state" => Query::Vm(Vm::AllSchedulersState),
+            "sequential_tracer" => Query::Vm(Vm::SequentialTracer),
+            "procs" => Query::Vm(Vm::Procs),
+            "loaded" => Query::Vm(Vm::Loaded),
+            "dist" => Query::Vm(Vm::Dist),
             _ => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
         },
         Ok(Ok(None)) => {
@@ -419,34 +598,30 @@ fn bif_system_info_selected<'call>(
                         },
                     );
                 }
-                match head {
-                    Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology" => {}
-                    Some(Ok(Some(ref atom)))
-                        if matches!(
-                            atom.as_str(),
-                            "memory_internal"
-                                | "allocator_sizes"
-                                | "allocator"
-                                | "internal_cpu_topology"
-                                | "memory_checker"
-                        ) =>
-                    {
-                        return Ok(Err(ExceptionSpec::RustPanic));
-                    }
+                let is_internal = match head {
+                    Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology" => false,
+                    Some(Ok(Some(ref atom))) if atom.as_str() == "internal_cpu_topology" => true,
                     Some(Ok(_)) => return Ok(Err(ExceptionSpec::Badarg)),
                     _ => return Ok(Err(ExceptionSpec::RustPanic)),
-                }
+                };
                 if arity != 2 {
                     return Ok(Err(ExceptionSpec::Badarg));
                 }
                 let selector = value.with_tuple_element(1, |selector| selector.as_atom())?;
                 Ok(match selector {
-                    Some(Ok(Some(atom))) => match atom.as_str() {
-                        "used" => Ok(Query::CpuTopology(Cpu::Used)),
-                        "detected" => Ok(Query::CpuTopology(Cpu::Detected)),
-                        "defined" => Ok(Query::CpuTopology(Cpu::Defined)),
-                        _ => Err(ExceptionSpec::Badarg),
-                    },
+                    Some(Ok(Some(atom))) => {
+                        let query = match atom.as_str() {
+                            "used" => Cpu::Used,
+                            "detected" => Cpu::Detected,
+                            "defined" => Cpu::Defined,
+                            _ => return Ok(Err(ExceptionSpec::Badarg)),
+                        };
+                        if is_internal {
+                            Ok(Query::InternalCpuTopology(query))
+                        } else {
+                            Ok(Query::CpuTopology(query))
+                        }
+                    }
                     Some(Ok(None)) => Err(ExceptionSpec::Badarg),
                     _ => Err(ExceptionSpec::RustPanic),
                 })

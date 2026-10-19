@@ -6625,7 +6625,15 @@ through terminal-build refusal. Each Home is observed independently; concurrent
 allocation, retirement and migration can affect this non-atomic observation.
 The row is not a coherent VM total and includes no external or borrowed owners.
 
+Selected `system_info` VM queries settle running introspection builds across
+heap sizes, scheduler state, sequential tracer settings, internal CPU topology,
+and whole-VM table dumps (`procs`, `loaded`, and `dist`). Process table dumps format
+tabular snapshots over live and registered processes; module dumps format loaded
+module metadata and binary sizes; distribution dumps format node identity and
+connected peer records.
+
 Node-down snapshots the exact epoch-bound unclaimed remote-monitor cohort
+
 before effects. Each original DOWN publishes through the retained monitor
 terminal before the matching pending source withdraws. Refusal retains both
 sources; no node-name scan retires replacement monitors.

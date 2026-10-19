@@ -1056,10 +1056,12 @@ under the exact call terminal; the old owning-Term build-capability arms are
 removed. `emu_flavor` reports `emu` for the running interpreter, and the
 canonical emulator CLI probe covers the complete static family. The CPU topology family uses
 one scalar hierarchy renderer to prepare caller build plans from either the
-existing detection cache or a validated canonical VM override. The setter
-retains one authored owner, and reads normalize it under the OTP hierarchy and
-entity rules. Other generic and VM-owned system-info queries remain an explicit
-integration gap until their reader joins this same producer.
+existing detection cache or a validated canonical VM override, and provides
+internal term build plans for `{internal_cpu_topology, Query}` using 7-tuples
+`{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}` coordinates. Host-level system queries
+(`decentralized_counter_groups_map`, `reader_groups_map`, `cpu_quota`, and
+`check_io`) are resolved directly through `HostSystemInfo` inspection without
+invoking scheduler state.
 
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.

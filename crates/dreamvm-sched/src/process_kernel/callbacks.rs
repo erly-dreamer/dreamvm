@@ -1250,7 +1250,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.max_processes()
     }
 
-    fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
+    pub(crate) fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         // Keyed by the packed local coordinate rather than the PID: one
         // registry read for the whole snapshot, and no interior-mutable key.
         let domain = self.state.identity_domain();

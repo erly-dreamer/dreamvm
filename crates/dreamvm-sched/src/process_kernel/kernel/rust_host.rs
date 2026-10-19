@@ -88,6 +88,8 @@ impl ProcessKernel {
             gc_accounting: _,
             vm_registries: _,
             persistent_term_table: _,
+            #[cfg(feature = "beam")]
+                code_server: _,
             exclusive_trace_probe: _,
             selected_tracer_runtime: _,
             selected_ingress_gate: _,

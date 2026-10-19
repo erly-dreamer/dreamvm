@@ -809,24 +809,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   4. Implement `recv_marker_use` to start the receive scan from the bound marker position rather than the head.
   5. Implement `recv_marker_clear` to release the marker slot when the receive completes.
 
-- **`erlang:system_info/1` complex introspection keys (Step 2).**
-  Step 1 wired pure static, VM-configuration, and SPARC keys (`compat_rel`, `schedulers_total`,
-  `schedulers_active`, `constant_pool_support`, `beam_jump_table`, `literal_test`, `break_ignored`,
-  `eager_check_io`, `halt_flush_timeout`, `modified_timing_level`, `hipe_architecture`,
-  `ets_realloc_moves`, `message_queue_data`, `delayed_node_table_gc`, `tolerant_timeofday`,
-  `multi_scheduling_blockers`, `normal_multi_scheduling_blockers`, `taints`, and SPARC keys).
-  The remaining complex introspection keys still raise `RustPanic`:
-  `allocator`, `dist`, `heap_sizes`, `instruction_counts`, `loaded`, `procs`, `sequential_tracer`
-  (direct BIF path), `all_schedulers_state`, `check_io`, `compile_info`, `cpu_quota`,
-  `decentralized_counter_groups_map`, `dist_ctrl`, `embedded_3pps`, `emu_args`, `ethread_info`,
-  `ethread_used_tse`, `io_thread`, `max_integer`, `port_tasks`, `reader_groups_map`,
-  `schedulers_state`, `scheduling_statistics`, `snifs`, `thread_progress`,
-  `total_scheduling_statistics`, `update_cpu_info`, and tuple forms `{internal_cpu_topology, _}` /
-  `{memory_checker, _}`.
-  Implementation plan:
-  Incrementally implement query types in `dreamvm-process::process_bif::SelectedSystemInfoQuery`,
-  lower them through `runtime_system_info.rs` / `system.rs`, and route in `dreamvm-bif-erlang` matching
-  OTP `erts/emulator/beam/erl_bif_info.c`.
 
 - **Migrate built-in OTP NIF resource emulations to `MagicPayload`-backed references.**
   On pinned OTP 29.0.5, every NIF resource term created via `enif_make_resource`

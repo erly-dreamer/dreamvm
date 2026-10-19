@@ -3018,3 +3018,12 @@ arming retains the same flag beside the original reference. Matching removal
 and Timeout reset it; owner movement and timer pause retain it. This lets an
 accepted wait discard dead interpreter X roots without reclassifying the
 original timeout on an unrelated wake.
+
+The closed selected `system_info/1` query staging distinguishes host, identity,
+VM, and internal CPU topology queries (`SelectedSystemInfoQuery`). Host queries
+carry reader and counter group maps, CPU quota, and check I/O inspections; VM
+queries carry scheduler states, heap sizes, sequential tracer settings, and
+system table binary dumps (`procs`, `loaded`, `dist`); CPU topology queries
+preserve the selected coordinate domain. This query vocabulary remains pure and
+sans-I/O.
+

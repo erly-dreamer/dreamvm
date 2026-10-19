@@ -1528,6 +1528,21 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.bigint(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one arbitrary-precision integer from little-endian limbs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for invalid geometry or allocation failure.
+    pub fn integer_from_magnitude(
+        &mut self,
+        negative: bool,
+        limbs: &[u64],
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .integer_from_magnitude(negative, limbs)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage one finite floating-point value.
     ///
     /// # Errors

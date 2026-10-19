@@ -297,11 +297,16 @@ defaults retain OTP's ordered list, named minimum-size and fullsweep tuples,
 and maximum-heap policy map. The complete spawn-default snapshot comes from
 the same owner updated by `system_flag/2`. Replaced owning-term arms are absent.
 
-The remaining generic and VM-owned `system_info/1` reader is unfinished in the
-selected composition. Its valid atom and tuple query forms fail explicitly
-until the same producer is extended to close that reader. This bounded static
-family is not evidence of complete `system_info/1` compatibility, and has no
-raw fallback or alternative information store.
+The complex introspection `system_info/1` readers are completed in the selected
+composition across Tier A static and direct BIF returns (`max_integer`, `snifs`,
+`allocator`, `compile_info`, `ethread_info`, `embedded_3pps`, `scheduling_statistics`,
+`port_tasks`, `io_thread`, `thread_progress`, `update_cpu_info`, `ethread_used_tse`,
+`emu_args`, `dist_ctrl`, and `{memory_checker, _}`), Tier B host and topology queries
+(`decentralized_counter_groups_map`, `reader_groups_map`, `cpu_quota`, `check_io`,
+and `{internal_cpu_topology, _}`), and Tier C VM and scheduler state queries
+(`heap_sizes`, `schedulers_state`, `all_schedulers_state`, `sequential_tracer`,
+`procs`, `loaded`, `dist`). Invalid keys and unimplemented optional profiles
+(`instruction_counts`) fail explicitly with `badarg`.
 
 The lexical `dreamvm:native_info/{0,1}` producers stage one closed diagnostic
 request: enumeration, PID lens, or a typed immutable resource continuation.

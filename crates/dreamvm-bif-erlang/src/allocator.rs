@@ -29,6 +29,7 @@ const NAMES: [&str; 15] = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES
 enum Request {
     Async(dreamvm_process::process_bif::SelectedAllocatorRequest),
     Names,
+    GlobalSummary,
     Single {
         name: usize,
         sizes: bool,
@@ -55,7 +56,13 @@ pub(crate) fn selected<'call>(
 ) -> Option<NativeOutcome<'call>> {
     let parsed = args.with_term_ref(0, |value| -> Result<Option<Request>, ExceptionSpec> {
         if let Some(atom) = projection(value.as_atom())? {
-            return Ok((atom.as_str() == "alloc_util_allocators").then_some(Request::Names));
+            if atom.as_str() == "alloc_util_allocators" {
+                return Ok(Some(Request::Names));
+            }
+            if atom.as_str() == "allocator" {
+                return Ok(Some(Request::GlobalSummary));
+            }
+            return Ok(None);
         }
         let LexicalTermClass::Tuple { arity } = projection(value.class())? else {
             return Ok(None);
@@ -263,6 +270,51 @@ pub(crate) fn selected<'call>(
                     result = builder.cons(atom, result)?;
                 }
                 return builder.select(result);
+            }
+            Request::GlobalSummary => {
+                let mut settings = builder.nil()?;
+
+                let lpm_key = builder.atom(Atom::known("lock_physical_memory"))?;
+                let no_val = builder.atom(Atom::known("no"))?;
+                let lpm_tuple = builder.tuple(&[lpm_key, no_val])?;
+                settings = builder.cons(lpm_tuple, settings)?;
+
+                let e_key = builder.atom(Atom::known("e"))?;
+                let false_val = builder.atom(Atom::known("false"))?;
+                let disabled_e = builder.tuple(&[e_key, false_val])?;
+
+                for &name in NAMES.iter().rev() {
+                    if name == "sys_alloc" {
+                        continue;
+                    }
+                    let nil = builder.nil()?;
+                    let disabled_opts = builder.cons(disabled_e, nil)?;
+                    let name_atom = builder.atom(Atom::known(name))?;
+                    let tuple = builder.tuple(&[name_atom, disabled_opts])?;
+                    settings = builder.cons(tuple, settings)?;
+                }
+
+                let m_key = builder.atom(Atom::known("m"))?;
+                let rust_global = builder.atom(Atom::known("rust_global"))?;
+                let m_tuple = builder.tuple(&[m_key, rust_global])?;
+                let nil = builder.nil()?;
+                let sys_opts = builder.cons(m_tuple, nil)?;
+
+                let true_val = builder.atom(Atom::known("true"))?;
+                let enabled_e = builder.tuple(&[e_key, true_val])?;
+                let sys_opts = builder.cons(enabled_e, sys_opts)?;
+
+                let sys_alloc_atom = builder.atom(Atom::known("sys_alloc"))?;
+                let sys_tuple = builder.tuple(&[sys_alloc_atom, sys_opts])?;
+                settings = builder.cons(sys_tuple, settings)?;
+
+                let nil = builder.nil()?;
+                let sys_features = builder.cons(sys_alloc_atom, nil)?;
+                let version = builder.nil()?;
+                let global_allocator = builder.atom(Atom::known("rust_global"))?;
+                let summary =
+                    builder.tuple(&[global_allocator, version, sys_features, settings])?;
+                return builder.select(summary);
             }
             Request::Single { name, sizes } => ([name; 15], 1, sizes, true),
             Request::List { names, len, sizes } => (names, len, sizes, false),

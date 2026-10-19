@@ -4344,3 +4344,364 @@ fn erlang_system_info_step1_pure_and_vm_config_keys_match_otp() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `erlang:system_info/1` Step 2 complex introspection keys match OTP.
+#[test]
+fn erlang_system_info_step2_complex_introspection_keys_match_otp() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("sysinfo-step2");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_sysinfo_step2",
+        "-module(erlang_sysinfo_step2).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             MaxInt = erlang:system_info(max_integer),\n\
+             Snifs = erlang:system_info(snifs),\n\
+             PT = erlang:system_info(port_tasks),\n\
+             TP = erlang:system_info(thread_progress),\n\
+             IOT = erlang:system_info(io_thread),\n\
+             UCI = erlang:system_info(update_cpu_info),\n\
+             ETU = erlang:system_info(ethread_used_tse),\n\
+             EA = erlang:system_info(emu_args),\n\
+             DC = erlang:system_info(dist_ctrl),\n\
+             CI = erlang:system_info(compile_info),\n\
+             EI = erlang:system_info(ethread_info),\n\
+             E3P = erlang:system_info(embedded_3pps),\n\
+             SS = erlang:system_info(scheduling_statistics),\n\
+             TSS = erlang:system_info(total_scheduling_statistics),\n\
+             Alloc = erlang:system_info(allocator),\n\
+             MC1 = erlang:system_info({memory_checker, test_leak}),\n\
+             MC2 = erlang:system_info({memory_checker, test_overflow}),\n\
+             DCGM = erlang:system_info(decentralized_counter_groups_map),\n\
+             RGM = erlang:system_info(reader_groups_map),\n\
+             CQ = erlang:system_info(cpu_quota),\n\
+             CIO = erlang:system_info(check_io),\n\
+             ICTU = erlang:system_info({internal_cpu_topology, used}),\n\
+             ICTDet = erlang:system_info({internal_cpu_topology, detected}),\n\
+             ICTDef = erlang:system_info({internal_cpu_topology, defined}),\n\
+             HS = erlang:system_info(heap_sizes),\n\
+             SchedState = erlang:system_info(schedulers_state),\n\
+             AllSchedState = erlang:system_info(all_schedulers_state),\n\
+             SeqTracer = erlang:system_info(sequential_tracer),\n\
+             Procs = erlang:system_info(procs),\n\
+             Loaded = erlang:system_info(loaded),\n\
+             Dist = erlang:system_info(dist),\n\
+             {MaxInt, Snifs, PT, TP, IOT, UCI, ETU, EA, DC, CI, EI, E3P, SS, TSS, Alloc,\n\
+              MC1, MC2, DCGM, RGM, CQ, CIO, ICTU, ICTDet, ICTDef, HS, SchedState,\n\
+              AllSchedState, SeqTracer, Procs, Loaded, Dist}.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_sysinfo_step2");
+    let Term::Tuple(elems) = &value else {
+        panic!("expected 31-tuple, got {value:?}");
+    };
+    assert_eq!(elems.len(), 31, "expected 31 elements, got {value:?}");
+
+    let atom_str = |t: &Term| match t {
+        Term::Atom(a) => a.as_str().to_owned(),
+        other => panic!("expected atom, got {other:?}"),
+    };
+
+    // 0: max_integer (integer or bignum)
+    assert!(matches!(&elems[0], Term::Integer(_) | Term::BigInt(_)));
+
+    // 1: snifs (553 canonical BIF {M, F, A} triples in reverse table order)
+    let snifs = collect_list(&elems[1]);
+    assert_eq!(
+        snifs.len(),
+        553,
+        "snifs must report exactly 553 canonical OTP 29.0.5 BIFs"
+    );
+    assert!(snifs.iter().all(|entry| match entry {
+        Term::Tuple(mfa) if mfa.len() == 3 => {
+            matches!(&mfa[0], Term::Atom(_))
+                && matches!(&mfa[1], Term::Atom(_))
+                && term_to_i64(&mfa[2]).is_some()
+        }
+        _ => false,
+    }));
+
+    // 2: port_tasks -> true
+    assert_eq!(atom_str(&elems[2]), "true");
+
+    // 3: thread_progress -> true
+    assert_eq!(atom_str(&elems[3]), "true");
+
+    // 4: io_thread -> false
+    assert_eq!(atom_str(&elems[4]), "false");
+
+    // 5: update_cpu_info -> unchanged
+    assert_eq!(atom_str(&elems[5]), "unchanged");
+
+    // 6: ethread_used_tse -> 0
+    assert_eq!(term_to_i64(&elems[6]), Some(0));
+
+    // 7: emu_args -> []
+    assert!(matches!(&elems[7], Term::Nil));
+
+    // 8: dist_ctrl -> []
+    assert!(matches!(&elems[8], Term::Nil));
+
+    // 9: compile_info -> [{ldflags, []}, {cflags, []}, {config_h, []}]
+    let ci = collect_list(&elems[9]);
+    assert_eq!(ci.len(), 3);
+    for (entry, expected_key) in ci.iter().zip(["ldflags", "cflags", "config_h"]) {
+        let Term::Tuple(pair) = entry else {
+            panic!("expected pair");
+        };
+        assert_eq!(pair.len(), 2);
+        assert_eq!(atom_str(&pair[0]), expected_key);
+        assert!(matches!(&pair[1], Term::Nil));
+    }
+
+    // 10: ethread_info -> 3-element list of 3-tuples with charlists
+    let ei = collect_list(&elems[10]);
+    assert_eq!(ei.len(), 3);
+    for entry in &ei {
+        let Term::Tuple(triple) = entry else {
+            panic!("expected triple");
+        };
+        assert_eq!(triple.len(), 3);
+        assert!(matches!(&triple[0], Term::List { .. }));
+        assert!(matches!(&triple[1], Term::List { .. }));
+        assert!(matches!(&triple[2], Term::Nil));
+    }
+
+    // 11: embedded_3pps -> #{excluded => [...], included => []}
+    let excluded = map_lookup(&elems[11], "excluded").expect("excluded key");
+    let included = map_lookup(&elems[11], "included").expect("included key");
+    assert!(matches!(included, Term::Nil));
+    let excl_list = collect_list(&excluded);
+    let excl_names: Vec<String> = excl_list.iter().map(atom_str).collect();
+    assert_eq!(
+        excl_names,
+        vec!["asmjit", "pcre2", "ryu", "STL", "zlib", "zstd"]
+    );
+
+    // 12: scheduling_statistics & 13: total_scheduling_statistics -> 5-element list of {Tag, 0, 0}
+    for stat in [&elems[12], &elems[13]] {
+        let stats = collect_list(stat);
+        assert_eq!(stats.len(), 5);
+        let expected_names = [
+            "process_max",
+            "process_high",
+            "process_normal",
+            "process_low",
+            "port",
+        ];
+        for (entry, expected_name) in stats.iter().zip(expected_names) {
+            let Term::Tuple(triple) = entry else {
+                panic!("expected triple");
+            };
+            assert_eq!(triple.len(), 3);
+            assert_eq!(atom_str(&triple[0]), expected_name);
+            assert_eq!(term_to_i64(&triple[1]), Some(0));
+            assert_eq!(term_to_i64(&triple[2]), Some(0));
+        }
+    }
+
+    // 14: allocator -> 4-tuple {rust_global, [], [sys_alloc], Settings}
+    let Term::Tuple(alloc_tuple) = &elems[14] else {
+        panic!("expected allocator 4-tuple");
+    };
+    assert_eq!(alloc_tuple.len(), 4);
+    assert_eq!(atom_str(&alloc_tuple[0]), "rust_global");
+    assert!(matches!(&alloc_tuple[1], Term::Nil));
+    let features = collect_list(&alloc_tuple[2]);
+    assert_eq!(features.len(), 1);
+    assert_eq!(atom_str(&features[0]), "sys_alloc");
+    let settings = collect_list(&alloc_tuple[3]);
+    assert_eq!(settings.len(), 16);
+    for entry in &settings {
+        let Term::Tuple(pair) = entry else {
+            panic!("expected settings pair tuple");
+        };
+        assert_eq!(pair.len(), 2);
+    }
+
+    // 15: {memory_checker, test_leak} -> ok
+    assert_eq!(atom_str(&elems[15]), "ok");
+
+    // 16: {memory_checker, test_overflow} -> 0
+    assert_eq!(term_to_i64(&elems[16]), Some(0));
+
+    // 17: decentralized_counter_groups_map & 18: reader_groups_map -> list of {Logical, 1}
+    for gm in [&elems[17], &elems[18]] {
+        let pairs = collect_list(gm);
+        for pair in pairs {
+            let Term::Tuple(elems) = &pair else {
+                panic!("expected pair");
+            };
+            assert_eq!(elems.len(), 2);
+            assert!(term_to_i64(&elems[0]).is_some());
+            assert_eq!(term_to_i64(&elems[1]), Some(1));
+        }
+    }
+
+    // 19: cpu_quota -> unknown
+    assert_eq!(atom_str(&elems[19]), "unknown");
+
+    // 20: check_io -> 1-element list containing 13-tuple proplist
+    let cio = collect_list(&elems[20]);
+    assert_eq!(
+        cio.len(),
+        1,
+        "check_io must return a 1-element list of poll-set proplists"
+    );
+    let poll_info = collect_list(&cio[0]);
+    assert_eq!(
+        poll_info.len(),
+        13,
+        "check_io proplist must carry all 13 keys"
+    );
+    assert!(poll_info.iter().any(|p| match p {
+        Term::Tuple(pair) if pair.len() == 2 => {
+            atom_str(&pair[0]) == "primary" && atom_str(&pair[1]) == "epoll"
+        }
+        _ => false,
+    }));
+
+    // 21: {internal_cpu_topology, used} & 22: {internal_cpu_topology, detected}
+    for ict in [&elems[21], &elems[22]] {
+        match ict {
+            Term::Atom(a) => assert_eq!(a.as_str(), "undefined"),
+            Term::List { .. } => {
+                let coords = collect_list(ict);
+                for c in coords {
+                    let Term::Tuple(elems) = &c else {
+                        panic!("expected 7-tuple");
+                    };
+                    assert_eq!(
+                        elems.len(),
+                        7,
+                        "internal_cpu_topology entries must be 7-tuples"
+                    );
+                    assert_eq!(atom_str(&elems[0]), "cpu");
+                    for i in 1..7 {
+                        assert!(term_to_i64(&elems[i]).is_some());
+                    }
+                }
+            }
+            other => panic!("expected list or undefined, got {other:?}"),
+        }
+    }
+
+    // 23: {internal_cpu_topology, defined} -> undefined
+    assert_eq!(atom_str(&elems[23]), "undefined");
+
+    // 24: heap_sizes -> 137-element list starting [12, 38, 51, ...]
+    let hs = collect_list(&elems[24]);
+    assert_eq!(
+        hs.len(),
+        137,
+        "heap_sizes must carry 137 growth table entries"
+    );
+    assert_eq!(term_to_i64(&hs[0]), Some(12));
+    assert_eq!(term_to_i64(&hs[1]), Some(38));
+    assert_eq!(term_to_i64(&hs[2]), Some(51));
+
+    // 25: schedulers_state -> 3-tuple {Total, Online, Active}
+    let Term::Tuple(sched_state) = &elems[25] else {
+        panic!("expected schedulers_state 3-tuple");
+    };
+    assert_eq!(
+        sched_state.len(),
+        3,
+        "schedulers_state must be 3-tuple {{Total, Online, Active}}"
+    );
+    assert!(term_to_i64(&sched_state[0]).is_some());
+    assert!(term_to_i64(&sched_state[1]).is_some());
+    assert!(term_to_i64(&sched_state[2]).is_some());
+
+    // 26: all_schedulers_state -> 3-element list of 4-tuples [{normal, ...}, {dirty_cpu, ...}, {dirty_io, ...}]
+    let all_sched = collect_list(&elems[26]);
+    assert_eq!(
+        all_sched.len(),
+        3,
+        "all_schedulers_state must be a 3-element list of 4-tuples"
+    );
+    let Term::Tuple(norm_t) = &all_sched[0] else {
+        panic!("expected normal 4-tuple");
+    };
+    assert_eq!(norm_t.len(), 4);
+    assert_eq!(atom_str(&norm_t[0]), "normal");
+
+    let Term::Tuple(dc_t) = &all_sched[1] else {
+        panic!("expected dirty_cpu 4-tuple");
+    };
+    assert_eq!(dc_t.len(), 4);
+    assert_eq!(atom_str(&dc_t[0]), "dirty_cpu");
+
+    let Term::Tuple(dio_t) = &all_sched[2] else {
+        panic!("expected dirty_io 4-tuple");
+    };
+    assert_eq!(dio_t.len(), 4);
+    assert_eq!(atom_str(&dio_t[0]), "dirty_io");
+
+    // 27: sequential_tracer -> 2-tuple {sequential_tracer, Tracer}
+    let Term::Tuple(seq_tracer) = &elems[27] else {
+        panic!("expected sequential_tracer 2-tuple");
+    };
+    assert_eq!(seq_tracer.len(), 2);
+    assert_eq!(atom_str(&seq_tracer[0]), "sequential_tracer");
+    assert_eq!(atom_str(&seq_tracer[1]), "false");
+
+    // 28: procs -> binary
+    let procs_bytes = match &elems[28] {
+        Term::Binary(bytes) => bytes.as_slice(),
+        other => panic!("expected procs binary, got {other:?}"),
+    };
+    let procs_text = std::str::from_utf8(procs_bytes).expect("procs binary must be valid UTF-8");
+    assert!(
+        procs_text.starts_with("=proc:<"),
+        "procs binary must start with '=proc:<', got: {procs_text:?}"
+    );
+    assert!(
+        !procs_text.starts_with("=proc:<<"),
+        "procs binary must not have double angle brackets '=proc:<<', got: {procs_text:?}"
+    );
+
+    // 29: loaded -> binary
+    assert!(matches!(&elems[29], Term::Binary(_)));
+
+    // 30: dist -> binary
+    assert!(matches!(&elems[30], Term::Binary(_)));
+
+    // Badarg cases
+    compile(
+        &erlc,
+        &dir,
+        "erlang_sysinfo_step2_badarg",
+        "-module(erlang_sysinfo_step2_badarg).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             IC = try erlang:system_info(instruction_counts) catch error:badarg -> badarg end,\n\
+             MCBad1 = try erlang:system_info({memory_checker, bad_selector}) catch error:badarg -> badarg end,\n\
+             MCBad2 = try erlang:system_info({memory_checker, test_leak, extra}) catch error:badarg -> badarg end,\n\
+             ICTBad1 = try erlang:system_info({internal_cpu_topology, bad_selector}) catch error:badarg -> badarg end,\n\
+             ICTBad2 = try erlang:system_info({internal_cpu_topology, used, extra}) catch error:badarg -> badarg end,\n\
+             ICTBad3 = try erlang:system_info(internal_cpu_topology) catch error:badarg -> badarg end,\n\
+             {IC, MCBad1, MCBad2, ICTBad1, ICTBad2, ICTBad3}.\n",
+    );
+
+    let badarg_val = drive_caller(&dir, "erlang_sysinfo_step2_badarg");
+    let Term::Tuple(bad_elems) = &badarg_val else {
+        panic!("expected 6-tuple for badarg cases");
+    };
+    assert_eq!(bad_elems.len(), 6);
+    for (i, elem) in bad_elems.iter().enumerate() {
+        assert_eq!(
+            atom_str(elem),
+            "badarg",
+            "badarg case {i} expected badarg atom"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

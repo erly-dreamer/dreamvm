@@ -1629,6 +1629,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
 
     persistent_term_table: Option<&'scope dreamvm_persistent_term::PersistentTermTable>,
+    code_server: Option<&'scope std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
     port_birth_trace_head: Option<&'scope mut Option<PendingSelectedHostRelationship>>,
     arrival_retirement: Option<&'scope mut Option<StagedEntry>>,
@@ -1910,6 +1911,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             native_executor: _,
             vm_registries: _,
             persistent_term_table: _,
+            code_server: _,
             terminal: _,
             query_router: _,
             query_sender: _,
@@ -1987,6 +1989,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             vm_registries,
             native_executor: _,
             persistent_term_table: _,
+            code_server: _,
             terminal: _,
             query_router: _,
             query_sender: _,
@@ -2427,6 +2430,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             native_executor: _,
             vm_registries: _,
             persistent_term_table: _,
+            code_server: _,
             terminal: _,
             query_router: _,
             query_sender: _,
@@ -2858,6 +2862,9 @@ pub struct ProcessKernel {
     /// VM-wide selected persistent-term owner used by stopped settlements.
     #[cfg(feature = "beam")]
     persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
+    /// VM-wide code server.
+    #[cfg(feature = "beam")]
+    code_server: Option<Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>>,
 }
 
 #[cfg(feature = "beam")]
@@ -3188,6 +3195,8 @@ impl ProcessKernel {
             exclusive_trace_probe: None,
             #[cfg(feature = "beam")]
             persistent_term_table: None,
+            #[cfg(feature = "beam")]
+            code_server: None,
         }
     }
 
@@ -3286,6 +3295,15 @@ impl ProcessKernel {
         table: Arc<dreamvm_persistent_term::PersistentTermTable>,
     ) {
         self.persistent_term_table = Some(table);
+    }
+
+    /// Install the VM-wide code server.
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_code_server(
+        &mut self,
+        code_server: Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    ) {
+        self.code_server = Some(code_server);
     }
 
     /// Use the owner registry shared by every scheduler in this VM.

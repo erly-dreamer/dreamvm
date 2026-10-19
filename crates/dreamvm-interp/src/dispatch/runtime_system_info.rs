@@ -153,6 +153,57 @@ pub fn prepare_system_info_host(
             Query::HeapType => builder.atom(Atom::known("private"))?,
             Query::DynamicTrace => builder.atom(Atom::known("none"))?,
             Query::DynamicTraceProbes => builder.atom(Atom::known("false"))?,
+            Query::DecentralizedCounterGroupsMap | Query::ReaderGroupsMap => {
+                let mut list = builder.nil()?;
+                if let Some(topology) = host_system_info().cpu_topology.as_ref() {
+                    for coord in topology.coords().iter().rev() {
+                        if coord.logical >= 0 {
+                            let logical = builder.signed_integer(i64::from(coord.logical))?;
+                            let group = builder.signed_integer(1)?;
+                            let pair = builder.tuple(&[logical, group])?;
+                            list = builder.cons(pair, list)?;
+                        }
+                    }
+                }
+                list
+            }
+            Query::CpuQuota => builder.atom(Atom::known("unknown"))?,
+            Query::CheckIo => {
+                let max_fds = host_system_info().nofile_limit;
+                let zero = builder.small(0)?;
+                let false_atom = builder.atom(Atom::known("false"))?;
+                let true_atom = builder.atom(Atom::known("true"))?;
+                let max_fds_val = builder.signed_integer(max_fds)?;
+
+                let pairs = [
+                    (
+                        builder.atom(Atom::known("name"))?,
+                        builder.atom(Atom::known("erts_poll"))?,
+                    ),
+                    (
+                        builder.atom(Atom::known("primary"))?,
+                        builder.atom(Atom::known("epoll"))?,
+                    ),
+                    (builder.atom(Atom::known("kernel_poll"))?, false_atom),
+                    (builder.atom(Atom::known("memory_size"))?, zero),
+                    (builder.atom(Atom::known("total_poll_set_size"))?, zero),
+                    (builder.atom(Atom::known("lazy_updates"))?, false_atom),
+                    (builder.atom(Atom::known("pending_updates"))?, zero),
+                    (builder.atom(Atom::known("batch_updates"))?, false_atom),
+                    (builder.atom(Atom::known("concurrent_updates"))?, true_atom),
+                    (builder.atom(Atom::known("fallback"))?, false_atom),
+                    (builder.atom(Atom::known("max_fds"))?, max_fds_val),
+                    (builder.atom(Atom::known("active_fds"))?, zero),
+                    (builder.atom(Atom::known("poll_threads"))?, zero),
+                ];
+                let mut proplist = builder.nil()?;
+                for (k, v) in pairs.into_iter().rev() {
+                    let tuple = builder.tuple(&[k, v])?;
+                    proplist = builder.cons(tuple, proplist)?;
+                }
+                let nil = builder.nil()?;
+                builder.cons(proplist, nil)?
+            }
         };
         builder.select_result(result)
     })
@@ -188,9 +239,32 @@ const DRIVER_VERSION: &str = "3.3";
 /// (`erl_nif.h`). Bump with the OTP version.
 const NIF_VERSION: &str = "2.18";
 
+fn read_nofile_limit() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/proc/self/limits").ok()?;
+        for line in contents.lines() {
+            if line.starts_with("Max open files") {
+                let val = line
+                    .split_whitespace()
+                    .skip(3)
+                    .find(|s| s.chars().all(|c| c.is_ascii_digit()))
+                    .and_then(|s| s.parse::<i64>().ok())?;
+                return Some(val);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 struct HostSystemInfo {
     cpu_topology: Option<crate::cpu_topology::CpuTopology>,
     logical_processors: i64,
+    nofile_limit: i64,
 }
 
 impl HostSystemInfo {
@@ -205,6 +279,7 @@ impl HostSystemInfo {
         Self {
             cpu_topology: crate::cpu_topology::detect(),
             logical_processors,
+            nofile_limit: read_nofile_limit().unwrap_or(524_288),
         }
     }
 }
@@ -217,6 +292,21 @@ pub fn prepare_detected_cpu_topology()
 -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
     match host_system_info().cpu_topology.as_ref() {
         Some(topology) => topology.prepare_term_plan(),
+        None => dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let value = builder.atom(erly_symbols::Atom::known("undefined"))?;
+            builder.select_result(value)
+        }),
+    }
+}
+
+/// Prepare the detected internal CPU topology coordinates from the existing host cache.
+///
+/// # Errors
+/// Returns a build capacity refusal before any caller or VM state changes.
+pub fn prepare_detected_internal_cpu_topology()
+-> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
+    match host_system_info().cpu_topology.as_ref() {
+        Some(topology) => topology.prepare_internal_term_plan(),
         None => dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
             let value = builder.atom(erly_symbols::Atom::known("undefined"))?;
             builder.select_result(value)

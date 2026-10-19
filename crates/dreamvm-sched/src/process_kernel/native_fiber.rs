@@ -4815,6 +4815,7 @@ impl ProcessKernel {
                 fibers,
                 vm_registries,
                 persistent_term_table,
+                code_server: None,
                 terminal: &mut terminal,
             };
             resident.drive_selected_fiber_receive(task, &mut heap_scope, now_ms)

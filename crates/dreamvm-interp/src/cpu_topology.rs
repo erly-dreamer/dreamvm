@@ -262,6 +262,37 @@ impl CpuTopology {
             builder.select_result(result)
         })
     }
+
+    /// The flat OTP term for `erlang:system_info({internal_cpu_topology, Which})`:
+    /// `[{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}, ...]`.
+    /// Returns the atom `undefined` for an empty topology.
+    ///
+    /// # Errors
+    /// Returns a build capacity refusal before destination publication.
+    pub fn prepare_internal_term_plan(
+        &self,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, |builder, _roots| {
+            if self.coords.is_empty() {
+                let atom = builder.atom(erly_symbols::Atom::known("undefined"))?;
+                return builder.select_result(atom);
+            }
+            let mut list = builder.nil()?;
+            let cpu_atom = builder.atom(erly_symbols::Atom::known("cpu"))?;
+            for coord in self.coords.iter().rev() {
+                let node = builder.signed_integer(i64::from(coord.node))?;
+                let proc = builder.signed_integer(i64::from(coord.processor))?;
+                let proc_node = builder.signed_integer(i64::from(coord.processor_node))?;
+                let core = builder.signed_integer(i64::from(coord.core))?;
+                let thread = builder.signed_integer(i64::from(coord.thread))?;
+                let logical = builder.signed_integer(i64::from(coord.logical))?;
+                let tuple =
+                    builder.tuple(&[cpu_atom, node, proc, proc_node, core, thread, logical])?;
+                list = builder.cons(tuple, list)?;
+            }
+            builder.select_result(list)
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

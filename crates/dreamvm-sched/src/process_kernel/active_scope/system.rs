@@ -1837,6 +1837,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Query::CpuTopology(query) = query {
             return self.settle_running_selected_cpu_topology(task, heap_scope, call, query);
         }
+        if let Query::InternalCpuTopology(query) = query {
+            return self
+                .settle_running_selected_internal_cpu_topology(task, heap_scope, call, query);
+        }
         if let Query::Identity(query) = query {
             let plan = dreamvm_interp::prepare_system_info_identity(query).map_err(|error| {
                 use dreamvm_term::RegionSetTermBuildRejection as Rejection;
@@ -1917,7 +1921,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::HipeArchitecture => "undefined",
             Query::EtsReallocMoves => "false",
             Query::MessageQueueData => "on_heap",
-            Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
+            Query::CpuTopology(_) | Query::InternalCpuTopology(_) => {
+                unreachable!("CPU topology settles through its owner")
+            }
             Query::Identity(_) => {
                 unreachable!("version metadata settles through its prepared plan")
             }
@@ -2047,6 +2053,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map_err(|_| Failure::TerminalInstall)?,
             ),
             _ => None,
+        };
+        let procs_bytes = if matches!(query, Query::Procs) {
+            Some(build_procs_binary(&self.context.process_snapshots()))
+        } else {
+            None
+        };
+        let loaded_bytes = if matches!(query, Query::Loaded) {
+            let snapshots = self
+                .code_server
+                .map(|cs| cs.lock().unwrap().module_snapshot())
+                .unwrap_or_default();
+            Some(build_loaded_binary(&snapshots))
+        } else {
+            None
+        };
+        let dist_bytes = if matches!(query, Query::Dist) {
+            Some(build_dist_binary(
+                self.context.state.local_node().as_str(),
+                vm,
+            ))
+        } else {
+            None
         };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
@@ -2243,6 +2271,86 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         _ => unreachable!("spawn default query"),
                     }
                 }
+                Query::HeapSizes => {
+                    let mut list = builder.nil()?;
+                    for &sz in dreamvm_gc::heap_sizes_slice().iter().rev() {
+                        let val = builder.unsigned_integer(sz as u64)?;
+                        list = builder.cons(val, list)?;
+                    }
+                    list
+                }
+                Query::SchedulersState => {
+                    let total = builder.unsigned_integer(
+                        vm.total_schedulers.load(Ordering::Relaxed) as u64,
+                    )?;
+                    let online = builder.unsigned_integer(
+                        vm.online_schedulers.load(Ordering::Relaxed) as u64,
+                    )?;
+                    builder.tuple(&[total, online, online])?
+                }
+                Query::AllSchedulersState => {
+                    let normal_tag = builder.atom(erly_symbols::Atom::known("normal"))?;
+                    let total = builder.unsigned_integer(
+                        vm.total_schedulers.load(Ordering::Relaxed) as u64,
+                    )?;
+                    let online = builder.unsigned_integer(
+                        vm.online_schedulers.load(Ordering::Relaxed) as u64,
+                    )?;
+                    let normal_tuple = builder.tuple(&[normal_tag, total, online, online])?;
+
+                    let dirty_cpu_tag = builder.atom(erly_symbols::Atom::known("dirty_cpu"))?;
+                    let dirty_cpu_total = builder.unsigned_integer(
+                        vm.dirty_cpu_schedulers.load(Ordering::Relaxed) as u64,
+                    )?;
+                    let dirty_cpu_online = builder.unsigned_integer(
+                        vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64,
+                    )?;
+                    let dirty_cpu_tuple = builder.tuple(&[
+                        dirty_cpu_tag,
+                        dirty_cpu_total,
+                        dirty_cpu_online,
+                        dirty_cpu_online,
+                    ])?;
+
+                    let dirty_io_tag = builder.atom(erly_symbols::Atom::known("dirty_io"))?;
+                    let dirty_io_total = builder.unsigned_integer(
+                        dreamvm_resources::runtime_metrics::DIRTY_IO_SCHEDULERS as u64,
+                    )?;
+                    let dirty_io_tuple = builder.tuple(&[
+                        dirty_io_tag,
+                        dirty_io_total,
+                        dirty_io_total,
+                        dirty_io_total,
+                    ])?;
+
+                    let mut list = builder.nil()?;
+                    list = builder.cons(dirty_io_tuple, list)?;
+                    list = builder.cons(dirty_cpu_tuple, list)?;
+                    list = builder.cons(normal_tuple, list)?;
+                    list
+                }
+                Query::SequentialTracer => {
+                    let tracer_pid = vm
+                        .system_seq_tracer
+                        .read()
+                        .expect("system seq tracer read lock")
+                        .clone();
+                    let tracer_term = match tracer_pid {
+                        Some(pid) => builder.pid(pid)?,
+                        None => builder.atom(erly_symbols::Atom::known("false"))?,
+                    };
+                    let tag = builder.atom(erly_symbols::Atom::known("sequential_tracer"))?;
+                    builder.tuple(&[tag, tracer_term])?
+                }
+                Query::Procs => builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
+                    procs_bytes.expect("procs bytes captured"),
+                ))?,
+                Query::Loaded => builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
+                    loaded_bytes.expect("loaded bytes captured"),
+                ))?,
+                Query::Dist => builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
+                    dist_bytes.expect("dist bytes captured"),
+                ))?,
                 _ => {
                     let value = match query {
                         Query::OutstandingSystemRequestsLimit => vm.system_flags.outstanding_system_requests_limit() as u64,
@@ -2645,6 +2753,73 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         report_running_resident_stateless_build_retirement(
             built.retirement_incident,
             "cpu-topology-read",
+        );
+        task.interp
+            .finish_direct_process_bif_return_build(call, built.built)?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    /// Read one internal topology snapshot and install it before advancing the caller.
+    fn prepare_selected_internal_cpu_topology_plan(
+        value: dreamvm_term::OwnedTerm,
+        use_detected_when_undefined: bool,
+    ) -> Result<PreparedTermBuildPlan, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let normalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dreamvm_interp::cpu_topology::validate_cpu_topology(value)
+        }));
+        let normalized = match normalized {
+            Ok(Ok(topology)) => topology,
+            Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => {
+                return Err(Failure::TerminalInstall);
+            }
+            Ok(Err(_)) => return Err(Failure::Dispatch),
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Dispatch);
+            }
+        };
+        match normalized {
+            Some(topology) => topology
+                .prepare_internal_term_plan()
+                .map_err(|_| Failure::TerminalInstall),
+            None if use_detected_when_undefined => {
+                dreamvm_interp::prepare_detected_internal_cpu_topology()
+                    .map_err(|_| Failure::TerminalInstall)
+            }
+            None => PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let value = builder.atom(erly_symbols::Atom::known("undefined"))?;
+                builder.select_result(value)
+            })
+            .map_err(|_| Failure::TerminalInstall),
+        }
+    }
+
+    /// Read one internal topology snapshot and install it before advancing the caller.
+    fn settle_running_selected_internal_cpu_topology(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        query: dreamvm_process::process_bif::SelectedCpuTopologyQuery,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedCpuTopologyQuery as Query;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let plan = match query {
+            Query::Detected => dreamvm_interp::prepare_detected_internal_cpu_topology()
+                .map_err(|_| Failure::TerminalInstall)?,
+            Query::Used | Query::Defined => Self::prepare_selected_internal_cpu_topology_plan(
+                vm.system_flags.cpu_topology_snapshot(),
+                matches!(query, Query::Used),
+            )?,
+        };
+        let built =
+            self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "internal-cpu-topology-read",
         );
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
@@ -3775,4 +3950,117 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             std::panic::resume_unwind(first);
         }
     }
+}
+
+fn format_atom_ptt(name: &str) -> String {
+    fn is_lower(c: char) -> bool {
+        let c = c as u32;
+        (b'a' as u32..=b'z' as u32).contains(&c) || ((223..=255).contains(&c) && c != 247)
+    }
+    fn is_upper(c: char) -> bool {
+        let c = c as u32;
+        (b'A' as u32..=b'Z' as u32).contains(&c) || ((192..=222).contains(&c) && c != 215)
+    }
+    fn is_alnum(c: char) -> bool {
+        c.is_ascii_digit() || is_lower(c) || is_upper(c)
+    }
+
+    let need_quote = {
+        let mut chars = name.chars();
+        match chars.next() {
+            None => true,
+            Some(first) => !is_lower(first) || chars.any(|c| !is_alnum(c) && c != '_'),
+        }
+    };
+    if !need_quote {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('\'');
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\x0C' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x08' => out.push_str("\\b"),
+            '\x0B' => out.push_str("\\v"),
+            c if (c as u32) < 32 || ((128..=159).contains(&(c as u32))) => {
+                out.push('\\');
+                out.push_str(&format!("{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf: Vec<u8> = Vec::with_capacity(snapshots.len() * 256);
+    for snap in snapshots {
+        let _ = writeln!(buf, "=proc:{}", snap.pid);
+        let _ = writeln!(buf, "State: {}", snap.state);
+        if let Some(name) = &snap.registered_name {
+            let _ = writeln!(buf, "Name: {}", name);
+        }
+        if let Some(mfa) = &snap.spawned_as {
+            let _ = writeln!(buf, "Spawned as: {}", mfa);
+        }
+        let _ = writeln!(buf, "Message queue length: {}", snap.message_queue_len);
+        let _ = writeln!(buf, "Reductions: {}", snap.reductions);
+        let _ = writeln!(buf, "Stack+heap: {}", snap.stack_heap_words);
+    }
+    buf
+}
+
+fn build_loaded_binary(snapshots: &[dreamvm_code_server::ModuleSnapshot]) -> Vec<u8> {
+    use std::io::Write;
+    let cur_total: u64 = snapshots
+        .iter()
+        .map(|s| s.current_size_bytes.unwrap_or(0))
+        .sum();
+    let old_total: u64 = snapshots
+        .iter()
+        .map(|s| s.old_size_bytes.unwrap_or(0))
+        .sum();
+
+    let mut buf: Vec<u8> = Vec::with_capacity(snapshots.len() * 32 + 32);
+    let _ = writeln!(buf, "Current code: {cur_total}");
+    let _ = writeln!(buf, "Old code: {old_total}");
+    for s in snapshots {
+        if s.current_size_bytes.is_none() && s.old_size_bytes.is_none() {
+            continue;
+        }
+        let cur = s.current_size_bytes.unwrap_or(0);
+        let _ = write!(buf, "{} {cur}", format_atom_ptt(&s.name));
+        if let Some(old) = s.old_size_bytes {
+            let _ = write!(buf, " ({old} old)");
+        }
+        let _ = writeln!(buf);
+    }
+    buf
+}
+
+fn build_dist_binary(this_node: &str, vm: &dreamvm_bif_erlang::VmRegistries) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+    let _ = writeln!(buf, "=node:{}", format_atom_ptt(this_node));
+    if this_node == "nonode@nohost" {
+        let _ = writeln!(buf, "=no_distribution");
+        return buf;
+    }
+    let peers = dreamvm_bif_erlang::lifecycle::connected_peers_snapshot_on(vm);
+    for (name, conn_id) in &peers.visible {
+        let _ = writeln!(buf, "=visible_node:{conn_id}");
+        let _ = writeln!(buf, "Name: {}", format_atom_ptt(name));
+    }
+    for (name, conn_id) in &peers.hidden {
+        let _ = writeln!(buf, "=hidden_node:{conn_id}");
+        let _ = writeln!(buf, "Name: {}", format_atom_ptt(name));
+    }
+    buf
 }

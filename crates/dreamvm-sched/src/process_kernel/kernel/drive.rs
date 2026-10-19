@@ -332,6 +332,8 @@ impl ProcessKernel {
             vm_registries,
             #[cfg(feature = "beam")]
             persistent_term_table,
+            #[cfg(feature = "beam")]
+            code_server,
 
             exclusive_trace_probe: _,
             selected_tracer_runtime,
@@ -424,6 +426,7 @@ impl ProcessKernel {
                         vm_registries: vm_registries.as_deref(),
 
                         persistent_term_table: persistent_term_table.as_deref(),
+                        code_server: code_server.as_deref(),
                         terminal: &mut terminal,
                     },
                 })
@@ -692,6 +695,8 @@ impl ProcessKernel {
             vm_registries: _vm_registries,
 
             persistent_term_table: _persistent_term_table,
+            #[cfg(feature = "beam")]
+                code_server: _,
 
             exclusive_trace_probe: _,
             selected_tracer_runtime: _,

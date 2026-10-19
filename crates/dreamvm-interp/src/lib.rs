@@ -485,6 +485,9 @@ pub use dispatch::runtime_system_info::compiled_emulator_type;
 /// Prepare the cached detected CPU topology for a rooted destination build.
 #[doc(hidden)]
 pub use dispatch::runtime_system_info::prepare_detected_cpu_topology;
+/// Prepare the cached detected internal CPU topology for a rooted destination build.
+#[doc(hidden)]
+pub use dispatch::runtime_system_info::prepare_detected_internal_cpu_topology;
 /// Prepare host information directly for the selected caller heap.
 #[doc(hidden)]
 pub use dispatch::runtime_system_info::prepare_system_info_host;

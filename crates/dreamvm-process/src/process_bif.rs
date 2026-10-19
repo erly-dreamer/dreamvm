@@ -466,6 +466,14 @@ pub enum SelectedSystemInfoHostQuery {
     DynamicTrace,
     /// Whether external dynamic tracing probes are compiled in.
     DynamicTraceProbes,
+    /// Decentralized counter group mapping across CPUs.
+    DecentralizedCounterGroupsMap,
+    /// Reader group mapping across CPUs.
+    ReaderGroupsMap,
+    /// Effective CPU quota or unknown.
+    CpuQuota,
+    /// Pollset I/O descriptor and thread state proplist.
+    CheckIo,
 }
 
 /// Runtime counters and process defaults read from the calling VM.
@@ -562,6 +570,20 @@ pub enum SelectedSystemInfoVmQuery {
     NormalMultiSchedulingBlockers,
     /// List of tainted NIF modules.
     Taints,
+    /// Fibonacci heap sizes in ascending order.
+    HeapSizes,
+    /// Normal scheduler total and online counts.
+    SchedulersState,
+    /// Detailed normal, dirty CPU, and dirty I/O scheduler counts.
+    AllSchedulersState,
+    /// Sequential tracer configuration.
+    SequentialTracer,
+    /// Formatted process table text dump.
+    Procs,
+    /// Formatted loaded module code size dump.
+    Loaded,
+    /// Formatted distribution status text dump.
+    Dist,
 }
 
 /// Validated finite allocator request, with no resident term coordinates.
@@ -624,6 +646,8 @@ pub enum SelectedSystemInfoQuery {
     LockCounting,
     /// Read the selected CPU topology from its canonical owner.
     CpuTopology(SelectedCpuTopologyQuery),
+    /// Read the internal CPU topology coordinates from their canonical owner.
+    InternalCpuTopology(SelectedCpuTopologyQuery),
     /// Read the interpreter's supported versions and term word ABI.
     Identity(SelectedSystemInfoIdentityQuery),
     /// Read host or compiled representation capabilities.

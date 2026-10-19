@@ -2448,6 +2448,7 @@ impl Scheduler {
         );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
+        kernel.set_code_server(Arc::clone(&env.code_server));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
@@ -2649,6 +2650,7 @@ impl Scheduler {
         );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
+        kernel.set_code_server(Arc::clone(&env.code_server));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let mut io = SchedulerIo::new(
             io_accounting,
