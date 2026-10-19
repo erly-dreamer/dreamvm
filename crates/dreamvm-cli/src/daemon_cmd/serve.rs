@@ -1201,26 +1201,29 @@ pub(super) async fn run_until_signal(
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
-            // Reconnect previously-connected non-seed peers (growing backoff
-            // per peer, so a permanently-dead one is not re-dialed every sweep).
-            let dropped = match maybe_pump_dial_tracked(
-                pump,
-                scheduler,
-                &mut shim_runner,
-                distribution
-                    .node_mut()
-                    .reconnect_dropped_excluding(Instant::now(), &quarantined),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(code) => {
-                    forced_exit_code = Some(code);
-                    break;
+            // Reconnect previously-connected non-seed peers when cluster seeds are configured
+            // (growing backoff per peer, so a permanently-dead one is not re-dialed every sweep).
+            // Single-node / unseeded daemons remain strictly demand-driven like OTP's net_kernel.
+            if !seeds.is_empty() {
+                let dropped = match maybe_pump_dial_tracked(
+                    pump,
+                    scheduler,
+                    &mut shim_runner,
+                    distribution
+                        .node_mut()
+                        .reconnect_dropped_excluding(Instant::now(), &quarantined),
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(code) => {
+                        forced_exit_code = Some(code);
+                        break;
+                    }
+                };
+                for name in &dropped.connected {
+                    daemon_note!("dreamvm daemon: reconnected to {name}");
                 }
-            };
-            for name in &dropped.connected {
-                daemon_note!("dreamvm daemon: reconnected to {name}");
             }
             next_reconnect = Instant::now() + reconnect_interval;
         }

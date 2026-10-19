@@ -219,8 +219,9 @@ thread_local! {
 /// Collected by [`DreamNode::fold_peer`] when replacing a physical connection.
 /// The old connection's link and monitor data is extracted before the pool
 /// entry is replaced, then enqueued here so [`DreamNode::poll_all`] can push the
-/// `DistEvent::NodeDown` with the inbox available. A creation change additionally
-/// makes the lifecycle transition visible to node observers.
+/// `DistEvent::NodeDown` and replacement `DistEvent::NodeUp` with the inbox
+/// available. Every displaced connection makes the lifecycle transition visible
+/// to node observers.
 ///
 /// # OTP citation
 ///
@@ -232,7 +233,6 @@ struct PendingRestartFanout {
     node: NodeName,
     /// Fully qualified cleanup retained before the old controller is withdrawn.
     events: Vec<DistEvent>,
-    incarnation_changed: bool,
 }
 
 fn local_monitor_events(
@@ -291,15 +291,23 @@ fn normalise_epmd_module(module: Option<&str>) -> Option<String> {
 /// would resolve on the calling thread, and this is a dial path: on a
 /// current-thread runtime an unreachable resolver would stall the whole node,
 /// scheduler drive loop included, for the resolver's timeout.
-async fn resolve_host_ip(host: &str) -> Result<IpAddr, String> {
+async fn resolve_host_ip(host: &str, is_ipv6: bool) -> Result<IpAddr, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
     // Port 0 is a placeholder: we only need the resolved address.
-    tokio::net::lookup_host((host, 0u16))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0u16))
         .await
         .map_err(|e| format!("host resolution failed for {host:?}: {e}"))?
-        .next()
+        .collect();
+    if let Some(sa) = addrs
+        .iter()
+        .find(|sa| if is_ipv6 { sa.is_ipv6() } else { sa.is_ipv4() })
+    {
+        return Ok(sa.ip());
+    }
+    addrs
+        .first()
         .map(|sa| sa.ip())
         .ok_or_else(|| format!("host {host:?} resolved to no addresses"))
 }
@@ -2105,7 +2113,7 @@ impl DreamNode {
             &module,
             "register_node/3",
             "register_node",
-            epmd_dispatch::register_node_args(&name, port),
+            epmd_dispatch::register_node_args(&name, port, bind_addr.is_ipv6()),
         )
         .await?;
         let creation = epmd_dispatch::decode_register_node(&reg).map_err(|reason| {
@@ -2148,6 +2156,7 @@ impl DreamNode {
         })?;
         let name = peer_node.name().to_owned();
         let host = peer_node.host().to_owned();
+        let is_ipv6 = self.listen_addr.is_some_and(|addr| addr.is_ipv6());
 
         // address_please/3 (OPTIONAL): Ip, or the optimised {Ip, Port}.
         let ap = Self::apply_epmd_callback(
@@ -2155,7 +2164,7 @@ impl DreamNode {
             &module,
             "address_please/3",
             "address_please",
-            epmd_dispatch::address_please_args(&name, &host),
+            epmd_dispatch::address_please_args(&name, &host, is_ipv6),
         )
         .await?;
         let resolution = epmd_dispatch::decode_address_please(&ap).map_err(|reason| {
@@ -2174,7 +2183,7 @@ impl DreamNode {
             }
             AddressResolution::Fallback => {
                 // erl_epmd default: resolve Host with the OS resolver.
-                let ip = resolve_host_ip(&host).await.map_err(|reason| {
+                let ip = resolve_host_ip(&host, is_ipv6).await.map_err(|reason| {
                     NodeCoordError::EpmdModuleCallbackFailed {
                         module: module.clone(),
                         callback: "address_please/3",
@@ -2766,7 +2775,7 @@ impl DreamNode {
         } else {
             VmNodeVisibility::Hidden
         };
-        let restart = self.prepare_peer_restart(&node, conn.peer_creation)?;
+        let restart = self.prepare_peer_restart(&node)?;
         let node_entry = self
             .identity_domain
             .prepare_node_entry(node.as_atom().clone())?
@@ -2815,23 +2824,20 @@ impl DreamNode {
         Ok(true)
     }
 
-    /// Record the last-seen creation and queue cleanup for a replaced connection.
+    /// Queue cleanup for a replaced connection.
     ///
     /// Called from [`fold_peer`](Self::fold_peer) before the pool entry is
-    /// replaced.  Factored out so unit tests can exercise the creation-tracking
-    /// logic without a live `PeerConnection` (which requires a network socket).
+    /// replaced.
     ///
     /// # What it does
     ///
-    /// 1. If no prior creation is recorded for `node`, just record `new_creation`
+    /// 1. If no prior connection is pooled for `node`, return `Ok(None)`
     ///    (first connection; no stale data).
     /// 2. If a physical connection is being replaced, extract all link and
     ///    monitor state from that old connection and enqueue a
     ///    [`PendingRestartFanout`]. A same-creation replacement still tears down
     ///    the old connection's monitor set; carrying it into the new socket
     ///    would strand calls forever.
-    ///
-    /// The `peer_creations` map is always updated to `new_creation` at the end.
     ///
     /// # OTP citation
     ///
@@ -2840,36 +2846,25 @@ impl DreamNode {
     fn prepare_peer_restart(
         &self,
         node: &NodeName,
-        new_creation: u32,
     ) -> Result<Option<PendingRestartFanout>, NodeCoordError> {
         if !self.pool.contains_key(node) {
             return Ok(None);
         }
-        let incarnation_changed = self
-            .peer_creations
-            .get(node)
-            .is_some_and(|old| *old != new_creation);
-        let mut events = self.prepare_nodedown_events(
-            node,
-            DistInboxNodeDownCause::ConnectionClosed,
-            incarnation_changed,
-        )?;
+        let mut events =
+            self.prepare_nodedown_events(node, DistInboxNodeDownCause::ConnectionClosed, true)?;
         // Every displaced controller must retire its own pending spawn requests,
         // even when it carried no established link or monitor relationship.
-        if incarnation_changed {
-            events
-                .try_reserve(1)
-                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
-            events.push(DistEvent::NodeUp {
-                node: node.clone(),
-                connection_id: None,
-                is_hidden: false,
-            });
-        }
+        events
+            .try_reserve(1)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        events.push(DistEvent::NodeUp {
+            node: node.clone(),
+            connection_id: None,
+            is_hidden: false,
+        });
         Ok(Some(PendingRestartFanout {
             node: node.clone(),
             events,
-            incarnation_changed,
         }))
     }
 
@@ -2879,24 +2874,22 @@ impl DreamNode {
         inbox: &DistInboxSender,
     ) -> Result<(), NodeCoordError> {
         while let Some(fanout) = self.pending_restart_fanouts.front_mut() {
-            if fanout.incarnation_changed {
-                let replacement = self.pool.get(&fanout.node);
-                let Some(DistEvent::NodeUp {
-                    connection_id,
-                    is_hidden,
-                    ..
-                }) = fanout.events.last_mut()
-                else {
-                    unreachable!("incarnation cleanup ends with node-up")
-                };
-                *connection_id = replacement.map(|peer| peer.connection_id());
-                *is_hidden = replacement.is_some_and(|peer| {
-                    !peer
-                        .conn
-                        .negotiated_flags
-                        .contains(erly_erldist_tokio::DFlag::Published)
-                });
-            }
+            let replacement = self.pool.get(&fanout.node);
+            let Some(DistEvent::NodeUp {
+                connection_id,
+                is_hidden,
+                ..
+            }) = fanout.events.last_mut()
+            else {
+                unreachable!("peer restart cleanup ends with node-up")
+            };
+            *connection_id = replacement.map(|peer| peer.connection_id());
+            *is_hidden = replacement.is_some_and(|peer| {
+                !peer
+                    .conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            });
             inbox
                 .try_push_batch(&mut fanout.events)
                 .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
@@ -5301,14 +5294,25 @@ mod tests {
                 local_monitors,
                 ..
             },
+            dreamvm_resources::DistEvent::NodeUp {
+                node: rejoined,
+                connection_id: up_connection_id,
+                is_hidden,
+            },
         ] = events.as_slice()
         else {
             panic!("the displaced controller retains exactly its cleanup: {events:?}");
         };
         assert_eq!(departed, &peer);
+        assert_eq!(rejoined, &peer);
         assert_eq!(epoch, &original_epoch);
         assert_ne!(epoch, &replacement_epoch);
-        assert!(!notify_node_observers);
+        assert!(notify_node_observers);
+        assert_eq!(
+            up_connection_id,
+            &Some(node.pool.get(&peer).unwrap().connection_id())
+        );
+        assert!(*is_hidden);
         assert!(link_pairs.is_empty());
         assert!(local_monitors.is_empty());
         assert!(node.pending_restart_fanouts.is_empty());
@@ -6163,5 +6167,19 @@ mod tests {
             RECONNECT_BACKOFF_BASE < RECONNECT_BACKOFF_CAP,
             "base interval must be below the cap"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_host_ip_filters_family() {
+        use super::{IpAddr, resolve_host_ip};
+
+        let v4_literal = resolve_host_ip("127.0.0.1", false).await.unwrap();
+        assert_eq!(v4_literal, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        let v6_literal = resolve_host_ip("::1", true).await.unwrap();
+        assert_eq!(v6_literal, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+
+        let v4 = resolve_host_ip("localhost", false).await.unwrap();
+        assert!(v4.is_ipv4());
     }
 }

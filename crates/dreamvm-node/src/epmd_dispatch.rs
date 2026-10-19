@@ -49,6 +49,13 @@ use erly_symbols::Atom;
 /// The distribution address family DREAM's TCP transport reports
 /// (`inet_tcp:family/0`).
 pub(crate) const INET_FAMILY: &str = "inet";
+/// The IPv6 distribution address family (`inet6_tcp:family/0`).
+pub(crate) const INET6_FAMILY: &str = "inet6";
+
+/// The family atom corresponding to the IP version.
+pub(crate) fn family_atom(is_ipv6: bool) -> &'static str {
+    if is_ipv6 { INET6_FAMILY } else { INET_FAMILY }
+}
 
 /// Build an ETF atom term. Callback argument atoms (`inet`, the module name) are
 /// short, valid atoms, so a parse failure is a construction bug, not a runtime
@@ -89,9 +96,13 @@ fn ip_tuple_term(ip: IpAddr) -> Term {
 }
 
 /// Arguments for `Mod:register_node(Name, Port, Family)`: `Name` as an atom,
-/// `Port` as an integer, `Family` as the `inet` atom.
-pub(crate) fn register_node_args(name: &str, port: u16) -> Vec<Term> {
-    vec![atom_term(name), int_term(port), atom_term(INET_FAMILY)]
+/// `Port` as an integer, `Family` as the `inet` or `inet6` atom.
+pub(crate) fn register_node_args(name: &str, port: u16, is_ipv6: bool) -> Vec<Term> {
+    vec![
+        atom_term(name),
+        int_term(port),
+        atom_term(family_atom(is_ipv6)),
+    ]
 }
 
 /// Arguments for `Mod:listen_port_please(Name, Host)`: `Name` as an atom,
@@ -108,12 +119,12 @@ pub(crate) fn listen_port_please_args(name: &str, host: &str) -> Vec<Term> {
 }
 
 /// Arguments for `Mod:address_please(Name, Host, Family)`: `Name`/`Host` as
-/// charlists, `Family` as the `inet` atom.
-pub(crate) fn address_please_args(name: &str, host: &str) -> Vec<Term> {
+/// charlists, `Family` as the `inet` or `inet6` atom.
+pub(crate) fn address_please_args(name: &str, host: &str, is_ipv6: bool) -> Vec<Term> {
     vec![
         charlist_term(name),
         charlist_term(host),
-        atom_term(INET_FAMILY),
+        atom_term(family_atom(is_ipv6)),
     ]
 }
 
@@ -353,11 +364,27 @@ mod tests {
     #[test]
     fn register_node_args_match_otp_shape() {
         // Name atom, Port integer, Family inet atom.
-        let args = register_node_args("mynode", 47811);
+        let args = register_node_args("mynode", 47811, false);
         assert_eq!(args.len(), 3);
         assert!(matches!(&args[0], Term::Atom(at) if at.as_str() == "mynode"));
         assert!(matches!(&args[1], Term::Integer(47811)));
         assert!(matches!(&args[2], Term::Atom(at) if at.as_str() == "inet"));
+
+        // IPv6 passes inet6 atom.
+        let args_v6 = register_node_args("mynode", 47811, true);
+        assert_eq!(args_v6.len(), 3);
+        assert!(matches!(&args_v6[2], Term::Atom(at) if at.as_str() == "inet6"));
+    }
+
+    #[test]
+    fn address_please_args_match_otp_shape() {
+        let args_v4 = address_please_args("peer", "example.com", false);
+        assert_eq!(args_v4.len(), 3);
+        assert!(matches!(&args_v4[2], Term::Atom(at) if at.as_str() == "inet"));
+
+        let args_v6 = address_please_args("peer", "example.com", true);
+        assert_eq!(args_v6.len(), 3);
+        assert!(matches!(&args_v6[2], Term::Atom(at) if at.as_str() == "inet6"));
     }
 
     /// The listen path shares `net_kernel`'s single `list_to_atom(Name)` with

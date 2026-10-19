@@ -6466,6 +6466,112 @@ impl Scheduler {
         }
     }
 
+    /// Whether the `kernel` application configuration sets `dist_auto_connect`
+    /// to the atom `never`.
+    ///
+    /// When `never`, automatic distribution connects (from message sends,
+    /// links, monitors, or remote spawns) are refused by the node driver,
+    /// matching OTP's `net_kernel:do_auto_connect_2/2`. Explicit
+    /// `net_kernel:connect_node/1` calls still connect normally.
+    pub fn dist_auto_connect_is_never(&self) -> bool {
+        self.application_env_value("kernel", "dist_auto_connect")
+            .as_ref()
+            .and_then(|term| term.as_portable_atom())
+            .is_some_and(|atom| atom.as_str() == "never")
+    }
+
+    /// Seed the `kernel` application's `dist_auto_connect` setting in `ac_tab`
+    /// for testing.
+    #[doc(hidden)]
+    pub fn test_seed_dist_auto_connect(&mut self, setting: &str) {
+        use dreamvm_gc::Rootset;
+        use dreamvm_term::{
+            exact_hash_atom_tuple3, OwnedTermRolePath, PreparedTermBuildPlan, TermBuildRootMap,
+        };
+
+        self.init_otp_ac_tab_ets();
+        let lease = self.kernel.state().term_domain_lease();
+        let atoms = &self.env.atom_table;
+        let setting_atom = atoms
+            .intern(setting)
+            .expect("atom table cap")
+            .atom()
+            .clone();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let env = builder.atom(erly_symbols::Atom::known("env"))?;
+            let kernel = builder.atom(erly_symbols::Atom::known("kernel"))?;
+            let key_atom = builder.atom(erly_symbols::Atom::known("dist_auto_connect"))?;
+            let key = builder.tuple(&[env, kernel, key_atom])?;
+            let val = builder.atom(setting_atom)?;
+            let row = builder.tuple(&[key, val])?;
+            builder.select_result(row)
+        })
+        .unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+        let (hash, key, row) = heap
+            .with_term_scope(|mut scope| {
+                let commit = scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                    )
+                    .unwrap()
+                    .build()?;
+                let (built, _, _, incident) = commit.into_parts();
+                assert!(!incident);
+                let mut row_word = scope.nil();
+                built.publish_into(&mut row_word);
+                let hash = exact_hash_atom_tuple3([
+                    &erly_symbols::Atom::known("env"),
+                    &erly_symbols::Atom::known("kernel"),
+                    &erly_symbols::Atom::known("dist_auto_connect"),
+                ]);
+                let row = scope.detach_owned_term(lease, row_word).unwrap();
+                let path = OwnedTermRolePath::root().tuple_field(0).unwrap();
+                let key = row
+                    .clone()
+                    .select_same_backing_roles(Box::new([path]))
+                    .unwrap_or_else(|_| panic!("key projection"))
+                    .into_roles()
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((hash, key, row))
+            })
+            .unwrap();
+        let dreamvm_ets::ResidentEtsTableLookup::Live(table) = self
+            .env
+            .resident_ets_registry
+            .resolve_name(&erly_symbols::Atom::known("ac_tab"))
+        else {
+            panic!("isolated application table exists");
+        };
+        let table = table.hash().expect("ac_tab is a set");
+        let route = table.snapshot().query(hash).unwrap();
+        let mut selected = None;
+        for index in 0..route.candidate_count() {
+            let candidate = route.candidate(index).unwrap().unwrap();
+            let actual = dreamvm_etf::owned_to_etf(candidate.key).unwrap();
+            let expected = dreamvm_etf::owned_to_etf(key.clone()).unwrap();
+            if actual == expected {
+                selected = Some(index);
+                break;
+            }
+        }
+        let candidate_count = route.candidate_count();
+        let mutation = match selected {
+            Some(index) => route.select(index).unwrap().prepare_replace(key, vec![row]),
+            None => route.prepare_missing_insert(key, vec![row], candidate_count),
+        }
+        .unwrap_or_else(|_| panic!("dist_auto_connect row preparation"));
+        table
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("dist_auto_connect row publication"));
+    }
+
     fn selected_shutdown_func_atoms(value: OwnedTerm) -> Option<(String, String)> {
         use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionRejection};
 

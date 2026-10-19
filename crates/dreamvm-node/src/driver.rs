@@ -3184,6 +3184,8 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             false
         } else if node.is_connected(&peer_node) {
             true
+        } else if req.reply.is_none() && scheduler.dist_auto_connect_is_never() {
+            false
         } else {
             // Managed cookie selection and custom EPMD can both await BEAM
             // callbacks. This drain runs between scheduler batches, so drive
@@ -3370,7 +3372,7 @@ async fn flush_dist_off_vm_channel_demonitor(
 fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Scheduler) {
     use dreamvm_process::DistSendTarget;
 
-    if scheduler.pending_dist_sends().is_empty() {
+    if scheduler.pending_dist_sends().is_empty() || scheduler.dist_auto_connect_is_never() {
         return;
     }
     let connect_state = scheduler.connect_state();

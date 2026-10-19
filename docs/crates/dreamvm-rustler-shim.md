@@ -16,7 +16,10 @@ The unchanged ported-NIF source and Elixir wrapper also execute the value,
 resource-lifecycle and custom-tracer oracle expressions on the assembled
 runtime, with complete output agreement against stock Rustler 0.37.4. Pinned
 host Mix compiles the example's BEAM modules; DREAM executes them and their
-linked callbacks. The linked consumer qualifies caller-death completion,
+linked callbacks. `cargo xtask check-rustler-oracle` runs the stock BEAM
+oracle in `preflight`, while `cargo xtask check-rustler-oracle --dream-executable <path>`
+runs the full stock-vs-assembled-DREAM differential against the built runtime.
+The linked consumer qualifies caller-death completion,
 retained-generation resource binaries, final-owner destruction, and failed
 load-callback rollback with successful retry. The
 [compatibility ledger](../plans/rustler-shim-ledger.md) records the supported
@@ -381,7 +384,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `token: CancelToken`, so the `#[nif]` lowering synthesizes and ignores it.
   Ignoring the token reproduces stock-BEAM run-to-completion (a dirty NIF is not
   cancellable), so the dual run holds; native `#[bif]`s keep their own
-  cancellation lever. A dirty NIF passed as a `lists`, `maps`, or ETS
+  cancellation lever. Unlike stock BEAM which queues dirty NIF calls without an
+  admission cap, dispatch admission is bounded by `BlockingPoolAccounting` (`pool_size + 64`
+  on Tokio, `4 + 64` on fallback pool) and raises catchable `error:system_limit` on
+  saturation per `docs/stewardship/resilience.md`. A dirty NIF passed as a `lists`, `maps`, or ETS
   higher-order callback keeps this handoff: the interpreter stages its
   registry handle, dispatches the body exactly once, and resumes the outer
   operation after the trap completes. The same-source oracle proves this with

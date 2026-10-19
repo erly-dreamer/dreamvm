@@ -327,11 +327,12 @@ without any `.so`. This is not yet a claim that arbitrary unmodified Rustler
 The retained corpus is `examples/ported-nif/`, with one unchanged
 `native/rustler/src/lib.rs` for stock Rustler and the DREAM shim. Earlier
 paired certification compared its value results as ETF bytes. The current
-`cargo xtask check-rustler-oracle` command runs the retained stock side;
-current-runtime agreement still requires the assembled DREAM consumer and
-its matching probes. The linked consumer supplies the focused current
-activation evidence described above. This distinction preserves the
-historical source certification without treating it as a new runtime run.
+`cargo xtask check-rustler-oracle` command runs the retained stock side in
+`preflight`; current-runtime agreement still requires the assembled DREAM consumer
+and its matching probes via `cargo xtask check-rustler-oracle --dream-executable <path>`.
+The linked consumer supplies the focused current activation evidence described
+above. This distinction preserves the historical source certification without
+treating it as a new runtime run.
 
 | Piece | State | Where |
 | --- | --- | --- |
@@ -342,8 +343,8 @@ historical source certification without treating it as a new runtime run.
 | Safe `Binary<'a>` and `OwnedBinary` paths | **supported** | Direct/iodata input, whole-byte typed decode with exact partial-bitstring rejection, term/ownership conversion, mutation/resize/release, safe traits, and checked subbinary bounds/root retention are checked. Raw/unchecked paths remain declined or absent. |
 | Normal and dirty `Term<'call>` arenas | **supported for safe call-scoped shapes** | A `Copy`, invariant handle supports semantic returns, lifetime-generic checked same-arena `in_env`, inspection, and list/map/tuple/binary/iodata helpers. Dirty calls detach transport on both sides of the worker boundary; independently owned environments and application-created thread-transfer shapes are rejected. |
 | Normal and D2-VM dirty fallibility/return outcomes | **supported for the checked call surface** | `NifResult<T>` success, all five `Error` variants, `Return`, aliases, `OwnedBinary`, and exact panic conversion run semantically inside the call arena. Dirty atom-dependent outcomes borrow the selected VM only for the worker call. |
-| Dirty selection: `Normal`/`DirtyCpu`/`DirtyIo` | **supported** for checked unchanged scalar, call-scoped, codec, serde, process-query/send, resource, and fallible bodies | Final option wins; synthesized ignored token preserves stock run-to-completion. D1 owns scheduler-to-worker transport and a semantic worker arena; D2-VM adds recursive Atom, direct Rustler Error, reference minting, and portable ETF; D2-process adds caller/local-pid domain, read-only scheduler queries, and a separate local-pid NIF-send effect; D2-resource retains and installs exact-generation authority through detachment. |
-| Same-source corpus and differential mechanism | **retained; broader current-runtime qualification remains open** | `examples/ported-nif/` retains the original source and probes. `cargo xtask check-rustler-oracle` runs the stock oracle; the assembled DREAM consumer must run the matching probes before claiming current-runtime agreement. |
+| Dirty selection: `Normal`/`DirtyCpu`/`DirtyIo` | **supported** for checked unchanged scalar, call-scoped, codec, serde, process-query/send, resource, and fallible bodies | Final option wins; synthesized ignored token preserves stock run-to-completion. Admission is bounded by `BlockingPoolAccounting` (`pool_size + 64` on Tokio, `4 + 64` on fallback pool) and raises catchable `error:system_limit` on saturation. D1 owns scheduler-to-worker transport and a semantic worker arena; D2-VM adds recursive Atom, direct Rustler Error, reference minting, and portable ETF; D2-process adds caller/local-pid domain, read-only scheduler queries, and a separate local-pid NIF-send effect; D2-resource retains and installs exact-generation authority through detachment. |
+| Same-source corpus and differential mechanism | **retained; broader current-runtime qualification remains open** | `examples/ported-nif/` retains the original source and probes. `cargo xtask check-rustler-oracle` runs the stock oracle in `preflight`; `cargo xtask check-rustler-oracle --dream-executable <path>` runs the full stock-vs-assembled-DREAM differential against the built consumer. |
 
 ### Current proof boundary
 
@@ -479,7 +480,11 @@ the token, then calls the user's body unchanged. Ignoring the token is not a
 cheat: it reproduces stock-BEAM semantics exactly (a dirty NIF whose caller
 dies still runs to completion; the result is discarded), so the dual-run
 contract holds. What it costs is DREAM's own cancellation lever for these
-particular BIFs, which native-authored dirty `#[bif]`s keep.
+particular BIFs, which native-authored dirty `#[bif]`s keep. Unlike stock
+BEAM which queues dirty NIF calls without an admission cap, dispatch
+admission is bounded by `BlockingPoolAccounting` (`pool_size + 64` on Tokio,
+`4 + 64` on fallback pool) and raises catchable `error:system_limit` on
+saturation per `docs/stewardship/resilience.md`.
 
 The same-source differential corpus covers dirty-CPU and dirty-IO scalar
 success, last-option-wins scheduling, timeslice no-op behavior, and unchanged
