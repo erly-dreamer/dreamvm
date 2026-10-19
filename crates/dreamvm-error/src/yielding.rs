@@ -391,11 +391,12 @@ pub enum YieldingPortableHashAlgorithm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingPortableHashStep {
     /// More source work or allocation-only retry remains at the same site.
-    Pending { reductions: u32 },
+    /// `work` counts the hash events this slice spent.
+    Pending { work: u32 },
     /// The source contains a value family with no OTP portable hash.
-    Badarg { reductions: u32 },
-    /// The complete full-width OTP hash is ready.
-    Ready { hash: u32, reductions: u32 },
+    Badarg,
+    /// The complete full-width OTP hash is ready after `work` events.
+    Ready { hash: u32, work: u32 },
 }
 
 /// ETF atom/float tag generation selected by one yielding encode.

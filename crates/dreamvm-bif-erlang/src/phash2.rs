@@ -15,6 +15,12 @@ use dreamvm_error::{
 
 const PORTABLE_HASH_WORK_PER_SLICE: u32 = 256;
 
+/// OTP spends `ITERATIONS_PER_RED` (64) loop iterations a reduction in
+/// `erl_term_hashing.c`. The resident hasher counts a begin, an end and a leaf
+/// as separate events where OTP's loop makes about half as many iterations, so
+/// two events are one iteration.
+const PORTABLE_HASH_EVENTS_PER_REDUCTION: u32 = 128;
+
 #[derive(Clone, Copy)]
 enum PortableHashResult {
     Hash2Default,
@@ -79,6 +85,7 @@ impl YieldingBifSeed for PortableHashSeed {
             result,
             range: None,
             pending_terminal: None,
+            events: 0,
         }))
     }
 }
@@ -95,9 +102,17 @@ struct PortableHashContinuation {
     range: Option<u64>,
     /// Retains the completed hash after the resident hash session is retired.
     pending_terminal: Option<PortableHashTerminal>,
+    /// Hash events spent since the last whole reduction was billed.
+    events: u32,
 }
 
 impl PortableHashContinuation {
+    fn bill(&mut self, work: u32) -> u32 {
+        let total = self.events.saturating_add(work);
+        self.events = total % PORTABLE_HASH_EVENTS_PER_REDUCTION;
+        total / PORTABLE_HASH_EVENTS_PER_REDUCTION
+    }
+
     fn prepare_range(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -149,25 +164,38 @@ impl YieldingBifContinuation for PortableHashContinuation {
             if !self.prepare_range(context)? {
                 self.pending_terminal = Some(PortableHashTerminal::Badarg);
             } else {
-                match context.advance_portable_hash(
-                    self.source,
-                    self.result.algorithm(),
-                    PORTABLE_HASH_WORK_PER_SLICE,
-                )? {
-                    YieldingPortableHashStep::Pending { reductions } => {
-                        return Ok(YieldingBifStep::Yielded { reductions });
-                    }
-                    YieldingPortableHashStep::Badarg { reductions: work } => {
-                        reductions = work;
-                        self.pending_terminal = Some(PortableHashTerminal::Badarg);
-                    }
-                    YieldingPortableHashStep::Ready {
-                        hash,
-                        reductions: work,
-                    } => {
-                        reductions = work;
-                        self.pending_terminal =
-                            Some(PortableHashTerminal::Return(self.final_value(hash)?));
+                // A slice keeps advancing while it makes progress, so a hash
+                // that needs stack capacity every few events is not split into
+                // one slice per event; each slice that bills nothing costs the
+                // scheduler a reduction.
+                let mut spent = 0_u32;
+                let mut idle = 0;
+                loop {
+                    match context.advance_portable_hash(
+                        self.source,
+                        self.result.algorithm(),
+                        PORTABLE_HASH_WORK_PER_SLICE,
+                    )? {
+                        YieldingPortableHashStep::Pending { work } => {
+                            spent = spent.saturating_add(work);
+                            idle = if work == 0 { idle + 1 } else { 0 };
+                            if spent >= PORTABLE_HASH_WORK_PER_SLICE || idle > 2 {
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: self.bill(spent),
+                                });
+                            }
+                        }
+                        YieldingPortableHashStep::Badarg => {
+                            reductions = 1;
+                            self.pending_terminal = Some(PortableHashTerminal::Badarg);
+                            break;
+                        }
+                        YieldingPortableHashStep::Ready { hash, work } => {
+                            reductions = self.bill(spent.saturating_add(work));
+                            self.pending_terminal =
+                                Some(PortableHashTerminal::Return(self.final_value(hash)?));
+                            break;
+                        }
                     }
                 }
             }

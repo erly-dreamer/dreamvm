@@ -2007,11 +2007,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         use dreamvm_interp::ResidentYieldingPortableHashAdvance as Advance;
         use dreamvm_term::RegionSetPortableHashProgress as Progress;
 
-        let reductions =
-            |work_charged: usize| u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX);
+        let work = |work_charged: usize| u32::try_from(work_charged).unwrap_or(u32::MAX);
         let pending = |work_charged: usize| {
             Ok(dreamvm_error::YieldingPortableHashStep::Pending {
-                reductions: reductions(work_charged).max(1),
+                work: work(work_charged),
             })
         };
         let progress = {
@@ -2030,7 +2029,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         match progress {
             Advance::Badarg => {
                 self.task.interp.finish_resident_yielding_portable_hash()?;
-                Ok(dreamvm_error::YieldingPortableHashStep::Badarg { reductions: 1 })
+                Ok(dreamvm_error::YieldingPortableHashStep::Badarg)
             }
             Advance::Progress(Progress::Pending { work_charged }) => pending(work_charged),
             Advance::Progress(Progress::NeedCapacity { work_charged, need }) => {
@@ -2043,7 +2042,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         // Successful capacity preparation has not hashed an
                         // event. Retain the ordinary yielded continuation,
                         // without inventing a visible hash-work reduction.
-                        Ok(dreamvm_error::YieldingPortableHashStep::Pending { reductions: 0 })
+                        Ok(dreamvm_error::YieldingPortableHashStep::Pending { work: 0 })
                     }
                     Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
                         pending(work_charged)
@@ -2116,10 +2115,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 self.task.interp.finish_resident_yielding_portable_hash()?;
                 Ok(dreamvm_error::YieldingPortableHashStep::Ready {
                     hash,
-                    reductions: if completed_small {
+                    work: if completed_small {
                         0
                     } else {
-                        reductions(work_charged)
+                        work(work_charged)
                     },
                 })
             }
