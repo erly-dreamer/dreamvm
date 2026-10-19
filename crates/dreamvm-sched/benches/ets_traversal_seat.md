@@ -7,12 +7,11 @@ and `reads/5` entries exercise ordinary `ets:lookup`, `first`, `next`, insert
 and delete against one real named/public table. No independent scheduler or
 private table imitation is introduced.
 
-Build the normal `ets_slot_rank` benchmark with `ets-slot-rank-bench`; vary
-only direct `dreamvm-ets/traversal-seat-first`. `ordered-slot-rank` is off in
-both peers. Require matched normal owning-library artifact profiles and full
-feature graphs with no observers, same toolchain/source/assets, immediately
-frozen binaries, identical CPUs and environment. No build or execution is
-authorized by this contract.
+Build and run the normal `ets_slot_rank` benchmark with `ets-slot-rank-bench`.
+This file retains the fixed workload and semantic checks for the ordinary ETS
+ordered-traversal implementation. `ordered-slot-rank` is a separate cursor
+experiment and remains off for these rows; the rejected traversal-seat
+selector is no longer available.
 
 `ets_traversal_seat_inputs.json` fixes twenty rows before data. Shared table
 sizes count total base objects, never objects per home. The actual one/four
