@@ -828,7 +828,9 @@ impl ResidentExecution {
                                     kind = crate::spawn_child::ChildExecutionKind::BeamFiber;
                                     current = boot;
                                 }
-                                Some(crate::task::ProcessApplyHome::Callback { caller, .. }) => {
+                                Some(crate::task::ProcessApplyHome::Callback {
+                                    caller, ..
+                                }) => {
                                     current = caller;
                                 }
                                 None => break Some(kind),
