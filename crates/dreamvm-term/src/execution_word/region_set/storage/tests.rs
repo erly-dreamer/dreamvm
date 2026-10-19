@@ -7660,10 +7660,12 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
         )
-        .unwrap()
-        .with_incoming_message_allocation(
-            (kind != 4).then(|| RegionSetIncomingMessageAllocation::new(0)),
-        );
+        .unwrap();
+        let plan = if kind == 4 {
+            plan
+        } else {
+            plan.with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)))
+        };
         let built = owner
             .install_prepared_term_build(
                 &domain.lease,
