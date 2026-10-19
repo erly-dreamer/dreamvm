@@ -1801,8 +1801,9 @@ for manually constructed standalone Store values.
 Native process-info requests for memory or garbage-collection information use
 the same complete root inventory for a readonly semantic observation. Off-heap
 Inbox-exclusive words and binary credit are excluded from GC information;
-process memory includes the full semantic Message Fragment extent. Other
-fields retain their header-only path. Observation preserves the original
+process memory includes the qualified semantic Message Fragment extent.
+Other cold-family memory geometry remains open, and other selected fields
+retain their header-only path. Observation preserves the original
 binary policy, including deferred OLD literal-copy credit. Message allocation
 still credits the existing import policy at arrival; low binary-vheap pressure
 before receive is not qualified by this observation boundary.

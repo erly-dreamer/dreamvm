@@ -1126,6 +1126,8 @@ Identity age and exclusive-root subtraction use the same original slot facts.
 Remaining cold, literal and off-heap lifetime geometry is not established by
 these controls.
 
+## Native literal release and unread observations
+
 The native persistent-literal owner shares lexical physical relocation through
 one complete-root implementation with an optional current-dispatch capability.
 A native caller supplies its original root inventory rather than fabricating a

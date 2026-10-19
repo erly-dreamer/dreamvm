@@ -7690,13 +7690,15 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         assert_eq!(
             kernel.with_resident(&pid, |process| process
                 .persistent_literal_release_native_phase()),
-            Some(Some(Phase::Major)),
-            "an in-flight native receive must settle before marking"
+            Some(None),
+            "an in-flight native receive retains the original signal before admission"
         );
         let (_, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
         assert!(exits.is_empty());
         assert!(!kernel.host_attachments.receive_trace_pending(&pid));
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(kernel.gc_accounting.totals(), before);
+        kernel.drain_native_process_signals_with_service(&pid, true, None, None, None);
         assert_eq!(
             kernel.with_resident(&pid, |process| process.has_selected_receive_trace_holder()),
             Some(false),
