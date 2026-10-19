@@ -497,18 +497,21 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                     PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                         parent_role: left_parent,
                         field: left_field,
+                        loader_order: left_loader_order,
                         task: left_task,
                         target: left_target,
                     },
                     PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                         parent_role: right_parent,
                         field: right_field,
+                        loader_order: right_loader_order,
                         task: right_task,
                         target: right_target,
                     },
                 ) => {
                     left_parent == right_parent
                         && left_field == right_field
+                        && left_loader_order == right_loader_order
                         && left_task == right_task
                         && left_target == right_target
                 }
@@ -2178,6 +2181,15 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 } else {
                     project_parent()?
                 };
+                let loader_order = matches!(
+                    self.semantic_for_target(target)
+                        .and_then(|semantic| semantic.operation.as_ref())
+                        .map(|operation| operation.purpose),
+                    Some(
+                        PreparedLexicalSemanticPurpose::LoaderMapKeyOrder
+                            | PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
+                    )
+                );
                 let word = match parent {
                     LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(
                         reference,
@@ -2429,9 +2441,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             }
                         };
                     }
-                    LiveSemanticObject::Resident(resident) => source
-                        .resident_field_word(resident, field)
-                        .map_err(map_map_update_plan_rejection)?,
+                    LiveSemanticObject::Resident(resident) => if loader_order {
+                        source.resident_loader_field_word(resident, field)
+                    } else {
+                        source.resident_field_word(resident, field)
+                    }
+                    .map_err(map_map_update_plan_rejection)?,
                     LiveSemanticObject::Store { .. } => continue,
                 };
                 let child = source
@@ -2486,9 +2501,14 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 else {
                                     return None;
                                 };
-                                let sibling_word = sibling_source
-                                    .resident_field_word(sibling_resident, sibling_field)
-                                    .ok()?;
+                                let sibling_word = if loader_order {
+                                    sibling_source
+                                        .resident_loader_field_word(sibling_resident, sibling_field)
+                                } else {
+                                    sibling_source
+                                        .resident_field_word(sibling_resident, sibling_field)
+                                }
+                                .ok()?;
                                 match sibling_source.word_value(sibling_word).ok()? {
                                     SemanticValue::Object(object) => Some(object),
                                     _ => None,
@@ -2504,6 +2524,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                             parent_role,
                             field,
+                            loader_order,
                             task,
                             target,
                         },
@@ -2514,6 +2535,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                             parent_role: sibling_parent_role,
                             field: sibling_field,
+                            loader_order,
                             task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
                             target,
                         },
@@ -2531,6 +2553,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
                         parent_role,
                         field,
+                        loader_order,
                         task,
                         target,
                     },
@@ -2608,6 +2631,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             field: need_field,
                             task: need_task,
                             target: PreparedMapUpdateSemanticTaskTarget::Main,
+                            ..
                         } if *need_parent == parent_role
                             && *need_field == field
                             && *need_task == task
@@ -2683,6 +2707,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         field: left_field,
                         task: PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
                         target: PreparedMapUpdateSemanticTaskTarget::Main,
+                        ..
                     },
                 ..
             },
@@ -2693,6 +2718,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         field: right_field,
                         task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
                         target: PreparedMapUpdateSemanticTaskTarget::Main,
+                        ..
                     },
                 ..
             },
@@ -2835,6 +2861,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 field,
                 task,
                 target,
+                ..
             } => (*parent_role, *field, *task, *target, None),
             PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
                 parent_role,

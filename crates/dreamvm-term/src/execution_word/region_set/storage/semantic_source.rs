@@ -588,6 +588,33 @@ impl<'source> LiveRegionSemanticSource<'source> {
         self.object_field_value(object, index)
     }
 
+    fn rooted_object_loader_field_value(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<SemanticValue<'_, LiveSemanticObject>, PersistentMapRejection> {
+        let parent = match word
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::External(reference) => {
+                let (qualified, projected) = self.qualified_descriptor_view(reference)?;
+                match projected {
+                    Ok(ResidentDescriptorView::FlatMap(map)) => {
+                        let child = Self::flat_map_loader_field_word(map, index)?;
+                        return self.word_value(child);
+                    }
+                    projected => self.descriptor_value(qualified, projected)?,
+                }
+            }
+            _ => self.word_value(word)?,
+        };
+        let SemanticValue::Object(object) = parent else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        self.object_loader_field_value(object, index)
+    }
+
     fn resident_object_header(
         &self,
         object: LiveResidentSemanticObject,
@@ -688,7 +715,89 @@ impl<'source> LiveRegionSemanticSource<'source> {
         }
     }
 
-    fn flat_map_field_word(
+    pub(super) fn flat_map_physical_pair(
+        map: &ResidentFlatMapDescriptor,
+        canonical_pair: usize,
+    ) -> Result<usize, PersistentMapRejection> {
+        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "live resident flat map is not canonical at build",
+            });
+        }
+        if canonical_pair >= map.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        if map.pair_count <= 1 {
+            return Ok(canonical_pair);
+        }
+        let mut atom_start = None;
+        let mut atom_end = 0;
+        for pair in 0..map.pair_count {
+            let slot = pair
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let word = map
+                .children
+                .slots
+                .get(slot)
+                .copied()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let is_atom = matches!(
+                word.decode()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                DecodedExecutionWord::Atom(_)
+            );
+            if is_atom {
+                if atom_start.is_none() {
+                    atom_start = Some(pair);
+                }
+                atom_end = pair + 1;
+            } else if atom_start.is_some() {
+                break;
+            }
+        }
+        let Some(atom_start) = atom_start else {
+            return Ok(canonical_pair);
+        };
+        let k = atom_end - atom_start;
+        if k <= 1 || canonical_pair < atom_start || canonical_pair >= atom_end {
+            return Ok(canonical_pair);
+        }
+        let mut entries: [Option<&'static crate::atom_registry::AtomEntry>; 32] = [None; 32];
+        let mut atom_pairs: [u8; 32] = [0; 32];
+        for i in 0..k {
+            atom_pairs[i] = i as u8;
+            let physical_pair = atom_start + i;
+            let slot = physical_pair
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let word = map
+                .children
+                .slots
+                .get(slot)
+                .copied()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let DecodedExecutionWord::Atom(index) = word
+                .decode()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            let entry = crate::atom_registry::resolve(index)
+                .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+            entries[i] = Some(entry);
+        }
+        atom_pairs[..k].sort_by(|&a, &b| {
+            let entry_a = entries[usize::from(a)].expect("populated");
+            let entry_b = entries[usize::from(b)].expect("populated");
+            entry_a.name().cmp(entry_b.name())
+        });
+        let offset = canonical_pair - atom_start;
+        let physical_offset = usize::from(atom_pairs[offset]);
+        Ok(atom_start + physical_offset)
+    }
+
+    pub(super) fn flat_map_loader_field_word(
         map: &ResidentFlatMapDescriptor,
         index: usize,
     ) -> Result<ExecutionWord, PersistentMapRejection> {
@@ -715,10 +824,60 @@ impl<'source> LiveRegionSemanticSource<'source> {
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
+    pub(super) fn flat_map_field_word(
+        map: &ResidentFlatMapDescriptor,
+        index: usize,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "live resident flat map is not canonical at build",
+            });
+        }
+        let total_fields = map
+            .pair_count
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if index >= total_fields {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let (canonical_pair, is_value) = if index < map.pair_count {
+            (index, false)
+        } else {
+            (index - map.pair_count, true)
+        };
+        let physical_pair = Self::flat_map_physical_pair(map, canonical_pair)?;
+        let physical = physical_pair
+            .checked_mul(2)
+            .and_then(|offset| offset.checked_add(usize::from(is_value)))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        map.children
+            .slots
+            .get(physical)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     pub(super) fn resident_field_word(
         &self,
         object: LiveResidentSemanticObject,
         index: usize,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        self.resident_field_word_order(object, index, false)
+    }
+
+    pub(super) fn resident_loader_field_word(
+        &self,
+        object: LiveResidentSemanticObject,
+        index: usize,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        self.resident_field_word_order(object, index, true)
+    }
+
+    fn resident_field_word_order(
+        &self,
+        object: LiveResidentSemanticObject,
+        index: usize,
+        loader_order: bool,
     ) -> Result<ExecutionWord, PersistentMapRejection> {
         match object {
             LiveResidentSemanticObject::Direct { space, start } => {
@@ -769,7 +928,11 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     else {
                         return Err(PersistentMapRejection::InvalidFragmentProjection);
                     };
-                    Self::flat_map_field_word(map, index)
+                    if loader_order {
+                        Self::flat_map_loader_field_word(map, index)
+                    } else {
+                        Self::flat_map_field_word(map, index)
+                    }
                 }
                 DescriptorRecordKind::ResidentNativeRecord => {
                     let ResidentDescriptorView::NativeRecord(record) = self
@@ -788,6 +951,30 @@ impl<'source> LiveRegionSemanticSource<'source> {
                 }
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             },
+        }
+    }
+
+    fn object_loader_field_value(
+        &self,
+        object: LiveSemanticObject,
+        index: usize,
+    ) -> Result<SemanticValue<'_, LiveSemanticObject>, PersistentMapRejection> {
+        match object {
+            LiveSemanticObject::Resident(object) => {
+                self.word_value(self.resident_loader_field_word(object, index)?)
+            }
+            LiveSemanticObject::Store { descriptor, object } => {
+                let descriptor_ref = descriptor;
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor_in_source(descriptor, Some(&self.source))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                Ok(Self::wrap_store_value(
+                    descriptor_ref,
+                    semantic.object_loader_field_value_at(semantic_root, object, index)?,
+                ))
+            }
         }
     }
 }
@@ -1382,6 +1569,19 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
     ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
         match locus {
             PreparedLexicalSemanticValueLocus::Child {
+                object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
+                index,
+            } => {
+                let word = self
+                    .roots
+                    .word(role)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                self.wrap_child_value(
+                    role,
+                    self.source.rooted_object_loader_field_value(word, index)?,
+                )
+            }
+            PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedStore { role, object },
                 index,
             } => {
@@ -1487,16 +1687,10 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 if flat.pair_count != pair_count || pair >= pair_count {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                 }
-                let value_index = pair
-                    .checked_mul(2)
-                    .and_then(|index| index.checked_add(1))
+                let value_field = pair_count
+                    .checked_add(pair)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
-                let word = flat
-                    .children
-                    .slots
-                    .get(value_index)
-                    .copied()
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let word = LiveRegionSemanticSource::flat_map_field_word(flat, value_field)?;
                 let pin = self
                     .source
                     .owner

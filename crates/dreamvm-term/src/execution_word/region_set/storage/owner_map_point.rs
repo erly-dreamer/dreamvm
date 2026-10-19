@@ -211,7 +211,7 @@ impl RegionSetOwner {
                     return Err(plan(PreparedMapUpdateSemanticPlanRejection::MapRoot));
                 };
                 let candidate = live
-                    .resident_field_word(map, pair)
+                    .resident_loader_field_word(map, pair)
                     .map_err(|error| semantic(map_lexical_semantic_rejection(error)))?;
                 if let Some(order) = compare_flat_point_immediate_tuple_order(
                     self,
@@ -1626,7 +1626,10 @@ impl RegionSetOwner {
             PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count }
                 if pair_count == descriptor.pair_count && pair < pair_count =>
             {
-                let value_index = pair
+                let physical_pair =
+                    LiveRegionSemanticSource::flat_map_physical_pair(descriptor, pair)
+                        .map_err(|_| RegionSetMapUpdatePointRejection::InvalidPoint)?;
+                let value_index = physical_pair
                     .checked_mul(2)
                     .and_then(|index| index.checked_add(1))
                     .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
@@ -1639,12 +1642,15 @@ impl RegionSetOwner {
                 {
                     return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
                 }
-                (true, false, pair, pair_count)
+                (true, false, physical_pair, pair_count)
             }
             PreparedMapUpdatePointRoute::FlatRemove { pair, pair_count }
                 if pair_count == descriptor.pair_count && pair < pair_count =>
             {
-                (false, true, pair, pair_count - 1)
+                let physical_pair =
+                    LiveRegionSemanticSource::flat_map_physical_pair(descriptor, pair)
+                        .map_err(|_| RegionSetMapUpdatePointRejection::InvalidPoint)?;
+                (false, true, physical_pair, pair_count - 1)
             }
             PreparedMapUpdatePointRoute::FlatInsert {
                 insertion,

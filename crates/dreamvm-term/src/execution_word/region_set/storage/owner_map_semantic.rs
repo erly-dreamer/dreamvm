@@ -2521,15 +2521,16 @@ impl RegionSetOwner {
             && let Some((_, map)) =
                 self.map_update_flat_descriptor_with_open_source(word, open_source)
             && map.order == FlatMapPhysicalOrder::CanonicalAtBuild
-            && let Some(selected) = map
-                .children
-                .slots
-                .chunks_exact(2)
-                .take(work_budget)
-                .position(|pair| {
-                    matches!(pair[0].decode(),
-                    Ok(DecodedExecutionWord::Atom(index)) if index == query)
-                })
+            && let Some(selected) = (0..map.pair_count.min(work_budget)).position(|candidate| {
+                LiveRegionSemanticSource::flat_map_field_word(map, candidate).is_ok_and(
+                    |key_word| {
+                        matches!(
+                            key_word.decode(),
+                            Ok(DecodedExecutionWord::Atom(index)) if index == query
+                        )
+                    },
+                )
+            })
         {
             workspace.clear();
             return Ok(
@@ -4414,7 +4415,10 @@ impl RegionSetOwner {
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?
             }
             PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                parent_role, field, ..
+                parent_role,
+                field,
+                loader_order,
+                ..
             } => {
                 if *parent_role != source_role {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
@@ -4432,9 +4436,12 @@ impl RegionSetOwner {
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
-                semantic
-                    .resident_field_word(parent, *field)
-                    .map_err(map_map_update_plan_rejection)?
+                if *loader_order {
+                    semantic.resident_loader_field_word(parent, *field)
+                } else {
+                    semantic.resident_field_word(parent, *field)
+                }
+                .map_err(map_map_update_plan_rejection)?
             }
             PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
                 parent_role,

@@ -159,21 +159,19 @@ impl Ord for AtomIndex {
     /// OTP's general `compare_terms` (`utils.c:1737`) uses `erts_cmp_atoms` for
     /// atom-vs-atom, so this impl is correct for `<`, `>`, and `compare/2`.
     ///
-    /// ## Map atom keys use this impl too
+    /// ## Map atom key ordering
     ///
     /// OTP's flat map physically stores its atom keys sorted by atom-table
     /// index rather than by name -- see `utils.c:1999`: "All keys are sorted in
-    /// term order except atoms which are sorted by atom index." That is a
-    /// layout detail, not a second atom ordering: `compare_flatmap_atom_keys`
-    /// (`utils.c:1536`) walks the two index-sorted runs in parallel only to
-    /// find the atoms unique to one map, then decides the verdict with
-    /// `erts_cmp_atoms` on the *smallest such atom by name*. The value phase
-    /// (`FLATMAP_ATOM_VALUES`) likewise keeps the verdict belonging to the
-    /// name-smallest key. An atom-table index is also a per-VM intern artifact
-    /// that no other implementation could reproduce.
+    /// term order except atoms which are sorted by atom index." In DREAM,
+    /// physical flat-map storage and loader key ordering (`LoaderMapKeyOrder` /
+    /// `FlatMapPhysicalOrder::CanonicalAtBuild`) separately use `AtomIndex::index()`
+    /// (matching `erts_cmp_flatmap_keys` in `utils.c:1999`) for layout, ETF
+    /// encoding, and map iteration.
     ///
-    /// DREAM therefore stores and compares map atom keys through this `Ord`
-    /// impl, which is what makes map comparison BEAM-compatible.
+    /// General BEAM term ordering (`erts_cmp_atoms` in `utils.c`) and semantic
+    /// map comparison (`compare_flatmap_atom_keys` / `FLATMAP_ATOM_VALUES`) use
+    /// canonical atom-name order via this `Ord` impl.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.atom.cmp(&other.atom)
     }
@@ -275,9 +273,9 @@ mod tests {
     // atom-vs-atom, which compares via ord0 (first 4 bytes packed) then
     // byte-by-byte -- i.e., lexicographic on UTF-8 bytes.
     //
-    // The flatmap atom-key path (compare_flatmap_atom_keys, utils.c:1536)
-    // uses atom-table-index order, but that is handled separately in
-    // dreamvm-term::otp_map_key_cmp and does NOT go through this Ord impl.
+    // Physical flat-map layout orders atom keys by atom-table index
+    // (`AtomIndex::index()`), while Erlang term ordering and semantic map
+    // comparison use canonical atom-name order through this `Ord` impl.
     // ------------------------------------------------------------------
 
     #[test]

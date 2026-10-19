@@ -4114,18 +4114,24 @@ impl<'source> PreparedSemanticSource<'source> {
                 message: "prepared semantic Store map index is outside order",
             });
         }
-        let physical = *self
-            .nested_order_indices
-            .get(order.order_start + index)
-            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+        let order_offset = order
+            .order_start
+            .checked_add(index)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let physical = *self.nested_order_indices.get(order_offset).ok_or(
+            PersistentMapRejection::InvalidHamtInvariant {
                 message: "prepared semantic Store map physical index is absent",
-            })?;
-        let checkpoint = *self
-            .nested_entry_checkpoints
-            .get(order.checkpoint_start + physical)
-            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+            },
+        )?;
+        let checkpoint_offset = order
+            .checkpoint_start
+            .checked_add(physical)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let checkpoint = *self.nested_entry_checkpoints.get(checkpoint_offset).ok_or(
+            PersistentMapRejection::InvalidHamtInvariant {
                 message: "prepared semantic Store map checkpoint is absent",
-            })?;
+            },
+        )?;
         let edge = self.nested_store_edge(store)?;
         let entry = edge
             .store()
@@ -10021,11 +10027,10 @@ impl PersistentSemanticWorkspace {
                 self.nested_entry_checkpoints.push(checkpoint);
                 cursor.advance().map_err(map_cursor_error)?;
             }
-            if self.nested_entry_checkpoints.len()
-                != checkpoint_start
-                    .checked_add(len)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?
-            {
+            let checkpoint_end = checkpoint_start
+                .checked_add(len)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if self.nested_entry_checkpoints.len() != checkpoint_end {
                 return Err(PersistentMapRejection::InvalidHamtInvariant {
                     message: "nested semantic checkpoint count differs from Store length",
                 });
@@ -10061,10 +10066,10 @@ impl PersistentSemanticWorkspace {
                     &mut current_order[..len],
                     &mut scratch[..len],
                     |left, right| {
-                        let left_checkpoint =
-                            self.nested_entry_checkpoints[checkpoint_start + left];
-                        let right_checkpoint =
-                            self.nested_entry_checkpoints[checkpoint_start + right];
+                        let checkpoints =
+                            &self.nested_entry_checkpoints[checkpoint_start..checkpoint_end];
+                        let left_checkpoint = checkpoints[left];
+                        let right_checkpoint = checkpoints[right];
                         self.compare_nested_locations(
                             NestedRootLocation {
                                 store: store_index,
@@ -12348,10 +12353,16 @@ impl OwnedSemanticMapSorter {
                 OwnedSemanticMapSortStep::CopyLoader { index } => {
                     if index < len {
                         let order = self.current_order()?;
-                        let offset = order.order_start + index;
+                        let offset = order
+                            .order_start
+                            .checked_add(index)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.builder.loader_pair_indices[offset] =
                             self.builder.pair_indices[offset];
-                        self.step = OwnedSemanticMapSortStep::CopyLoader { index: index + 1 };
+                        let next_index = index
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.step = OwnedSemanticMapSortStep::CopyLoader { index: next_index };
                     } else {
                         self.step = OwnedSemanticMapSortStep::CompleteMap;
                     }

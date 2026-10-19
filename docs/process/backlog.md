@@ -159,6 +159,22 @@ duplicate-helper cleanup:
   `resume_ordered_header_pair` share a field schedule but differ in early-out
   and metadata rules; merge only with a differential test over every header
   shape.
+- **`persistent_map_store.rs` five-layer decomposition.** `persistent_map_store.rs`
+  retains ~20,000 lines of production code across five stacked concern layers:
+  (1) representation-neutral semantic kernel and hash/equality engines (lines
+  117-2464, 4861-5889); (2) fragment map schedules and module-literal lineage
+  (`persistent_map_store/schedules.rs`: lines 2465-4860, 15673-16700); (3)
+  resumable owned-map and forest semantic machines
+  (`persistent_map_store/forest.rs`: 6882-10732;
+  `persistent_map_store/owned_machines.rs`: 5890-6881, 11316-15672); (4) the
+  `PersistentMapStore` owner, mutation, and bulk cohorts
+  (`persistent_map_store/store.rs`: lines 10733-11315, 16704-18279); and (5)
+  snapshot selection, borrowed order, lookup/cursor, and observation
+  (`persistent_map_store/snapshot.rs`: lines 18280-20066). Extract each layer
+  into `#![forbid(unsafe_code)]` child modules under
+  `crates/dreamvm-term/src/execution_word/persistent_map_store/` using
+  `use super::*;`, coordinating with the dead-evidence and twin-algorithm
+  cleanups above.
 - **Build/projection layout twins.** `array_layout`, `extend`, and
   `packed_start_bytes` each have a projection edition that differs only in the
   error constructor; a small `LayoutRejection` trait would remove them but

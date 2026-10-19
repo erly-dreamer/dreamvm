@@ -5287,3 +5287,685 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
     );
     resident_map.close();
 }
+
+#[test]
+fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry_order() {
+    let domain = Domain::new();
+    let b_name = Atom::from_utf8(b"bb_f0001_resident_atom").unwrap();
+    let a_name = Atom::from_utf8(b"aa_f0001_resident_atom").unwrap();
+    let b_atom = atom_registry::intern_atom(&b_name);
+    let a_atom = atom_registry::intern_atom(&a_name);
+    assert!(b_atom.index() < a_atom.index());
+    assert!(b_atom.atom().as_str() > a_atom.atom().as_str());
+
+    let b_word = ExecutionWord::atom(b_atom.index()).unwrap();
+    let a_word = ExecutionWord::atom(a_atom.index()).unwrap();
+
+    // Resident flat maps F1 = #{b => 10, a => 20} and F2 = #{b => 5, a => 30}
+    // In physical order (LoaderMapKeyOrder), b comes before a because b.index() < a.index().
+    let f1_desc = ResidentFlatMapDescriptor::new(
+        2,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        vec![
+            b_word,
+            ExecutionWord::small(10).unwrap(),
+            a_word,
+            ExecutionWord::small(20).unwrap(),
+        ]
+        .into_boxed_slice(),
+    )
+    .unwrap();
+
+    let f2_desc = ResidentFlatMapDescriptor::new(
+        2,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        vec![
+            b_word,
+            ExecutionWord::small(5).unwrap(),
+            a_word,
+            ExecutionWord::small(30).unwrap(),
+        ]
+        .into_boxed_slice(),
+    )
+    .unwrap();
+
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::FlatMap(f1_desc)),
+                Some(ResidentDescriptorInput::FlatMap(f2_desc)),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+
+    let f1_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+    let f2_word = ExecutionWord::external(ExternalKind::Boxed, 2, 0).unwrap();
+
+    // Activated cohort for empty semantic capability
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            crate::ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(10).unwrap(),
+            ),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = cohort.lexical_semantic_capability();
+
+    let compare_resident =
+        |left: ExecutionWord, right: ExecutionWord, purpose: PreparedLexicalSemanticPurpose| {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(16, 8).unwrap();
+            loop {
+                match owner
+                    .start_or_resume_lexical_semantic_pair(
+                        &mut workspace,
+                        &capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Resident(left),
+                        PreparedLexicalSemanticOperandRef::Resident(right),
+                        1,
+                    )
+                    .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Ordering(order),
+                        ..
+                    } => return order,
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("unexpected result: {result:?}");
+                    }
+                }
+            }
+        };
+
+    // Under canonical exact atom name order:
+    // canonical key 0 is "aa..." (value 20 in F1, 30 in F2 -> 20 < 30 -> Less).
+    // Under the old bug (physical order), key 0 was "bb..." (10 vs 5 -> Greater).
+    assert_eq!(
+        compare_resident(f1_word, f2_word, PreparedLexicalSemanticPurpose::TotalOrder),
+        std::cmp::Ordering::Less,
+        "F1 < F2 under TotalOrder"
+    );
+    assert_eq!(
+        compare_resident(
+            f1_word,
+            f2_word,
+            PreparedLexicalSemanticPurpose::ArithmeticOrder
+        ),
+        std::cmp::Ordering::Less,
+        "F1 < F2 under ArithmeticOrder"
+    );
+    assert_eq!(
+        compare_resident(f2_word, f1_word, PreparedLexicalSemanticPurpose::TotalOrder),
+        std::cmp::Ordering::Greater,
+        "F2 > F1 under TotalOrder"
+    );
+
+    // Differing atom keys: intern b, c, d, a in that order
+    let c_name = Atom::from_utf8(b"cc_f0001_resident_atom").unwrap();
+    let d_name = Atom::from_utf8(b"dd_f0001_resident_atom").unwrap();
+    let c_atom = atom_registry::intern_atom(&c_name);
+    let d_atom = atom_registry::intern_atom(&d_name);
+    let c_word = ExecutionWord::atom(c_atom.index()).unwrap();
+    let d_word = ExecutionWord::atom(d_atom.index()).unwrap();
+
+    // F3 = #{b => 1, d => 1}, F4 = #{c => 1, a => 1}
+    // Physical pairs: F3 has [b, d], F4 has [c, a].
+    // Canonical keys: F3 has [b, d], F4 has [a, c].
+    // Smallest key is 'a' which is unique to F4 -> F4 < F3 (F3 > F4).
+    let f3_desc = ResidentFlatMapDescriptor::new(
+        2,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        vec![
+            b_word,
+            ExecutionWord::small(1).unwrap(),
+            d_word,
+            ExecutionWord::small(1).unwrap(),
+        ]
+        .into_boxed_slice(),
+    )
+    .unwrap();
+
+    let f4_desc = ResidentFlatMapDescriptor::new(
+        2,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        vec![
+            c_word,
+            ExecutionWord::small(1).unwrap(),
+            a_word,
+            ExecutionWord::small(1).unwrap(),
+        ]
+        .into_boxed_slice(),
+    )
+    .unwrap();
+
+    let owner2 = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![
+                Some(ResidentDescriptorInput::FlatMap(f3_desc)),
+                Some(ResidentDescriptorInput::FlatMap(f4_desc)),
+            ]
+            .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    let f3_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+    let f4_word = ExecutionWord::external(ExternalKind::Boxed, 2, 0).unwrap();
+
+    let compare_owner2 =
+        |left: ExecutionWord, right: ExecutionWord, purpose: PreparedLexicalSemanticPurpose| {
+            let mut workspace = PreparedLexicalSemanticWorkspace::new();
+            workspace.try_reserve_pair_capacity(16, 8).unwrap();
+            loop {
+                match owner2
+                    .start_or_resume_lexical_semantic_pair(
+                        &mut workspace,
+                        &capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Resident(left),
+                        PreparedLexicalSemanticOperandRef::Resident(right),
+                        1,
+                    )
+                    .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Ordering(order),
+                        ..
+                    } => return order,
+                    PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                        panic!("unexpected result: {result:?}");
+                    }
+                }
+            }
+        };
+
+    assert_eq!(
+        compare_owner2(f3_word, f4_word, PreparedLexicalSemanticPurpose::TotalOrder),
+        std::cmp::Ordering::Greater,
+        "F3 > F4 under TotalOrder"
+    );
+
+    // ExactEquality and TotalOrder against Activated Module Literal Fragment
+    // Literal F1 = #{b => 10, a => 20}
+    let f1_literal = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Map(vec![
+                (EtfTerm::Atom(b_name), EtfTerm::SmallInteger(10)),
+                (EtfTerm::Atom(a_name), EtfTerm::SmallInteger(20)),
+            ]))],
+            crate::ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(20).unwrap(),
+            ),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+
+    let mut workspace = PreparedLexicalSemanticWorkspace::new();
+    workspace.try_reserve_pair_capacity(16, 8).unwrap();
+    let is_exact = loop {
+        match resume_activated_equality(
+            &owner,
+            &mut workspace,
+            f1_word,
+            &f1_literal,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+            1,
+        )
+        .unwrap()
+        {
+            PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+            PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                workspace.try_reserve_pending_pair_capacity().unwrap();
+            }
+            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                result: PreparedLexicalSemanticResult::Equality(equal),
+                ..
+            } => break equal,
+            PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                panic!("unexpected result: {result:?}");
+            }
+        }
+    };
+    assert!(
+        is_exact,
+        "F1 resident flat map matches activated literal under ExactEquality"
+    );
+
+    let is_order = loop {
+        match resume_activated_equality(
+            &owner,
+            &mut workspace,
+            f1_word,
+            &f1_literal,
+            PreparedLexicalSemanticPurpose::TotalOrder,
+            1,
+        )
+        .unwrap()
+        {
+            PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+            PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                workspace.try_reserve_pending_pair_capacity().unwrap();
+            }
+            PreparedLexicalSemanticWorkspaceProgress::Ready {
+                result: PreparedLexicalSemanticResult::Ordering(order),
+                ..
+            } => break order,
+            PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                panic!("unexpected result: {result:?}");
+            }
+        }
+    };
+    assert_eq!(
+        is_order,
+        std::cmp::Ordering::Equal,
+        "F1 matches activated literal under TotalOrder"
+    );
+
+    owner.close();
+    owner2.close();
+}
+
+#[test]
+fn flat_map_point_update_and_remove_translates_canonical_to_physical_pair() {
+    let domain = Domain::new();
+    let b_name = Atom::from_utf8(b"bb_f0001_point_atom").unwrap();
+    let a_name = Atom::from_utf8(b"aa_f0001_point_atom").unwrap();
+    let b_atom = atom_registry::intern_atom(&b_name);
+    let a_atom = atom_registry::intern_atom(&a_name);
+    assert!(b_atom.index() < a_atom.index());
+    assert!(b_atom.atom().as_str() > a_atom.atom().as_str());
+
+    let b_word = ExecutionWord::atom(b_atom.index()).unwrap();
+    let a_word = ExecutionWord::atom(a_atom.index()).unwrap();
+
+    // Map: physical slots: [b, 10, a, 20]
+    // Canonical order: canonical pair 0 is 'a', canonical pair 1 is 'b'.
+    let descriptor = ResidentFlatMapDescriptor::new(
+        2,
+        FlatMapPhysicalOrder::CanonicalAtBuild,
+        vec![
+            b_word,
+            ExecutionWord::small(10).unwrap(),
+            a_word,
+            ExecutionWord::small(20).unwrap(),
+        ]
+        .into_boxed_slice(),
+    )
+    .unwrap();
+
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+
+    let grown = owner
+        .grow_stopped_inner(
+            Some(&domain.lease),
+            Box::new([external_word(1)]),
+            B5Growth {
+                young_capacity: 0,
+                old_capacity: 0,
+                cold_capacity: 8,
+            },
+            RelocationFaultSelector::default(),
+        )
+        .ok()
+        .expect("grow");
+    owner = grown.owner;
+    let source = grown.roots[0];
+
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = cohort.lexical_semantic_capability();
+
+    let lookup = |owner: &RegionSetOwner,
+                  map_word: ExecutionWord,
+                  key_word: ExecutionWord,
+                  purpose: PreparedLexicalSemanticPurpose|
+     -> (Option<usize>, Option<ExecutionWord>) {
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        workspace.semantic.try_reserve_pair_capacity(2, 0).unwrap();
+        let mut semantic_roots = Vec::new();
+        let roots = [map_word, key_word];
+        let selected_pair;
+        loop {
+            let progress = owner
+                .start_or_resume_map_update_semantic_pair(
+                    &domain.lease,
+                    100,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
+                    &capability,
+                    purpose,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                    Some(1),
+                    None,
+                    64,
+                )
+                .unwrap();
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                    ..
+                } => {
+                    workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    need,
+                    ..
+                } => {
+                    let source = PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots)
+                        .word(need.source_role())
+                        .unwrap();
+                    let mut child = ExecutionWord::nil();
+                    owner
+                        .fulfill_map_update_resident_semantic_root(
+                            &domain.lease,
+                            source,
+                            100,
+                            need.source_role(),
+                            &need,
+                            &mut child,
+                        )
+                        .unwrap();
+                    let role = roots.len() + semantic_roots.len();
+                    semantic_roots.push(child);
+                    workspace.bind_resident_semantic_root(&need, role).unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                    duplicate_role,
+                    ..
+                } => {
+                    assert_eq!(duplicate_role + 1, roots.len() + semantic_roots.len());
+                    semantic_roots.pop();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                    selected, ..
+                } => {
+                    selected_pair = selected;
+                    break;
+                }
+                other => panic!("unexpected progress: {other:?}"),
+            }
+        }
+
+        let value_word = if purpose == PreparedLexicalSemanticPurpose::GetMapElements
+            && selected_pair.is_some()
+        {
+            let selection = owner
+                .finish_map_update_get_map_elements_selection(
+                    &domain.lease,
+                    100,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &semantic_roots),
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                )
+                .unwrap();
+            let words = match owner
+                .try_install_resident_get_map_elements_selection(&domain.lease, selection)
+            {
+                Ok(Ok(words)) => words,
+                _ => panic!("expected installed get_map_elements words"),
+            };
+            Some(words[0])
+        } else {
+            None
+        };
+
+        (selected_pair, value_word)
+    };
+
+    // Verify canonical lookups on the initial map #{b => 10, a => 20}:
+    // In canonical order, 'a' comes before 'b', so 'a' has canonical pair 0 and 'b' has canonical pair 1.
+    let (a_membership_pair, _) = lookup(
+        &owner,
+        source,
+        a_word,
+        PreparedLexicalSemanticPurpose::MapMembership,
+    );
+    assert_eq!(a_membership_pair, Some(0), "canonical pair for 'a' is 0");
+    let (a_get_pair, a_val) = lookup(
+        &owner,
+        source,
+        a_word,
+        PreparedLexicalSemanticPurpose::GetMapElements,
+    );
+    assert_eq!(a_get_pair, Some(0));
+    assert_eq!(a_val, Some(ExecutionWord::small(20).unwrap()));
+
+    let (b_membership_pair, _) = lookup(
+        &owner,
+        source,
+        b_word,
+        PreparedLexicalSemanticPurpose::MapMembership,
+    );
+    assert_eq!(b_membership_pair, Some(1), "canonical pair for 'b' is 1");
+    let (b_get_pair, b_val) = lookup(
+        &owner,
+        source,
+        b_word,
+        PreparedLexicalSemanticPurpose::GetMapElements,
+    );
+    assert_eq!(b_get_pair, Some(1));
+    assert_eq!(b_val, Some(ExecutionWord::small(10).unwrap()));
+
+    // Replace canonical pair 0 ('a', which is physical pair 1) with value 99
+    let a_pair = a_membership_pair.unwrap();
+    let new_val = ExecutionWord::small(99).unwrap();
+    let replace_receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            120,
+            1,
+            source,
+            2,
+            a_word,
+            3,
+            new_val,
+            0,
+            PreparedMapUpdatePointRoute::FlatReplace {
+                pair: a_pair,
+                pair_count: 2,
+            },
+        )
+        .unwrap();
+
+    let replace_commit = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            120,
+            vec![source, source, a_word, new_val].into_boxed_slice(),
+            replace_receipt,
+        )
+        .unwrap();
+
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: roots_after_replace,
+        ..
+    } = replace_commit
+    else {
+        panic!("expected Changed commit");
+    };
+    let updated_map_word = roots_after_replace[1];
+
+    // Verify through semantic lookup that:
+    // 'a' has value 99
+    // 'b' retains value 10
+    let (_, a_updated_val) = lookup(
+        &owner,
+        updated_map_word,
+        a_word,
+        PreparedLexicalSemanticPurpose::GetMapElements,
+    );
+    assert_eq!(a_updated_val, Some(new_val));
+    let (_, b_val_after_replace) = lookup(
+        &owner,
+        updated_map_word,
+        b_word,
+        PreparedLexicalSemanticPurpose::GetMapElements,
+    );
+    assert_eq!(b_val_after_replace, Some(ExecutionWord::small(10).unwrap()));
+
+    // Verify physical slots:
+    // Physical pair 0 ('b') retains value 10
+    // Physical pair 1 ('a') has value 99
+    {
+        let opened = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::External(ext) = updated_map_word.decode().unwrap() else {
+            panic!("expected external reference");
+        };
+        let ref_desc =
+            LiveRegionSemanticSource::qualified_descriptor(&owner, &opened, ext).unwrap();
+        let ResidentDescriptorView::FlatMap(map) = owner
+            .project_descriptor_in_source(ref_desc, Some(&opened))
+            .unwrap()
+        else {
+            panic!("expected FlatMap descriptor");
+        };
+        assert_eq!(map.children.slots[0].raw(), b_word.raw());
+        assert_eq!(
+            map.children.slots[1].raw(),
+            ExecutionWord::small(10).unwrap().raw()
+        );
+        assert_eq!(map.children.slots[2].raw(), a_word.raw());
+        assert_eq!(map.children.slots[3].raw(), new_val.raw());
+    }
+
+    // Now remove canonical pair 0 ('a', which is physical pair 1)
+    let remove_receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            121,
+            1,
+            updated_map_word,
+            2,
+            a_word,
+            3,
+            ExecutionWord::nil(),
+            0,
+            PreparedMapUpdatePointRoute::FlatRemove {
+                pair: a_pair,
+                pair_count: 2,
+            },
+        )
+        .unwrap();
+
+    let remove_commit = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            121,
+            vec![
+                updated_map_word,
+                updated_map_word,
+                a_word,
+                ExecutionWord::nil(),
+            ]
+            .into_boxed_slice(),
+            remove_receipt,
+        )
+        .unwrap();
+
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: roots_after_remove,
+        ..
+    } = remove_commit
+    else {
+        panic!("expected Changed commit");
+    };
+    let removed_map_word = roots_after_remove[1];
+
+    // Verify semantic lookup on removed map:
+    // 'a' is no longer present
+    // 'b' remains present with value 10 at pair 0
+    let (a_removed_pair, _) = lookup(
+        &owner,
+        removed_map_word,
+        a_word,
+        PreparedLexicalSemanticPurpose::MapMembership,
+    );
+    assert_eq!(a_removed_pair, None);
+
+    let (b_remaining_pair, b_remaining_val) = lookup(
+        &owner,
+        removed_map_word,
+        b_word,
+        PreparedLexicalSemanticPurpose::GetMapElements,
+    );
+    assert_eq!(b_remaining_pair, Some(0));
+    assert_eq!(b_remaining_val, Some(ExecutionWord::small(10).unwrap()));
+
+    // Verify that resulting flat map has pair_count == 1 with key 'b' and value 10
+    {
+        let opened = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::External(ext) = removed_map_word.decode().unwrap() else {
+            panic!("expected external reference");
+        };
+        let ref_desc =
+            LiveRegionSemanticSource::qualified_descriptor(&owner, &opened, ext).unwrap();
+        let ResidentDescriptorView::FlatMap(map) = owner
+            .project_descriptor_in_source(ref_desc, Some(&opened))
+            .unwrap()
+        else {
+            panic!("expected FlatMap descriptor");
+        };
+        assert_eq!(map.pair_count, 1);
+        assert_eq!(map.children.slots[0].raw(), b_word.raw());
+        assert_eq!(
+            map.children.slots[1].raw(),
+            ExecutionWord::small(10).unwrap().raw()
+        );
+    }
+
+    owner.close();
+}

@@ -4850,6 +4850,7 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
     ObjectField {
         parent_role: usize,
         field: usize,
+        loader_order: bool,
         task: PreparedMapUpdateResidentSemanticTaskSide,
         target: PreparedMapUpdateSemanticTaskTarget,
     },
