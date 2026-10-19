@@ -630,10 +630,10 @@ fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
 fn startup_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     let message = payload
         .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "<non-string panic payload>".to_owned());
-    dreamvm_resources::truncate_panic_message(&message).to_owned()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    dreamvm_resources::truncate_panic_message(message).to_owned()
 }
 
 /// Everything `boot_gen_server` produced: a live, mailbox-backed pid
@@ -2424,9 +2424,22 @@ async fn serve_one_facade_owned<G: RawGenServer>(
             };
             let message = classify_system_message(request);
             drop(source);
+            #[derive(Copy, Clone, Eq, PartialEq)]
+            enum SysControlKind {
+                Suspend,
+                Resume,
+                GetStatus,
+                Other,
+            }
+            let control_kind = match &message {
+                raw::SystemMessage::Suspend => SysControlKind::Suspend,
+                raw::SystemMessage::Resume => SysControlKind::Resume,
+                raw::SystemMessage::GetStatus => SysControlKind::GetStatus,
+                _ => SysControlKind::Other,
+            };
             let reply = {
                 let mut context = raw::Context::new(&state.reply_router);
-                G::handle_sys(state.inner, message.clone(), &mut context)
+                G::handle_sys(state.inner, message, &mut context)
             };
             if !state.reply_router.native_home_is_live() {
                 let inner = match reply {
@@ -2442,9 +2455,9 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                     reply_router: state.reply_router,
                 });
             }
-            match &message {
-                raw::SystemMessage::Suspend => *suspended = true,
-                raw::SystemMessage::Resume => *suspended = false,
+            match control_kind {
+                SysControlKind::Suspend => *suspended = true,
+                SysControlKind::Resume => *suspended = false,
                 _ => {}
             }
             match reply {
@@ -2470,7 +2483,7 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                     })
                 }
                 raw::SysReply::Ignore { state: inner } => {
-                    if matches!(message, raw::SystemMessage::GetStatus) {
+                    if control_kind == SysControlKind::GetStatus {
                         let state = FacadeState {
                             inner,
                             reply_router: state.reply_router,
@@ -2495,8 +2508,8 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                         };
                     }
                     if matches!(
-                        message,
-                        raw::SystemMessage::Suspend | raw::SystemMessage::Resume
+                        control_kind,
+                        SysControlKind::Suspend | SysControlKind::Resume
                     ) {
                         let _ = tx.reply_term(from, Atom::known("ok"));
                     } else {

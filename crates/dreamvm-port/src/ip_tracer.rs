@@ -133,6 +133,61 @@ enum QueuedFrame {
     Drop(u32),
 }
 
+/// Wire bytes for a queued trace message, either heap-allocated for arbitrary
+/// binary payloads or inline for fixed 5-byte drop notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TraceWire {
+    Heap(Vec<u8>),
+    Inline([u8; 5]),
+}
+
+impl TraceWire {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes.as_slice(),
+            Self::Inline(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(bytes) => bytes.as_mut_slice(),
+            Self::Inline(bytes) => bytes.as_mut_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for TraceWire {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for TraceWire {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq<[u8]> for TraceWire {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<[u8; 5]> for TraceWire {
+    fn eq(&self, other: &[u8; 5]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for TraceWire {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// A framed queue record and the next byte to write.
 ///
 /// OTP carries the same cursor as `TraceIpMessage::written` and resumes at
@@ -140,7 +195,7 @@ enum QueuedFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraceIpMessage {
     frame: QueuedFrame,
-    wire: Vec<u8>,
+    wire: TraceWire,
     written: usize,
 }
 
@@ -156,27 +211,27 @@ impl TraceIpMessage {
         payload[1..5].copy_from_slice(&put_be32(payload_len as u32));
         Ok(Self {
             frame: QueuedFrame::Binary,
-            wire: payload,
+            wire: TraceWire::Heap(payload),
             written: 0,
         })
     }
 
-    fn into_unframed_payload(mut self) -> Vec<u8> {
+    fn into_unframed_payload(self) -> Vec<u8> {
         debug_assert!(matches!(self.frame, QueuedFrame::Binary));
         debug_assert_eq!(self.written, 0);
-        let len = self.wire.len() - 5;
-        self.wire.copy_within(5.., 0);
-        self.wire.truncate(len);
-        self.wire
+        let TraceWire::Heap(mut wire) = self.wire else {
+            unreachable!();
+        };
+        let len = wire.len() - 5;
+        wire.copy_within(5.., 0);
+        wire.truncate(len);
+        wire
     }
 
     fn try_drop() -> Option<Self> {
-        let mut wire = Vec::new();
-        wire.try_reserve_exact(5).ok()?;
-        wire.extend_from_slice(&frame_drop(1));
         Some(Self {
             frame: QueuedFrame::Drop(1),
-            wire,
+            wire: TraceWire::Inline(frame_drop(1)),
             written: 0,
         })
     }
@@ -315,7 +370,10 @@ pub(crate) struct PreparedEncodedIpTrace {
 
 impl PreparedEncodedIpTrace {
     pub(crate) fn complete_trace_suffix(&mut self, original_len: usize, suffix: &[u8]) -> bool {
-        let prefix = self.binary.wire.len() - original_len;
+        let TraceWire::Heap(wire) = &mut self.binary.wire else {
+            unreachable!();
+        };
+        let prefix = wire.len() - original_len;
         let length = prefix
             .checked_add(suffix.len())
             .expect("admitted trace length")
@@ -328,12 +386,12 @@ impl PreparedEncodedIpTrace {
             "the original trace has not been published"
         );
         assert!(
-            prefix + suffix.len() <= self.binary.wire.capacity(),
+            prefix + suffix.len() <= wire.capacity(),
             "clock capacity precedes the effect"
         );
-        self.binary.wire.truncate(prefix);
-        self.binary.wire.extend_from_slice(suffix);
-        self.binary.wire[1..5].copy_from_slice(&put_be32(length));
+        wire.truncate(prefix);
+        wire.extend_from_slice(suffix);
+        wire[1..5].copy_from_slice(&put_be32(length));
         true
     }
 

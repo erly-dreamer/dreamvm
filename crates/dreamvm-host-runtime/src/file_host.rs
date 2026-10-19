@@ -528,30 +528,34 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             return 1;
         }
 
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum SuffixAction {
+            Keep,
+            Discard,
+        }
+
         let mut messages = 0u32;
-        let mut still_live = Vec::with_capacity(self.devices.len());
-        let mut devices = std::mem::take(&mut self.devices).into_iter();
-        while let Some(pid) = devices.next() {
-            let resident = match context.mailbox_is_resident(&pid) {
+        let mut action = None;
+        self.devices.retain(|pid| {
+            if let Some(action) = action {
+                return action == SuffixAction::Keep;
+            }
+            let resident = match context.mailbox_is_resident(pid) {
                 Ok(resident) => resident,
                 Err(_) => {
-                    still_live.push(pid);
-                    still_live.extend(devices);
-                    self.devices = still_live;
-                    return messages;
+                    action = Some(SuffixAction::Keep);
+                    return true;
                 }
             };
             if !resident {
-                continue;
+                return false;
             }
             loop {
-                let taken = match context.take_mailbox_message(&pid) {
+                let taken = match context.take_mailbox_message(pid) {
                     Ok(taken) => taken,
                     Err(_) => {
-                        still_live.push(pid);
-                        still_live.extend(devices);
-                        self.devices = still_live;
-                        return messages;
+                        action = Some(SuffixAction::Keep);
+                        return true;
                     }
                 };
                 let Some((message, token)) = taken else {
@@ -570,20 +574,17 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                         settlement: Some(settlement),
                         settled: false,
                     });
-                    still_live.push(pid);
-                    still_live.extend(devices);
-                    self.devices = still_live;
-                    return messages;
+                    action = Some(SuffixAction::Keep);
+                    return true;
                 }
                 if self.device_msg_tx.send((pid.clone(), message)).is_err() {
                     self.closed = true;
-                    self.devices = still_live;
-                    return messages;
+                    action = Some(SuffixAction::Discard);
+                    return false;
                 }
             }
-            still_live.push(pid);
-        }
-        self.devices = still_live;
+            true
+        });
         messages
     }
 
@@ -913,7 +914,11 @@ fn serve_gen_call(
     // host correctly surfaces substrate failures, but DREAM's VM-wide process
     // cap is a BEAM-visible resource result: OTP file:open/2 specifies
     // `{error, system_limit}` when file_io_server cannot create its process.
-    let reply_envelope = envelope.clone();
+    let reply_envelope = GenCallEnvelope {
+        from_pid: envelope.from_pid.clone(),
+        tag: envelope.tag.clone(),
+        request: erly_etf::Term::Nil,
+    };
     let Some(prepared) = host.prepare_event(SubstrateEvent::GenCall { envelope }) else {
         return;
     };

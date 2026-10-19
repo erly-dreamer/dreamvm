@@ -5092,6 +5092,63 @@ struct SelectedCompileRootState {
 impl Decode for SelectedCompileRoot {
     type State = SelectedCompileRootState;
 
+    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
+        enum RootVisitor {
+            Start,
+            Tuple { arity: usize },
+        }
+
+        impl OwnedTermBoundedVisitor for RootVisitor {
+            type Error = SelectedCompileRoot;
+
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+                match self {
+                    Self::Start => match event {
+                        OwnedTermBoundedVisitEvent::Nil => Err(SelectedCompileRoot::Nil),
+                        OwnedTermBoundedVisitEvent::BeginCons => Err(SelectedCompileRoot::Cons),
+                        OwnedTermBoundedVisitEvent::BeginTuple { arity: 0 } => {
+                            Err(SelectedCompileRoot::UntaggedTuple)
+                        }
+                        OwnedTermBoundedVisitEvent::BeginTuple { arity } => {
+                            *self = Self::Tuple { arity };
+                            Ok(())
+                        }
+                        _ => Err(SelectedCompileRoot::Other),
+                    },
+                    Self::Tuple { arity } => match event {
+                        OwnedTermBoundedVisitEvent::Atom(tag) => {
+                            Err(SelectedCompileRoot::Tagged { tag, arity: *arity })
+                        }
+                        _ => Err(SelectedCompileRoot::UntaggedTuple),
+                    },
+                }
+            }
+        }
+
+        let mut visitor = RootVisitor::Start;
+        let mut cursor = OwnedTermVisitCursor::new(source.clone());
+        loop {
+            match cursor.resume(&mut visitor, 1) {
+                Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
+                Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                    if cursor.reserve_work_capacity(required).is_err() {
+                        return Some(Err(OwnedDecodeRejection::Storage));
+                    }
+                }
+                Err(failure) => match failure.rejection {
+                    OwnedTermVisitCursorRejection::Visitor(value) => {
+                        return Some(Ok(value));
+                    }
+                    OwnedTermVisitCursorRejection::Storage => {
+                        return Some(Err(OwnedDecodeRejection::Storage));
+                    }
+                    _ => return Some(Err(OwnedDecodeRejection::Projection)),
+                },
+                _ => return Some(Err(OwnedDecodeRejection::Projection)),
+            }
+        }
+    }
+
     fn begin_decode(
         _document: &SelectedTermDocument,
         root: SelectedNodeId,

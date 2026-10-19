@@ -363,7 +363,11 @@ fn command_directory_targets(
 }
 
 fn command_entry_path(directory: &Path, name: &str) -> PathBuf {
-    directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    if std::env::consts::EXE_SUFFIX.is_empty() {
+        directory.join(name)
+    } else {
+        directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
 }
 
 #[cfg(unix)]

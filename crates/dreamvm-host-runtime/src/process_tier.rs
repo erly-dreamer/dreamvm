@@ -145,37 +145,45 @@ enum InitAckSender {
     Async(tokio::sync::oneshot::Sender<InitAck>),
 }
 
+struct AckLatchState {
+    sender: Mutex<Option<InitAckSender>>,
+    runtime: std::sync::OnceLock<Arc<dreamvm_sched::ResidentRuntime>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct AckLatch {
-    sender: std::sync::Arc<Mutex<Option<InitAckSender>>>,
-    runtime: std::sync::Arc<std::sync::OnceLock<Arc<dreamvm_sched::ResidentRuntime>>>,
+    inner: std::sync::Arc<AckLatchState>,
 }
 
 impl AckLatch {
     pub(crate) fn new(tx: StdSender<InitAck>) -> Self {
         Self {
-            sender: std::sync::Arc::new(Mutex::new(Some(InitAckSender::Blocking(tx)))),
-            runtime: std::sync::Arc::new(std::sync::OnceLock::new()),
+            inner: std::sync::Arc::new(AckLatchState {
+                sender: Mutex::new(Some(InitAckSender::Blocking(tx))),
+                runtime: std::sync::OnceLock::new(),
+            }),
         }
     }
 
     pub(crate) fn new_async(tx: tokio::sync::oneshot::Sender<InitAck>) -> Self {
         Self {
-            sender: std::sync::Arc::new(Mutex::new(Some(InitAckSender::Async(tx)))),
-            runtime: std::sync::Arc::new(std::sync::OnceLock::new()),
+            inner: std::sync::Arc::new(AckLatchState {
+                sender: Mutex::new(Some(InitAckSender::Async(tx))),
+                runtime: std::sync::OnceLock::new(),
+            }),
         }
     }
 
     pub(crate) fn bind_runtime(&self, runtime: Arc<dreamvm_sched::ResidentRuntime>) {
         assert!(
-            self.runtime.set(runtime).is_ok(),
+            self.inner.runtime.set(runtime).is_ok(),
             "one init latch binds one exact resident runtime"
         );
     }
 
     /// Fire the ACK if it has not fired yet; a no-op otherwise.
     fn fire(&self, ack: InitAck) -> bool {
-        if let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() {
+        if let Some(tx) = self.inner.sender.lock().expect("ack latch poisoned").take() {
             return match tx {
                 InitAckSender::Blocking(tx) => tx.send(ack).is_ok(),
                 InitAckSender::Async(tx) => tx.send(ack).is_ok(),
@@ -188,10 +196,10 @@ impl AckLatch {
         &self,
         source: SelectedNativeExitSource,
     ) -> Result<(), SelectedNativeExitSource> {
-        let Some(runtime) = self.runtime.get() else {
+        let Some(runtime) = self.inner.runtime.get() else {
             return Err(source);
         };
-        let mut sender = self.sender.lock().expect("ack latch poisoned");
+        let mut sender = self.inner.sender.lock().expect("ack latch poisoned");
         let Some(tx) = sender.take() else {
             return Err(source);
         };
@@ -219,10 +227,10 @@ impl AckLatch {
     }
 
     fn fail_factory(&self, message: String) -> bool {
-        let Some(runtime) = self.runtime.get() else {
+        let Some(runtime) = self.inner.runtime.get() else {
             return false;
         };
-        let mut sender = self.sender.lock().expect("ack latch poisoned");
+        let mut sender = self.inner.sender.lock().expect("ack latch poisoned");
         let Some(tx) = sender.take() else {
             return false;
         };
@@ -255,21 +263,22 @@ impl AckLatch {
     }
 
     async fn wait_startup_ready(&self) -> bool {
-        let Some(runtime) = self.runtime.get() else {
+        let Some(runtime) = self.inner.runtime.get() else {
             return false;
         };
         runtime.wait_startup_ready().await
     }
 
     fn wait_startup_ready_blocking(&self) -> bool {
-        let Some(runtime) = self.runtime.get() else {
+        let Some(runtime) = self.inner.runtime.get() else {
             return false;
         };
         runtime.wait_startup_ready_blocking()
     }
 
     fn startup_ready_now(&self) -> Option<bool> {
-        self.runtime
+        self.inner
+            .runtime
             .get()
             .and_then(|runtime| runtime.startup_ready_now())
     }
@@ -360,6 +369,18 @@ pub(crate) fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
     };
     retire_native_home_value(payload);
     message
+}
+
+/// Render a caught panic payload to a bounded `String` without cloning the full un-truncated string.
+pub(crate) fn bounded_payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    let bounded = dreamvm_resources::truncate_panic_message(message).to_owned();
+    retire_native_home_value(payload);
+    bounded
 }
 
 // ---------------------------------------------------------------------------

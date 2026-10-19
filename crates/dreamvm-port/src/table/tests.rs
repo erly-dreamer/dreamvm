@@ -1537,12 +1537,13 @@ fn selected_open_identity_and_host_remain_private_until_commit() {
         .expect("selected port close")
         .expect("live selected port");
     assert!(!live_on_sibling.selected_port_is_live(key));
-    assert_eq!(live_on_sibling.selected_port_count(), 0);
-    assert!(
+    assert_eq!(live_on_sibling.selected_port_count(), 1);
+    assert_eq!(
         live_on_sibling
             .selected_port_identities()
             .unwrap()
-            .is_empty()
+            .as_slice(),
+        std::slice::from_ref(&port)
     );
     assert_eq!(
         live_on_sibling.selected_port_home(&port, &table.identity_domain),
@@ -1566,6 +1567,13 @@ fn selected_open_identity_and_host_remain_private_until_commit() {
     closed
         .retire_port_data()
         .expect("same exact cleanup token retires the Closing row");
+    assert_eq!(live_on_sibling.selected_port_count(), 0);
+    assert!(
+        live_on_sibling
+            .selected_port_identities()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         live_on_sibling.selected_port_name_home(&port, &table.identity_domain),
         None

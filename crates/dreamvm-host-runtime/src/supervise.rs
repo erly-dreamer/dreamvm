@@ -19,7 +19,6 @@ use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{
     ResidentHostEffects, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
-use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
 
@@ -224,9 +223,13 @@ where
                     // Bound the payload so a runaway panic message cannot bloat
                     // the log line or the exit reason (the same 256-byte cap the
                     // native-process tier's `{rust_panic, Msg}` exit applies).
-                    let payload = dreamvm_resources::RustPanicMessage::new(&payload_string(
-                        join_err.into_panic(),
-                    ));
+                    let panic_payload = join_err.into_panic();
+                    let message = panic_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("<non-string panic payload>");
+                    let payload = dreamvm_resources::RustPanicMessage::new(message);
                     report(&HostTaskPanic {
                         service,
                         payload: payload.clone(),
@@ -285,19 +288,6 @@ fn report(panic: &HostTaskPanic) {
     );
     #[cfg(test)]
     test_hook::notify(panic);
-}
-
-/// Render a caught panic payload to a `String`. Rust panic payloads are
-/// `&'static str` or `String` for the common `panic!` macros; anything else
-/// gets a placeholder.
-fn payload_string(payload: Box<dyn Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "<non-string panic payload>".to_owned()
-    }
 }
 
 /// A process-global sink that lets a test observe [`report`] without installing

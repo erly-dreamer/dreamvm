@@ -73,16 +73,16 @@ pub(super) fn drive_selected_task_bridge_delivery<T: Decode>(
 }
 
 #[cfg(feature = "beam")]
-pub(super) struct ProcessApplyCancellation {
-    mailbox: Arc<NativeMailbox>,
-    effects: RuntimeHostEffects,
-    pid: DreamPid,
+pub(super) struct ProcessApplyCancellation<'a> {
+    mailbox: &'a NativeMailbox,
+    effects: &'a RuntimeHostEffects,
+    pid: &'a DreamPid,
     generation: u64,
     armed: bool,
 }
 
 #[cfg(feature = "beam")]
-impl Drop for ProcessApplyCancellation {
+impl Drop for ProcessApplyCancellation<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.mailbox.close();
@@ -157,13 +157,13 @@ pub(super) struct NativeReceiveRequest {
     waker: Option<std::task::Waker>,
 }
 
-pub(super) struct NativeReceiveGuard {
-    mailbox: Arc<NativeMailbox>,
-    effects: RuntimeHostEffects,
+pub(super) struct NativeReceiveGuard<'a> {
+    mailbox: &'a NativeMailbox,
+    effects: &'a RuntimeHostEffects,
     generation: u64,
 }
 
-impl Drop for NativeReceiveGuard {
+impl Drop for NativeReceiveGuard<'_> {
     fn drop(&mut self) {
         let retired = {
             let mut state = self
@@ -184,7 +184,7 @@ impl Drop for NativeReceiveGuard {
         // Owned delivery retirement and arbitrary resource destructors run
         // outside the endpoint lock. Owner service cancels source preparation.
         retire_native_home_value(retired);
-        self.mailbox.prompt_owner(&self.effects);
+        self.mailbox.prompt_owner(self.effects);
     }
 }
 
@@ -360,13 +360,13 @@ impl NativeMailbox {
         result
     }
 
-    fn begin_receive(
-        self: &Arc<Self>,
-        effects: &RuntimeHostEffects,
+    fn begin_receive<'a>(
+        self: &'a Arc<Self>,
+        effects: &'a RuntimeHostEffects,
         timeout: Option<Duration>,
         probe: bool,
         purpose: NativeReceivePurpose,
-    ) -> Result<(NativeReceiveGuard, Option<std::time::Instant>), RecvTimeout> {
+    ) -> Result<(NativeReceiveGuard<'a>, Option<std::time::Instant>), RecvTimeout> {
         let (generation, deadline) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             if state.closed {
@@ -395,8 +395,8 @@ impl NativeMailbox {
             (generation, deadline)
         };
         let guard = NativeReceiveGuard {
-            mailbox: Arc::clone(self),
-            effects: effects.clone(),
+            mailbox: self,
+            effects,
             generation,
         };
         Ok((guard, deadline))
@@ -445,17 +445,17 @@ impl NativeMailbox {
     }
 
     #[cfg(feature = "beam")]
-    fn dispatch_apply(
-        self: &Arc<Self>,
-        effects: &RuntimeHostEffects,
-        pid: &DreamPid,
+    fn dispatch_apply<'a>(
+        self: &'a Arc<Self>,
+        effects: &'a RuntimeHostEffects,
+        pid: &'a DreamPid,
         target: dreamvm_node_substrate::ProcessApplyTarget,
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> Result<
         (
             tokio::sync::oneshot::Receiver<dreamvm_node_substrate::ProcessApplyResult>,
-            ProcessApplyCancellation,
+            ProcessApplyCancellation<'a>,
         ),
         dreamvm_node_substrate::ProcessApplyError,
     > {
@@ -490,9 +490,9 @@ impl NativeMailbox {
             })
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         let cancellation = ProcessApplyCancellation {
-            mailbox: Arc::clone(self),
-            effects: effects.clone(),
-            pid: pid.clone(),
+            mailbox: self,
+            effects,
+            pid,
             generation,
             armed: true,
         };

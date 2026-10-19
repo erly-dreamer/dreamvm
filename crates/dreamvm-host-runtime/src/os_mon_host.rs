@@ -190,11 +190,7 @@ fn clear_alarm(context: &mut Context<'_>, id: EtfTerm) {
 
 fn disk_config(monitor: &OsMonitorState) -> (u64, i64) {
     (
-        monitor
-            .disksup_check_interval_ms()
-            .to_string()
-            .parse::<u64>()
-            .unwrap_or(u64::MAX),
+        u64::try_from(&monitor.disksup_check_interval_ms()).unwrap_or(u64::MAX),
         monitor.disksup_almost_full_percent(),
     )
 }
@@ -202,16 +198,8 @@ fn disk_config(monitor: &OsMonitorState) -> (u64, i64) {
 fn mem_config(monitor: &OsMonitorState) -> (bool, u64, u64, f64, f64) {
     (
         monitor.memsup_system_only(),
-        monitor
-            .memsup_check_interval_ms()
-            .to_string()
-            .parse::<u64>()
-            .unwrap_or(u64::MAX),
-        monitor
-            .memsup_helper_timeout_seconds()
-            .to_string()
-            .parse::<u64>()
-            .unwrap_or(u64::MAX / 1_000),
+        u64::try_from(&monitor.memsup_check_interval_ms()).unwrap_or(u64::MAX),
+        u64::try_from(&monitor.memsup_helper_timeout_seconds()).unwrap_or(u64::MAX / 1_000),
         monitor.sysmem_high_watermark(),
         monitor.procmem_high_watermark(),
     )
@@ -495,10 +483,7 @@ impl GenServer for DiskSup {
     fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
         let config = OsMonitorConfig::default();
         Ok(DiskState {
-            interval_ms: config
-                .disksup_check_interval_ms
-                .to_string()
-                .parse::<u64>()
+            interval_ms: u64::try_from(&config.disksup_check_interval_ms)
                 .expect("default disksup interval fits u64"),
             threshold_percent: config.disksup_almost_full_percent,
             cached: disksup_disk_data_from(&[]),
@@ -785,15 +770,9 @@ impl GenServer for MemSup {
         let config = OsMonitorConfig::default();
         Ok(MemState {
             system_only: config.memsup_system_only,
-            interval_ms: config
-                .memsup_check_interval_ms
-                .to_string()
-                .parse::<u64>()
+            interval_ms: u64::try_from(&config.memsup_check_interval_ms)
                 .expect("default memsup interval fits u64"),
-            helper_timeout_seconds: config
-                .memsup_helper_timeout_seconds
-                .to_string()
-                .parse::<u64>()
+            helper_timeout_seconds: u64::try_from(&config.memsup_helper_timeout_seconds)
                 .expect("default helper timeout fits u64"),
             system_watermark: config.sysmem_high_watermark,
             process_watermark: config.procmem_high_watermark,

@@ -1496,7 +1496,7 @@ pub trait CallSet<S> {
         state: S,
         request: OwnedTerm,
         reply: TypedReplyContext,
-    ) -> Pin<Box<dyn Future<Output = TypedCallDispatch<S>> + Send + 'static>>
+    ) -> TypedCallDispatch<S>
     where
         S: Send + 'static;
 }
@@ -1516,28 +1516,26 @@ where
         mut state: S,
         request: OwnedTerm,
         reply_context: TypedReplyContext,
-    ) -> Pin<Box<dyn Future<Output = TypedCallDispatch<S>> + Send + 'static>>
+    ) -> TypedCallDispatch<S>
     where
         S: Send + 'static,
     {
-        Box::pin(async move {
-            let (source, request) = match decode_selected_owned::<R>(request) {
-                Ok(decoded) => decoded,
-                Err(request) => {
-                    return TypedCallDispatch::Unmatched {
-                        state,
-                        reply: reply_context,
-                        request,
-                    };
-                }
-            };
-            let callback_reply = {
-                let mut context = ServiceContext::new(&reply_context.router);
-                <S as HandleCall<R>>::handle_call(&mut state, request, &mut context)
-            };
-            drop(source);
-            dispatch_call_reply(callback_reply, state, reply_context)
-        })
+        let (source, request) = match decode_selected_owned::<R>(request) {
+            Ok(decoded) => decoded,
+            Err(request) => {
+                return TypedCallDispatch::Unmatched {
+                    state,
+                    reply: reply_context,
+                    request,
+                };
+            }
+        };
+        let callback_reply = {
+            let mut context = ServiceContext::new(&reply_context.router);
+            <S as HandleCall<R>>::handle_call(&mut state, request, &mut context)
+        };
+        drop(source);
+        dispatch_call_reply(callback_reply, state, reply_context)
     }
 }
 
@@ -1552,24 +1550,22 @@ where
         mut state: S,
         request: OwnedTerm,
         reply_context: TypedReplyContext,
-    ) -> Pin<Box<dyn Future<Output = TypedCallDispatch<S>> + Send + 'static>>
+    ) -> TypedCallDispatch<S>
     where
         S: Send + 'static,
     {
-        Box::pin(async move {
-            let (source, request) = match decode_selected_owned::<Head>(request) {
-                Ok(decoded) => decoded,
-                Err(request) => {
-                    return Tail::dispatch_owned(state, request, reply_context).await;
-                }
-            };
-            let callback_reply = {
-                let mut context = ServiceContext::new(&reply_context.router);
-                <S as HandleCall<Head>>::handle_call(&mut state, request, &mut context)
-            };
-            drop(source);
-            dispatch_call_reply(callback_reply, state, reply_context)
-        })
+        let (source, request) = match decode_selected_owned::<Head>(request) {
+            Ok(decoded) => decoded,
+            Err(request) => {
+                return Tail::dispatch_owned(state, request, reply_context);
+            }
+        };
+        let callback_reply = {
+            let mut context = ServiceContext::new(&reply_context.router);
+            <S as HandleCall<Head>>::handle_call(&mut state, request, &mut context)
+        };
+        drop(source);
+        dispatch_call_reply(callback_reply, state, reply_context)
     }
 }
 
@@ -1578,17 +1574,15 @@ impl<S> CallSet<S> for NoMessage {
         state: S,
         request: OwnedTerm,
         reply: TypedReplyContext,
-    ) -> Pin<Box<dyn Future<Output = TypedCallDispatch<S>> + Send + 'static>>
+    ) -> TypedCallDispatch<S>
     where
         S: Send + 'static,
     {
-        Box::pin(async move {
-            TypedCallDispatch::Unmatched {
-                state,
-                reply,
-                request,
-            }
-        })
+        TypedCallDispatch::Unmatched {
+            state,
+            reply,
+            request,
+        }
     }
 }
 
@@ -2377,8 +2371,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     router: reply_router.clone(),
                     reply_to: from,
                 },
-            )
-            .await;
+            );
             let dispatch = match dispatch {
                 TypedCallDispatch::Unmatched {
                     state: mut foreign,

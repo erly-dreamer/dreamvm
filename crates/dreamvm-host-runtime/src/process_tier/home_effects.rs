@@ -53,17 +53,17 @@ pub(crate) fn duration_to_relative_ms(duration: Duration) -> u64 {
 /// The scheduler keeps the prepared timer off-wheel while this guard is armed.
 /// Normal completion queues commit and disarms immediately before returning
 /// the reference; every earlier drop queues cancellation instead.
-pub(super) struct TimerArmCancellationGuard {
-    host_op_tx: RuntimeHostEffects,
+pub(super) struct TimerArmCancellationGuard<'a> {
+    host_op_tx: &'a RuntimeHostEffects,
 
-    subject: DreamPid,
+    subject: &'a DreamPid,
     reference: Option<DreamRef>,
 }
 
-impl TimerArmCancellationGuard {
+impl<'a> TimerArmCancellationGuard<'a> {
     pub(super) fn new(
-        host_op_tx: RuntimeHostEffects,
-        subject: DreamPid,
+        host_op_tx: &'a RuntimeHostEffects,
+        subject: &'a DreamPid,
         reference: DreamRef,
     ) -> Self {
         Self {
@@ -78,7 +78,7 @@ impl TimerArmCancellationGuard {
     }
 }
 
-impl Drop for TimerArmCancellationGuard {
+impl Drop for TimerArmCancellationGuard<'_> {
     fn drop(&mut self) {
         let Some(reference) = self.reference.take() else {
             return;
@@ -281,6 +281,7 @@ where
         let mailbox = Arc::clone(&context.mailbox);
         let accounting = context
             .ack
+            .inner
             .runtime
             .get()
             .and_then(|runtime| runtime.allocation_context())

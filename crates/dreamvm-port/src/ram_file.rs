@@ -88,6 +88,74 @@ const RAM_FILE_RESP_DATA: u8 = 2;
 /// Reply code: a single 32-bit number (`<<N:32>>`).
 const RAM_FILE_RESP_NUMBER: u8 = 3;
 
+/// Compact inline representation for RAM file reply heads (up to 7 bytes).
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub struct RamReplyHead {
+    bytes: [u8; 7],
+    len: u8,
+}
+
+impl RamReplyHead {
+    /// Create an empty reply head.
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 7],
+            len: 0,
+        }
+    }
+
+    /// Construct a reply head from a byte slice (at most 7 bytes).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slice.len() > 7`.
+    pub fn from_slice(slice: &[u8]) -> Self {
+        assert!(slice.len() <= 7, "reply head cannot exceed 7 bytes");
+        let mut bytes = [0; 7];
+        bytes[..slice.len()].copy_from_slice(slice);
+        Self {
+            bytes,
+            len: slice.len() as u8,
+        }
+    }
+
+    /// View the reply head bytes as a slice.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
+impl std::ops::Deref for RamReplyHead {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for RamReplyHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq<[u8]> for RamReplyHead {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<Vec<u8>> for RamReplyHead {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<RamReplyHead> for Vec<u8> {
+    fn eq(&self, other: &RamReplyHead) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// A queued reply to be delivered to the port owner as `{Port, {data, Reply}}`.
 ///
 /// The reply head bytes are always delivered as a list (matching
@@ -100,7 +168,7 @@ const RAM_FILE_RESP_NUMBER: u8 = 3;
 pub struct RamReply {
     /// The leading bytes (reply code plus any fixed-width header), always a
     /// list head.
-    pub head: Vec<u8>,
+    pub head: RamReplyHead,
     /// The variable-length data tail, delivered as the binary improper-list
     /// tail in binary mode or as list elements in list mode.
     pub binary_tail: Option<Vec<u8>>,
@@ -110,18 +178,24 @@ impl RamReply {
     /// An OK reply (`[0]`).
     fn ok() -> Self {
         RamReply {
-            head: vec![RAM_FILE_RESP_OK],
+            head: RamReplyHead::from_slice(&[RAM_FILE_RESP_OK]),
             binary_tail: None,
         }
     }
 
     /// An error reply: `[1 | "posixname"]` (the error name as list bytes).
     fn error(name: &str) -> Self {
-        let mut head = Vec::with_capacity(1 + name.len());
-        head.push(RAM_FILE_RESP_ERROR);
-        head.extend_from_slice(name.as_bytes());
+        let mut bytes = [0u8; 7];
+        bytes[0] = RAM_FILE_RESP_ERROR;
+        let name_bytes = name.as_bytes();
+        let len = 1 + name_bytes.len();
+        debug_assert!(len <= 7);
+        bytes[1..len].copy_from_slice(name_bytes);
         RamReply {
-            head,
+            head: RamReplyHead {
+                bytes,
+                len: len as u8,
+            },
             binary_tail: None,
         }
     }
@@ -130,7 +204,10 @@ impl RamReply {
     fn number(n: i64) -> Self {
         let v = (n as u32).to_be_bytes();
         RamReply {
-            head: vec![RAM_FILE_RESP_NUMBER, v[0], v[1], v[2], v[3]],
+            head: RamReplyHead {
+                bytes: [RAM_FILE_RESP_NUMBER, v[0], v[1], v[2], v[3], 0, 0],
+                len: 5,
+            },
             binary_tail: None,
         }
     }
@@ -139,7 +216,10 @@ impl RamReply {
     fn data(bytes: Vec<u8>) -> Self {
         let s = (bytes.len() as u32).to_be_bytes();
         RamReply {
-            head: vec![RAM_FILE_RESP_DATA, s[0], s[1], s[2], s[3]],
+            head: RamReplyHead {
+                bytes: [RAM_FILE_RESP_DATA, s[0], s[1], s[2], s[3], 0, 0],
+                len: 5,
+            },
             binary_tail: Some(bytes),
         }
     }
@@ -232,7 +312,6 @@ enum PreparedRamFileMutation<'command> {
     Write {
         at: usize,
         data: &'command [u8],
-        needed: usize,
         cursor: Option<usize>,
     },
     Truncate,
@@ -251,17 +330,8 @@ impl PreparedRamFileCommand<'_> {
                 file.buf = buffer;
             }
             PreparedRamFileMutation::Cursor { position } => file.cur = position,
-            PreparedRamFileMutation::Write {
-                at,
-                data,
-                needed,
-                cursor,
-            } => {
-                if needed > file.buf.len() {
-                    file.buf.resize(needed, 0);
-                }
-                file.buf[at..needed].copy_from_slice(data);
-                file.end = file.end.max(needed);
+            PreparedRamFileMutation::Write { at, data, cursor } => {
+                file.write_at(at, data);
                 if let Some(cursor) = cursor {
                     file.cur = cursor;
                 }
@@ -512,7 +582,6 @@ impl RamFilePort {
             PreparedRamFileMutation::Write {
                 at: self.cur,
                 data,
-                needed,
                 cursor: Some(needed),
             },
             reply,
@@ -558,7 +627,6 @@ impl RamFilePort {
             PreparedRamFileMutation::Write {
                 at,
                 data,
-                needed,
                 cursor: None,
             },
             reply,
@@ -710,11 +778,16 @@ impl RamFilePort {
             .len()
             .checked_add(second.len())
             .ok_or(RamFilePrepareError::Storage)?;
-        let mut head = Vec::new();
-        head.try_reserve_exact(capacity)
-            .map_err(|_| RamFilePrepareError::Storage)?;
-        head.extend_from_slice(first);
-        head.extend_from_slice(second);
+        if capacity > 7 {
+            return Err(RamFilePrepareError::Storage);
+        }
+        let mut bytes = [0u8; 7];
+        bytes[..first.len()].copy_from_slice(first);
+        bytes[first.len()..capacity].copy_from_slice(second);
+        let head = RamReplyHead {
+            bytes,
+            len: capacity as u8,
+        };
         Ok(RamReply { head, binary_tail })
     }
 
@@ -917,12 +990,27 @@ impl RamFilePort {
     fn write_at(&mut self, at: usize, data: &[u8]) {
         let needed = at + data.len();
         if needed > self.buf.len() {
-            self.buf.resize(needed, 0);
+            if at > self.buf.len() {
+                self.buf.resize(at, 0);
+            }
+            let overlap = (self.buf.len() - at).min(data.len());
+            if overlap > 0 {
+                self.buf[at..at + overlap].copy_from_slice(&data[..overlap]);
+            }
+            if overlap < data.len() {
+                self.buf.extend_from_slice(&data[overlap..]);
+            }
+        } else {
+            self.buf[at..needed].copy_from_slice(data);
         }
-        self.buf[at..needed].copy_from_slice(data);
         if needed > self.end {
             self.end = needed;
         }
+    }
+
+    /// Drain all queued replies, leaving the queue empty without reallocating.
+    pub fn drain_pending(&mut self) -> std::vec::Drain<'_, RamReply> {
+        self.pending.drain(..)
     }
 
     /// Take all queued replies, leaving the queue empty. Called by the

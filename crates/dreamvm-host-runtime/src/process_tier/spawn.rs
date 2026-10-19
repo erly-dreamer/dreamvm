@@ -23,9 +23,7 @@ pub(super) fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> T
     {
         return match payload.downcast::<SelectedNativeSelfExit>() {
             Ok(_) => TaskFault::AlreadyPublished,
-            Err(payload) => TaskFault::Panic(
-                dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
-            ),
+            Err(payload) => TaskFault::Panic(bounded_payload_string(payload)),
         };
     }
 }
@@ -445,9 +443,7 @@ pub(crate) fn async_spawn_factory(
                     let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
                         Ok(fut) => fut,
                         Err(payload) => {
-                            let message =
-                                dreamvm_resources::truncate_panic_message(&payload_string(payload))
-                                    .to_owned();
+                            let message = bounded_payload_string(payload);
                             tracing::error!(
                                 service,
                                 payload = %message,
@@ -732,6 +728,7 @@ pub(super) fn selected_fiber_exit_completion(
     dreamvm_error::TrapCompletion::Resume(Box::new(SelectedFiberExitResumeRecipe {
         source: source.into_host_send_source(),
         identity_domain: latch
+            .inner
             .runtime
             .get()
             .expect("a completing fiber retains its activated runtime")
@@ -843,8 +840,7 @@ pub(crate) fn prepare_fiber(
                 if !dreamvm_fiber::channel::is_installed() {
                     std::panic::resume_unwind(payload);
                 }
-                let message =
-                    dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
+                let message = bounded_payload_string(payload);
                 tracing::error!(
                     payload = %message,
                     "native fiber panicked; exiting {{rust_panic, Msg}}"

@@ -515,17 +515,16 @@ async fn service_command(
             let _ = reply.send(removed);
         }
         HostCommand::SubscriberDown { pid } => {
-            let owned: Vec<(ErlRef, Atom)> = subscribers
-                .iter()
-                .filter(|(_ref, (owner, _scope))| owner == &pid)
-                .map(|(ref_, (_owner, scope))| (ref_.clone(), scope.clone()))
-                .collect();
-            for (ref_, scope) in owned {
-                subscribers.remove(&ref_);
-                if let Some(state) = scopes.get_mut(&scope) {
-                    let _ = state.pg.demonitor(&mut state.tx, ref_);
+            subscribers.retain(|ref_, (owner, scope)| {
+                if owner == &pid {
+                    if let Some(state) = scopes.get_mut(scope) {
+                        let _ = state.pg.demonitor(&mut state.tx, ref_.clone());
+                    }
+                    false
+                } else {
+                    true
                 }
-            }
+            });
         }
         HostCommand::GetMembers {
             scope,

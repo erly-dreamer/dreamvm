@@ -1066,22 +1066,26 @@ impl PreparedPortReadEpisode {
         if !self.output.is_empty() || self.complete {
             return Ok(());
         }
-        let step = framing.prepare(&self.raw, self.cursor, self.terminal, self.started)?;
+        let mut step = framing.prepare(&self.raw, self.cursor, self.terminal, self.started)?;
         if step.message.is_some() {
             self.output.try_reserve_exact(1).map_err(|_| ())?;
         }
         // All output and next-state storage admits while both original sources
         // remain unchanged. These byte-only owners have no user destructors.
-        *framing = step.next;
-        self.cursor = step.cursor;
-        if let Some(message) = step.message {
+        let cursor = step.cursor;
+        let message = step.message.take();
+        let complete = step.complete;
+        let input_bytes = step.input_bytes;
+        step.commit(framing);
+        self.cursor = cursor;
+        if let Some(message) = message {
             self.output.push(message);
         }
-        self.complete = step.complete;
+        self.complete = complete;
         self.started = true;
         let (bytes, io) = self.accounting.as_ref().expect("original read accounting");
-        bytes.fetch_add(step.input_bytes as u64, Ordering::Relaxed);
-        io.record_input(step.input_bytes);
+        bytes.fetch_add(input_bytes as u64, Ordering::Relaxed);
+        io.record_input(input_bytes);
         Ok(())
     }
 

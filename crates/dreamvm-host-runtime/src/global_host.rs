@@ -219,24 +219,24 @@ pub fn install_global_host(
 /// cluster-protocol clauses (`{registrar, Fun}`, `get_known`, `sync`,
 /// high-level-trace, ...) are not decoded here; see the module doc's
 /// "deferred" note.
-enum GlobalRequest {
+enum GlobalRequest<'a> {
     /// `{register, Name, Pid}` (or the OTP `{register, Name, Pid, Method}` form,
     /// whose `Method` resolver is the local-node-irrelevant cluster-collision
     /// callback -- ignored here). Reply: `yes` on success, `no` on conflict.
     Register { name: EtfTerm, pid: ErlPid },
     /// `{unregister, Name}`. Reply: `ok` (idempotent).
-    Unregister { name: EtfTerm },
+    Unregister { name: &'a EtfTerm },
     /// `{whereis_name, Name}` -- DREAM's gen_call form of OTP's ETS-direct
     /// `global:whereis_name/1`. Reply: the pid, or `undefined`.
-    WhereisName { name: EtfTerm },
+    WhereisName { name: &'a EtfTerm },
     /// `{send, Name, Msg}` -- the `global:send/2` route-to-registered-name op.
     /// Reply: the pid the message was routed to, or `undefined` if the name has
     /// no live registered pid (the caller's `global:send/2` then exits
     /// `{badarg, {Name, Msg}}`, matching OTP).
-    Send { name: EtfTerm, msg: EtfTerm },
+    Send { name: &'a EtfTerm, msg: &'a EtfTerm },
 }
 
-impl GlobalRequest {
+impl<'a> GlobalRequest<'a> {
     /// Decode a `'$gen_call'` request payload into a [`GlobalRequest`].
     ///
     /// Returns `None` for any shape this local host does not serve (the
@@ -244,7 +244,7 @@ impl GlobalRequest {
     /// `{error, not_supported}` so the caller's `gen_server:call` resolves
     /// rather than hanging, and the unsupported surface stays visible (never a
     /// silent drop).
-    fn decode(request: &EtfTerm) -> Option<Self> {
+    fn decode(request: &'a EtfTerm) -> Option<Self> {
         let EtfTerm::Tuple(elems) = request else {
             return None;
         };
@@ -262,15 +262,11 @@ impl GlobalRequest {
                     pid: pid.clone(),
                 })
             }
-            ("unregister", 2) => Some(GlobalRequest::Unregister {
-                name: elems[1].clone(),
-            }),
-            ("whereis_name", 2) => Some(GlobalRequest::WhereisName {
-                name: elems[1].clone(),
-            }),
+            ("unregister", 2) => Some(GlobalRequest::Unregister { name: &elems[1] }),
+            ("whereis_name", 2) => Some(GlobalRequest::WhereisName { name: &elems[1] }),
             ("send", 3) => Some(GlobalRequest::Send {
-                name: elems[1].clone(),
-                msg: elems[2].clone(),
+                name: &elems[1],
+                msg: &elems[2],
             }),
             _ => None,
         }
@@ -371,14 +367,14 @@ fn serve(
             Err(_) => atom("no"),
         },
         GlobalRequest::Unregister { name } => {
-            host.unregister_name(tx, &name);
+            host.unregister_name(tx, name);
             atom("ok")
         }
-        GlobalRequest::WhereisName { name } => match host.whereis_name(tx, &name) {
+        GlobalRequest::WhereisName { name } => match host.whereis_name(tx, name) {
             Some(pid) => EtfTerm::Pid(pid),
             None => atom("undefined"),
         },
-        GlobalRequest::Send { name, msg } => match host.send(tx, &name, msg) {
+        GlobalRequest::Send { name, msg } => match host.send(tx, name, msg.clone()) {
             // OTP `global:send/2` returns the pid it delivered to. The core
             // hands that pid back, so there is no second `whereis_name` here:
             // re-resolving after the send opened a window in which the name

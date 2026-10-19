@@ -417,7 +417,7 @@ impl PortTable {
         }
         let new_cohort = if let Some(monitors) = self.monitored_by.get_mut(&port_id) {
             monitors
-                .try_reserve_exact(1)
+                .try_reserve(1)
                 .map_err(|_| PortIdentityError::Storage)?;
             None
         } else {
@@ -426,7 +426,7 @@ impl PortTable {
                 .map_err(|_| PortIdentityError::Storage)?;
             let mut monitors = Vec::new();
             monitors
-                .try_reserve_exact(1)
+                .try_reserve(1)
                 .map_err(|_| PortIdentityError::Storage)?;
             Some(monitors)
         };

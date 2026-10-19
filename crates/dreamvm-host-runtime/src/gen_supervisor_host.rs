@@ -767,10 +767,7 @@ async fn spawn_child_via_scheduler(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory()))
             .map_err(|payload| SupervisorChildStartError::Spawn {
                 source: SpawnError::FactoryPanicked {
-                    message: dreamvm_resources::truncate_panic_message(
-                        &crate::process_tier::payload_string(payload),
-                    )
-                    .to_owned(),
+                    message: crate::process_tier::bounded_payload_string(payload),
                 },
             })?
             .map_err(|source| SupervisorChildStartError::Spawn {

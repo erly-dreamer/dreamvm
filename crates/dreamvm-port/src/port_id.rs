@@ -185,6 +185,27 @@ impl PortIdGenerator {
             .map(|row| row.home)
     }
 
+    pub(crate) fn selected_port_home_and_parallelism(
+        &self,
+        port: &dreamvm_term::Port,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Option<(usize, bool)> {
+        let id = port.local_parts(domain)?;
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .ids
+            .get(&id)
+            .filter(|row| {
+                row.phase == SelectedPortPhase::Live
+                    && row.port.local_parts(domain).is_some()
+                    && &row.port == port
+            })
+            .map(|row| (row.home, row.parallelism))
+    }
+
     /// Borrow the original Home for an exact name transaction or Info query,
     /// including the Closing row retained by its sole retirement token.
     pub(crate) fn selected_port_name_home(
@@ -521,14 +542,12 @@ impl dreamvm_resources::port_membership::SelectedPortMembership for PortIdGenera
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ports = Vec::new();
-        ports.try_reserve(state.ids.len()).map_err(|_| ())?;
-        ports.extend(
-            state
-                .ids
-                .values()
-                .filter(|row| row.phase == SelectedPortPhase::Live && row.links.contains(owner))
-                .map(|row| row.port.clone()),
-        );
+        for row in state.ids.values() {
+            if row.phase == SelectedPortPhase::Live && row.links.contains(owner) {
+                ports.try_reserve(1).map_err(|_| ())?;
+                ports.push(row.port.clone());
+            }
+        }
         Ok(ports)
     }
 }

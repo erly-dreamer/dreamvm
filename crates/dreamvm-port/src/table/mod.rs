@@ -862,14 +862,18 @@ impl PortTable {
         let Ok(id) = self.require_local_port(port) else {
             return false;
         };
-        if !self.port_exists(id)
-            || self.id_gen.selected_port_home(port, &self.identity_domain) != Some(self.home)
-        {
+        if !self.port_exists(id) {
             return false;
         }
-        let Some(parallelism) = self.id_gen.selected_port_parallelism(id) else {
+        let Some((home, parallelism)) = self
+            .id_gen
+            .selected_port_home_and_parallelism(port, &self.identity_domain)
+        else {
             return false;
         };
+        if home != self.home {
+            return false;
+        }
         if asynchronous && parallelism {
             return false;
         }

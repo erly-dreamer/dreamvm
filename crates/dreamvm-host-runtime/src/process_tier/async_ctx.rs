@@ -438,11 +438,8 @@ impl AsyncCtx {
             crate::retire_selected_host_send_source(source);
             return Err(ProcessEffectError::VmStopped);
         }
-        let mut cancellation_guard = TimerArmCancellationGuard::new(
-            self.host_op_tx.clone(),
-            self.pid.clone(),
-            reference.clone(),
-        );
+        let mut cancellation_guard =
+            TimerArmCancellationGuard::new(&self.host_op_tx, &self.pid, reference.clone());
         match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Done => {
                 self.host_op_tx

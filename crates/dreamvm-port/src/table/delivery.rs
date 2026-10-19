@@ -420,16 +420,17 @@ impl PortTable {
             subtract_pending_messages(&self.pending_messages, staged);
         }
         for (port_id, (ram, port, owner)) in &mut self.ram_files {
-            let replies = ram.take_pending();
-            let reply_count = replies.len();
-            for reply in replies {
+            let mut reply_count = 0;
+            let binary_mode = ram.binary_mode;
+            for reply in ram.drain_pending() {
+                reply_count += 1;
                 let bytes = reply.head.len() + reply.binary_tail.as_ref().map_or(0, Vec::len);
                 self.io_accounting.record_input(bytes);
                 self.pending_port_deliveries
                     .push_back(SelectedPortDeliveryEntry::Driver(SelectedPortDelivery {
                         port: port.clone(),
                         owner: owner.clone(),
-                        binary_mode: ram.binary_mode,
+                        binary_mode,
                         owner_linked: self.id_gen.selected_port_linked_to(*port_id, owner),
                         message: PortMessage::RamReply(reply),
                     }));

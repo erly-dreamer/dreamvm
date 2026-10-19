@@ -125,7 +125,7 @@ pub use port::{
     SelectedPortWriteReturn,
 };
 pub use port_id::PortIdGenerator;
-pub use ram_file::{RamFilePort, RamReply};
+pub use ram_file::{RamFilePort, RamReply, RamReplyHead};
 
 #[doc(hidden)]
 pub use selected::{

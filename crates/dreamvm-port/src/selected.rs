@@ -416,10 +416,14 @@ pub fn decode_owned_port_iodata(source: OwnedTerm) -> Result<Vec<u8>, ResidentPo
                     bytes,
                     tail_bits: 0,
                 } => {
-                    self.bytes
-                        .try_reserve(bytes.len())
-                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
-                    self.bytes.extend_from_slice(&bytes);
+                    if self.bytes.is_empty() {
+                        self.bytes = bytes;
+                    } else {
+                        self.bytes
+                            .try_reserve(bytes.len())
+                            .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                        self.bytes.extend_from_slice(&bytes);
+                    }
                     self.complete_value()
                 }
                 OwnedTermVisitEvent::Atom(_)
@@ -971,11 +975,10 @@ impl OwnedTermVisitor for OwnedPortOpenVisitor {
                 let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
                 let value = match frame {
                     OwnedPortOpenFrame::Cons(values) if values.len() == 2 => {
-                        let mut values = values.into_iter();
-                        OwnedPortOpenValue::Cons(Box::new([
-                            values.next().expect("validated cons head"),
-                            values.next().expect("validated cons tail"),
-                        ]))
+                        let Ok(children) = values.into_boxed_slice().try_into() else {
+                            unreachable!("validated cons pair");
+                        };
+                        OwnedPortOpenValue::Cons(children)
                     }
                     OwnedPortOpenFrame::Tuple { arity, fields } if fields.len() == arity => {
                         OwnedPortOpenValue::Tuple(fields)
@@ -1433,6 +1436,17 @@ pub fn decode_owned_port_open(
             return Err(ResidentPortOpenError::Badarg);
         }
     }
+    if kind == NameKind::Spawn && command.starts_with("trace_ip_drv") {
+        let (listen_port, queue_size, fill_always) =
+            parse_trace_ip_drv_command(&command).ok_or(ResidentPortOpenError::Badarg)?;
+        return Ok(ResidentPortOpen::IpTracer {
+            parallelism: config.parallelism,
+            listen_port,
+            queue_size,
+            fill_always,
+            name: command,
+        });
+    }
     match kind {
         NameKind::Spawn => {
             config.name = owned_port_open_string_copy(&command)
@@ -1471,17 +1485,6 @@ pub fn decode_owned_port_open(
         (false, true) => Direction::WriteOnly,
         _ => Direction::ReadWrite,
     };
-    if kind == NameKind::Spawn && command.starts_with("trace_ip_drv") {
-        let (listen_port, queue_size, fill_always) =
-            parse_trace_ip_drv_command(&command).ok_or(ResidentPortOpenError::Badarg)?;
-        return Ok(ResidentPortOpen::IpTracer {
-            parallelism: config.parallelism,
-            listen_port,
-            queue_size,
-            fill_always,
-            name: command,
-        });
-    }
     Ok(match kind {
         NameKind::Spawn | NameKind::SpawnExecutable => ResidentPortOpen::Spawn(config),
         NameKind::SpawnDriver => unreachable!("handled before process configuration"),
