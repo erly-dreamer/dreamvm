@@ -56,3 +56,15 @@ OTP for 40 events. `keep` diverges at the second collection: DREAM's young
 usage is 7 to 10 words above OTP's for the same program, which tips
 `next_heap_size` over the 233-word class (376 against 233). That is a
 representation offset, not a sizing-rule difference.
+
+## Next step
+
+Find where DREAM's live young words exceed OTP's for the same program: at the
+second collection of `keep`, 231 words against 224 (and 220 against 210 after
+the sweep). Suspects are the spawn closure and escript environment copied
+into the new process, and the stack frame reserve counted into young
+occupancy. Until that offset is closed, live-heavy traces cannot match OTP
+word for word, and adding OTP's `S_RESERVED` term to major sizing
+(`erl_gc.c:1844-1858`) would move them further away. Inline prefixes and
+chunked builds for the families that still overshoot the table above follow
+after that.
