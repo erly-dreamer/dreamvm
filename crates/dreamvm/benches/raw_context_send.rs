@@ -567,8 +567,7 @@ fn run_fixed_row(row: Row) {
     assert_eq!(final_report.rejected, report.rejected);
     assert_eq!(
         final_report.received,
-        row.total_attempts(),
-        "all services receive their fixed batch"
+        row.expected_accepted() * row.service_count()
     );
     assert_eq!(final_report.next_sequence, final_report.received);
     assert_eq!(final_report.order_errors, 0);
