@@ -51,6 +51,27 @@ emit({Gcs, Switches, Heap}) ->
     io:format("gcs|~p~nswitches|~p~nheap|~p~n", [Gcs, Switches, Heap]).
 "#;
 
+/// Live data built by plain Erlang code: cons cells and tuples, no BIF. DREAM
+/// builds them in place in vacant young capacity; they must count toward the
+/// young cap like any other allocation, or the heap is only checked at the end
+/// of a 4,000-reduction slot (0 collections for 15,000 words where OTP makes 15).
+const KEEP_SRC: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {Pid, Ref} = spawn_monitor(fun() ->
+        erlang:garbage_collect(),
+        {G0, _, _} = erlang:statistics(garbage_collection),
+        List = keep(3000, []),
+        {G1, _, _} = erlang:statistics(garbage_collection),
+        exit({G1 - G0, length(List)})
+    end),
+    receive {'DOWN', Ref, process, Pid, {Gcs, Len}} ->
+        io:format("gcs|~p~nlen|~p~n", [Gcs, Len])
+    end.
+keep(0, Acc) -> Acc;
+keep(N, Acc) -> keep(N - 1, [{N, N} | Acc]).
+"#;
+
 /// DREAM may collect this many times per OTP collection. It makes about six
 /// today; the bug it guards against made about thirteen in the main process.
 const GC_FACTOR: u64 = 8;
@@ -90,5 +111,25 @@ fn a_garbage_churning_process_grows_its_young_heap_and_collects_within_a_factor_
     assert!(
         dream_cs <= (otp_cs + 1) * GC_FACTOR * 3,
         "DREAM made {dream_cs} context switches against OTP's {otp_cs}"
+    );
+}
+
+#[test]
+fn a_process_building_live_data_in_place_collects_when_its_heap_fills_like_otp() {
+    let Some(otp) = otp_root() else {
+        eprintln!("skip: requires the mise-pinned OTP");
+        return;
+    };
+    let script = support::executable_tempfile("young-heap-keep", ".escript", KEEP_SRC);
+    let otp_out = result_lines(&run_otp_escript(&otp, &script, &[]));
+    let dream_out = result_lines(&run_dream_escript(&otp, &script, &[]));
+    assert_eq!(value(&otp_out, "len"), 3000, "{otp_out:?}");
+    assert_eq!(value(&dream_out, "len"), 3000, "{dream_out:?}");
+    let (otp_gcs, dream_gcs) = (value(&otp_out, "gcs"), value(&dream_out, "gcs"));
+    assert!(otp_gcs >= 5, "the pinned OTP must collect: {otp_out:?}");
+    // Equal today (14 against 15); allow a factor of two either way.
+    assert!(
+        dream_gcs * 2 >= otp_gcs && dream_gcs <= otp_gcs * 2,
+        "DREAM collected {dream_gcs} times against OTP's {otp_gcs}"
     );
 }

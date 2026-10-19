@@ -39,7 +39,15 @@ fn record_collection(snapshot: CollectionAllocationSnapshot) {
     }
     // Retain one complete collection, never combine partial observations from
     // different attempts or overwrite the pre-receive collection during drain.
-    assert_eq!(index, phases.iter().filter(|phase| phase.is_some()).count());
+    // A Full that begins and settles without preparing (a pressure collection
+    // that only restores its retained seat) is such a partial attempt: drop it
+    // and wait for the next Begin.
+    if index == 0 {
+        *phases = [None; 5];
+    } else if index != phases.iter().filter(|phase| phase.is_some()).count() {
+        *phases = [None; 5];
+        return;
+    }
     phases[index] = Some((snapshot, AllocatorObservation::capture()));
 }
 

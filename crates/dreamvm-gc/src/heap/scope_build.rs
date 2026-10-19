@@ -697,6 +697,10 @@ impl ProcessTermScope<'_> {
         let built = self.region.try_append_cons(head, tail)?;
         if built.is_some() {
             self.policy.account_constructed_words(2);
+            // The cell is young occupancy like any other build: crossing the
+            // soft cap must end the slot for collection here, not at the next
+            // reduction-budget boundary.
+            dreamvm_term::commit_young_alloc_words(2);
         }
         Ok(built)
     }
@@ -713,6 +717,7 @@ impl ProcessTermScope<'_> {
         let built = self.region.try_append_tuple(fields)?;
         if built.is_some() {
             self.policy.account_constructed_words(fields.len() + 1);
+            dreamvm_term::commit_young_alloc_words(fields.len() + 1);
         }
         Ok(built)
     }
