@@ -195,7 +195,7 @@ impl Fixture {
     fn close(&mut self) {
         let reason = normal_owned_down_reason();
         let mut closed = self.table.close_port(&self.listener).unwrap().unwrap();
-        closed.finish_close_callbacks(&reason);
+        closed.finish_close_callbacks(&reason, &reason);
         closed.into_parts().2.retire().unwrap();
     }
 }

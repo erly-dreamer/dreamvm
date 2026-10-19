@@ -305,7 +305,8 @@ impl SelectedPortShutdown {
         if let Some(resource) = &self.sources.classic_resource {
             self.sources.close_incident =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    resource.close_with_reason(&normal_owned_down_reason())
+                    let normal = normal_owned_down_reason();
+                    resource.close_with_reason(&normal, &normal)
                 }))
                 .and_then(|result| result)
                 .err();
@@ -371,11 +372,17 @@ impl SelectedPortShutdown {
 
 impl SelectedClosedPort {
     /// Attempt each accepted close callback once, after registry guards end.
+    /// The original cause governs driver flushing while `reason` is the
+    /// already selected publication reason. They differ for rewritten kill.
     /// Incidents remain in this original result for independent retirement.
     /// OS descriptor work uses the runtime captured when that port opened;
     /// classic backing closes synchronously. No entered runtime is required.
     #[doc(hidden)]
-    pub fn finish_close_callbacks(&mut self, reason: &OwnedTerm) -> bool {
+    pub fn finish_close_callbacks(
+        &mut self,
+        reason: &OwnedTerm,
+        original_reason: &OwnedTerm,
+    ) -> bool {
         if !std::mem::take(&mut self.callbacks_pending) {
             return self
                 .observer_activity
@@ -406,7 +413,7 @@ impl SelectedClosedPort {
         }
         if let Some(resource) = &self.classic_resource {
             self.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                resource.close_with_reason(reason)
+                resource.close_with_reason(reason, original_reason)
             }))
             .and_then(|result| result)
             .err();
@@ -644,7 +651,7 @@ impl PreparedPortClose<'_> {
     #[doc(hidden)]
     pub fn commit(self, reason: &OwnedTerm) -> (SelectedClosedPort, bool) {
         let mut closed = self.commit_canonical(reason);
-        let captured = closed.finish_close_callbacks(reason);
+        let captured = closed.finish_close_callbacks(reason, reason);
         (closed, captured)
     }
 

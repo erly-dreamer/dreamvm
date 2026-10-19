@@ -176,6 +176,10 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   that flag independently of the kernel option, and FDOPEN preserves it. A
   replacement donor can report zero SO_LINGER while the wrapper still flushes
   its accepted queue according to its earlier normal flush disposition.
+  Original `kill` also bypasses flushing even though both link and monitor
+  fanout receive `killed`. Supplying literal `killed` does not bypass it.
+  The driver disposition must retain the original cause separately from the
+  visible reason; DOWN still precedes completion of ordinary flushing.
 - **Mitigation:** retain actual selected events across replacement and dispatch
   their callbacks through the current driver state. Do not reinterpret a
   successful callback by adding a peername check. A queued TCP write alone is
@@ -185,7 +189,8 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   `tcp_inet_output`'s Connecting branch, `TCP_REQ_CONNECT`,
   `tcp_inet_timeout`, `add_multi_timer`, `tcp_inet_send_timeout`,
   `tcp_desc_close`, `erl_inet_close`, `inet_set_opts`'s LINGER option,
-  `tcp_inet_copy`, and `tcp_inet_flush`.
+  `tcp_inet_copy`, and `tcp_inet_flush`; `io.c`'s `erts_deliver_port_exit`
+  retains original `kill` for its flush/terminate decision after fanout.
 - **Test:** `classic_descriptor_lifecycle:connect_output/0` uses a bounded Unix
   stream write and varies only whether its peer drains it. A fresh IPv4
   CONNECT on the same Port times out with the old event unready, but returns
@@ -201,6 +206,9 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   Its `linger_flush/0` control authors normal flush before replacement with
   a zero-linger donor, requires every accepted byte after wrapper close, and
   checks both donors independently.
+  The owned `kill_flush/0` control compares original `kill` and literal
+  `killed`, requiring physical-prefix versus full-output EOF while both link
+  and monitor reasons remain `killed`.
 
 ## Modern socket counters
 

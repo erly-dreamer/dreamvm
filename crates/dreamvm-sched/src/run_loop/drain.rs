@@ -6278,7 +6278,7 @@ impl Scheduler {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
                     return Ok((terminal(), incident, trace));
                 }
-                let _profiled = closed.finish_close_callbacks(&normal);
+                let _profiled = closed.finish_close_callbacks(&normal, &normal);
 
                 let mut incident = None;
 

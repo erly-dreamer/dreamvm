@@ -1237,3 +1237,13 @@ Port while it flushes accepted output; DREAM currently returns `undefined`.
 An actual `kill` already returns `undefined` on both. This remains current
 lifecycle work, independently of preserving the original cause for queue
 retirement. Monitor DOWN does not prove that flushing has completed.
+
+Selected close callbacks now borrow the original reason retained by the same
+committed exit alongside its rewritten publication reason. Natural close
+lends the same source for both roles. A rewritten `kill` lends its existing
+replaced source to the driver, while original link/monitor and socket-monitor
+fanout continues to use `killed`. Refusal still returns the original reason
+without calling a driver; callback and source retirement retain their existing
+postlease containment. No additional cause flag or close owner is stored.
+The physical `kill` versus literal `killed` control agrees with pinned OTP;
+this does not resolve the Closing visibility gap above.

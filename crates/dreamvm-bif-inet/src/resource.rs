@@ -1893,10 +1893,12 @@ pub(crate) fn prepare_send_timeout(
 /// Old descriptor registrations retained by FDOPEN do not themselves authorize
 /// flushing. The history loan fences revocation against a ready queued syscall.
 /// Native Resource close retains its separate completion contract.
-pub(crate) fn socket_close_classic(inner: &SocketInner) {
+pub(crate) fn socket_close_classic(inner: &SocketInner, force_discard: bool) {
     let clear = PreparedSocketOutputClear::prepare(inner);
     signal_socket_closed(inner);
-    clear.clear_if(|socket| !socket.has_write_interest() || inner.tcp_callback.linger_zero());
+    clear.clear_if(|socket| {
+        force_discard || !socket.has_write_interest() || inner.tcp_callback.linger_zero()
+    });
 }
 
 /// Close a socket and discard any output still queued behind a stalled peer.

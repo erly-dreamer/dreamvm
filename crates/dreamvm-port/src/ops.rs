@@ -177,9 +177,14 @@ pub struct SelectedCommittedPortExit {
 
 impl SelectedCommittedPortExit {
     /// Complete accepted callbacks after registry guards end.
+    /// The retained original cause selects driver flushing; published exits
+    /// keep the already rewritten visible reason.
     #[doc(hidden)]
     pub fn finish_close_callbacks(&mut self) {
-        self.profile_captured = self.closed.finish_close_callbacks(&self.reason);
+        let original_reason = self.replaced_reason.as_ref().unwrap_or(&self.reason);
+        self.profile_captured = self
+            .closed
+            .finish_close_callbacks(&self.reason, original_reason);
     }
 
     /// Whether this committed driver callback captured a runnable-port edge.

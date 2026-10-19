@@ -2407,14 +2407,14 @@ fn selected_port_close_profiles_only_committed_driver_exit() {
             .closed
     );
     drop(guard);
-    assert!(closed.finish_close_callbacks(&normal));
+    assert!(closed.finish_close_callbacks(&normal, &normal));
     assert!(closed.deferred_os_port.is_none());
     assert_eq!(
         live_observers.load(Ordering::SeqCst),
         1,
         "observer panic cannot skip the physical callback"
     );
-    assert!(closed.finish_close_callbacks(&normal));
+    assert!(closed.finish_close_callbacks(&normal, &normal));
     assert_eq!(
         wakes.load(Ordering::SeqCst),
         1,

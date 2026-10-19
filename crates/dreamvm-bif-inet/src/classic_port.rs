@@ -962,10 +962,19 @@ impl ClassicPortResource {
     }
     /// Close the same host backing, then notify through its captured VM routes.
     /// The resource allocation remains owned for later guard-free retirement.
+    /// `original_reason` determines queue discard; `reason` retains the exact
+    /// visible value for socket-monitor notification after any kill rewrite.
     ///
     /// # Errors
     /// Returns the first contained incident after attempting every close phase.
-    pub fn close_with_reason(&self, reason: &dreamvm_term::OwnedTerm) -> std::thread::Result<()> {
+    pub fn close_with_reason(
+        &self,
+        reason: &dreamvm_term::OwnedTerm,
+        original_reason: &dreamvm_term::OwnedTerm,
+    ) -> std::thread::Result<()> {
+        let force_discard = original_reason
+            .as_portable_atom()
+            .is_some_and(|atom| atom.as_str() == "kill");
         let mut incident = None;
         let mut contain = |action: &mut dyn FnMut()| {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
@@ -999,7 +1008,7 @@ impl ClassicPortResource {
                     if let Some(id) = delivery {
                         contain(&mut || self.deliveries.deregister(id));
                     }
-                    contain(&mut || crate::resource::socket_close_classic(&inner));
+                    contain(&mut || crate::resource::socket_close_classic(&inner, force_discard));
                 }
             }
             ClassicResource::Listener(resource) => {
@@ -1309,11 +1318,8 @@ mod tests {
                 .remove_classic_locator(&foreign_port, &foreign)
                 .is_none()
         );
-        canonical
-            .close_with_reason(&dreamvm_term::OwnedTerm::portable_atom(
-                erly_symbols::Atom::known("normal"),
-            ))
-            .unwrap();
+        let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        canonical.close_with_reason(&normal, &normal).unwrap();
         assert!(route.remove_classic_locator(&port, &domain).is_none());
         assert!(resource.with_value(ListenerState::owner).is_err());
         assert!(canonical.as_resource_ref().ptr_eq(&external));

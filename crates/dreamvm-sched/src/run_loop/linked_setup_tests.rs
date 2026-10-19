@@ -158,7 +158,7 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
             if close {
                 let reason = OwnedTerm::portable_atom(Atom::known("normal"));
                 let mut closed = scheduler.io.port_table.close_port(&port).unwrap().unwrap();
-                closed.finish_close_callbacks(&reason);
+                closed.finish_close_callbacks(&reason, &reason);
                 closed.into_parts().2.retire().unwrap();
             } else {
                 scheduler.io.port_table.advance_linked_tcp_connect();

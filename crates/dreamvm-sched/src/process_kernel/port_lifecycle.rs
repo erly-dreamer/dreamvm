@@ -519,7 +519,7 @@ impl PreparedSelectedPortCloseTrace {
                 );
             }
             SelectedPortCloseSources::Bang(mut closed, reason) => {
-                let _ = closed.finish_close_callbacks(&reason);
+                let _ = closed.finish_close_callbacks(&reason, &reason);
                 self.retain_closing_name_route(&mut closed);
                 retain_first_panic(closed.retire_port_data(), &mut first);
                 retain_first_panic(

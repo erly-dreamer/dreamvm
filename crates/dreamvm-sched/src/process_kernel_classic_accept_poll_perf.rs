@@ -270,7 +270,7 @@ fn accept(scheduler: &mut crate::Scheduler, listener: &DreamPort, caller: &Dream
 fn close(scheduler: &mut crate::Scheduler, port: &DreamPort) {
     let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
     let mut closed = scheduler.io.port_table.close_port(port).unwrap().unwrap();
-    closed.finish_close_callbacks(&reason);
+    closed.finish_close_callbacks(&reason, &reason);
     closed.into_parts().2.retire().unwrap();
 }
 fn step(scheduler: &mut crate::Scheduler) {

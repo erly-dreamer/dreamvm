@@ -352,7 +352,8 @@ impl Drop for PortTable {
                 continue;
             };
             self.id_gen.retire_selected_port(id);
-            let close = resource.close_with_reason(&normal_owned_down_reason());
+            let normal = normal_owned_down_reason();
+            let close = resource.close_with_reason(&normal, &normal);
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resource)));
             for incident in [close.err(), retired.err()].into_iter().flatten() {
                 if let Err(secondary) =

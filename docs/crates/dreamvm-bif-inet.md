@@ -2393,3 +2393,12 @@ The owned-active control qualifies both exit settings, physical prefix/EOF,
 normal owner unlink and observer exit, same-Port borrowed reuse and a second
 timeout without another Closed notice. Other pending-role and active/exit
 combinations remain unqualified.
+
+Original `kill` overrides ordinary canonical flushing through the same output
+history-fenced cohort clear. The close callback borrows that original cause
+separately from the rewritten visible `killed` reason; socket-monitor delivery
+retains the visible reason. A literal `killed` therefore keeps normal flushing.
+The original owned queued-output control requires exact physical-prefix EOF
+for `kill` and full accepted-output EOF for literal `killed`, with the same
+visible link and monitor reasons. Closing visibility and other kill/state or
+sendfile interactions remain separate current obligations.

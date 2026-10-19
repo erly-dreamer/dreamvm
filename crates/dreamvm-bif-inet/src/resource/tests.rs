@@ -2926,7 +2926,7 @@ async fn classic_close_flushes_only_with_original_write_interest() {
             }
         }
         let pending = PendingSocketSend::admit(&inner, 3).unwrap();
-        socket_close_classic(&inner);
+        socket_close_classic(&inner, false);
         let flush = selected && !linger_zero;
         assert_eq!(pending.cohort.is_revoked(), !flush);
         assert_eq!(
@@ -2948,10 +2948,11 @@ async fn classic_close_flushes_only_with_original_write_interest() {
 
 #[tokio::test]
 async fn canonical_owned_close_uses_driver_linger_and_native_close_keeps_kernel_policy() {
-    for (canonical, kernel_zero, driver_zero) in [
-        (true, true, false),
-        (true, false, true),
-        (false, true, false),
+    for (canonical, kernel_zero, driver_zero, force_discard) in [
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, true, false, false),
+        (true, false, false, true),
     ] {
         let (sender, _peer) = tokio::net::UnixStream::pair().unwrap();
         socket_set_linger(&sender, kernel_zero, 0);
@@ -2979,11 +2980,14 @@ async fn canonical_owned_close_uses_driver_linger_and_native_close_keeps_kernel_
         }
         let pending = PendingSocketSend::admit(&inner, 3).unwrap();
         if canonical {
-            socket_close_classic(&inner);
+            socket_close_classic(&inner, force_discard);
         } else {
             socket_close(&inner);
         }
-        assert_eq!(pending.cohort.is_revoked(), canonical && driver_zero);
+        assert_eq!(
+            pending.cohort.is_revoked(),
+            canonical && (driver_zero || force_discard)
+        );
         assert_eq!(
             inner
                 .discard_output
