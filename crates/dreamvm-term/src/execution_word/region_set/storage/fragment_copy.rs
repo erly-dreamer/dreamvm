@@ -4621,7 +4621,7 @@ impl RegionSetOwner {
                 let field = self.prepare_copied_map_field(
                     lease,
                     destination,
-                    PersistentMapPairRoot::NestedMap(edge.clone()),
+                    PersistentMapPairRoot::NestedMap(edge.clone_for_root()),
                     sources,
                     persistent,
                 )?;
