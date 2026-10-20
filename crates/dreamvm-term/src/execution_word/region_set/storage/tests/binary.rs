@@ -1278,7 +1278,7 @@ fn fresh_writable_finalization_is_exact_and_forces_the_next_append_to_copy() {
             &domain.lease,
             Box::new([writer]),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Checked,
             RegionSetFragmentInstallVHeapBase::default(),
         )
@@ -1484,7 +1484,7 @@ fn active_writable_current_append_relocates_before_infallible_mutation_and_conse
             &domain.lease,
             Box::new([fitting_roots[0]]),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 256 / BEAM_WORD_BYTES,
@@ -1575,7 +1575,7 @@ fn active_writable_current_append_relocates_before_infallible_mutation_and_conse
             &domain.lease,
             growth_roots.clone(),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 65 / BEAM_WORD_BYTES,
@@ -1624,7 +1624,7 @@ fn active_writable_current_append_relocates_before_infallible_mutation_and_conse
             &domain.lease,
             roots.clone(),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase::default(),
         )
@@ -1646,7 +1646,7 @@ fn active_writable_current_append_relocates_before_infallible_mutation_and_conse
             &domain.lease,
             roots,
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 256 / BEAM_WORD_BYTES,
@@ -1774,7 +1774,7 @@ fn active_writable_shared_current_append_uses_reserved_tail_with_cow() {
             &domain.lease,
             Box::new([roots[0]]),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 256 / BEAM_WORD_BYTES,
@@ -1801,7 +1801,7 @@ fn active_writable_shared_current_append_uses_reserved_tail_with_cow() {
             &domain.lease,
             Box::new([roots[0]]),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 256 / BEAM_WORD_BYTES,
@@ -1952,7 +1952,7 @@ fn active_writable_stale_and_pinned_fallbacks_copy_without_source_mutation() {
             &domain.lease,
             Box::new([active, leased]),
             0,
-            &OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+            OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
             RegionSetWritableAppendMode::Private,
             RegionSetFragmentInstallVHeapBase {
                 young_binary_words: 256 / BEAM_WORD_BYTES,
