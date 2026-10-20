@@ -19647,14 +19647,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Consume the named preflight's synthetic frame before installing the
         // ordinary continuation, retaining its exact return/exception mark.
         let (return_trace, prepared) = match prepared {
-            Some((request, commit, _return_trace)) => {
-                let return_trace = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
-                    entry_ip,
-                    false,
-                )?;
-                (return_trace, Some((request, commit)))
-            }
+            Some((request, commit, return_trace)) => (return_trace, Some((request, commit))),
             None => {
                 let return_trace = self.selected_call_trace_preflight(
                     &target_owner.dispatch_borrow(),
