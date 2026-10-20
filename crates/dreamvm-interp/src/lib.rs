@@ -10311,6 +10311,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 cost = 0;
             }
             let deferred_saved_call_refresh = self.process.gates.saved_call_refresh_pending();
+            let native_trace_prebody = matches!(
+                instr,
+                Instruction::Call { .. } | Instruction::CallOnly { .. }
+            ) && self
+                .process
+                .native_instruction_already_paid(ip, self.cur_module.owner());
             // The retirement record is a large by-value struct. With no native
             // call state published there is nothing to retire, so skip building
             // and moving it on every instruction.
@@ -10321,7 +10327,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.consume_native_instruction_debit(
                     ip,
                     self.cur_module.owner(),
-                    deferred_saved_call_refresh,
+                    deferred_saved_call_refresh || native_trace_prebody,
                 )
             });
             // The stopped view expires before the original register bank can
@@ -10365,6 +10371,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     );
                     self.process.ip = ip;
                     self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+
+                Err(DispatchStop::Error(
+                    e @ (InterpError::SelectedTraceSemanticService { .. }
+                    | InterpError::SelectedCallTraceEmissionRequested { .. }),
+                )) if native_trace_prebody
+                    && module_arc.same_owner(self.cur_module.owner())
+                    && self
+                        .process
+                        .selected_call_trace
+                        .as_ref()
+                        .is_some_and(|holder| {
+                            holder.resume_ip == ip
+                                && matches!(holder.purpose, SelectedCallTracePurpose::Entry)
+                        }) =>
+                {
+                    // Entry trace preparation precedes the local call effect.
+                    // Retained-parent materialization can retry this same
+                    // preflight before source settlement. Keep the generated
+                    // instruction's actual debit through that service.
+                    assert!(
+                        consumed_native_debit.is_none_or(|consumed| {
+                            consumed.restore(self.process, ip, self.cur_module.owner())
+                        }),
+                        "entry trace preparation retains its original native debit"
+                    );
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
                     self.save_dispatch_module();
                     return Err(e);
                 }
