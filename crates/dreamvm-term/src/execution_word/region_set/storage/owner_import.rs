@@ -374,44 +374,46 @@ impl RegionSetOwner {
         }
 
         self.with_owned(|owner| {
-        let output_plan = MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
-            roots: roles.into_boxed_slice(),
-        });
-        match owner.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            output_plan,
-            binary_vheap_base,
-            &OwnedTermImportBatchFaultSelector::default(),
-        ) {
-            Ok(success) => {
-                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
-                    rewritten_existing_roots: Some(success.existing_roots),
-                    exported_roots: success.exported_roots,
-                    report: RegionSetFragmentInstallReport {
-                        imported_allocation_words: success.imported_allocation_words,
-                        exported_roots: selected_count,
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        imported_young_binary_words: success.imported_binary_vheap.young_words,
-                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
-                        placed_in_fragment: success.placed_in_fragment,
-                    },
-                    retirement_incident: success.retirement_incident.is_some(),
-                });
-                (success.owner, result)
+            let output_plan = MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
+                roots: roles.into_boxed_slice(),
+            });
+            match owner.install_multi_fragment_copy_with_output(
+                lease,
+                existing_roots,
+                transits,
+                output_plan,
+                binary_vheap_base,
+                &OwnedTermImportBatchFaultSelector::default(),
+            ) {
+                Ok(success) => {
+                    let result = Ok(RegionSetOwnedTermCohortInstallCommit {
+                        rewritten_existing_roots: Some(success.existing_roots),
+                        exported_roots: success.exported_roots,
+                        report: RegionSetFragmentInstallReport {
+                            imported_allocation_words: success.imported_allocation_words,
+                            exported_roots: selected_count,
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            imported_young_binary_words: success.imported_binary_vheap.young_words,
+                            imported_young_binary_leases: success
+                                .imported_binary_vheap
+                                .young_leases,
+                            placed_in_fragment: success.placed_in_fragment,
+                        },
+                        retirement_incident: success.retirement_incident.is_some(),
+                    });
+                    (success.owner, result)
+                }
+                Err(failure) => {
+                    let result = Err(RegionSetPersistentMapPairFailure {
+                        rejection: map_fragment_rejection(map_fragment_install_rejection(
+                            failure.rejection,
+                        )),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetPersistentMapPairFailure {
-                    rejection: map_fragment_rejection(map_fragment_install_rejection(
-                        failure.rejection,
-                    )),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 
@@ -2118,61 +2120,65 @@ impl RegionSetOwner {
             }
         }
         self.with_owned(|owner| {
-        match owner.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            MultiFragmentOutputPlan::ExportSelectedRoots {
-                expected: selected_root_count,
-                incoming_message_copy: None,
-            },
-            binary_vheap_base,
-            &faults,
-        ) {
-            Ok(success) => {
-                for (output, role) in outputs.iter_mut().zip(roles.iter()) {
-                    if let PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } = role {
-                        let mut preceding = 0usize;
-                        for (index, source_root_count) in
-                            success.source_root_counts.iter().copied().enumerate()
+            match owner.install_multi_fragment_copy_with_output(
+                lease,
+                existing_roots,
+                transits,
+                MultiFragmentOutputPlan::ExportSelectedRoots {
+                    expected: selected_root_count,
+                    incoming_message_copy: None,
+                },
+                binary_vheap_base,
+                &faults,
+            ) {
+                Ok(success) => {
+                    for (output, role) in outputs.iter_mut().zip(roles.iter()) {
+                        if let PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } =
+                            role
                         {
-                            if index == *source {
+                            let mut preceding = 0usize;
+                            for (index, source_root_count) in
+                                success.source_root_counts.iter().copied().enumerate()
+                            {
+                                if index == *source {
+                                    preceding = preceding
+                                        .checked_add(*root)
+                                        .expect("prepared role ordinal remains bounded");
+                                    break;
+                                }
                                 preceding = preceding
-                                    .checked_add(*root)
-                                    .expect("prepared role ordinal remains bounded");
-                                break;
+                                    .checked_add(source_root_count)
+                                    .expect("prepared source root total remains bounded");
                             }
-                            preceding = preceding
-                                .checked_add(source_root_count)
-                                .expect("prepared source root total remains bounded");
+                            *output = success.exported_roots[preceding];
                         }
-                        *output = success.exported_roots[preceding];
                     }
+                    let result = Ok(RegionSetOwnedTermCohortInstallCommit {
+                        rewritten_existing_roots: Some(success.existing_roots),
+                        exported_roots: outputs,
+                        report: RegionSetFragmentInstallReport {
+                            imported_allocation_words: success.imported_allocation_words,
+                            exported_roots: selected_root_count,
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            imported_young_binary_words: success.imported_binary_vheap.young_words,
+                            imported_young_binary_leases: success
+                                .imported_binary_vheap
+                                .young_leases,
+                            placed_in_fragment: success.placed_in_fragment,
+                        },
+                        retirement_incident: success.retirement_incident.is_some(),
+                    });
+                    (success.owner, result)
                 }
-                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
-                    rewritten_existing_roots: Some(success.existing_roots),
-                    exported_roots: outputs,
-                    report: RegionSetFragmentInstallReport {
-                        imported_allocation_words: success.imported_allocation_words,
-                        exported_roots: selected_root_count,
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        imported_young_binary_words: success.imported_binary_vheap.young_words,
-                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
-                        placed_in_fragment: success.placed_in_fragment,
-                    },
-                    retirement_incident: success.retirement_incident.is_some(),
-                });
-                (success.owner, result)
+                Err(failure) => {
+                    let result = Err(RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(failure.rejection),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetFragmentInstallFailure {
-                    rejection: map_fragment_install_rejection(failure.rejection),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 
@@ -2442,45 +2448,47 @@ impl RegionSetOwner {
             }
         }
         self.with_owned(|owner| {
-        match owner.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            MultiFragmentOutputPlan::ImportedTermBuild { roles, plan },
-            binary_vheap_base,
-            &faults,
-        ) {
-            Ok(success) => {
-                let [exported_root] = success.exported_roots.as_ref() else {
-                    unreachable!("one fused imported build publishes one enclosing root")
-                };
-                let result = Ok(RegionSetImportedTermBuildCommit {
-                    rewritten_existing_roots: success.existing_roots,
-                    exported_root: *exported_root,
-                    report: RegionSetFragmentInstallReport {
-                        imported_allocation_words: success.imported_allocation_words,
-                        exported_roots: selected_root_count,
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        imported_young_binary_words: success.imported_binary_vheap.young_words,
-                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
-                        placed_in_fragment: success.placed_in_fragment,
-                    },
-                    constructed_objects,
-                    constructed_words,
-                    allocation_words,
-                    retirement_incident: success.retirement_incident.is_some(),
-                });
-                (success.owner, result)
+            match owner.install_multi_fragment_copy_with_output(
+                lease,
+                existing_roots,
+                transits,
+                MultiFragmentOutputPlan::ImportedTermBuild { roles, plan },
+                binary_vheap_base,
+                &faults,
+            ) {
+                Ok(success) => {
+                    let [exported_root] = success.exported_roots.as_ref() else {
+                        unreachable!("one fused imported build publishes one enclosing root")
+                    };
+                    let result = Ok(RegionSetImportedTermBuildCommit {
+                        rewritten_existing_roots: success.existing_roots,
+                        exported_root: *exported_root,
+                        report: RegionSetFragmentInstallReport {
+                            imported_allocation_words: success.imported_allocation_words,
+                            exported_roots: selected_root_count,
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            imported_young_binary_words: success.imported_binary_vheap.young_words,
+                            imported_young_binary_leases: success
+                                .imported_binary_vheap
+                                .young_leases,
+                            placed_in_fragment: success.placed_in_fragment,
+                        },
+                        constructed_objects,
+                        constructed_words,
+                        allocation_words,
+                        retirement_incident: success.retirement_incident.is_some(),
+                    });
+                    (success.owner, result)
+                }
+                Err(failure) => {
+                    let result = Err(RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(failure.rejection),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetFragmentInstallFailure {
-                    rejection: map_fragment_install_rejection(failure.rejection),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 
@@ -3745,65 +3753,67 @@ impl RegionSetOwner {
             }
         }
         self.with_owned(|owner| {
-        let compound_count = roles
-            .iter()
-            .filter(|role| matches!(role, PreparedOwnedTermImportRole::SharedRoot { .. }))
-            .count();
-        match owner.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            MultiFragmentOutputPlan::ExportSelectedRoots {
-                expected: compound_count,
-                incoming_message_copy,
-            },
-            binary_vheap_base,
-            &faults,
-        ) {
-            Ok(success) => {
-                for (output, role) in outputs.iter_mut().zip(roles.iter()) {
-                    if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
-                        let mut preceding = 0usize;
-                        for (index, transit_root_count) in
-                            success.source_root_counts.iter().copied().enumerate()
-                        {
-                            if index == *source {
+            let compound_count = roles
+                .iter()
+                .filter(|role| matches!(role, PreparedOwnedTermImportRole::SharedRoot { .. }))
+                .count();
+            match owner.install_multi_fragment_copy_with_output(
+                lease,
+                existing_roots,
+                transits,
+                MultiFragmentOutputPlan::ExportSelectedRoots {
+                    expected: compound_count,
+                    incoming_message_copy,
+                },
+                binary_vheap_base,
+                &faults,
+            ) {
+                Ok(success) => {
+                    for (output, role) in outputs.iter_mut().zip(roles.iter()) {
+                        if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
+                            let mut preceding = 0usize;
+                            for (index, transit_root_count) in
+                                success.source_root_counts.iter().copied().enumerate()
+                            {
+                                if index == *source {
+                                    preceding = preceding
+                                        .checked_add(*root)
+                                        .expect("prepared role ordinal remains bounded");
+                                    break;
+                                }
                                 preceding = preceding
-                                    .checked_add(*root)
-                                    .expect("prepared role ordinal remains bounded");
-                                break;
+                                    .checked_add(transit_root_count)
+                                    .expect("prepared source root total remains bounded");
                             }
-                            preceding = preceding
-                                .checked_add(transit_root_count)
-                                .expect("prepared source root total remains bounded");
+                            *output = success.exported_roots[preceding];
                         }
-                        *output = success.exported_roots[preceding];
                     }
+                    let result = Ok(RegionSetOwnedTermCohortInstallCommit {
+                        rewritten_existing_roots: Some(success.existing_roots),
+                        exported_roots: outputs,
+                        report: RegionSetFragmentInstallReport {
+                            imported_allocation_words: success.imported_allocation_words,
+                            exported_roots: compound_count,
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            imported_young_binary_words: success.imported_binary_vheap.young_words,
+                            imported_young_binary_leases: success
+                                .imported_binary_vheap
+                                .young_leases,
+                            placed_in_fragment: success.placed_in_fragment,
+                        },
+                        retirement_incident: success.retirement_incident.is_some(),
+                    });
+                    (success.owner, result)
                 }
-                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
-                    rewritten_existing_roots: Some(success.existing_roots),
-                    exported_roots: outputs,
-                    report: RegionSetFragmentInstallReport {
-                        imported_allocation_words: success.imported_allocation_words,
-                        exported_roots: compound_count,
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        imported_young_binary_words: success.imported_binary_vheap.young_words,
-                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
-                        placed_in_fragment: success.placed_in_fragment,
-                    },
-                    retirement_incident: success.retirement_incident.is_some(),
-                });
-                (success.owner, result)
+                Err(failure) => {
+                    let result = Err(RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(failure.rejection),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetFragmentInstallFailure {
-                    rejection: map_fragment_install_rejection(failure.rejection),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 

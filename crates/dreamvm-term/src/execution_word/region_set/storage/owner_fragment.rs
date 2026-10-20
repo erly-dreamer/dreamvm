@@ -651,41 +651,43 @@ impl RegionSetOwner {
             }
         }
         self.with_owned(|owner| {
-        match owner.install_fragment_copy_inner(
-            lease,
-            existing_roots,
-            transit,
-            binary_vheap_base,
-            Some(expected_exported_roots),
-            module_literal_hamt_state,
-            incoming_message_allocation,
-            copy_faults,
-        ) {
-            Ok(success) => {
-                let result = Ok(RegionSetFragmentInstallCommit {
-                    rewritten_existing_roots: success.existing_roots,
-                    report: RegionSetFragmentInstallReport {
-                        imported_allocation_words: success.imported_allocation_words,
-                        exported_roots: success.exported_roots.len(),
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        imported_young_binary_words: success.imported_binary_vheap.young_words,
-                        imported_young_binary_leases: success.imported_binary_vheap.young_leases,
-                        placed_in_fragment: success.placed_in_fragment,
-                    },
-                    exported_roots: success.exported_roots,
-                    retirement_incident: success.retirement_incident.is_some(),
-                });
-                (success.owner, result)
+            match owner.install_fragment_copy_inner(
+                lease,
+                existing_roots,
+                transit,
+                binary_vheap_base,
+                Some(expected_exported_roots),
+                module_literal_hamt_state,
+                incoming_message_allocation,
+                copy_faults,
+            ) {
+                Ok(success) => {
+                    let result = Ok(RegionSetFragmentInstallCommit {
+                        rewritten_existing_roots: success.existing_roots,
+                        report: RegionSetFragmentInstallReport {
+                            imported_allocation_words: success.imported_allocation_words,
+                            exported_roots: success.exported_roots.len(),
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            imported_young_binary_words: success.imported_binary_vheap.young_words,
+                            imported_young_binary_leases: success
+                                .imported_binary_vheap
+                                .young_leases,
+                            placed_in_fragment: success.placed_in_fragment,
+                        },
+                        exported_roots: success.exported_roots,
+                        retirement_incident: success.retirement_incident.is_some(),
+                    });
+                    (success.owner, result)
+                }
+                Err(failure) => {
+                    let result = Err(RegionSetFragmentInstallFailure {
+                        rejection: map_fragment_install_rejection(failure.rejection),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetFragmentInstallFailure {
-                    rejection: map_fragment_install_rejection(failure.rejection),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 

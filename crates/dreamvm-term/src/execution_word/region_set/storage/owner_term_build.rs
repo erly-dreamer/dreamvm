@@ -700,58 +700,58 @@ impl RegionSetOwner {
         }
 
         self.with_owned(|owner| {
-        let (constructed_objects, constructed_words) = match &build_role {
-            PersistentMapSnapshotBuildRole::Association { .. } => (2, 5),
-            PersistentMapSnapshotBuildRole::Root(_) => (1, 2),
-        };
-        let output_plan =
-            MultiFragmentOutputPlan::PersistentMapSnapshot(PersistentMapSnapshotBuildPlan {
-                role: build_role,
-                accumulator_root_ordinal,
-            });
-        match owner.install_multi_fragment_copy_with_output(
-            lease,
-            existing_roots,
-            transits,
-            output_plan,
-            binary_vheap_base,
-            &import_faults,
-        ) {
-            Ok(success) => {
-                let exported_root = *success
-                    .exported_roots
-                    .first()
-                    .expect("one snapshot step publishes one result");
-                let result = Ok(RegionSetPersistentMapSnapshotStep::Advanced {
-                    commit: RegionSetTermBuildCommit {
-                        cohort_outputs: None,
-                        rewritten_existing_roots: Some(success.existing_roots),
-                        exported_root,
-                        constructed_objects,
-                        constructed_words,
-                        allocation_words: constructed_words,
-                        fragment_words: 0,
-                        replacement_young_binary_words: success.replacement_young_binary_words,
-                        replacement_old_binary_words: success.replacement_old_binary_words,
-                        retirement_incident: success.retirement_incident.is_some(),
-                    },
-                    next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint {
-                        inner: next_checkpoint,
-                    },
-                    has_more,
+            let (constructed_objects, constructed_words) = match &build_role {
+                PersistentMapSnapshotBuildRole::Association { .. } => (2, 5),
+                PersistentMapSnapshotBuildRole::Root(_) => (1, 2),
+            };
+            let output_plan =
+                MultiFragmentOutputPlan::PersistentMapSnapshot(PersistentMapSnapshotBuildPlan {
+                    role: build_role,
+                    accumulator_root_ordinal,
                 });
-                (success.owner, result)
+            match owner.install_multi_fragment_copy_with_output(
+                lease,
+                existing_roots,
+                transits,
+                output_plan,
+                binary_vheap_base,
+                &import_faults,
+            ) {
+                Ok(success) => {
+                    let exported_root = *success
+                        .exported_roots
+                        .first()
+                        .expect("one snapshot step publishes one result");
+                    let result = Ok(RegionSetPersistentMapSnapshotStep::Advanced {
+                        commit: RegionSetTermBuildCommit {
+                            cohort_outputs: None,
+                            rewritten_existing_roots: Some(success.existing_roots),
+                            exported_root,
+                            constructed_objects,
+                            constructed_words,
+                            allocation_words: constructed_words,
+                            fragment_words: 0,
+                            replacement_young_binary_words: success.replacement_young_binary_words,
+                            replacement_old_binary_words: success.replacement_old_binary_words,
+                            retirement_incident: success.retirement_incident.is_some(),
+                        },
+                        next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint {
+                            inner: next_checkpoint,
+                        },
+                        has_more,
+                    });
+                    (success.owner, result)
+                }
+                Err(failure) => {
+                    let result = Err(RegionSetPersistentMapPairFailure {
+                        rejection: map_fragment_rejection(map_fragment_install_rejection(
+                            failure.rejection,
+                        )),
+                        retirement_incident: failure.retirement_incident.is_some(),
+                    });
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(RegionSetPersistentMapPairFailure {
-                    rejection: map_fragment_rejection(map_fragment_install_rejection(
-                        failure.rejection,
-                    )),
-                    retirement_incident: failure.retirement_incident.is_some(),
-                });
-                (failure.owner, result)
-            }
-        }
         })
     }
 
@@ -854,20 +854,25 @@ impl RegionSetOwner {
             if capacity <= descriptor.young_capacity {
                 return Err(RegionSetTermBuildRejection::Capacity);
             }
-            let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| {
-                match owner.grow_stopped_inner(
-                Some(lease),
-                existing_roots,
-                B5Growth {
-                    young_capacity: capacity,
-                    old_capacity: descriptor.old_capacity,
-                    cold_capacity: descriptor.cold_capacity,
-                },
-                RelocationFaultSelector::default(),
-            ) {
-                    Ok(grown) => (grown.owner, Ok((grown.roots, grown.retirement_incident.is_some()))),
-                    Err(failure) => (failure.owner, Err(map_term_build_relocation_rejection(failure.rejection))),
-                }
+            let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| match owner
+                .grow_stopped_inner(
+                    Some(lease),
+                    existing_roots,
+                    B5Growth {
+                        young_capacity: capacity,
+                        old_capacity: descriptor.old_capacity,
+                        cold_capacity: descriptor.cold_capacity,
+                    },
+                    RelocationFaultSelector::default(),
+                ) {
+                Ok(grown) => (
+                    grown.owner,
+                    Ok((grown.roots, grown.retirement_incident.is_some())),
+                ),
+                Err(failure) => (
+                    failure.owner,
+                    Err(map_term_build_relocation_rejection(failure.rejection)),
+                ),
             })?;
             retirement_incident = growth_retirement_incident;
             existing_roots = grown_roots;
@@ -2595,17 +2600,23 @@ impl RegionSetOwner {
             .saturating_add(descriptor.cold_len);
         let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| {
             match owner.grow_stopped_inner(
-            Some(lease),
-            existing_roots,
-            B5Growth {
-                young_capacity: capacity,
-                old_capacity: descriptor.old_capacity,
-                cold_capacity: descriptor.cold_capacity,
-            },
-            RelocationFaultSelector::default(),
-        ) {
-                Ok(grown) => (grown.owner, Ok((grown.roots, grown.retirement_incident.is_some()))),
-                Err(failure) => (failure.owner, Err(map_term_build_relocation_rejection(failure.rejection))),
+                Some(lease),
+                existing_roots,
+                B5Growth {
+                    young_capacity: capacity,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+                RelocationFaultSelector::default(),
+            ) {
+                Ok(grown) => (
+                    grown.owner,
+                    Ok((grown.roots, grown.retirement_incident.is_some())),
+                ),
+                Err(failure) => (
+                    failure.owner,
+                    Err(map_term_build_relocation_rejection(failure.rejection)),
+                ),
             }
         })?;
         let result = self

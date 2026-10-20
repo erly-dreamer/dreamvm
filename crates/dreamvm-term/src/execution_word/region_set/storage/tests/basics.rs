@@ -1523,7 +1523,10 @@ fn collection_admission_unwind_retires_whole_owner_and_leaves_terminal_holder() 
     }));
     assert!(attempt.is_err());
     assert_eq!(roots, original_roots);
-    assert!(matches!(owner.requested_bytes(), Err(B5ProjectionRejection::Closed)));
+    assert!(matches!(
+        owner.requested_bytes(),
+        Err(B5ProjectionRejection::Closed)
+    ));
     assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
     assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
     let retired = test_lifecycle();

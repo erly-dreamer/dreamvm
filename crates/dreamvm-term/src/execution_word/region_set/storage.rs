@@ -10822,14 +10822,21 @@ impl RegionSetOwner {
                     kind,
                     roots: original_roots,
                     trace,
-                }));
-                (owner, result)
+                }) => {
+                    debug_assert_eq!(roots, original_roots.as_ref());
+                    let result = Ok(Err(RegionSetDeferredCollection {
+                        identity,
+                        kind,
+                        roots: original_roots,
+                        trace,
+                    }));
+                    (owner, result)
+                }
+                Err(failure) => {
+                    let result = Err(map_production_collection_rejection(failure.rejection));
+                    (failure.owner, result)
+                }
             }
-            Err(failure) => {
-                let result = Err(map_production_collection_rejection(failure.rejection));
-                (failure.owner, result)
-            }
-        }
         })
     }
 
