@@ -1831,7 +1831,18 @@ impl Scheduler {
     }
 
     fn service_selected_parked_system_tasks(&mut self, pid: &DreamPid) -> bool {
-        if self.kernel.with_beam_task(pid, |task| matches!(task.pending_post_dispatch_gc.as_ref().and_then(|seat| seat[0].as_ref()), Some(crate::run_loop::PendingGc::PostDispatch(_)))).unwrap_or(false) {
+        if self
+            .kernel
+            .with_beam_task(pid, |task| {
+                matches!(
+                    task.pending_post_dispatch_gc
+                        .as_ref()
+                        .and_then(|seat| seat[0].as_ref()),
+                    Some(crate::run_loop::PendingGc::PostDispatch(_))
+                )
+            })
+            .unwrap_or(false)
+        {
             return false;
         }
         let pending_gc = self
@@ -2010,8 +2021,7 @@ impl Scheduler {
             let in_flight_synchronous_port_call = self
                 .kernel
                 .with_resident(pid, |process| {
-                    process.status == ProcessStatus::TrapWaiting
-                        && process.pending_trap.is_none()
+                    process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_none()
                 })
                 .unwrap_or(false);
             let hibernating = self
@@ -2026,10 +2036,11 @@ impl Scheduler {
                         dreamvm_process::Process::pending_selected_introspect_requires_resume,
                     )
                     .unwrap_or(false);
-            match self
-                .kernel
-                .complete_parked_selected_introspect(&self.env.bifs.process_bif_table, pid, Some(&self.io.port_table))
-            {
+            match self.kernel.complete_parked_selected_introspect(
+                &self.env.bifs.process_bif_table,
+                pid,
+                Some(&self.io.port_table),
+            ) {
                 Ok(true) => {
                     if resume_target && !trap_parked_requester && !in_flight_synchronous_port_call {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {
@@ -2172,52 +2183,66 @@ impl Scheduler {
             let mut trace_progress = false;
             let mut completed = if self.kernel.gc_source_is_frozen(pid)
                 && !self.kernel.resident_has_staged_high_priority_signal(pid)
-                && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
+                && !self
+                    .kernel
+                    .with_resident(pid, |process| {
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    })
+                    .unwrap_or(false)
             {
-                if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
-                    self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
-                } else if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::Taskless) {
-                    self.kernel.complete_native_persistent_literal_release(pid).unwrap_or(false)
+                if self.kernel.resident_execution_kind(pid)
+                    == Some(crate::resident_store::ResidentExecutionKind::RustHost)
+                {
+                    self.kernel
+                        .complete_rust_host_persistent_literal_release(pid)
+                        .unwrap_or(false)
+                } else if self.kernel.resident_execution_kind(pid)
+                    == Some(crate::resident_store::ResidentExecutionKind::Taskless)
+                {
+                    self.kernel
+                        .complete_native_persistent_literal_release(pid)
+                        .unwrap_or(false)
                 } else {
                     self.service_selected_parked_system_tasks(pid)
                 }
-            } else { match self
-                .kernel
-                .drain_selected_resident_staging_with_tracer_context(
-                    pid,
-                    Some(&mut self.io.port_table),
-                    &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
-                    self.id.0,
-                ) {
-                crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
-                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
-                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
-                    let _ = self.kernel.complete_pending_resident_service(&observed);
-                    self.kernel.finish_resident_staged_fatal(pid, fatal);
-                    continue;
-                }
-                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
-                    retirement_incident,
-                } => {
-                    if retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::staged_delivery",
-                            "resident service committed after contained owner retirement panic"
-                        );
+            } else {
+                match self
+                    .kernel
+                    .drain_selected_resident_staging_with_tracer_context(
+                        pid,
+                        Some(&mut self.io.port_table),
+                        &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
+                        self.id.0,
+                    ) {
+                    crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
+                    crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                    | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
+                    crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                        let _ = self.kernel.complete_pending_resident_service(&observed);
+                        self.kernel.finish_resident_staged_fatal(pid, fatal);
+                        continue;
                     }
-                    if self
-                        .kernel
-                        .with_resident(pid, |process| {
-                            process.selected_mailbox_await_status().is_some()
-                        })
-                        .unwrap_or(false)
-                    {
-                        match self.service_selected_mailbox_await(pid) {
-                            SelectedMailboxAwaitServiceOutcome::Complete => true,
-                            SelectedMailboxAwaitServiceOutcome::Retry => false,
-                            SelectedMailboxAwaitServiceOutcome::Progress => {
-                                match self
+                    crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                        retirement_incident,
+                    } => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::staged_delivery",
+                                "resident service committed after contained owner retirement panic"
+                            );
+                        }
+                        if self
+                            .kernel
+                            .with_resident(pid, |process| {
+                                process.selected_mailbox_await_status().is_some()
+                            })
+                            .unwrap_or(false)
+                        {
+                            match self.service_selected_mailbox_await(pid) {
+                                SelectedMailboxAwaitServiceOutcome::Complete => true,
+                                SelectedMailboxAwaitServiceOutcome::Retry => false,
+                                SelectedMailboxAwaitServiceOutcome::Progress => {
+                                    match self
                                     .kernel
                                     .renew_pending_resident_service(&observed, 0, now)
                                 {
@@ -2229,35 +2254,39 @@ impl Scheduler {
                                         "a progressing mailbox-await Service retained Store authority: {error:?}"
                                     ),
                                 }
-                                self.schedule_timer_wake(0);
-                                continue;
+                                    self.schedule_timer_wake(0);
+                                    continue;
+                                }
                             }
+                        } else {
+                            self.finish_drained_resident_signal_wakeup(
+                                pid,
+                                true,
+                                &mut trace_progress,
+                            )
                         }
-                    } else {
-                        self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
-                }
-                crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
-                    retirement_incident,
-                } => {
-                    if retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::staged_delivery",
-                            "resident signal prefix committed after contained owner retirement panic"
-                        );
-                    }
-                    if self
-                        .kernel
-                        .with_resident(pid, |process| {
-                            process.selected_mailbox_await_status().is_some()
-                        })
-                        .unwrap_or(false)
-                    {
-                        match self.service_selected_mailbox_await(pid) {
-                            SelectedMailboxAwaitServiceOutcome::Complete => true,
-                            SelectedMailboxAwaitServiceOutcome::Retry => false,
-                            SelectedMailboxAwaitServiceOutcome::Progress => {
-                                match self
+                    crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                        retirement_incident,
+                    } => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::staged_delivery",
+                                "resident signal prefix committed after contained owner retirement panic"
+                            );
+                        }
+                        if self
+                            .kernel
+                            .with_resident(pid, |process| {
+                                process.selected_mailbox_await_status().is_some()
+                            })
+                            .unwrap_or(false)
+                        {
+                            match self.service_selected_mailbox_await(pid) {
+                                SelectedMailboxAwaitServiceOutcome::Complete => true,
+                                SelectedMailboxAwaitServiceOutcome::Retry => false,
+                                SelectedMailboxAwaitServiceOutcome::Progress => {
+                                    match self
                                     .kernel
                                     .renew_pending_resident_service(&observed, 0, now)
                                 {
@@ -2269,17 +2298,28 @@ impl Scheduler {
                                         "a progressing mailbox-await Service retained Store authority: {error:?}"
                                     ),
                                 }
-                                self.schedule_timer_wake(0);
-                                continue;
+                                    self.schedule_timer_wake(0);
+                                    continue;
+                                }
                             }
+                        } else {
+                            self.finish_drained_resident_signal_wakeup(
+                                pid,
+                                true,
+                                &mut trace_progress,
+                            )
                         }
-                    } else {
-                        self.finish_drained_resident_signal_wakeup(pid, true, &mut trace_progress)
                     }
                 }
-            }};
+            };
 
-            if (completed || self.kernel.with_resident(pid, |process| process.ready_persistent_literal_release().is_some()).unwrap_or(false))
+            if (completed
+                || self
+                    .kernel
+                    .with_resident(pid, |process| {
+                        process.ready_persistent_literal_release().is_some()
+                    })
+                    .unwrap_or(false))
                 && matches!(
                     self.kernel.resident_execution_kind(pid),
                     Some(crate::resident_store::ResidentExecutionKind::RustHost)
@@ -2475,17 +2515,36 @@ impl Scheduler {
     ) -> ParkedFoldOutcome {
         if self.kernel.gc_source_is_frozen(pid)
             && !self.kernel.resident_has_staged_high_priority_signal(pid)
-            && !self.kernel.with_resident(pid, |process| process.has_high_priority_signal() || process.has_pending_fatal_exit()).unwrap_or(false)
+            && !self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                })
+                .unwrap_or(false)
         {
-            let completed = if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::RustHost) {
-                self.kernel.complete_rust_host_persistent_literal_release(pid).unwrap_or(false)
-            } else if self.kernel.resident_execution_kind(pid) == Some(crate::resident_store::ResidentExecutionKind::Taskless) {
-                self.kernel.complete_native_persistent_literal_release(pid).unwrap_or(false)
+            let completed = if self.kernel.resident_execution_kind(pid)
+                == Some(crate::resident_store::ResidentExecutionKind::RustHost)
+            {
+                self.kernel
+                    .complete_rust_host_persistent_literal_release(pid)
+                    .unwrap_or(false)
+            } else if self.kernel.resident_execution_kind(pid)
+                == Some(crate::resident_store::ResidentExecutionKind::Taskless)
+            {
+                self.kernel
+                    .complete_native_persistent_literal_release(pid)
+                    .unwrap_or(false)
             } else {
                 self.service_selected_parked_system_tasks(pid)
             };
-            if !completed { return ParkedFoldOutcome::Yielded; }
-            if !self.kernel.resident_is_alive(pid) || self.kernel.resident_has_pending_owner_exit(pid) { return ParkedFoldOutcome::Terminated; }
+            if !completed {
+                return ParkedFoldOutcome::Yielded;
+            }
+            if !self.kernel.resident_is_alive(pid)
+                || self.kernel.resident_has_pending_owner_exit(pid)
+            {
+                return ParkedFoldOutcome::Terminated;
+            }
         }
         {
             // Selected signal payloads and live tokens never cross back into
@@ -4070,8 +4129,7 @@ impl Scheduler {
                                 .copied()
                                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                                 .unwrap_or("non-string panic payload");
-                            let message =
-                                dreamvm_resources::truncate_panic_message(raw).to_owned();
+                            let message = dreamvm_resources::truncate_panic_message(raw).to_owned();
                             Err(Box::new(crate::ChildFactoryPanic::new(message))
                                 as crate::ChildSpawnError)
                         }
@@ -4652,48 +4710,49 @@ impl Scheduler {
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut trace = {
-            let (table, reason) = prepared.trace_source();
-            let domain = table.identity_domain().clone();
-            let identity =
-                dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
-                    .expect("the original Home close has qualified its Port");
-            if driver || sessions.has_selected_port_trace(&identity, &domain) {
-                match self.kernel.prepare_port_close_trace(
-                    table,
-                    &mut sessions,
-                    &port,
-                    reason,
-                    self.id.0,
-                ) {
-                    Ok(trace) => Some(trace),
-                    outcome => {
-                        let Err(source) = outcome else {
-                            unreachable!("the successful original trace header was retained");
-                        };
-                        let call = restore(prepared.withdraw_original_reason());
-                        drop(sessions);
-                        if let Some(source) = source
-                            && let Err(incident) = source.retire()
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        if let Some(deliveries) = deliveries.take() {
-                            for delivery in deliveries {
-                                if let Err(incident) = std::panic::catch_unwind(
-                                    std::panic::AssertUnwindSafe(|| drop(delivery)),
-                                ) {
-                                    crate::host_attachment::retire_panic_contained(incident);
+        let mut trace =
+            {
+                let (table, reason) = prepared.trace_source();
+                let domain = table.identity_domain().clone();
+                let identity =
+                    dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
+                        .expect("the original Home close has qualified its Port");
+                if driver || sessions.has_selected_port_trace(&identity, &domain) {
+                    match self.kernel.prepare_port_close_trace(
+                        table,
+                        &mut sessions,
+                        &port,
+                        reason,
+                        self.id.0,
+                    ) {
+                        Ok(trace) => Some(trace),
+                        outcome => {
+                            let Err(source) = outcome else {
+                                unreachable!("the successful original trace header was retained");
+                            };
+                            let call = restore(prepared.withdraw_original_reason());
+                            drop(sessions);
+                            if let Some(source) = source
+                                && let Err(incident) = source.retire()
+                            {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if let Some(deliveries) = deliveries.take() {
+                                for delivery in deliveries {
+                                    if let Err(incident) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(delivery)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
                                 }
                             }
+                            return Err(call);
                         }
-                        return Err(call);
                     }
+                } else {
+                    None
                 }
-            } else {
-                None
-            }
-        };
+            };
         let domain = prepared.trace_source().0.identity_domain().clone();
         let down_checkpoint = prepared.trace_source().0.monitor_down_checkpoint();
         let mut committed = if driver {
@@ -4709,9 +4768,11 @@ impl Scheduler {
                     }
                     if let Some(deliveries) = deliveries.take() {
                         for delivery in deliveries {
-                            if let Err(incident) = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| drop(delivery)),
-                            ) {
+                            if let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(delivery)
+                                }))
+                            {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                         }
@@ -5104,7 +5165,11 @@ impl Scheduler {
         let mut registry = registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let alive = self.io.port_table.is_port_open(&request.port).unwrap_or(false);
+        let alive = self
+            .io
+            .port_table
+            .is_port_open(&request.port)
+            .unwrap_or(false);
         let (name, registered) = match &request.operation {
             Operation::Register { name, .. } => (name.atom(), true),
             Operation::Unregister { name } => (name.atom(), false),
@@ -5368,11 +5433,8 @@ impl Scheduler {
                     }
                 };
                 if let Some(trace) = trace {
-                    self.kernel.retain_selected_port_connect_trace(
-                        trace,
-                        original,
-                        new_owner,
-                    );
+                    self.kernel
+                        .retain_selected_port_connect_trace(trace, original, new_owner);
                 }
                 Call::ConnectAwait {
                     prepared,
@@ -5664,7 +5726,8 @@ impl Scheduler {
                 | 0x03f1_a306
                 | 0x03f1_a31b
                 | 0x03f1_a30d
-        ) || (operation == 0x03f1_a302 && data.is_empty()) {
+        ) || (operation == 0x03f1_a302 && data.is_empty())
+        {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
@@ -8163,11 +8226,13 @@ impl Scheduler {
                 // its admitted first descriptor attempt finishes. Advance its
                 // same bank before testing readiness; the unrelated nominated
                 // scan and actual reply publication remain behind the cutoff.
-                if matches!(operation, 0x03f1_a307 | 0x03f1_a31a | 0x03f1_a32a | 0x03f1_a32b)
-                    && self
-                        .io
-                        .port_table
-                        .linked_setup_is_pending(&port, operation, &result)
+                if matches!(
+                    operation,
+                    0x03f1_a307 | 0x03f1_a31a | 0x03f1_a32a | 0x03f1_a32b
+                ) && self
+                    .io
+                    .port_table
+                    .linked_setup_is_pending(&port, operation, &result)
                     && let Some(work) = self.io.port_table.take_classic_operation_cohort(&port)
                 {
                     self.drive_original_classic_tcp_cohort(work);
@@ -11366,11 +11431,12 @@ impl Scheduler {
             .is_some()
         {
             if self.kernel.owner_route_is_moving(target) {
-                self.kernel.retain_pending_host_monitor(HostOp::CommitMonitor {
-                    from: watcher.clone(),
-                    target: HostMonitorTarget::Pid(target.clone()),
-                    ref_,
-                });
+                self.kernel
+                    .retain_pending_host_monitor(HostOp::CommitMonitor {
+                        from: watcher.clone(),
+                        target: HostMonitorTarget::Pid(target.clone()),
+                        ref_,
+                    });
                 self.arm_selected_native_continuation_retry();
                 return Ok(ProcessEffectOutcome::Done);
             }
@@ -16342,9 +16408,7 @@ impl Scheduler {
             }
             Desire::SelfPid => {
                 self.kernel.with_resident_mut(pid, |proc| {
-                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::SelfPid(
-                        dream_pid,
-                    )));
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::SelfPid(dream_pid)));
                 });
             }
             Desire::ArmPgMask => {
@@ -17643,9 +17707,8 @@ impl Scheduler {
             let Some(generation) = pid_directory.directory_generation(&pid) else {
                 return;
             };
-            let directory_activation = match self.kernel.residents.with_resident_mut(
-                &pid,
-                |process| {
+            let directory_activation =
+                match self.kernel.residents.with_resident_mut(&pid, |process| {
                     pid_directory.prepare_pending_spawn_activation(
                         process
                             .generation_claim_mut()
@@ -17653,11 +17716,10 @@ impl Scheduler {
                         &pid,
                         generation,
                     )
-                },
-            ) {
-                Ok(Some(Ok(activation))) => activation,
-                _ => return,
-            };
+                }) {
+                    Ok(Some(Ok(activation))) => activation,
+                    _ => return,
+                };
             let mut placement_failed = false;
             let placement = if let Some(home) = static_placement {
                 #[cfg(test)]
