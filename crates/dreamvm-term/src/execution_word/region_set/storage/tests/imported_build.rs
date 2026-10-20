@@ -3121,6 +3121,28 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     second_shape.origins.content_fingerprint = 0;
     assert_eq!(first_shape, second_shape);
     let mut roots = vec![first_commit.exported_roots[0]];
+    // Validate the published role coordinates independently of entry visiting.
+    // This distinguishes a malformed producer from projection dispatch errors.
+    {
+        let live = LiveB5Source::open(&first_owner).unwrap();
+        let reference = first_owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let map = first_owner.project_hamt_descriptor(reference).unwrap();
+        for entry in map.origins.entries() {
+            for (token, role) in [
+                (*entry.key(), ResidentMapOriginRole::Key),
+                (*entry.value(), ResidentMapOriginRole::Value),
+            ] {
+                let qualified = live
+                    .qualify_resident_map_origin(map, token, role, RelocationWordLocation::Root(0))
+                    .unwrap();
+                first_owner
+                    .validate_owner_term_word(qualified.descriptor.child(qualified.offset).unwrap())
+                    .unwrap();
+            }
+        }
+    }
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
         .with_owner_term_ref(roots[0], |map| {
@@ -6932,7 +6954,7 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
             .storage()
             .object_fields(source.resolve_root(0).unwrap())
             .unwrap();
-        let child = |index| {
+        let child = |index: usize| {
             let DecodedFragmentStorageWord::Local(reference) = fields[index].decode().unwrap()
             else {
                 panic!("binary child retains its original locus")
