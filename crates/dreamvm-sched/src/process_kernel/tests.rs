@@ -1061,7 +1061,7 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
             .prepare_migration_pending_origin(&source)
             .unwrap();
         let membership = source.membership();
-        let (flight, inverse) = kernel
+        let (mut flight, inverse) = kernel
             .residents
             .prepare_migration_body_owner_transfer(
                 &source,
@@ -1079,8 +1079,9 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                 },
             )
             .unwrap_or_else(|(error, _, _)| panic!("canonical whole inventory: {error:?}"));
+        let claim = flight.take_generation_claim();
         let migration = directory
-            .begin_owner_migration(route, 1, fence)
+            .begin_owner_migration(claim, route, 1, fence)
             .unwrap_or_else(|_| panic!("exact original ingress fence"));
         let domain = kernel.state.identity_domain().clone();
         let target_pid = pid.clone();
@@ -1140,8 +1141,10 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
             let ack = seat
                 .publish(body, activation)
                 .unwrap_or_else(|_| panic!("actual target body installation"));
-            migration.finish_arrival_transfer(None).unwrap();
             let address = target.observe(&target_pid).unwrap().unwrap();
+            target
+                .finish_installed_arrival_claim(address, &mut migration)
+                .unwrap();
             let mut lease = target.lease_pid(&target_pid).unwrap().unwrap();
             lease
                 .with_active_beam(|scope| {
@@ -1188,7 +1191,11 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                     .restore_migration(source, body, &restoration)
                     .unwrap_or_else(|_| panic!("original source slot"));
                 restoration.publish();
-                migration.finish_arrival_transfer(None).unwrap();
+                let address = kernel.residents.observe(&pid).unwrap().unwrap();
+                kernel
+                    .residents
+                    .finish_installed_arrival_claim(address, &mut migration)
+                    .unwrap();
                 let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
                 lease
                     .with_active_beam(|scope| {

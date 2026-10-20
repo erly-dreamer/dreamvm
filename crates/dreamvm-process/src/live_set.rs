@@ -710,8 +710,7 @@ impl ProcessPublication {
         let decoded = cell.decode(&state).ok()?;
         if claim.is_some_and(|claim| {
             decoded.epoch != claim.epoch
-                || (!matches!(decoded.phase, ArrivalPhase::Closing)
-                    && decoded.home != claim.home)
+                || (!matches!(decoded.phase, ArrivalPhase::Closing) && decoded.home != claim.home)
         }) {
             return None;
         }
@@ -853,10 +852,20 @@ impl ProcessPublication {
 
     fn prepare_pending_spawn_activation(
         &self,
+        claim: &GenerationCellClaim,
         pid: &Pid,
         generation: DirectoryGeneration,
     ) -> Result<PreparedPendingSpawnActivation<'_>, PidActivationError> {
         let key = self.local_key(pid).ok_or(PidActivationError::ForeignPid)?;
+        if claim.cell.key != key
+            || !claim
+                .cell
+                .owner
+                .upgrade()
+                .is_some_and(|owner| core::ptr::eq(owner.as_ref(), self))
+        {
+            return Err(PidActivationError::ForeignPid);
+        }
         // Retain the exact shard through publication. Exit, migration, and a
         // stale generation therefore cannot replace or remove the cell between
         // validation and the scheduler's private task seating.
@@ -869,7 +878,7 @@ impl ProcessPublication {
             .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(PidActivationError::NotLive)?;
-        if cell.generation != generation {
+        if cell.generation != generation || !Arc::ptr_eq(&cell, &claim.cell) {
             return Err(PidActivationError::StaleGeneration);
         }
         {
@@ -1809,6 +1818,24 @@ impl GenerationCellClaim {
         assert!(self.home.is_none());
         self.home = Some(u16::try_from(home).expect("a prepared route has a bounded home"));
     }
+
+    pub(crate) fn matches_route(&self, route: &ResolvedRoute) -> bool {
+        let home = match route.phase {
+            ResolvedRoutePhase::PendingSpawn { home } | ResolvedRoutePhase::Active { home } => {
+                Some(home)
+            }
+            ResolvedRoutePhase::Moving { .. } => return false,
+        };
+        Arc::ptr_eq(&self.cell, &route.cell)
+            && self.cell.generation == route.generation
+            && self.epoch == route.epoch
+            && self.home == home
+    }
+
+    pub(crate) fn restamp(&mut self, epoch: RouteEpoch, home: usize) {
+        self.epoch = epoch;
+        self.home = Some(u16::try_from(home).expect("a prepared route has a bounded home"));
+    }
 }
 
 /// Capacity-free initial route publication pinned to one live directory row.
@@ -2349,11 +2376,12 @@ impl LiveSet {
 
     pub(crate) fn prepare_pending_spawn_activation(
         &self,
+        claim: &GenerationCellClaim,
         pid: &Pid,
         generation: DirectoryGeneration,
     ) -> Result<PreparedPendingSpawnActivation<'_>, PidActivationError> {
         self.publication
-            .prepare_pending_spawn_activation(pid, generation)
+            .prepare_pending_spawn_activation(claim, pid, generation)
     }
 
     /// Take a consistent node-wide snapshot of the live pids.

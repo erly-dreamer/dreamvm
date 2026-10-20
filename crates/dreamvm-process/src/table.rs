@@ -5913,7 +5913,10 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .try_reserve_exact(snapshot.selected_monitor_tag_refs.len())
         .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let mut detach = Some(detach);
-    let prepared_close = owner.with_resident_and_state_mut(&exact_pid, |state, process| state.prepare_selected_resident_close(
+    let prepared_close =
+        owner
+            .with_resident_and_state_mut(&exact_pid, |state, process| {
+                state.prepare_selected_resident_close(
         &exact_pid,
         false,
         trace_lifecycle,
@@ -6612,7 +6615,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             assert_eq!(claim.generation(), generation);
             claim
         },
-    )).expect("the selected resident remains owned during close preparation");
+    )
+            })
+            .expect("the selected resident remains owned during close preparation");
     let (close, detached) = match prepared_close {
         Ok(prepared) => prepared,
         Err(SelectedOwnerExitPrepareCause::Storage) => {
@@ -9565,8 +9570,11 @@ impl ProcessState {
             self.pid_directory
                 .claim_resident_close_for_vm_halt(generation_claim, pid)
         } else {
-            self.pid_directory
-                .claim_resident_close_with_lifecycle(generation_claim, pid, trace_lifecycle)
+            self.pid_directory.claim_resident_close_with_lifecycle(
+                generation_claim,
+                pid,
+                trace_lifecycle,
+            )
         };
         aliases.take_selected_channel_monitors_into(pid, &mut off_vm_callers);
         aliases.remove_owned_by(pid);
@@ -13622,6 +13630,17 @@ impl RuntimePidPublication {
         self.reservation.try_publish_if(ready)
     }
 
+    /// Publish only while the source predicate remains true and install the
+    /// minted generation into its resident in the same admission closure.
+    #[doc(hidden)]
+    pub fn try_publish_if_with_claim(
+        &mut self,
+        ready: &mut impl FnMut() -> bool,
+        commit: &mut impl FnMut(crate::ResidentGenerationClaim),
+    ) -> bool {
+        self.reservation.try_publish_if_with_claim(ready, commit)
+    }
+
     /// Publish an allocation-complete resident and its prepared parent edges
     /// under the same original lifecycle publication loan. The borrowed commit
     /// runs only after exact PID publication succeeds, and may not allocate,
@@ -15343,10 +15362,6 @@ impl ProcessTable {
         let key = self
             .packed_local_pid_key(pid)
             .ok_or(PidActivationError::ForeignPid)?;
-        let activation = self
-            .state
-            .pid_directory
-            .prepare_pending_spawn_activation(pid, generation)?;
         let process = self
             .processes
             .get_mut_by_key(key)
@@ -15361,6 +15376,14 @@ impl ProcessTable {
             ),
             "a direct child activates only as a native host or parked fiber"
         );
+        let activation = self.state.pid_directory.prepare_pending_spawn_activation(
+            process
+                .process
+                .generation_claim_mut()
+                .expect("a published direct child owns its generation"),
+            pid,
+            generation,
+        )?;
         process.status = active_status;
         activation.publish();
         Ok(())
@@ -17444,7 +17467,11 @@ mod selected_tests {
                 false,
                 &mut None,
                 |_, _| -> Result<((), Vec<SelectedClosedCaller>), &'static str> { Err(refusal) },
-                || generation_claim.take().expect("a refusal cannot consume the claim"),
+                || {
+                    generation_claim
+                        .take()
+                        .expect("a refusal cannot consume the claim")
+                },
             );
             let Err(observed) = result else {
                 panic!("the injected preparation must refuse");
@@ -17463,7 +17490,11 @@ mod selected_tests {
                 false,
                 &mut None,
                 |_, _| -> Result<_, ()> { Ok((37_u8, Vec::<SelectedClosedCaller>::new())) },
-                || generation_claim.take().expect("the successful close takes the claim"),
+                || {
+                    generation_claim
+                        .take()
+                        .expect("the successful close takes the claim")
+                },
             )
             .expect("the admitted retry prepares the exact close");
         assert_eq!(marker, 37);

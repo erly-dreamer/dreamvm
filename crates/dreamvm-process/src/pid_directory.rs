@@ -474,8 +474,8 @@ impl PidDirectory {
         resolved: ResolvedPidRoute,
         destination: usize,
     ) -> Result<PidMigration, PidMigrationError> {
-        self.begin_migration_inner(resolved, destination, None)
-            .map_err(|(error, _)| error)
+        self.begin_migration_inner(None, resolved, destination, None)
+            .map_err(|(error, _, _)| error)
     }
 
     /// Begin an owner handoff using the canonical ingress consumer fence.
@@ -493,16 +493,31 @@ impl PidDirectory {
     )]
     pub fn begin_owner_migration(
         self: &Arc<Self>,
+        claim: ResidentGenerationClaim,
         resolved: ResolvedPidRoute,
         destination: usize,
         fence: crate::inbox::ArrivalOwnerTransferFence,
-    ) -> Result<PidMigration, (PidMigrationError, crate::inbox::ArrivalOwnerTransferFence)> {
-        self.begin_migration_inner(resolved, destination, Some(fence))
-            .map_err(|(error, fence)| (error, fence.expect("an owner handoff retains its fence")))
+    ) -> Result<
+        PidMigration,
+        (
+            PidMigrationError,
+            crate::inbox::ArrivalOwnerTransferFence,
+            ResidentGenerationClaim,
+        ),
+    > {
+        self.begin_migration_inner(Some(claim), resolved, destination, Some(fence))
+            .map_err(|(error, fence, claim)| {
+                (
+                    error,
+                    fence.expect("an owner handoff retains its fence"),
+                    claim.expect("a declined handoff retains its generation"),
+                )
+            })
     }
 
     fn begin_migration_inner(
         self: &Arc<Self>,
+        mut claim: Option<ResidentGenerationClaim>,
         resolved: ResolvedPidRoute,
         destination: usize,
         mut fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
@@ -511,6 +526,7 @@ impl PidDirectory {
         (
             PidMigrationError,
             Option<crate::inbox::ArrivalOwnerTransferFence>,
+            Option<ResidentGenerationClaim>,
         ),
     > {
         #[cfg(feature = "test-observability")]
@@ -521,16 +537,24 @@ impl PidDirectory {
             Ok((pid, _resolved)) if pid.local_parts(&self.identity_domain).is_none() => {
                 Err(PidMigrationError::ForeignPid)
             }
-            Ok((pid, resolved)) => self
-                .live_set
-                .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
-                .map(|migration| PidMigration {
-                    owner: Arc::clone(self),
-                    pid,
-                    migration,
-                    active: true,
-                    fence: fence.take(),
-                }),
+            Ok((pid, resolved)) => {
+                if claim.as_ref().is_some_and(|claim| {
+                    !claim.matches_resident(self, &pid) || !claim.cell.matches_route(&resolved)
+                }) {
+                    Err(PidMigrationError::StaleGeneration)
+                } else {
+                    self.live_set
+                        .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
+                        .map(|migration| PidMigration {
+                            owner: Arc::clone(self),
+                            pid,
+                            migration,
+                            claim: claim.take(),
+                            active: true,
+                            fence: fence.take(),
+                        })
+                }
+            }
         };
 
         #[cfg(feature = "test-observability")]
@@ -543,7 +567,7 @@ impl PidDirectory {
                 }
             }
         }
-        result.map_err(|error| (error, fence))
+        result.map_err(|error| (error, fence, claim))
     }
 
     /// Snapshot VM-shared movement counters after movement workers stop.
@@ -608,11 +632,13 @@ impl PidDirectory {
 
     #[cfg(test)]
     pub(crate) fn begin_close(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
-        self.live_set.begin_close(pid, None, true).map(|inner| ClosingPid {
-            owner: Arc::clone(self),
-            inner: Some(inner),
-            lifecycle: None,
-        })
+        self.live_set
+            .begin_close(pid, None, true)
+            .map(|inner| ClosingPid {
+                owner: Arc::clone(self),
+                inner: Some(inner),
+                lifecycle: None,
+            })
     }
 
     /// Claim terminal publication for one exact scheduler resident generation.
@@ -697,11 +723,12 @@ impl PidDirectory {
     #[doc(hidden)]
     pub fn prepare_pending_spawn_activation(
         &self,
+        claim: &mut ResidentGenerationClaim,
         pid: &Pid,
         generation: DirectoryGeneration,
     ) -> Result<PendingSpawnActivation<'_>, PidActivationError> {
         self.live_set
-            .prepare_pending_spawn_activation(pid, generation)
+            .prepare_pending_spawn_activation(&claim.cell, pid, generation)
             .map(|inner| PendingSpawnActivation {
                 inner,
                 pid: pid.clone(),
@@ -1007,6 +1034,7 @@ pub struct PidMigration {
     owner: Arc<PidDirectory>,
     pid: Pid,
     migration: StartedRouteMigration,
+    claim: Option<ResidentGenerationClaim>,
     active: bool,
     fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
 }
@@ -1050,6 +1078,19 @@ impl PidMigration {
         }
         self.fence.take();
         Ok(())
+    }
+
+    /// Return the restamped generation to the body that finished arrival.
+    /// A test-only migration has no resident claim to return.
+    #[doc(hidden)]
+    pub fn take_finished_generation_claim(
+        &mut self,
+        home: usize,
+    ) -> Option<ResidentGenerationClaim> {
+        assert!(!self.active && self.fence.is_none());
+        let mut claim = self.claim.take()?;
+        claim.cell.restamp(self.migration.epoch, home);
+        Some(claim)
     }
     /// Exact PID being moved.
     #[must_use]
@@ -1821,6 +1862,14 @@ impl FreshPidReservation {
         result.unwrap_or(false)
     }
 
+    pub(crate) fn try_publish_if_with_claim(
+        &mut self,
+        ready: &mut impl FnMut() -> bool,
+        commit: &mut impl FnMut(ResidentGenerationClaim),
+    ) -> bool {
+        self.try_publish_if_then(ready, commit).unwrap_or(false)
+    }
+
     /// Publish and hand the generation authority to the concrete resident in
     /// the original lifecycle admission closure.
     pub(crate) fn try_publish_with_claim(
@@ -1925,15 +1974,18 @@ mod tests {
         directory: &Arc<PidDirectory>,
         home: usize,
         phase: PublicationPhase,
-    ) -> (Pid, DirectoryGeneration, ()) {
+    ) -> (Pid, DirectoryGeneration, ResidentGenerationClaim) {
         directory.enable_inbox_routes();
         let mut reservation = directory.reserve_fresh().expect("fresh reservation");
         let pid = reservation.pid().clone();
         let generation = reservation
             .prepare_publication(Some(home), phase)
             .expect("routed publication");
-        reservation.publish();
-        (pid, generation, ())
+        assert!(reservation.try_publish());
+        let claim = reservation
+            .take_published_generation_claim()
+            .expect("routed publication mints a generation claim");
+        (pid, generation, claim)
     }
 
     #[test]
@@ -1956,10 +2008,11 @@ mod tests {
     #[test]
     fn pending_spawn_activation_is_valid_same_epoch_supersession() {
         let directory = directory(1);
-        let (pid, generation, _) = publish_routed(&directory, 3, PublicationPhase::PendingSpawn);
+        let (pid, generation, mut claim) =
+            publish_routed(&directory, 3, PublicationPhase::PendingSpawn);
         let pending = directory.resolve_route(&pid).expect("pending route");
         directory
-            .prepare_pending_spawn_activation(&pid, generation)
+            .prepare_pending_spawn_activation(&mut claim, &pid, generation)
             .expect("exact pending generation")
             .publish();
 
@@ -2597,7 +2650,10 @@ mod tests {
         let generation = reservation
             .prepare_publication(None, PublicationPhase::PendingSpawn)
             .expect("pending publication");
-        reservation.publish();
+        assert!(reservation.try_publish());
+        let mut claim = reservation
+            .take_published_generation_claim()
+            .expect("pending publication mints a generation claim");
 
         let mut other = directory.reserve_fresh().expect("second reservation");
         let other_pid = other.pid().clone();
@@ -2609,18 +2665,18 @@ mod tests {
         assert!(directory.live_set.contains(&pid));
         assert_eq!(
             directory
-                .prepare_pending_spawn_activation(&pid, other_generation)
+                .prepare_pending_spawn_activation(&mut claim, &pid, other_generation)
                 .err(),
             Some(PidActivationError::StaleGeneration)
         );
         let activation = directory
-            .prepare_pending_spawn_activation(&pid, generation)
+            .prepare_pending_spawn_activation(&mut claim, &pid, generation)
             .expect("the exact pending generation prepares activation");
         activation.publish();
         assert_eq!(directory.live_set.generation(&pid), Some(generation));
         assert_eq!(
             directory
-                .prepare_pending_spawn_activation(&pid, generation)
+                .prepare_pending_spawn_activation(&mut claim, &pid, generation)
                 .err(),
             Some(PidActivationError::NotPendingSpawn),
             "activation is exact and one-shot rather than idempotent by pid"

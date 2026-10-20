@@ -114,13 +114,22 @@ impl ProcessKernel {
             phase: SourceMigrationPhase::Awaiting(inverse),
         });
         let admitted = halt.admit_owner_handoff(|| {
+            let claim = flight
+                .as_mut()
+                .expect("the original flight retains its generation")
+                .take_generation_claim();
             let migration = match directory.begin_owner_migration(
+                claim,
                 route.clone(),
                 destination,
                 fence.take().expect("the original fence is admitted once"),
             ) {
                 Ok(migration) => migration,
-                Err((_error, retained)) => {
+                Err((_error, retained, claim)) => {
+                    flight
+                        .as_mut()
+                        .expect("a declined movement retains its flight")
+                        .restore_generation_claim(claim);
                     fence = Some(retained);
                     return false;
                 }

@@ -143,6 +143,7 @@ fn arrival_route_fixture() -> (
     Arc<crate::PidDirectory>,
     Arc<ArrivalIngress>,
     crate::ResolvedPidRoute,
+    crate::ResidentGenerationClaim,
 ) {
     let domain = dreamvm_term::VmIdentityDomain::new();
     let directory = crate::PidDirectory::new(domain, Arc::new(crate::PidGenerator::new()), 1);
@@ -152,14 +153,17 @@ fn arrival_route_fixture() -> (
     reservation
         .prepare_publication(Some(0), PublicationPhase::Active)
         .expect("one routed fixture publication");
-    reservation.publish();
+    assert!(reservation.try_publish());
+    let claim = reservation
+        .take_published_generation_claim()
+        .expect("routed publication mints one resident claim");
     let route = directory
         .resolve_route(&target)
         .expect("the active fixture route resolves");
     let ingress = route
         .open_arrival_ingress()
         .expect("the exact fixture route opens one ingress");
-    (directory, ingress, route)
+    (directory, ingress, route, claim)
 }
 
 fn owner_local_identity_batch(from: dreamvm_term::Pid) -> PreparedOwnerLocalArrivalBatch {
@@ -233,7 +237,7 @@ fn owner_local_arrival_revalidates_target_and_coalesces_fifo_batches() {
 
 #[test]
 fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
-    let (directory, ingress, route) = arrival_route_fixture();
+    let (directory, ingress, route, mut generation_claim) = arrival_route_fixture();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let first = domain.mint_pid(81, 0).unwrap();
     let second = domain.mint_pid(82, 0).unwrap();
@@ -252,13 +256,15 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
         )
         .unwrap();
     let fence = ingress.prepare_owner_transfer(None).unwrap();
-    let (refusal, fence) = match directory.begin_owner_migration(route.clone(), 0, fence) {
-        Err(refusal) => refusal,
-        Ok(_) => panic!("same-home refusal returns the unchanged source fence"),
-    };
+    let (refusal, fence, claim) =
+        match directory.begin_owner_migration(generation_claim, route.clone(), 0, fence) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("same-home refusal returns the unchanged source fence"),
+        };
+    generation_claim = claim;
     assert_eq!(refusal, crate::PidMigrationError::SameDestination);
     let mut migration = directory
-        .begin_owner_migration(route.clone(), 1, fence)
+        .begin_owner_migration(generation_claim, route.clone(), 1, fence)
         .unwrap_or_else(|_| panic!("exact fenced source"));
     let notice = notice
         .into_owner_claim_recover()
@@ -275,6 +281,9 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
     );
     migration.prepare_activation().unwrap().publish();
     migration.finish_arrival_transfer(None).unwrap();
+    let _claim = migration
+        .take_finished_generation_claim(1)
+        .expect("activated route returns its generation");
     let current = directory.resolve_route(route.key().pid()).unwrap();
     let notice = notice
         .restamp(current)
@@ -301,7 +310,7 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
 
 #[test]
 fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
-    let (directory, ingress, route) = arrival_route_fixture();
+    let (directory, ingress, route, generation_claim) = arrival_route_fixture();
     let from = dreamvm_term::VmIdentityDomain::new()
         .mint_pid(83, 0)
         .unwrap();
@@ -324,11 +333,14 @@ fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
     assert!(ingress.prepare_owner_transfer(None).is_err());
     let fence = ingress.prepare_owner_transfer(Some(&owner)).unwrap();
     let mut migration = directory
-        .begin_owner_migration(route.clone(), 1, fence)
+        .begin_owner_migration(generation_claim, route.clone(), 1, fence)
         .unwrap_or_else(|_| panic!("exact fenced owner"));
     migration.prepare_source_restoration().unwrap().publish();
     assert!(migration.finish_arrival_transfer(None).is_err());
     migration.finish_arrival_transfer(Some(&mut owner)).unwrap();
+    let _claim = migration
+        .take_finished_generation_claim(0)
+        .expect("source restoration returns its generation");
     let ArrivalOwnerClaimKind::Routed(held) = owner.storage.0[0].as_ref().unwrap() else {
         panic!("retained routed owner");
     };
@@ -344,7 +356,7 @@ fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
 
 #[test]
 fn arrival_ingress_claim_notice_and_owner_drain_conserve_fifo_frontiers() {
-    let (_directory, ingress, route) = arrival_route_fixture();
+    let (_directory, ingress, route, _claim) = arrival_route_fixture();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let first = domain.mint_pid(41, 0).expect("first fixture pid");
     let second = domain.mint_pid(42, 0).expect("second fixture pid");
@@ -446,7 +458,7 @@ fn arrival_ingress_claim_notice_and_owner_drain_conserve_fifo_frontiers() {
 
 #[test]
 fn arrival_ingress_retry_drop_and_close_retire_exact_sources() {
-    let (_directory, ingress, route) = arrival_route_fixture();
+    let (_directory, ingress, route, _claim) = arrival_route_fixture();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let first = domain.mint_pid(43, 0).expect("first fixture pid");
     let second = domain.mint_pid(44, 0).expect("second fixture pid");
@@ -522,7 +534,7 @@ fn arrival_ingress_retry_drop_and_close_retire_exact_sources() {
 
 #[test]
 fn dropping_an_unconsumed_arrival_notice_terminally_retires_its_batch() {
-    let (_directory, ingress, route) = arrival_route_fixture();
+    let (_directory, ingress, route, _claim) = arrival_route_fixture();
     let source = dreamvm_term::VmIdentityDomain::new()
         .mint_pid(46, 0)
         .expect("fixture pid");
@@ -556,7 +568,7 @@ fn dropping_an_unconsumed_arrival_notice_terminally_retires_its_batch() {
 
 #[test]
 fn arrival_ingress_rootless_publication_preserves_relationship_and_liveness_order() {
-    let (_directory, ingress, route) = arrival_route_fixture();
+    let (_directory, ingress, route, _claim) = arrival_route_fixture();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let linked = domain.mint_pid(47, 0).expect("fixture link pid");
     let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
@@ -619,7 +631,7 @@ fn arrival_ingress_rootless_publication_preserves_relationship_and_liveness_orde
 fn arrival_ingress_message_and_trace_carriers_retain_one_fifo_generation() {
     use dreamvm_trace::message::TraceTimestampSnapshot;
 
-    let (_directory, ingress, route) = arrival_route_fixture();
+    let (_directory, ingress, route, _claim) = arrival_route_fixture();
     let domain = dreamvm_term::VmIdentityDomain::new();
     let tracee = domain.mint_pid(48, 0).expect("fixture tracee");
     let gc = SystemTaskKind::GarbageCollect {

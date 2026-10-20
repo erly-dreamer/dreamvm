@@ -17639,11 +17639,21 @@ impl Scheduler {
             let Some(generation) = pid_directory.directory_generation(&pid) else {
                 return;
             };
-            let directory_activation =
-                match pid_directory.prepare_pending_spawn_activation(&pid, generation) {
-                    Ok(activation) => activation,
-                    Err(_) => return,
-                };
+            let directory_activation = match self.kernel.residents.with_resident_mut(
+                &pid,
+                |process| {
+                    pid_directory.prepare_pending_spawn_activation(
+                        process
+                            .generation_claim_mut()
+                            .expect("a pending resident owns its generation"),
+                        &pid,
+                        generation,
+                    )
+                },
+            ) {
+                Ok(Some(Ok(activation))) => activation,
+                _ => return,
+            };
             let mut placement_failed = false;
             let placement = if let Some(home) = static_placement {
                 #[cfg(test)]

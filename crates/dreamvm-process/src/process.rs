@@ -11830,6 +11830,18 @@ impl Process {
     }
 }
 impl ProcessOwnerTransfer {
+    /// Withdraw the generation authority into a begun owner migration.
+    #[doc(hidden)]
+    pub fn take_generation_claim(&mut self) -> Option<crate::ResidentGenerationClaim> {
+        self.generation_claim.take()
+    }
+
+    /// Restore the authority when route admission declines.
+    #[doc(hidden)]
+    pub fn restore_generation_claim(&mut self, claim: crate::ResidentGenerationClaim) {
+        assert!(self.generation_claim.replace(claim).is_none());
+    }
+
     /// Exact original process identity for destination seating.
     #[doc(hidden)]
     pub fn pid(&self) -> &Pid {

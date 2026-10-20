@@ -4496,7 +4496,14 @@ impl ProcessKernel {
         let Some(mut lease) = self.residents.lease_pid(pid).ok().flatten() else {
             return false;
         };
-        let activation = match directory.prepare_pending_spawn_activation(pid, generation) {
+        let activation = match directory.prepare_pending_spawn_activation(
+            lease
+                .process_mut()
+                .generation_claim_mut()
+                .expect("a pending resident owns its generation"),
+            pid,
+            generation,
+        ) {
             Ok(activation) => activation,
             Err(_) => {
                 lease.finish_parked();

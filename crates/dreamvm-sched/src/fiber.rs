@@ -272,8 +272,14 @@ impl Scheduler {
             .lease_pid(pid)
             .map_err(|_| crate::ChildAdmissionError::ActivationFailed)?
             .ok_or(crate::ChildAdmissionError::ActivationFailed)?;
-        let directory_activation = match directory.prepare_pending_spawn_activation(pid, generation)
-        {
+        let directory_activation = match directory.prepare_pending_spawn_activation(
+            lease
+                .process_mut()
+                .generation_claim_mut()
+                .expect("a pending resident owns its generation"),
+            pid,
+            generation,
+        ) {
             Ok(activation) => activation,
             Err(_) => {
                 lease.finish_parked();
