@@ -4129,3 +4129,14 @@ for ordinary execution entry. A same-owner, same-IP pre-body checkpoint retains
 the original opcode budget and moved native debit; completed frame transfers
 keep their original call charge. No paid source, caller attachment or resident
 word root is copied into a parallel recording owner.
+
+## Intercepted MFA and tail-call trace boundaries
+
+Selected call-trace preflight runs once before the ordered intercept chain,
+native tables, and user-module fallback. Intercepted MFAs participate symmetrically
+with loaded BEAM bodies and canonical BIFs in call, return_to, and return_from
+tracing: entry events emit before inner body actions (such as send events), and
+tail calls push the synthetic return trace sentinel when terminal marks are active.
+Synchronous native and intercepted tail returns resume via the canonical return
+continuation without re-dispatching their already-completed body.
+

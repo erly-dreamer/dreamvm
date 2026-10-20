@@ -10734,7 +10734,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
-        self.op_return()
+        match self.op_return() {
+            Ok(step) => Ok(step),
+            Err(error) => {
+                if matches!(
+                    &error,
+                    InterpError::SelectedTraceSemanticService { .. }
+                        | InterpError::SelectedCallTraceEmissionRequested { .. }
+                ) && !self.process.direct_tail_return_pending
+                {
+                    // Publication/source retry must not redispatch the
+                    // already completed native body at the retained IP.
+                    self.process.resume_via_sentinel_return = true;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `true` when a `unicode:characters_to_binary/3` CallExt carries a UTF-16 /
@@ -14304,6 +14319,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Check whether a named call target is resolved and callable before
+    /// snapshotting call-trace routes or arming return-trace sentinels.
+    fn is_resolved_named_call_trace_target(
+        &self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+    ) -> bool {
+        self.proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.resident_ops.export_lookup())
+            .is_some_and(|exports| exports.is_exported(module, function, arity))
+            || self
+                .bif_table
+                .lookup(module.as_str(), function.as_str(), arity)
+                .is_some()
+            || self.proc_ctx.as_deref().is_some_and(|ctx| {
+                ctx.process_bif_table
+                    .lookup(module.as_str(), function.as_str(), arity)
+                    .is_some()
+            })
+            || native_entry_intercept_kind(module.as_str(), function.as_str(), arity).is_some()
+            || (module.as_str() == "ets"
+                && dreamvm_bif_erlang::is_canonical_bif("ets", function.as_str(), arity))
+    }
+
     /// Resolve a native or dynamically selected MFA without interning into an
     /// ambient table, then run the same selected call-entry preflight used by
     /// labelled BEAM functions.
@@ -14377,11 +14418,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let idle = self.selected_call_trace_is_idle()
             || (self.process.selected_call_trace.is_none()
-                && !self
-                    .proc_ctx
-                    .as_deref()
-                    .and_then(|ctx| ctx.resident_ops.export_lookup())
-                    .is_some_and(|exports| exports.is_exported(module, function, arity)));
+                && !self.is_resolved_named_call_trace_target(module, function, arity));
         let mut mark = if idle {
             if !record_saved_entry {
                 return Ok(());
@@ -17380,10 +17417,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Selected call tracing has one same-IP preflight for every MFA route
         // below: intercepts, native tables, higher-order tables, ETS, and the
-        // user-module fallback. The export lookup rejects unresolved targets
-        // before a trace holder or event can be published. Re-entry after a
-        // scheduler-owned recipe settlement consumes the retained holder here
-        // and reaches the selected body exactly once.
+        // user-module fallback. Export lookup and native BIF/intercept admission
+        // reject unresolved targets before a trace holder or event can be published.
+        // Re-entry after a scheduler-owned recipe settlement consumes the retained
+        // holder here and reaches the selected body exactly once.
 
         // OTP ops.tab lowers direct erlang:apply/2,3 calls to apply
         // instructions. They trace the actual target, not an outer apply
@@ -17634,19 +17671,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // user module reaches its BIF or its bytecode through this funnel.
         let intercepts_admitted = Self::module_may_intercept(module_name);
         if intercepts_admitted {
-            // The call-entry seam needs the arguments and the caller position,
-            // and an intercept body overwrites the argument registers and
-            // advances `ip`. Whether the chain CLAIMS this MFA is only known
-            // once it has run, so snapshot first and emit after the claim. The
-            // snapshot is taken only while a trace session is live.
-
+            // Selected call trace preflight already ran before this intercept
+            // chain and captured the entry snapshot and return trace mark.
             let outcome = self.run_intercept_chain(module_name, func_name, dest_arity, arity, site);
             if let Some(outcome) = outcome {
                 return outcome;
             }
-            // No arm claimed the call, so this MFA gets no intercept `call`
-            // event at all: whichever table serves it downstream runs its own
-            // entry seam. Close the ordering window the snapshot opened.
         }
 
         // --- Static BIF table ---

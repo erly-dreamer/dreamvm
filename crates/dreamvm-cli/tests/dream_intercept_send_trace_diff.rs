@@ -291,6 +291,84 @@ test(Mode) ->
  io:format("width -> ~w~n",[{Mode,R,E,erlang:port_info(P)}]).
 "#;
 
+const INTERCEPT_RETURN_TRACE_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Parent = self(),
+    T = spawn(fun() -> collect([]) end),
+    W = spawn(fun() ->
+        receive go -> ok end,
+        work(Parent)
+    end),
+    erlang:trace_pattern({erlang, put, 2}, [{'_', [], [{return_trace}]}], [local]),
+    erlang:trace_pattern({erlang, erase, 1}, [{'_', [], [{return_trace}]}], [local]),
+    erlang:trace_pattern({erlang, send, 2}, [{'_', [], [{return_trace}]}], [local]),
+    erlang:trace_pattern({erlang, nonexistent_intercept_probe, '_'}, [{'_', [], [{return_trace}]}], [local]),
+    erlang:trace_pattern({erlang, missing_intercept_tail, '_'}, [{'_', [], [{return_trace}]}], [local]),
+    erlang:trace(W, true, [call, return_to, send, {tracer, T}]),
+    W ! go,
+    receive done -> ok after 15000 -> io:format("TIMEOUT~n") end,
+    Ref = erlang:trace_delivered(W),
+    receive {trace_delivered, W, Ref} -> ok after 5000 -> ok end,
+    T ! {dump, self()},
+    Evs = receive {dump, L} -> L after 5000 -> [] end,
+    [io:format("ev ~p~n", [tag(E)]) || E <- Evs],
+    io:format("done -> ok~n"),
+    halt(0).
+
+collect(Acc) ->
+    receive
+        {dump, P} -> P ! {dump, lists:reverse(Acc)};
+        M -> collect([M | Acc])
+    end.
+
+tag({trace, _, call, {M, F, Args}}) -> {call, M, F, length(Args)};
+tag({trace, _, send, Msg, _To}) -> {send, Msg};
+tag({trace, _, return_from, {M, F, A}, Res}) -> {return_from, M, F, A, Res};
+tag({trace, _, return_to, {_, F, A}}) -> {return_to, F, A};
+tag(M) -> {other, M}.
+
+work(Parent) ->
+    %% Negative checks: undefined calls under wildcard patterns must not emit
+    %% bogus call or return_from trace events, or orphan tail-return sentinels.
+    _ = (try erlang:nonexistent_intercept_probe(1) catch _:_ -> ok end),
+    _ = (try tail_nonexistent(1) catch _:_ -> ok end),
+    %% Non-tail intercepted put/2
+    undefined = erlang:put(k1, v1),
+    %% Non-tail intercepted send/2
+    msg1 = erlang:send(self(), msg1),
+    receive msg1 -> ok end,
+    %% Non-tail intercepted erase/1
+    v1 = erlang:erase(k1),
+    %% Tail calls
+    tail_put_caller(Parent).
+
+tail_nonexistent(X) ->
+    erlang:missing_intercept_tail(X).
+
+tail_put_caller(Parent) ->
+    tail_put(k2, v2),
+    tail_erase_caller(Parent).
+
+tail_put(K, V) ->
+    erlang:put(K, V).
+
+tail_erase_caller(Parent) ->
+    tail_erase(k2),
+    tail_send_caller(Parent).
+
+tail_erase(K) ->
+    erlang:erase(K).
+
+tail_send_caller(Parent) ->
+    tail_send(self(), msg2),
+    receive msg2 -> ok end,
+    Parent ! done.
+
+tail_send(Dest, Msg) ->
+    erlang:send(Dest, Msg).
+"#;
+
 fn run_both(otp_root: &Path, label: &str, body: &str, args: &[&str]) -> (String, String) {
     let script = tempfile(&format!("intercept-send-trace-{label}"), ".escript", body);
     let otp = support::run_otp_escript(otp_root, &script, args);
@@ -453,4 +531,52 @@ fn an_oversized_packet_fails_the_original_port_driver() {
         "width -> {bang,sent,einval,undefined}\nwidth -> {command,true,einval,undefined}";
     assert_eq!(verdicts(&stock), expected, "{stock}");
     assert_eq!(verdicts(&dream), expected, "{dream}");
+}
+
+#[test]
+fn an_intercepted_mfa_call_and_return_trace_matches_otp_in_tail_and_non_tail_positions() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let (otp_text, dream_text) = run_both(
+        &otp_root,
+        "intercept-return-trace",
+        INTERCEPT_RETURN_TRACE_PROBE,
+        &[],
+    );
+    let oracle = verdicts(&otp_text);
+
+    assert_eq!(
+        oracle,
+        "ev {call,erlang,put,2}\n\
+         ev {return_from,erlang,put,2,undefined}\n\
+         ev {return_to,work,1}\n\
+         ev {call,erlang,send,2}\n\
+         ev {send,msg1}\n\
+         ev {return_from,erlang,send,2,msg1}\n\
+         ev {return_to,work,1}\n\
+         ev {call,erlang,erase,1}\n\
+         ev {return_from,erlang,erase,1,v1}\n\
+         ev {return_to,work,1}\n\
+         ev {call,erlang,put,2}\n\
+         ev {return_from,erlang,put,2,undefined}\n\
+         ev {return_to,tail_put,2}\n\
+         ev {call,erlang,erase,1}\n\
+         ev {return_from,erlang,erase,1,v2}\n\
+         ev {return_to,tail_erase,1}\n\
+         ev {call,erlang,send,2}\n\
+         ev {send,msg2}\n\
+         ev {return_from,erlang,send,2,msg2}\n\
+         ev {return_to,tail_send,2}\n\
+         ev {send,done}\n\
+         done -> ok",
+        "OTP oracle drifted on the intercepted MFA return trace stream\n{otp_text}"
+    );
+
+    assert_eq!(
+        verdicts(&dream_text),
+        oracle,
+        "intercepted MFAs must deliver call events before inner body events, followed by return_from and return_to in both non-tail and tail calls\n\
+         === DREAM ===\n{dream_text}\n=== ORACLE ===\n{otp_text}"
+    );
 }
