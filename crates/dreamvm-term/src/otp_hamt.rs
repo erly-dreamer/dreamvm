@@ -6514,7 +6514,7 @@ impl fmt::Display for OtpHamtResumeError {
 impl std::error::Error for OtpHamtResumeError {}
 
 impl OtpHamtCursorCheckpoint {
-    /// Newly entered internal bitmap containers in forward physical DFS.
+    /// Newly entered internal bitmap containers in physical DFS.
     /// The logical head, collisions and replay needed to rejoin a checkpoint
     /// are excluded. This reports this provider's actual topology only.
     pub(crate) fn new_internal_bitmap_containers(
@@ -6522,11 +6522,6 @@ impl OtpHamtCursorCheckpoint {
         previous: Option<Self>,
     ) -> Result<usize, OtpHamtResumeError> {
         let current = self.decode()?;
-        if current.direction != IterDirection::Forward {
-            return Err(OtpHamtResumeError::InvalidCheckpoint(
-                "encode walk must be forward",
-            ));
-        }
         let internal = current.route_depth - 1;
         let Some(previous) = previous else {
             return Ok(internal);

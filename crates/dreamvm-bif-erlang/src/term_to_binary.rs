@@ -37,20 +37,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
-// Rust-callable encode-options surface (v0.8 B6 term services)
-// ---------------------------------------------------------------------------
-//
-// The codec's external encoding gains a named options struct so real consumers
-// -- content addressing, signatures -- can ask for the guarantees by name
-// instead of relying on the (in OTP: unspecified) plain map order. This is a
-// thin public adapter over the shipped `term_to_binary/2` machinery
-// ([`T2bOptions`] + [`encode_term`]); it re-uses the same encoder, so its bytes
-// are byte-identical to the BIF for the same options. Canonical-by-default
-// stays: DREAM's map encoding is already term-sorted, so `deterministic` changes
-// no output (it is validated and honoured as a documented guarantee, not a
-// transform).
-
-// ---------------------------------------------------------------------------
 // BIFs
 // ---------------------------------------------------------------------------
 

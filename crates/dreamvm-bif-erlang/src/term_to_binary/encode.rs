@@ -629,7 +629,7 @@ pub(super) fn advance(
                 if pairs.len() != count {
                     return Err(YieldingResumeFailure::Projection);
                 }
-                if size_only || count == 0 {
+                if size_only || !deterministic || count == 0 {
                     frames.push(Frame::Map {
                         pairs,
                         next: 0,
@@ -638,7 +638,7 @@ pub(super) fn advance(
                 } else {
                     frames.push(Frame::MapSort {
                         sort: sort::MapSort::new(pairs)?,
-                        charged: deterministic && count > 32,
+                        charged: true,
                     });
                 }
             }

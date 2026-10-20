@@ -1072,6 +1072,10 @@ ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+Ordinary map encoding follows flat key-array order or reverse physical HAMT
+traversal. Disjoint resident and retained HAMT providers merge by their
+original routes. The `deterministic` option alone sorts map keys, including
+flat maps, and retains the pinned OTP sort work across real yields.
 Ordinary nonlocal, uncompressed encoding consumes the lower stage's completed
 version-prefixed buffer directly. The continuation retains that allocation and
 its deferred MagicRef cursor while accounting the same two logical segment

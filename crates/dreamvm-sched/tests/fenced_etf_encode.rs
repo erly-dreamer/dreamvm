@@ -272,8 +272,11 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         .arg(
             "Maps = [maps:from_list([{I,I+1000} || I <- lists:seq(0,N-1)]) \
              || N <- [16,64]], \
+             Inner = maps:from_list([{I,case I of 42 -> binary:copy(<<90>>,128); _ -> I end} || I <- lists:seq(0,63)]), \
+             Nested = maps:from_list([{I,case I of 0 -> Inner; _ -> I end} || I <- lists:seq(0,63)]), \
              Bins = lists:append([[term_to_binary(M), \
-             term_to_binary(M,[deterministic])] || M <- Maps]), \
+             term_to_binary(M,[deterministic]), \
+             term_to_binary(M#{7 := 99999}), term_to_binary(M#{7 := 99999},[deterministic])] || M <- Maps]) ++ [term_to_binary(Nested),term_to_binary(Nested,[deterministic])], \
              ok = file:write_file(\"/dev/stdout\",term_to_binary(Bins)), halt().",
         )
         .output()
@@ -288,9 +291,9 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         panic!("pinned map oracle must return a binary list");
     };
     assert_eq!(tail.as_ref(), &Term::Nil);
-    assert_eq!(elements.len(), 4);
+    assert_eq!(elements.len(), 10);
     assert_ne!(
-        elements[2], elements[3],
+        elements[4], elements[5],
         "the HAMT oracle distinguishes physical traversal from sorted order",
     );
     for (map_index, width) in [16, 64].into_iter().enumerate() {
@@ -314,8 +317,20 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         .into_iter()
         .enumerate()
         {
-            let (encoded, _) = run_fixture("encode", &[map.clone(), options]);
-            assert_eq!(encoded, elements[map_index * 2 + option_index]);
+            let (encoded, _) = run_fixture("encode", &[map.clone(), options.clone()]);
+            assert_eq!(encoded, elements[map_index * 4 + option_index]);
+            let (updated, _) = run_fixture("encode_updated", &[
+                map.clone(), Term::SmallInteger(7), Term::Integer(99999), options,
+            ]);
+            assert_eq!(updated, elements[map_index * 4 + option_index + 2]);
         }
     }
+    for (index, options) in [Term::Nil, Term::List {
+        elements: vec![Term::Atom(erly_symbols::Atom::known("deterministic"))],
+        tail: Box::new(Term::Nil),
+    }].into_iter().enumerate() {
+        let (encoded, _) = run_fixture("encode_nested_literal", &[options]);
+        assert_eq!(encoded, elements[8 + index]);
+    }
+
 }

@@ -8584,6 +8584,18 @@ impl PersistentSemanticForest {
         )
     }
 
+    /// Borrow the original published HAMT for a Fragment map locus.
+    pub(super) fn borrowed_fragment_map_store(
+        &self,
+        root: &PersistentRoot,
+        locus: ResolvedFragmentRoot,
+    ) -> Result<Option<&PersistentMapStore>, PersistentMapRejection> {
+        let identity = root.fragment_storage_identity().ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let owner = *self.plan.fragment_edge_indices.get(&identity).ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let Some(index) = self.fragment_map_store_overrides.get(&(SemanticFragmentOwnerLocus(owner), locus)) else { return Ok(None); };
+        self.nested_stores.get(*index).map(|edge| Some(edge.store())).ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     pub(super) fn semantic_plan(&self) -> &Arc<PersistentSemanticPlan> {
         &self.plan
     }
@@ -16998,6 +17010,7 @@ pub(super) enum PersistentMapSnapshotBorrowedSelection<'store> {
         end: usize,
     },
     Selected {
+        hash: MapKeyHash64,
         key: &'store PersistentRoot,
         value: &'store PersistentRoot,
         checkpoint: PersistentMapSnapshotCheckpoint,
@@ -17465,6 +17478,7 @@ impl PersistentMapStore {
                     PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
                 };
                 Ok(PersistentMapSnapshotBorrowedSelection::Selected {
+                    hash: entry.hash(),
                     key: entry.key(),
                     value: entry.value(),
                     checkpoint: PersistentMapSnapshotCheckpoint::Flat {
@@ -17475,7 +17489,19 @@ impl PersistentMapStore {
                     has_more,
                 })
             }
-            PersistentMapOrderLineage::HamtDynamic => {
+            PersistentMapOrderLineage::HamtDynamic => self.physical_hamt_snapshot_borrowed_entry(checkpoint, direction),
+        }
+    }
+
+    /// Borrow the actual HAMT kernel independently of a retained flat lineage.
+    /// Only physical consumers may capture or rejoin these checkpoints.
+    pub(super) fn physical_hamt_snapshot_borrowed_entry(
+        &self,
+        checkpoint: PersistentMapSnapshotCheckpoint,
+        direction: PersistentMapSnapshotDirection,
+    ) -> Result<PersistentMapSnapshotBorrowedSelection<'_>, PersistentMapRejection> {
+        let end = self.len();
+
                 enum Cursor<K, V> {
                     Initial(OtpHamtCursor<K, V>),
                     Resumed(crate::otp_hamt::OtpHamtResumedCursor<K, V>),
@@ -17562,15 +17588,14 @@ impl PersistentMapStore {
                     .entry_from_checkpoint(current)
                     .map_err(map_snapshot_resume_error)?;
                 Ok(PersistentMapSnapshotBorrowedSelection::Selected {
+                    hash: entry.hash(),
                     key: entry.key(),
                     value: entry.value(),
                     checkpoint: PersistentMapSnapshotCheckpoint::Hamt(current),
                     next_checkpoint,
                     has_more,
                 })
-            }
-        }
-    }
+                }
 
     pub(super) fn borrowed_entries(
         &self,
