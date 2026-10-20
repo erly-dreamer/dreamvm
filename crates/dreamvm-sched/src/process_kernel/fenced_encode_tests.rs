@@ -803,3 +803,155 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
         }
     });
 }
+
+#[test]
+fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() {
+    use erly_etf::Term;
+    for target_accepts in [false, true] {
+        with_fixture(move |scheduler, module| {
+            scheduler.test_surrender_slot_per_yielded_slice(true);
+            scheduler.set_scheduler_counts(3, 3);
+            let routes = scheduler.kernel.state.pid_directory_handle().enable_inbox_routes();
+            scheduler.kernel.state.install_inbox_directory(routes);
+            scheduler.publish_initial_resident_routes(0);
+            let mut target = scheduler.new_sibling(crate::SchedulerId(if target_accepts { 2 } else { 3 }));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let source_term = Term::List {
+                elements: (0..16_384).map(|value| Term::Integer(value + 256)).collect(),
+                tail: Box::new(Term::Nil),
+            };
+            let expected = erly_etf::encode_with_prefix(&source_term);
+            let entry = scheduler.prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode1_tail").unwrap(), &[source_term],
+            ).unwrap();
+            let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+            PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
+            while PROBE.with(|probe| probe.borrow().fenced_slices) == 0 {
+                assert!(Instant::now() < deadline, "migration source raw admission deadline");
+                match scheduler.run_one() {
+                    crate::RunResult::Exception(exited, error) if exited == pid =>
+                        panic!("migration source admission: {error:?}"),
+                    crate::RunResult::Exited(exited, _, _) if exited == pid =>
+                        panic!("source must retain actual raw encode frames"),
+                    _ => {}
+                }
+            }
+            let original_slices = PROBE.with(|probe| probe.borrow().fenced_slices);
+            let original_probe = PROBE.with(|probe| std::mem::take(&mut *probe.borrow_mut()));
+            let kernel = &mut scheduler.kernel;
+            let directory = kernel.state.pid_directory_handle();
+            let route = directory.resolve_route(&pid).unwrap();
+            let storage = kernel.residents.prepare_migration_body_owner_storage(
+                &pid, kernel.state.term_domain_lease(),
+            ).unwrap_or_else(|error| panic!("actual raw owner storage: {error:?}"));
+            let ingress = route.open_arrival_ingress().unwrap().prepare_owner_transfer(None).unwrap();
+            let (source, body) = kernel.residents.withdraw_migration(&pid).unwrap();
+            let origin = kernel.residents.prepare_migration_pending_origin(&source).unwrap();
+            let membership = source.membership();
+            let (mut flight, inverse) = kernel.residents.prepare_migration_body_owner_transfer(
+                &source, body, storage, kernel.state.term_domain_lease(),
+                |parts, admission| admit_beam_owner_transfer_inventory(
+                    &kernel.state, &kernel.host_attachments, &kernel.fibers, parts, admission,
+                ),
+            ).unwrap_or_else(|(error, _, _)| panic!("actual raw owner inventory: {error:?}"));
+            let migration = directory.begin_owner_migration(
+                flight.generation_claim_mut(), &pid, 1, ingress,
+            ).unwrap_or_else(|_| panic!("original raw owner migration gate"));
+            let target_pid = pid.clone();
+            let target_expected = expected.clone();
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let (commit_tx, commit_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new()
+                .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+                .spawn(move || {
+                    let _reset = Reset;
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    let _entered = runtime.enter();
+                    target.test_surrender_slot_per_yielded_slice(true);
+                    target.kernel.claim_resident_home().unwrap();
+                    let mut migration = migration;
+                    let activation = migration.prepare_activation().unwrap();
+                    let mut seat = match target.kernel.residents.prepare_migration_flight_seat(
+                        &activation, &flight, membership,
+                    ) {
+                        Ok(seat) => seat,
+                        Err(error) => {
+                            assert!(!target_accepts);
+                            assert!(matches!(error, ResidentSeatError::AdmissionMismatch));
+                            drop(activation);
+                            reply_tx.send(Err((flight, migration, original_probe)))
+                                .unwrap_or_else(|_| panic!("source retains original raw rollback"));
+                            return;
+                        }
+                    };
+                    assert!(target_accepts);
+                    let body = flight.restore_owner_transfer(
+                        target.kernel.state.term_domain_lease(), &mut seat, &origin,
+                    ).unwrap_or_else(|(error, _)| panic!("new owner joins original raw heap: {error:?}"));
+                    let ack = seat.publish(body, activation)
+                        .unwrap_or_else(|_| panic!("new owner publishes original raw body"));
+                    let address = ack.address();
+                    target.kernel.residents.finish_installed_arrival_claim(address, &mut migration).unwrap();
+                    PROBE.with(|probe| *probe.borrow_mut() = original_probe);
+                    reply_tx.send(Ok((ack, migration)))
+                        .unwrap_or_else(|_| panic!("source receives actual owner ACK"));
+                    commit_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                    loop {
+                        assert!(Instant::now() < deadline, "new owner raw completion deadline");
+                        match target.run_one() {
+                            crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                                if exited == target_pid => {
+                                    assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), Term::Binary(target_expected));
+                                    break;
+                                }
+                            crate::RunResult::Exception(exited, error) if exited == target_pid =>
+                                panic!("new owner actual encoder: {error:?}"),
+                            crate::RunResult::Exited(exited, _, _) if exited == target_pid =>
+                                panic!("new owner actual encoder must finish normally"),
+                            _ => {}
+                        }
+                    }
+                    assert!(PROBE.with(|probe| probe.borrow().fenced_slices) > original_slices,
+                        "the same body advances raw traversal under its new physical owner");
+                }).unwrap();
+            match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap() {
+                Ok((ack, _migration)) => {
+                    assert!(target_accepts);
+                    scheduler.kernel.residents.commit_migration(source, ack)
+                        .unwrap_or_else(|_| panic!("source commits original raw owner ACK"));
+                    drop(inverse);
+                    commit_tx.send(()).unwrap();
+                }
+                Err((flight, mut migration, original_probe)) => {
+                    assert!(!target_accepts);
+                    let restoration = migration.prepare_source_restoration().unwrap();
+                    let body = flight.restore_owner_transfer_to_source(
+                        scheduler.kernel.state.term_domain_lease(), inverse,
+                    ).unwrap_or_else(|(error, _, _)| panic!("original raw inverse: {error:?}"));
+                    let address = scheduler.kernel.residents.restore_migration(source, body, &restoration)
+                        .unwrap_or_else(|_| panic!("original raw source slot"));
+                    restoration.publish();
+                    scheduler.kernel.residents.finish_installed_arrival_claim(address, &mut migration).unwrap();
+                    PROBE.with(|probe| *probe.borrow_mut() = original_probe);
+                    loop {
+                        assert!(Instant::now() < deadline, "raw rollback completion deadline");
+                        match scheduler.run_one() {
+                            crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                                if exited == pid => {
+                                    assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), Term::Binary(expected));
+                                    break;
+                                }
+                            crate::RunResult::Exception(exited, error) if exited == pid =>
+                                panic!("original raw rollback encoder: {error:?}"),
+                            crate::RunResult::Exited(exited, _, _) if exited == pid =>
+                                panic!("original raw rollback encoder must finish normally"),
+                            _ => {}
+                        }
+                    }
+                    assert!(PROBE.with(|probe| probe.borrow().fenced_slices) > original_slices);
+                }
+            }
+            worker.join().unwrap();
+        });
+    }
+}
