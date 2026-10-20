@@ -2960,7 +2960,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         other: &RegionSetTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.exact_equal_synchronous(other)
+        self.equal_synchronous(other, SemanticEquality::Exact)
     }
 
     /// Compare one resident root with one activated value using BEAM `=:=`.
@@ -2976,7 +2976,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.exact_equal_activated_synchronous(other)
+        self.equal_activated_synchronous(other, SemanticEquality::Exact)
     }
 
     /// Compare two lexical resident roots with BEAM `==` semantics.
@@ -2984,12 +2984,12 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection when either resident graph is malformed
-    /// or the bounded semantic workspace cannot be prepared.
+    /// or the comparison stack cannot be allocated.
     pub fn equivalent_equal(
         &self,
         other: &RegionSetTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.semantic_equal(other, SemanticEquality::Equivalent)
+        self.equal_synchronous(other, SemanticEquality::Equivalent)
     }
 
     /// Compare one resident root with one activated value using BEAM `==`.
@@ -2997,12 +2997,12 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
+    /// comparison stack cannot be allocated.
     pub fn equivalent_equal_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.semantic_equal_activated(other, SemanticEquality::Equivalent)
+        self.equal_activated_synchronous(other, SemanticEquality::Equivalent)
     }
 
     /// Compare two resident values under the BEAM total-term order.
@@ -3010,7 +3010,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection when either resident graph is malformed
-    /// or the bounded semantic workspace cannot be prepared.
+    /// or the comparison stack cannot be allocated.
     pub fn total_cmp(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -3029,7 +3029,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
+    /// comparison stack cannot be allocated.
     pub fn total_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -3047,7 +3047,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
+    /// comparison stack cannot be allocated.
     pub fn arithmetic_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -3642,7 +3642,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection when the resident graph is malformed or
-    /// the bounded semantic workspace cannot be prepared.
+    /// the comparison stack cannot be allocated.
     pub fn exact_hash(&self) -> Result<u64, RegionSetTermProjectionRejection> {
         self.exact_hash_with_limit(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }

@@ -1,4 +1,4 @@
-//! Synchronous exact comparison under one immutable storage loan.
+//! Synchronous equality under one immutable storage loan.
 
 #![forbid(unsafe_code)]
 
@@ -560,16 +560,20 @@ enum EqualityFrame<'a> {
         right: ExactObject<'a>,
         next: usize,
         count: usize,
+        relation: SemanticEquality,
+        exact_keys: usize,
     },
     Map {
         entries: ExactEntries<'a>,
         target: ExactMap<'a>,
         from_left: bool,
+        relation: SemanticEquality,
     },
     Candidates {
         key: ExactNode<'a>,
         value: ExactNode<'a>,
         from_left: bool,
+        relation: SemanticEquality,
         candidates: ExactCandidates<'a>,
         candidate_value: ExactNode<'a>,
     },
@@ -587,22 +591,23 @@ fn orient<'a>(
     }
 }
 
-fn exact_equal<'a>(
+fn equal<'a>(
     left: &'a ExactSource<'a>,
     right: &'a ExactSource<'a>,
+    relation: SemanticEquality,
 ) -> Result<bool, PersistentMapRejection> {
     #[cfg(feature = "test-observability")]
     crate::storage_access_observation::note_exact_comparison();
     let mut stack: Vec<EqualityFrame<'a>> = Vec::new();
-    let mut next = Some((ExactNode::Root, ExactNode::Root));
+    let mut next = Some((ExactNode::Root, ExactNode::Root, relation));
     let mut equal = true;
     loop {
-        if let Some((left_node, right_node)) = next.take() {
+        if let Some((left_node, right_node, relation)) = next.take() {
             #[cfg(feature = "test-observability")]
             crate::storage_access_observation::note_exact_pair();
             equal = match (left.value(left_node)?, right.value(right_node)?) {
                 (SemanticValue::Scalar(a), SemanticValue::Scalar(b)) => {
-                    scalar_equal_with(&a, &b, SemanticEquality::Exact)
+                    scalar_equal_with(&a, &b, relation)
                 }
                 (SemanticValue::Object(a), SemanticValue::Object(b)) => {
                     if left.same_source(right) && a == b {
@@ -631,6 +636,8 @@ fn exact_equal<'a>(
                                                 right: b,
                                                 next: 0,
                                                 count,
+                                                relation,
+                                                exact_keys: pair_count,
                                             },
                                         )?,
                                         (_, ExactMap::Indexed(..)) => push(
@@ -639,6 +646,7 @@ fn exact_equal<'a>(
                                                 entries: b_map.entries(),
                                                 target: a_map,
                                                 from_left: false,
+                                                relation,
                                             },
                                         )?,
                                         _ => push(
@@ -647,6 +655,7 @@ fn exact_equal<'a>(
                                                 entries: a_map.entries(),
                                                 target: b_map,
                                                 from_left: true,
+                                                relation,
                                             },
                                         )?,
                                     }
@@ -658,6 +667,8 @@ fn exact_equal<'a>(
                                         right: b,
                                         next: 0,
                                         count,
+                                        relation,
+                                        exact_keys: 0,
                                     },
                                 )?,
                             }
@@ -678,6 +689,8 @@ fn exact_equal<'a>(
                     right,
                     next: index,
                     count,
+                    relation,
+                    exact_keys,
                 } => {
                     if !equal || index == count {
                         continue;
@@ -690,12 +703,19 @@ fn exact_equal<'a>(
                                 right,
                                 next: index + 1,
                                 count,
+                                relation,
+                                exact_keys,
                             },
                         )?;
                     }
                     next = Some((
                         ExactNode::Field(left, index),
                         ExactNode::Field(right, index),
+                        if index < exact_keys {
+                            SemanticEquality::Exact
+                        } else {
+                            relation
+                        },
                     ));
                     break;
                 }
@@ -703,6 +723,7 @@ fn exact_equal<'a>(
                     mut entries,
                     target,
                     from_left,
+                    relation,
                 } => {
                     if !equal {
                         continue;
@@ -726,6 +747,7 @@ fn exact_equal<'a>(
                             entries,
                             target,
                             from_left,
+                            relation,
                         },
                     )?;
                     push(
@@ -736,9 +758,11 @@ fn exact_equal<'a>(
                             from_left,
                             candidates,
                             candidate_value,
+                            relation,
                         },
                     )?;
-                    next = Some(orient(from_left, key, candidate_key));
+                    let (left, right) = orient(from_left, key, candidate_key);
+                    next = Some((left, right, SemanticEquality::Exact));
                     break;
                 }
                 EqualityFrame::Candidates {
@@ -747,9 +771,11 @@ fn exact_equal<'a>(
                     from_left,
                     mut candidates,
                     candidate_value,
+                    relation,
                 } => {
                     if equal {
-                        next = Some(orient(from_left, value, candidate_value));
+                        let (left, right) = orient(from_left, value, candidate_value);
+                        next = Some((left, right, relation));
                         break;
                     }
                     if let Some((candidate_key, candidate_value)) = candidates.next() {
@@ -761,9 +787,11 @@ fn exact_equal<'a>(
                                 from_left,
                                 candidates,
                                 candidate_value,
+                                relation,
                             },
                         )?;
-                        next = Some(orient(from_left, key, candidate_key));
+                        let (left, right) = orient(from_left, key, candidate_key);
+                        next = Some((left, right, SemanticEquality::Exact));
                         break;
                     }
                 }
@@ -773,9 +801,10 @@ fn exact_equal<'a>(
 }
 
 impl RegionSetTermRef<'_> {
-    pub(super) fn exact_equal_synchronous(
+    pub(super) fn equal_synchronous(
         &self,
         other: &RegionSetTermRef<'_>,
+        relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         if core::ptr::eq(self.owner, other.owner) && self.word == other.word {
             return Ok(true);
@@ -790,12 +819,13 @@ impl RegionSetTermRef<'_> {
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
         });
-        exact_equal(&left, &right).map_err(term_ref::map_live_semantic_rejection)
+        equal(&left, &right, relation).map_err(term_ref::map_live_semantic_rejection)
     }
 
-    pub(super) fn exact_equal_activated_synchronous(
+    pub(super) fn equal_activated_synchronous(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
+        relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let left = ExactSource::Resident(SocketMessageSource {
             live: self
@@ -803,7 +833,7 @@ impl RegionSetTermRef<'_> {
                 .map_err(term_ref::map_live_semantic_rejection)?,
         });
         let right = ExactSource::Activated(other);
-        exact_equal(&left, &right).map_err(term_ref::map_live_semantic_rejection)
+        equal(&left, &right, relation).map_err(term_ref::map_live_semantic_rejection)
     }
 }
 
@@ -822,6 +852,27 @@ impl ActivatedModuleLiteralTermRef<'_> {
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         let left = ExactSource::Activated(self);
         let right = ExactSource::Activated(other);
-        exact_equal(&left, &right).map_err(term_ref::map_live_semantic_rejection)
+        equal(&left, &right, SemanticEquality::Exact).map_err(term_ref::map_live_semantic_rejection)
+    }
+}
+
+impl ActivatedModuleLiteralTermRef<'_> {
+    /// Compare two activated values with BEAM `==` equality.
+    ///
+    /// Numeric values compare by mathematical value, while map keys remain
+    /// exact. The comparison completes in this immutable borrow without
+    /// traversal reductions or roots retained for a continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or stack refusal.
+    pub fn equivalent_equal(
+        &self,
+        other: &ActivatedModuleLiteralTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let left = ExactSource::Activated(self);
+        let right = ExactSource::Activated(other);
+        equal(&left, &right, SemanticEquality::Equivalent)
+            .map_err(term_ref::map_live_semantic_rejection)
     }
 }
