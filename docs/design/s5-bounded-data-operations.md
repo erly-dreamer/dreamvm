@@ -33,8 +33,9 @@ with OTP's observable results:
    trap only past it.
 4. **A minor collection preserves old storage.** One safe owner keeps
    independent young, old and cold storage. Minor promotes mature survivors
-   into the existing old tail and replaces only young storage. It visits no
-   old word, start or cold record. Heap sizes, GC counts and GC reductions
+   into the existing old tail and replaces only young storage. It reads no old
+   object words or cold children. Reached coordinates retain bounded start,
+   kind and slot-generation checks. Heap sizes, GC counts and GC reductions
    follow one model of OTP's `erl_gc.c` arithmetic.
 5. **Module literals live in literal areas.** A literal is a word into an
    immutable, shared Fragment named by a per-process descriptor slot.
@@ -1230,8 +1231,10 @@ The interpreter resolves a literal operand by the current module activation:
 `ProcessImpl` keeps a four-entry cache of `(activation, slot)` pairs,
 invalidated by any collection that renumbers cold slots (Full, Hibernate). A
 hit composes the word from the cached slot and the operand's load-time offset.
-A miss finds the slot by scanning the young cold list and, failing that,
-installs a new `ResidentLiteralArea` slot through the ordinary capacity path.
+A miss checks the original occupied literal-area slots in both ages before
+installing a new `ResidentLiteralArea` slot through the ordinary capacity
+path. A promoted slot remains the sole slot for that area; a cache miss must
+not install a duplicate young slot.
 `try_reuse_activated_module_literals`, the stateless-BIF install for literal
 operands and `ActivatedModuleLiteralTermRef` as an operand projection are
 deleted. A literal used as a register value, a message, a stored field or an
@@ -1476,8 +1479,9 @@ Landed first at today's values, tightened per commit:
 - prefix: zero continuations and zero slot exits for inputs within the budget;
 - minor: zero old object words or cold payload children visited; shallow
   start and slot-metadata checks bounded by roots and reached young fields;
-  words copied equal to live young words; zero replacement allocations when
-  old capacity suffices;
+  copied words equal to the live young physical extent; zero old-storage
+  replacement allocations when old capacity suffices (young storage still
+  changes);
 - literal: zero heap words copied per literal operand use; zero literal-area
   words traced; one slot per (process, area).
 
