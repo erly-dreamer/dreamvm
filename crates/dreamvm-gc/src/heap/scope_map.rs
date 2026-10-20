@@ -835,6 +835,12 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                rejection: dreamvm_term::RegionSetMapUpdatePointRejection::EncodeFenced,
+                promotion,
+            });
+        }
         let mut local_roots = Vec::new();
         if local_roots.try_reserve_exact(roots.len()).is_err()
             || local_roots.capacity() != roots.len()
@@ -947,6 +953,12 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                rejection: dreamvm_term::RegionSetMapUpdatePointRejection::EncodeFenced,
+                promotion,
+            });
+        }
         if !identity.same_publication(&pending.identity) {
             return Err(ProcessRegionMapUpdatePointFailure::Prepare {
                 rejection: dreamvm_term::RegionSetMapUpdatePointRejection::SourceChanged,

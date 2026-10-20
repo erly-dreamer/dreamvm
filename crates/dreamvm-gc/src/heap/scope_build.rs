@@ -682,6 +682,18 @@ impl ProcessTermScope<'_> {
         incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            self.region
+                .owner()
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            source
+                .region
+                .owner()
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
         let base = self.policy.region_set_binary_vheap_base();
         let ProcessHeapPolicy {
             committed_allocation_words,
@@ -718,6 +730,9 @@ impl ProcessTermScope<'_> {
         head: ExecutionWord,
         tail: ExecutionWord,
     ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
         let built = self.region.try_append_cons(head, tail)?;
         if built.is_some() {
             self.policy.account_constructed_words(2);
@@ -738,6 +753,9 @@ impl ProcessTermScope<'_> {
         &mut self,
         fields: &[ExecutionWord],
     ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
         let built = self.region.try_append_tuple(fields)?;
         if built.is_some() {
             self.policy.account_constructed_words(fields.len() + 1);
@@ -1634,6 +1652,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced);
+        }
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
@@ -1686,6 +1707,8 @@ impl ProcessTermScope<'_> {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionFragmentInstallPreparationFailure<InventoryError> {
+    /// The destination retains an encode read claim; original sources remain owned.
+    EncodeFenced,
     /// The scheduler lease does not name the process owner domain.
     TermDomain(TermDomainClockRejection),
     /// The exact holder inventory rejected before source consumption.
@@ -1750,6 +1773,8 @@ pub enum ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, R
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError> {
+    /// The destination retains an encode read claim; original sources remain owned.
+    EncodeFenced,
     /// The scheduler lease does not name the process owner domain.
     TermDomain(TermDomainClockRejection),
     /// Owned-role qualification or enclosing plan preparation rejected.

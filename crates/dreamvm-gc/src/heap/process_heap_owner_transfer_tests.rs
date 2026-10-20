@@ -165,3 +165,65 @@ fn encode_fence_refuses_direct_and_scoped_collection_before_inventory() {
     heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());
     assert!(!heap.is_encode_fenced());
 }
+
+#[test]
+fn encode_fence_preserves_guarded_sources_and_fitting_destination() {
+    use core::{convert::Infallible, num::NonZeroU64};
+    use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let before = heap.observation();
+    let serial = NonZeroU64::new(1).unwrap();
+    let claim = heap.with_term_scope(|mut scope| scope.arm_encode_fence(&lease, serial).unwrap());
+    let mut owned = Some(vec![OwnedTerm::portable_small(17).unwrap()]);
+    let original_source = owned.as_ref().unwrap().as_ptr();
+    let mut plan = Some(
+        PreparedTermBuildPlan::build(1, |builder, roots| builder.select_result(roots[0])).unwrap(),
+    );
+    heap.with_term_scope(|mut scope| {
+        let nil = scope.nil();
+        assert_eq!(
+            scope.try_put_list(nil, nil),
+            Err(RegionSetTermBuildRejection::EncodeFenced)
+        );
+        assert_eq!(
+            scope.try_put_tuple(&[nil]),
+            Err(RegionSetTermBuildRejection::EncodeFenced)
+        );
+        let fragment = scope.prepare_fragment_root_install(&lease, |_| -> Result<_, ()> {
+            panic!("fenced fragment preparation cannot enumerate roots")
+        });
+        assert!(matches!(
+            fragment,
+            Err(ProcessRegionFragmentInstallPreparationFailure::EncodeFenced)
+        ));
+    });
+    heap.with_term_scope(|mut scope| {
+        let guarded = scope.prepare_guarded_owned_term_term_build(
+            &lease,
+            &mut owned,
+            &mut plan,
+            |_atom| -> Result<AtomIndex, Infallible> {
+                panic!("fenced preparation cannot resolve atoms")
+            },
+            |_| -> Result<_, ()> { panic!("fenced preparation cannot enumerate roots") },
+        );
+        assert!(matches!(
+            guarded,
+            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)
+        ));
+    });
+    assert_eq!(owned.as_ref().unwrap().as_ptr(), original_source);
+    assert!(plan.is_some());
+    assert_eq!(heap.observation(), before);
+    heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());
+    heap.with_term_scope(|mut scope| {
+        let nil = scope.nil();
+        // The fresh owner has no young allocation yet. Once the claim lifts,
+        // these become ordinary capacity misses rather than writer refusals.
+        assert_eq!(scope.try_put_list(nil, nil), Ok(None));
+        assert_eq!(scope.try_put_tuple(&[nil]), Ok(None));
+    });
+}

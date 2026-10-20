@@ -29,6 +29,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionFragmentInstallPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionFragmentInstallPreparationFailure::EncodeFenced);
+        }
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
@@ -363,6 +366,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced);
+        }
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
@@ -427,6 +433,11 @@ impl ProcessTermScope<'_> {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
             return Ok(Ok(None));
         }
+        // A placement miss leaves every original source and output slot intact.
+        // The guarded fallback carries the typed fence refusal before transit.
+        if self.is_encode_fenced() {
+            return Ok(Ok(None));
+        }
         let base = self.policy.region_set_binary_vheap_base();
         match self
             .region
@@ -478,6 +489,11 @@ impl ProcessTermScope<'_> {
         dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
     > {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
+            return Ok(Ok(None));
+        }
+        // A placement miss leaves every original source and output slot intact.
+        // The guarded fallback carries the typed fence refusal before transit.
+        if self.is_encode_fenced() {
             return Ok(Ok(None));
         }
         let base = self.policy.region_set_binary_vheap_base();
@@ -553,6 +569,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced);
+        }
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
@@ -711,6 +730,8 @@ pub enum ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, ResolveError> {
+    /// The destination retains an encode read claim; original sources remain owned.
+    EncodeFenced,
     /// The scheduler lease does not name the process owner domain.
     TermDomain(TermDomainClockRejection),
     /// Owned-value preparation rejected before root inventory construction.
@@ -733,6 +754,8 @@ pub enum ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, R
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermImportBatchInstallPreparationFailure<InventoryError, ResolveError> {
+    /// The destination retains an encode read claim; original sources remain owned.
+    EncodeFenced,
     /// The scheduler lease does not name the process owner domain.
     TermDomain(TermDomainClockRejection),
     /// Owned-value source preparation rejected before root enumeration.

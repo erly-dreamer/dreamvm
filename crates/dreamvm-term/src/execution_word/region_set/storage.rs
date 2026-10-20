@@ -3854,6 +3854,8 @@ pub struct CanonicalMapBuildBudget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetTermBuildRejection {
+    /// The destination process heap retains an encode read claim.
+    EncodeFenced,
     /// The scheduler lease belongs to another term domain.
     TermDomain(TermDomainClockRejection),
     /// One complete-inventory root did not belong to the destination owner.
@@ -4491,6 +4493,8 @@ pub struct PreparedMapUpdatePointReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetMapUpdatePointRejection {
+    /// The destination process heap retains an encode read claim.
+    EncodeFenced,
     Allocation,
     CounterOverflow,
     TermDomain,
