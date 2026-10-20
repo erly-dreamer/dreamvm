@@ -19627,6 +19627,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Commit the original resolved user call after its source admission.
+    /// The registry-backed and standalone paths share the same frame and
+    /// module transition; only the former can attach a native caller.
+    fn commit_resolved_user_module_call(
+        &mut self,
+        target_owner: ExecutionModuleOwner,
+        entry_ip: usize,
+        arity: u32,
+        native: Option<NativeLocalCallKind>,
+    ) -> Result<DispatchStep, InterpError> {
+        // Consume the named preflight's synthetic frame before installing the
+        // ordinary continuation, retaining its exact return/exception mark.
+        let return_trace =
+            self.selected_call_trace_preflight(&target_owner.dispatch_borrow(), entry_ip, false)?;
+        let native_caller = native.and_then(|_| {
+            self.process.commit_native_external_caller(
+                self.cur_module.owner(),
+                self.process.ip,
+                false,
+            )
+        });
+        let caller = self.cur_module.replace(target_owner);
+        self.process.push_return_frame(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(caller),
+            caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
+            return_trace,
+            resident_ets_fold: None,
+            retained_y_ceiling: 0,
+            debugger_saved_x: None,
+            native_caller,
+        });
+        self.process.ip = entry_ip;
+        self.finish_resolved_beam_entry(arity, entry_ip, native)
+    }
+
     /// CallExt user-module / autoload tail (Fallback 3), reached when
     /// [`Self::dispatch_resolved_mfa`] returns `FallThrough`: the MFA is not an
     /// intercept, BIF, process-BIF, HO-table, ETS BIF, or runtime BIF.
@@ -19707,54 +19744,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::UserModule,
                 );
-                // Chain B (f): call_count + call trace for
-                // user-module calls.  call_count fires
-                // unconditionally (OTP beam_bp.c model);
-                // call_time/call_memory gated on TRACE_CALLS
-                // (OTP beam_bp.c::do_session_breakpoint);
-                // emit_call_event gated on TRACE_CALLS.
-                // Match-spec decision for the
-                // call about to be made; arms
-                // `return_from` on the pushed
-                // frame when `{return_trace}` /
-                // `{exception_trace}` fired.
-
-                // Consume the named preflight's exact synthetic frame before
-                // installing the ordinary BEAM continuation. Leaving both
-                // frames would hide its mark from tail-return collapse.
-                let return_trace_mark = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
+                return self.commit_resolved_user_module_call(
+                    target_owner,
                     entry_ip,
-                    false,
-                )?;
-                // ep-5: last_calls record now lives at the head of
-                // op_call_ext (covers BIF + user-module + intercept
-                // paths symmetrically).
-                // Push cross-module return frame.
-                let native_caller = self.process.commit_native_external_caller(
-                    self.cur_module.owner(),
-                    self.process.ip,
-                    false,
-                );
-                let caller = self.cur_module.replace(target_owner);
-                self.process.push_return_frame(ReturnFrame {
-                    return_ip: self.process.ip + 1,
-                    return_module: Some(caller),
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: return_trace_mark,
-
-                    resident_ets_fold: None,
-                    retained_y_ceiling: 0,
-                    debugger_saved_x: None,
-                    native_caller,
-                });
-                self.process.ip = entry_ip;
-                // The original caller boundary and exact callee owner are
-                // committed before the selected consumer borrows this entry.
-                return self.finish_resolved_beam_entry(
                     dest_arity,
-                    entry_ip,
                     Some(NativeLocalCallKind::Call),
                 );
             } else {
@@ -19865,26 +19858,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::UserModule,
                 );
-                let return_trace_mark = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
+                return self.commit_resolved_user_module_call(
+                    target_owner,
                     entry_ip,
-                    false,
-                )?;
-                let caller = self.cur_module.replace(target_owner);
-                self.process.push_return_frame(ReturnFrame {
-                    return_ip: self.process.ip + 1,
-                    return_module: Some(caller),
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: return_trace_mark,
-
-                    resident_ets_fold: None,
-                    retained_y_ceiling: 0,
-                    debugger_saved_x: None,
-                    native_caller: None,
-                });
-                self.process.ip = entry_ip;
-                return self.finish_resolved_beam_entry(dest_arity, entry_ip, None);
+                    dest_arity,
+                    None,
+                );
             } else {
                 false
             };
