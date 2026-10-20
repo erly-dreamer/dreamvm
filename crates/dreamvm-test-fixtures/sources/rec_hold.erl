@@ -9,9 +9,25 @@
 %% yield/resume cannot lose or corrupt it. `hold(N, T)` returns `T` for all N; a
 %% corrupted or dropped Y root shows up as a wrong/garbage return term.
 -module(rec_hold).
--export([hold/2]).
+-export([hold/2, hold_unwind/2]).
 
 hold(0, T) -> T;
 hold(N, T) when is_integer(N), N > 0 ->
     _ = hold(N - 1, T),
+    T.
+
+%% Keep the opaque Y0 live across non-tail calls on descent and unwind. Each
+%% returning level runs a bounded second member cycle, so a depth below the
+%% native parent cap still crosses real reduction turns during unwind.
+hold_unwind(0, T) -> T;
+hold_unwind(N, T) when is_integer(N), N > 0 ->
+    _ = hold_unwind(N - 1, T),
+    _ = spin_unwind(24, T),
+    T.
+
+spin_unwind(0, T) ->
+    _ = hold_unwind(0, T),
+    T;
+spin_unwind(N, T) when is_integer(N), N > 0 ->
+    _ = spin_unwind(N - 1, T),
     T.

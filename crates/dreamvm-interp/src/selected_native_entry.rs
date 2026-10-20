@@ -2088,6 +2088,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         (parents != 0).then_some(bank.parents[0].y0)
     }
 
+    /// Inspect the physical current Y0 and sealed frame extent for a real
+    /// unwind-yield regression without projecting an interpreter frame.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_frozen_native_integer_current_y0(&self) -> Option<(u16, u8, usize, ProcessWord)> {
+        let (bank, _) = self.native_local_call.frozen_bank()?;
+        let state = self.native_local_call.active.as_ref()?;
+        Some((
+            state.frame_words,
+            bank.live_y,
+            state.source.offset.index(),
+            bank.y[0],
+        ))
+    }
+
     /// Lend only the accepted original call under the scheduler's current scope.
     #[doc(hidden)]
     pub fn with_native_local_call_entry<'loan, 'heap, R>(
@@ -3424,6 +3439,23 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 .parents[index]
                 .y0;
             self.word(native_integer_slot(word)?)?;
+        }
+        // The frozen masks are the complete GC inventory for the current
+        // banks. A later frame observer decodes both physical Y cells, so an
+        // inactive cell must not retain a pre-collection heap address.
+        // Likewise, an unrooted X cell is an ordinary nil after publication.
+        let nil = self.process.nil_word;
+        let non_value = self.heap.non_value();
+        let bank = self.process.native_local_call.bank.as_mut().unwrap();
+        for (index, word) in bank.x.iter_mut().enumerate() {
+            if live_x & (1 << index) == 0 {
+                *word = nil;
+            }
+        }
+        for (index, word) in bank.y.iter_mut().enumerate() {
+            if live_y & (1 << index) == 0 {
+                *word = non_value;
+            }
         }
         self.process.call_stack.truncate(base_calls);
         self.process.y_top = base_y;

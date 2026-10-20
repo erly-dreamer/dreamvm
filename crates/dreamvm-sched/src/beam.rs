@@ -5418,6 +5418,18 @@ impl Scheduler {
             .flatten()
     }
 
+    /// Observe the frozen current Y0 and its exact frame extent in a test.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_frozen_native_integer_current_y0(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<(u16, u8, usize, dreamvm_term::ExecutionWord)> {
+        self.kernel
+            .with_beam_task(pid, |task| task.interp.test_frozen_native_integer_current_y0())
+            .flatten()
+    }
+
     /// Observe whether the resident retains a frozen native frame bank.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
@@ -5425,6 +5437,16 @@ impl Scheduler {
         self.kernel
             .with_beam_task(pid, |task| task.interp.frozen_native_integer_bank_pending())
             .unwrap_or(false)
+    }
+
+    /// Exercise the installed trace/code barrier before native reentry.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_trace_code_barrier(&self) {
+        self.kernel
+            .state()
+            .trace_code_barrier()
+            .expect("the selected scheduler installs its trace barrier")();
     }
 
     /// Make the next committed RegionSet-replacing process term build report

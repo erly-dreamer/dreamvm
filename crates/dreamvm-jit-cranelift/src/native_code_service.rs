@@ -6727,9 +6727,18 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    #[derive(Clone, Copy)]
+    enum FrozenParentCollection {
+        None,
+        Descending(dreamvm_process::GcRequest),
+        Unwinding(dreamvm_process::GcRequest),
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     fn real_scheduler_opaque_parent_term(
         native_capacity: Option<usize>,
-        collect: Option<dreamvm_process::GcRequest>,
+        collect: FrozenParentCollection,
     ) -> execution_word_invocation::observation::Counts {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
@@ -6747,7 +6756,14 @@ mod tests {
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
-            let request = service.request_module(&module, &bifs, declaration(plan.limits()));
+            let request = if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                let head = module
+                    .resolve_exported_function(&erly_symbols::Atom::known("hold_unwind"), 2)
+                    .expect("the committed unwind entry");
+                service.request_integer_head(&module, head, 2, &bifs, declaration(plan.limits()))
+            } else {
+                service.request_module(&module, &bifs, declaration(plan.limits()))
+            };
             let waiter = match request {
                 NativeTextRequest::Pending(waiter) => waiter,
                 NativeTextRequest::Bypass(terminal) => {
@@ -6777,18 +6793,26 @@ mod tests {
             erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(73)]),
             erly_etf::Term::Binary(vec![0x5a; 64]),
         ]);
-        let function = scheduler.atom_table().intern("hold").expect("entry atom");
+        let (head, depth) = if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+            ("hold_unwind", 224)
+        } else {
+            ("hold", 20000)
+        };
+        let function = scheduler.atom_table().intern(head).expect("entry atom");
         let entry = scheduler
             .prepare_selected_direct_entry(
                 function,
-                &[erly_etf::Term::Integer(20000), expected.clone()],
+                &[erly_etf::Term::Integer(depth), expected.clone()],
             )
             .expect("original heap-backed argument cohort");
         let pid = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original runtime process");
         execution_word_invocation::observation::begin(source, native_capacity.unwrap_or(256));
-        if let Some(mode) = collect {
+        let mut interrupt_before = 0;
+        if let FrozenParentCollection::Descending(mode) | FrozenParentCollection::Unwinding(mode) =
+            collect
+        {
             // Actual schedule tracing requires a physical boundary at each
             // reduction turn, so the first retained parent cannot disappear
             // inside a quiet refill before the GC request is posted.
@@ -6797,30 +6821,73 @@ mod tests {
                     process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
                 })
                 .expect("the traced rec_hold source remains seated");
-            for _ in 0..1000 {
+            let mut descending_y0 = false;
+            let mut stopped = false;
+            let mut frozen_sites = Vec::new();
+            for _ in 0..10000 {
                 match scheduler.run_one() {
                     RunResult::Exited(owner, _, _) | RunResult::Exception(owner, _)
                         if owner == pid =>
                     {
-                        panic!("opaque parent returned before native suspension")
+                        panic!(
+                            "opaque parent returned before selected freeze: sites={frozen_sites:?}, descending={descending_y0}, native={:?}",
+                            execution_word_invocation::observation::snapshot()
+                        )
                     }
                     _ => {}
                 }
-                if execution_word_invocation::observation::snapshot().exits[1] > 0 {
-                    break;
+                if execution_word_invocation::observation::snapshot().exits[1] > 0
+                    && let Some((frame_words, live_y, ip, y0)) =
+                        scheduler.test_frozen_native_integer_current_y0(&pid)
+                {
+                    if frozen_sites.last() != Some(&(frame_words, live_y, ip)) {
+                        frozen_sites.push((frame_words, live_y, ip));
+                    }
+                    if frame_words > 0
+                        && scheduler.test_frozen_native_integer_parent_word(&pid) == Some(y0)
+                    {
+                        descending_y0 = true;
+                    }
+                    if matches!(collect, FrozenParentCollection::Descending(_))
+                        || (descending_y0 && live_y & 1 == 0)
+                    {
+                        if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                            assert_eq!(
+                                y0,
+                                dreamvm_term::execution_word_proof().non_value(),
+                                "the inactive unwind Y0 cannot retain an old heap word"
+                            );
+                            assert!(
+                                scheduler
+                                    .test_frozen_native_integer_parent_word(&pid)
+                                    .is_some(),
+                                "the unwind still retains a live opaque parent"
+                            );
+                        }
+                        stopped = true;
+                        break;
+                    }
                 }
             }
             let before = execution_word_invocation::observation::snapshot();
             assert!(
-                before.exits[1] > 0,
-                "actual native budget yield: {before:?}"
+                stopped && before.exits[1] > 0,
+                "actual native budget yield at the requested frame site: {before:?}"
             );
+            if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                assert!(descending_y0, "an earlier frozen descent owns opaque Y0");
+            }
             let frozen_parent = scheduler
                 .test_frozen_native_integer_parent_word(&pid)
                 .expect("real yield retains the opaque parent in the typed bank");
             let wedge = scheduler.render_process_snapshot();
+            let expected_callers = if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                "callers=rec_hold:spin_unwind/2 <- rec_hold:spin_unwind/2".to_owned()
+            } else {
+                format!("callers=rec_hold:{head}/2 <- rec_hold:{head}/2")
+            };
             assert!(
-                wedge.contains("callers=rec_hold:hold/2 <- rec_hold:hold/2"),
+                wedge.contains(&expected_callers),
                 "stopped diagnostic renders frozen native parents before canonical callers: {wedge}"
             );
             let heap_before = scheduler
@@ -6868,6 +6935,10 @@ mod tests {
                 rewritten_parent, frozen_parent,
                 "moving GC rewrites the actual opaque parent slot while native control is frozen"
             );
+            if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                interrupt_before = before.exits[2];
+                scheduler.test_trace_code_barrier();
+            }
         }
         for _ in 0..10000 {
             match scheduler.run_one() {
@@ -6876,7 +6947,14 @@ mod tests {
                         dreamvm_etf::owned_to_etf(value).expect("original tuple result"),
                         expected
                     );
-                    return execution_word_invocation::observation::snapshot();
+                    let counts = execution_word_invocation::observation::snapshot();
+                    if matches!(collect, FrozenParentCollection::Unwinding(_)) {
+                        assert!(
+                            counts.exits[2] > interrupt_before,
+                            "code barrier deopts the frozen unwind"
+                        );
+                    }
+                    return counts;
                 }
                 RunResult::Exception(owner, error) if owner == pid => {
                     panic!("opaque parent raised {error:?}")
@@ -7106,8 +7184,10 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_opaque_parent_survives_yield_and_major_gc() {
-        let counts =
-            real_scheduler_opaque_parent_term(Some(4096), Some(dreamvm_process::GcRequest::Major));
+        let counts = real_scheduler_opaque_parent_term(
+            Some(4096),
+            FrozenParentCollection::Descending(dreamvm_process::GcRequest::Major),
+        );
         assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
         assert_eq!(counts.exits[4], 0);
     }
@@ -7116,8 +7196,10 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_opaque_parent_survives_yield_and_minor_gc() {
-        let counts =
-            real_scheduler_opaque_parent_term(Some(4096), Some(dreamvm_process::GcRequest::Minor));
+        let counts = real_scheduler_opaque_parent_term(
+            Some(4096),
+            FrozenParentCollection::Descending(dreamvm_process::GcRequest::Minor),
+        );
         assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
         assert_eq!(counts.exits[4], 0);
     }
@@ -7125,14 +7207,38 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_opaque_parent_unwind_yield_gc_deopts_after_rewrite() {
+        let counts = real_scheduler_opaque_parent_term(
+            Some(4096),
+            FrozenParentCollection::Unwinding(dreamvm_process::GcRequest::Major),
+        );
+        assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
+        assert!(counts.exits[2] > 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_opaque_parent_unwind_yield_minor_gc_deopts_after_rewrite() {
+        let counts = real_scheduler_opaque_parent_term(
+            Some(4096),
+            FrozenParentCollection::Unwinding(dreamvm_process::GcRequest::Minor),
+        );
+        assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
+        assert!(counts.exits[2] > 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     fn real_scheduler_opaque_parent_capacity_deopt_matches_interpreter() {
-        let counts = real_scheduler_opaque_parent_term(Some(1), None);
+        let counts = real_scheduler_opaque_parent_term(Some(1), FrozenParentCollection::None);
         assert!(
             counts.calls > 0 && counts.exits[3] > 0,
             "actual capacity deopt: {counts:?}"
         );
         assert_eq!(counts.exits[4], 0);
-        let interpreter = real_scheduler_opaque_parent_term(None, None);
+        let interpreter = real_scheduler_opaque_parent_term(None, FrozenParentCollection::None);
         assert_eq!(
             interpreter.calls, 0,
             "the independent control executes no native text"

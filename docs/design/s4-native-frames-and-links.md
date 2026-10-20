@@ -220,6 +220,16 @@ Parent coordinates remain independent of heap relocation. Keep one extent
 and source/debit authority with the bank, rather than another copy of the
 existing `NativeLocalCallState` fields.
 
+Before freezing a sealed site, normalize current X cells omitted from its
+root inventory to nil and omitted current Y cells to NonValue. A `Return`
+can poll after `Deallocate` closes the frame without clearing its old Y0;
+GC correctly skips that inactive cell, while later frame materialization
+still decodes the complete physical current bank. Normalizing at freeze
+keeps both consumers on the same live-role contract without rooting dead
+terms. The real `rec_hold` unwind tests collect at that inactive-Y yield,
+then force the existing trace/code barrier before native resume to exercise
+canonical materialization of the moved opaque parent.
+
 **Safe lending.** The current `NativeLocalCallReader` holds
 `&ProcessImpl`. That reference cannot coexist with generated writes into a
 bank newly stored inside the same process. Split the actual process fields:
