@@ -8075,11 +8075,13 @@ impl ResidentStore {
             return Err(ResidentSeatError::StaleDirectory);
         }
         #[cfg(debug_assertions)]
-        let pid = &body.process.pid;
-        debug_assert_eq!(
-            ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner,),
-            Some(address.key)
-        );
+        {
+            let pid = &body.process.pid;
+            debug_assert_eq!(
+                ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner,),
+                Some(address.key)
+            );
+        }
         Ok(())
     }
 
@@ -9532,14 +9534,16 @@ impl<'store> RunLease<'store> {
         self.prevalidate();
         // Membership is still checked by the original local lease geometry.
         #[cfg(debug_assertions)]
-        let slot = &self.store().arena[self.address.slot.index()];
-        debug_assert_eq!(
-            slot.membership,
-            Membership::Leased {
-                lease: self.lease_generation,
-                origin: self.origin
-            }
-        );
+        {
+            let slot = &self.store().arena[self.address.slot.index()];
+            debug_assert_eq!(
+                slot.membership,
+                Membership::Leased {
+                    lease: self.lease_generation,
+                    origin: self.origin
+                }
+            );
+        }
         let kind = self.body().execution.kind();
         if kind != ResidentExecutionKind::Beam {
             return Err(kind);
@@ -11076,17 +11080,19 @@ impl<'store> RunLease<'store> {
             "an armed lease retains its local geometry and live or closing claim"
         );
         #[cfg(debug_assertions)]
-        let slot = &self.store().arena[self.address.slot.index()];
-        debug_assert_eq!(slot.slot_generation, self.address.slot_generation);
-        debug_assert_eq!(slot.resident_generation, self.address.resident);
-        debug_assert_eq!(
-            slot.membership,
-            Membership::Leased {
-                lease: self.lease_generation,
-                origin: self.origin,
-            }
-        );
-        debug_assert!(slot.body.is_none());
+        {
+            let slot = &self.store().arena[self.address.slot.index()];
+            debug_assert_eq!(slot.slot_generation, self.address.slot_generation);
+            debug_assert_eq!(slot.resident_generation, self.address.resident);
+            debug_assert_eq!(
+                slot.membership,
+                Membership::Leased {
+                    lease: self.lease_generation,
+                    origin: self.origin,
+                }
+            );
+            debug_assert!(slot.body.is_none());
+        }
     }
 
     #[cfg(feature = "beam")]
@@ -11414,20 +11420,22 @@ impl ActiveBeamResidentScope<'_> {
                 .is_none_or(|closing| closing.address == self.address)
         );
         #[cfg(debug_assertions)]
-        let slot = &self.store.arena[self.address.slot.index()];
-        debug_assert!(
-            slot.key == self.address.key
-                && slot.directory_generation == Some(self.address.directory)
-                && slot.route_epoch == self.address.route
-                && slot.resident_generation == self.address.resident
-                && slot.slot_generation == self.address.slot_generation
-                && slot.body.is_none()
-                && slot.membership
-                    == (Membership::Leased {
-                        lease: self.lease_generation,
-                        origin: *self.origin,
-                    })
-        );
+        {
+            let slot = &self.store.arena[self.address.slot.index()];
+            debug_assert!(
+                slot.key == self.address.key
+                    && slot.directory_generation == Some(self.address.directory)
+                    && slot.route_epoch == self.address.route
+                    && slot.resident_generation == self.address.resident
+                    && slot.slot_generation == self.address.slot_generation
+                    && slot.body.is_none()
+                    && slot.membership
+                        == (Membership::Leased {
+                            lease: self.lease_generation,
+                            origin: *self.origin,
+                        })
+            );
+        }
         match (self.process.generation_claim(), self.closing) {
             (Some(claim), None) => {
                 debug_assert_eq!(claim.generation(), self.address.directory);
