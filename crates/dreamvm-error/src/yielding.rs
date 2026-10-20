@@ -880,7 +880,10 @@ pub trait YieldingResumeDestination {
     /// Run one encode slice under its original heap's immutable reader.
     /// The callback returns whether raw traversal remains after this slice.
     /// The destination joins and updates the existing holder's movement claim
-    /// before relinquishing either exclusive owner borrow.
+    /// before relinquishing either exclusive owner borrow. The borrowed root
+    /// admission callback accepts only a completed output batch: all capacity
+    /// admission precedes publication into that same holder's root bank. The
+    /// caller clears raw coordinates before returning false.
     fn with_etf_encode_reader(
         &mut self,
         source: YieldingRootId,
@@ -888,6 +891,7 @@ pub trait YieldingResumeDestination {
             &dreamvm_term::RegionSetTermReadLoan<'_>,
             dreamvm_term::ExecutionWord,
             u32,
+            &mut YieldingEtfOutputRootAdmission<'_>,
         ) -> Result<bool, YieldingResumeFailure>,
     ) -> Result<(), YieldingResumeFailure> {
         let _ = (source, visit);
@@ -1324,6 +1328,21 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Build a completed result from existing roots followed by borrowed owned roles.
+    /// The original continuation keeps every owned source on refusal or unwind.
+    fn install_term_plan_with_owned_sources(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        roots: &[YieldingRootId],
+        owned: &[dreamvm_term::OwnedTerm],
+        target: YieldingBuildTarget,
+    ) -> Result<(), YieldingResumeFailure> {
+        if !owned.is_empty() {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        self.install_term_plan(plan, roots, target)
+    }
+
     /// Atomically publish one retained root as the BIF's return value.
     fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
 
@@ -1725,6 +1744,7 @@ impl<'resume> YieldingResumeContext<'resume> {
             &dreamvm_term::RegionSetTermReadLoan<'_>,
             dreamvm_term::ExecutionWord,
             u32,
+            &mut YieldingEtfOutputRootAdmission<'_>,
         ) -> Result<bool, YieldingResumeFailure>,
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
@@ -2635,12 +2655,29 @@ impl<'resume> YieldingResumeContext<'resume> {
         &mut self,
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), YieldingResumeFailure> {
+        self.return_prepared_term_plan_with_sources(plan, &[], &[])
+    }
+
+    /// Return a prepared result using existing roots followed by owned roles.
+    /// Sources remain borrowed from the original continuation through refusal.
+    ///
+    /// # Errors
+    /// Rejects an inactive context, source qualification or atomic installation.
+    #[doc(hidden)]
+    pub fn return_prepared_term_plan_with_sources(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        roots: &[YieldingRootId],
+        owned: &[dreamvm_term::OwnedTerm],
+    ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        match self
-            .destination
-            .install_term_plan(plan, &[], YieldingBuildTarget::Return)
-        {
+        match self.destination.install_term_plan_with_owned_sources(
+            plan,
+            roots,
+            owned,
+            YieldingBuildTarget::Return,
+        ) {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Returned;
                 Ok(())
@@ -4065,3 +4102,12 @@ mod selected_yielding_resume_tests {
         assert_eq!(destination.crypto_errors, [kind, kind]);
     }
 }
+
+/// Borrowed admission into the original yielding holder's output roots.
+/// Capacity admission precedes every publication in the complete word batch.
+#[doc(hidden)]
+pub type YieldingEtfOutputRootAdmission<'a> = dyn FnMut(
+        &[dreamvm_term::ExecutionWord],
+        &mut Vec<YieldingRootId>,
+    ) -> Result<(), YieldingResumeFailure>
+    + 'a;

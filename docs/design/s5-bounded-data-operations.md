@@ -748,17 +748,37 @@ cannot increase it. Only actual work exhaustion/trapping or terminal completion
 ends that saved allowance. Pending compression exhausts its saved invocation
 cap once, not a fresh quantum obtained merely by copying host buffers.
 
-`term_to_iovec` needs the whole terminal boundary. Its current whole-binary
-optimization keeps one root per scattered source, and `EncodeIovecBuild`
-repeatedly calls `replace_root`, which may move the heap. While fenced,
-convert scattered sources to the existing owned immutable binary-range
-authority and retain their exact backing, bit offsets and resource lifetime.
-Before unfencing, remove raw source aliases and traversal words. Build the
-result list afterward through the ordinary complete-root installer, preserving
-source backing sharing, small-binary behavior, magic-reference publication,
-retry and cancellation semantics. If a result stage still needs a source
-term, it must use the original rooted argument to resolve it after movement,
-not an old raw word. Prove this transition before removing its source roots.
+`term_to_iovec` retains true scatter payloads in the same encoded chunk owner
+without reading or flattening their bytes. Local hashing, compression and
+unaligned or partial-byte fallbacks retain the payload work required by OTP.
+A linear output cursor copies only framed copied spans into the existing common
+iovec arena; refusal to admit its shared owner preserves the original vector
+allocation and cursor, without recopying paid progress. Arbitrary retained byte
+owners stay in the same completed finalizer until post-lease body retirement.
+
+Whole-source output elements must preserve the original binary descriptor,
+not merely its backing. During raw traversal the existing scatter output table
+retains inert original coordinates alongside payload ranges, without adding
+slab roots. Only after traversal completes does the same immutable reader
+qualify the complete original word batch for the existing holder's output root
+bank. Slab slots, occupancy entries and output IDs are all admitted before the
+first allocation-free insertion. Original Fragment output roles retain their
+literal provenance in the same continuation and use the ordinary qualified
+importer. Existing resident roots precede imported roles in the canonical
+complete-root build map. General nonliteral Store children require the shared
+map import producer's resident-origin conversion; backing equality cannot
+satisfy descriptor identity for those children.
+
+Successful output admission clears every raw output coordinate before the
+reader ends and the joined heap/holder claim releases in the same lease.
+Capacity refusal retains the completed stream and its exact receipt in terminal
+admission progress; retry only requalifies and admits output, without replaying
+traversal or serialization. Raw-walk checkpoints retain the original constant
+root census. Completed ordinary output installation may retain promoted output
+roots, which remain in the complete inventory through movement, refusal,
+owner transfer and cancellation. Unexpected release failure retains the same
+completed owner and root IDs for cleanup. Partial source ranges keep their
+independently owned byte geometry and use the ordinary binary-range builder.
 
 `external_size/1,2` uses the same immutable traversal rules synchronously,
 with its size-only stream and exact option validation. Binary sizing reads
@@ -766,7 +786,8 @@ only the qualified bit extent; bignum sizing reads the admitted limb count
 and actual high limb. Neither walks the payload to count it. String sizing
 first proves byte eligibility and a proper tail through the original list,
 then counts the admitted bytes without rereading the list. The encoding pass
-still reads the actual binary, limb and string payload. It retains no
+reads actual limb and string payloads, and binary payloads except where the
+qualified ordinary scatter output retains the exact source bytes directly. It retains no
 continuation, fence, output bytes or traversal debit. OTP's size functions
 pass a null work counter and reject an unexpected yield; they are not members
 of the trapping encode protocol. Its scalar result still uses the ordinary

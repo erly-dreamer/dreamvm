@@ -5,7 +5,7 @@ use dreamvm_etf::{SelectedEtfEncodeEvent as Event, SelectedEtfEncodeStream};
 use dreamvm_term::{
     LexicalTermClass as Class, RegionSetEtfEncodeIdentity as Identity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeValue as Value, RegionSetTermProjectionRejection as Projection,
-    RegionSetTermReadLoan as Reader, RetainedBinaryRange,
+    RegionSetTermReadLoan as Reader,
 };
 
 mod sort;
@@ -96,7 +96,7 @@ pub(super) fn advance(
     reader: &Reader<'_>,
     stream: &mut SelectedEtfEncodeStream,
     frames: &mut Vec<Frame>,
-    scattered: &mut Vec<RetainedBinaryRange>,
+    scattered: &mut Vec<SelectedEtfIovecSource>,
     size_only: bool,
     deterministic: bool,
     units: &mut i64,
@@ -201,6 +201,18 @@ pub(super) fn advance(
                     } else {
                         None
                     };
+                    let original = if scatter && !size_only && bit_len.is_multiple_of(8) {
+                        match source.try_clone() {
+                            Ok(source) => SelectedEtfIovecSourceOrigin::Raw(source),
+                            Err(Projection::Allocation) => {
+                                frames.push(Frame::Value(source));
+                                return Ok(SelectedEtfEncodeAdvance::Retry);
+                            }
+                            Err(_) => return Err(YieldingResumeFailure::Projection),
+                        }
+                    } else {
+                        SelectedEtfIovecSourceOrigin::Backing
+                    };
                     if scatter && bit_len.is_multiple_of(8) && stream.retains_iovec_binary_payload()
                     {
                         let range = range.ok_or(YieldingResumeFailure::Projection)?;
@@ -210,7 +222,10 @@ pub(super) fn advance(
                         if retry(&result) {
                             frames.push(Frame::Value(source));
                         } else if matches!(result, SelectedEtfEncodeAdvance::Advanced) {
-                            scattered.push(range);
+                            scattered.push(SelectedEtfIovecSource {
+                                range,
+                                origin: original,
+                            });
                         }
                         return Ok(result);
                     }
@@ -229,7 +244,10 @@ pub(super) fn advance(
                         ));
                     } else {
                         if let Some(range) = range {
-                            scattered.push(range);
+                            scattered.push(SelectedEtfIovecSource {
+                                range,
+                                origin: original,
+                            });
                         }
                         let copy = !size_only
                             && !scatter

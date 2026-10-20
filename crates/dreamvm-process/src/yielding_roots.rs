@@ -40,6 +40,8 @@ pub struct ResidentYieldingRootSlab {
     occupancy_index: Vec<usize>,
     #[cfg(test)]
     fail_next_index_reserve: bool,
+    #[cfg(test)]
+    fail_output_batch_reserve: Option<u8>,
 }
 
 impl ResidentYieldingRootSlab {
@@ -219,6 +221,8 @@ impl ResidentYieldingRootSlab {
             occupancy_index,
             #[cfg(test)]
             fail_next_index_reserve: false,
+            #[cfg(test)]
+            fail_output_batch_reserve: None,
         };
         for index in 0..slab.slots.len() {
             if slab.slots[index].value.is_none() {
@@ -353,6 +357,94 @@ impl ResidentYieldingRootSlab {
         &mut self,
         value: ProcessWord,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        self.occupied
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+        if self.free_head.is_none() {
+            self.slots
+                .len()
+                .checked_add(1)
+                .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+            self.slots
+                .try_reserve(1)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            #[cfg(test)]
+            if core::mem::take(&mut self.fail_next_index_reserve) {
+                return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+            }
+            self.occupancy_index
+                .try_reserve(1)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        }
+        Ok(self.insert_admitted(value))
+    }
+
+    /// Atomically promote a completed output's qualified words into this slab.
+    ///
+    /// The caller must keep the original heap's immutable read loan and joined
+    /// holder claim through this operation. The destination IDs belong to its
+    /// original output body and must be empty. All allocation and cardinality
+    /// checks precede the first insertion; refusal publishes no root.
+    ///
+    /// # Errors
+    /// Rejects a nonempty destination, overflow or capacity refusal without
+    /// changing occupied roots or output IDs.
+    #[doc(hidden)]
+    pub fn insert_output_batch(
+        &mut self,
+        words: &[ProcessWord],
+        ids: &mut Vec<dreamvm_error::YieldingRootId>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        if !ids.is_empty() {
+            return Err(Failure::BackendInvariant);
+        }
+        self.slots
+            .len()
+            .checked_add(words.len())
+            .ok_or(Failure::Allocation)?;
+        self.occupied
+            .checked_add(words.len())
+            .ok_or(Failure::Allocation)?;
+        #[cfg(test)]
+        self.check_output_batch_reserve(0)?;
+        self.slots
+            .try_reserve(words.len())
+            .map_err(|_| Failure::Allocation)?;
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_index_reserve) {
+            return Err(Failure::Allocation);
+        }
+        #[cfg(test)]
+        self.check_output_batch_reserve(1)?;
+        self.occupancy_index
+            .try_reserve(words.len())
+            .map_err(|_| Failure::Allocation)?;
+        #[cfg(test)]
+        self.check_output_batch_reserve(2)?;
+        ids.try_reserve(words.len())
+            .map_err(|_| Failure::Allocation)?;
+        for &word in words {
+            ids.push(self.insert_admitted(word));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn check_output_batch_reserve(
+        &mut self,
+        point: u8,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.fail_output_batch_reserve == Some(point) {
+            self.fail_output_batch_reserve = None;
+            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+        }
+        Ok(())
+    }
+
+    // Both single insertion and completed output promotion admit every seat
+    // before reaching this common, allocation-free publication engine.
+    fn insert_admitted(&mut self, value: ProcessWord) -> dreamvm_error::YieldingRootId {
         if let Some(index) = self.free_head {
             let generation = core::num::NonZeroU64::new(self.slots[index].generation.get() + 1)
                 .expect("the vacancy chain excludes exhausted generations");
@@ -362,27 +454,17 @@ impl ResidentYieldingRootSlab {
             slot.value = Some(value);
             self.update_occupancy(index, true);
             self.occupied += 1;
-            return Ok(dreamvm_error::YieldingRootId::from_resident_parts(
+            return dreamvm_error::YieldingRootId::from_resident_parts(
                 self.wrapper_generation,
                 index,
                 generation,
-            ));
+            );
         }
 
-        self.slots
-            .try_reserve(1)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        #[cfg(test)]
-        if core::mem::take(&mut self.fail_next_index_reserve) {
-            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
-        }
-        self.occupancy_index
-            .try_reserve(1)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         let index = self.slots.len();
         let end = index
             .checked_add(1)
-            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+            .expect("root extent was admitted before publication");
         let begin = end - (end & end.wrapping_neg());
         let count = self.prefix_occupied(index) - self.prefix_occupied(begin) + 1;
         let generation = core::num::NonZeroU64::MIN;
@@ -397,11 +479,11 @@ impl ResidentYieldingRootSlab {
             .occupied
             .checked_add(1)
             .expect("yielding root occupancy overflowed");
-        Ok(dreamvm_error::YieldingRootId::from_resident_parts(
+        dreamvm_error::YieldingRootId::from_resident_parts(
             self.wrapper_generation,
             index,
             generation,
-        ))
+        )
     }
 
     pub fn release(
@@ -854,6 +936,42 @@ mod tests {
         assert_eq!(reused, root(7, 1, 3));
         assert_eq!(slab.word(retained), Err(YieldingResumeFailure::InvalidRoot));
         assert_eq!(slab.word(reused).unwrap(), value);
+    }
+
+    #[test]
+    fn completed_output_root_batch_refuses_every_capacity_before_publication() {
+        let proof = dreamvm_term::execution_word_proof();
+        let original = proof.small(7).unwrap();
+        let words = [proof.small(11).unwrap(), proof.small(13).unwrap()];
+        for point in 0..3 {
+            let mut slab = ResidentYieldingRootSlab::from_slots(
+                NonZeroU64::new(7).unwrap(),
+                vec![slot(Some(original), 1), slot(None, 1)],
+            )
+            .unwrap();
+            let mut ids = Vec::new();
+            slab.fail_output_batch_reserve = Some(point);
+            assert_eq!(
+                slab.insert_output_batch(&words, &mut ids),
+                Err(YieldingResumeFailure::Allocation)
+            );
+            assert!(ids.is_empty());
+            assert_eq!(slab.root_count(), 1);
+            assert_eq!(slab.word(root(7, 0, 1)), Ok(original));
+            slab.insert_output_batch(&words, &mut ids).unwrap();
+            assert_eq!(slab.root_count(), 3);
+            assert_eq!(
+                ids.iter()
+                    .map(|id| slab.word(*id).unwrap())
+                    .collect::<Vec<_>>(),
+                words
+            );
+            assert_eq!(
+                slab.insert_output_batch(&words, &mut ids),
+                Err(YieldingResumeFailure::BackendInvariant)
+            );
+            assert_eq!(slab.root_count(), 3);
+        }
     }
 
     #[test]

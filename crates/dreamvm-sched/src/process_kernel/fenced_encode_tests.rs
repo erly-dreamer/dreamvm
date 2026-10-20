@@ -74,7 +74,7 @@ fn observe_fenced_source(destination: &mut RunningYieldingResumeDestination<'_, 
         .1[0];
     let mut word = None;
     destination
-        .with_etf_encode_reader(source, &mut |_reader, source, _remaining| {
+        .with_etf_encode_reader(source, &mut |_reader, source, _remaining, _admit_output| {
             word = Some(source);
             Ok(true)
         })

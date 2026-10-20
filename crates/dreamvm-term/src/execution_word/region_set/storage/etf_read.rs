@@ -43,6 +43,15 @@ pub enum RegionSetEtfEncodeIdentity {
     Pid(crate::Pid),
 }
 
+/// Original full-source binary role admitted only after raw encoding completes.
+#[doc(hidden)]
+pub enum RegionSetEtfEncodeOutputSource {
+    /// Original process descriptor, promoted into the existing output root bank.
+    Resident(ExecutionWord),
+    /// Original immutable Fragment provenance for the existing qualified importer.
+    Imported(crate::OwnedTerm),
+}
+
 enum EncodePlace {
     Resident(ExecutionWord),
     Persistent {
@@ -713,6 +722,67 @@ impl RegionSetTermReadLoan<'_> {
                 _ => invalid(),
             })?;
             Ok(Some(range))
+        })
+    }
+
+    /// Qualify an original full-source iovec binary for completed output.
+    ///
+    /// The caller retains no projected source during raw traversal. It may
+    /// admit this role only once traversal completes, before clearing raw
+    /// coordinates and releasing the original heap's movement exclusion.
+    /// Resident descriptors must enter the original holder's output roots;
+    /// Fragment roles keep their original literal provenance for qualified
+    /// import and must not be replaced by a backing-only binary descriptor.
+    ///
+    /// # Errors
+    /// Rejects malformed coordinates or a source that is not a whole-byte binary.
+    #[doc(hidden)]
+    pub fn etf_encode_output_source(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+    ) -> Result<RegionSetEtfEncodeOutputSource, RegionSetTermProjectionRejection> {
+        self.with_encode_read(value, |read| match read {
+            EncodeRead::Resident(term) => {
+                let LexicalTermClass::Binary { bit_len } = term.class()? else {
+                    return Err(invalid());
+                };
+                if !bit_len.is_multiple_of(8) {
+                    return Err(invalid());
+                }
+                Ok(RegionSetEtfEncodeOutputSource::Resident(term.word))
+            }
+            EncodeRead::Persistent(source) => {
+                let LexicalTermClass::Binary { bit_len } =
+                    crate::execution_word::persistent_map_store::lexical_term_class(&source)
+                        .map_err(term_ref::map_live_semantic_rejection)?
+                else {
+                    return Err(invalid());
+                };
+                if !bit_len.is_multiple_of(8) {
+                    return Err(invalid());
+                }
+                let PersistentRootProjection::Fragment { resolved, .. } =
+                    source.root.project().map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                let resolved = source.object.unwrap_or(resolved);
+                if !matches!(
+                    resolved.shape(),
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                ) {
+                    return Err(invalid());
+                }
+                let root = source
+                    .root
+                    .fragment_root()
+                    .ok_or_else(invalid)?
+                    .select_internal_root(resolved)
+                    .map_err(|_| invalid())?;
+                Ok(RegionSetEtfEncodeOutputSource::Imported(
+                    crate::OwnedTerm::from_persistent_map_pair_fragment(root),
+                ))
+            }
         })
     }
 

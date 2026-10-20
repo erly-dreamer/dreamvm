@@ -2056,6 +2056,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             &dreamvm_term::RegionSetTermReadLoan<'_>,
             dreamvm_term::ExecutionWord,
             u32,
+            &mut dreamvm_error::YieldingEtfOutputRootAdmission<'_>,
         ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         #[cfg(all(test, feature = "beam", feature = "test-observability"))]
@@ -3115,6 +3116,87 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         self.install_yielding_plan(plan, local_roots, target)
             .map(|_| ())
+    }
+
+    fn install_term_plan_with_owned_sources(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        owned: &[OwnedTerm],
+        target: dreamvm_error::YieldingBuildTarget,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        if owned.is_empty() {
+            return self.install_term_plan(plan, local_roots, target);
+        }
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(target)?;
+        let local = self
+            .task
+            .interp
+            .resident_yielding_root_category_ordinals(local_roots)?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+            self.task.parked_apply_task(),
+        );
+        let root_map = root_plan
+            .yielding_bif_term_build_root_map(local)
+            .map_err(|_| Failure::RootInventory)?;
+        let atom_table = self.resident.context.state.arc_atom_table();
+        let built = self
+            .resident
+            .with_running_root_inventory(
+                self.task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = self
+                        .heap_scope
+                        .prepare_borrowed_owned_term_term_build_with_roots(
+                            term_lease,
+                            owned,
+                            plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            root_map,
+                            |admission| {
+                                let inventory = inventory.admit(admission).map_err(|_| ())?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, ()>(roots)
+                            },
+                        )
+                        .map_err(|error| match error {
+                            PreparationFailure::Inventory(_) => Failure::RootInventory,
+                            PreparationFailure::Build(_) => Failure::Build,
+                            PreparationFailure::TermDomain(_) => Failure::BackendInvariant,
+                            PreparationFailure::RootScratchAllocationFailure => Failure::Allocation,
+                        })?;
+                    let commit = prepared.install().map_err(|_| Failure::Allocation)?;
+                    let (built, _objects, _words, incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    report_running_resident_stateless_build_retirement(
+                        incident,
+                        "yielding borrowed output",
+                    );
+                    Ok::<_, Failure>(built)
+                },
+            )
+            .map_err(|_| Failure::RootInventory)??;
+        self.task
+            .interp
+            .resident_yielding_build_result_partition(target)
+            .publish(built);
+        Ok(())
     }
 
     fn try_install_term_plan(

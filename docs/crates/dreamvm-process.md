@@ -1298,6 +1298,11 @@ words and contributes only occupied slots to the complete root inventory. The
 execution owner retains the slab and qualifies its wrapper and slot generation
 before projection. The interpreter uses this same slab; moving its implementation
 does not change its root order, reuse, refusal or owner-transfer semantics.
+Completed ETF scatter output may atomically promote a whole qualified word
+batch into this same slab. Its slot, occupancy-index and output-ID capacities
+are admitted before any insertion, so refusal leaves the root census unchanged.
+Raw traversal never uses this output admission; only completed output roots
+enter the ordinary inventory and owner-transfer path.
 The same shared storage module retains the original semantic pair and its
 resident semantic-root cohort. Execution owners qualify its source IDs and
 preserve the existing workspace refresh and prepared transfer protocol. Its

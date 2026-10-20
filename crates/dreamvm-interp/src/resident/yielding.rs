@@ -929,6 +929,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &dreamvm_term::RegionSetTermReadLoan<'_>,
             dreamvm_term::ExecutionWord,
             u32,
+            &mut dreamvm_error::YieldingEtfOutputRootAdmission<'_>,
         ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         self.validate_resident_encode_fence(scope, lease)?;
@@ -939,7 +940,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .roots
             .word(source)?;
         let remaining = u32::try_from(self.fcalls.max(0)).unwrap_or(u32::MAX);
-        let retained = scope.with_term_read_loan(|reader| visit(reader, word, remaining))?;
+        let holder = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?;
+        let retained = scope.with_term_read_loan(|reader| {
+            visit(reader, word, remaining, &mut |words, ids| {
+                holder.roots.insert_output_batch(words, ids)
+            })
+        })?;
         if retained {
             self.arm_resident_encode_fence(scope, lease)
         } else {
