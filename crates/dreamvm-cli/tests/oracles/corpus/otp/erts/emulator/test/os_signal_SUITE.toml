@@ -148,7 +148,7 @@ failed:{{case_clause,{error,{load_failed,"Failed to load NIF library: <path> can
 dream_reason = """
 failed:{{case_clause,{error,{load,not_supported}}},[{os_signal_SUITE,load_nif,1,[{file,"os_signal_SUITE.erl"},{line,441}]},{os_signal_SUITE,init_per_suite,1,[{file,"os_signal_SUITE.erl"},{line,86}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+os_signal_SUITE:init_per_suite/1 attempts to load a test C-NIF library (os_signal_SUITE.c) via erlang:load_nif/2. General C-NIF ABI and arbitrary dynamic C-NIF loading are a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025. In OTP, the test shared object was not compiled in the run directory.
 """

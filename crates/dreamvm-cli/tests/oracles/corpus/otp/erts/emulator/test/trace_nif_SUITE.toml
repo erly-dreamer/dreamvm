@@ -184,9 +184,22 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed: "Unexpected trace messages",[{trace_nif_SUITE,trace_nif}]
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
@@ -227,9 +240,22 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{trace_nif_SUITE,load_nif,1,[{file,"trace_nif_SUITE.erl"},{line,310}]},{trace_nif_SUITE,trace_nif_local,1,[{file,"trace_nif_SUITE.erl"},{line,92}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
@@ -270,9 +296,22 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{trace_nif_SUITE,load_nif,1,[{file,"trace_nif_SUITE.erl"},{line,310}]},{trace_nif_SUITE,trace_nif_meta,1,[{file,"trace_nif_SUITE.erl"},{line,97}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
@@ -313,9 +352,22 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{trace_nif_SUITE,load_nif,1,[{file,"trace_nif_SUITE.erl"},{line,310}]},{trace_nif_SUITE,trace_nif_return,1,[{file,"trace_nif_SUITE.erl"},{line,215}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
@@ -356,9 +408,22 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{trace_nif_SUITE,load_nif,1,[{file,"trace_nif_SUITE.erl"},{line,310}]},{trace_nif_SUITE,trace_nif_timestamp,1,[{file,"trace_nif_SUITE.erl"},{line,167}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{l ...
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """
 
 [[suite.divergence]]
@@ -399,7 +464,20 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{trace_nif_SUITE,load_nif,1,[{file,"trace_nif_SUITE.erl"},{line,310}]},{trace_nif_SUITE,trace_nif_timestamp_local,1,[{file,"trace_nif_SUITE.erl"},{line,172}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Fails on the ORACLE too, so this pair is not evidence about DREAM. OTP 29.0.5
+records `failed` for this case under the corpus harness while DREAM records
+`skipped`, and the skip is the group-level one every case in this suite has:
+`trace_sessions:init_group/2` raises on `1 = trace:send(S, false, [])`, which
+answers 0 here.
+
+So two independent things would have to change before this row says anything:
+the harness would have to run the case successfully on C BEAM, and DREAM's
+`trace:send/3` would have to report what it set.
+
+VERIFY, kept visible rather than dropped so the pair does not read as a DREAM
+regression.
 """

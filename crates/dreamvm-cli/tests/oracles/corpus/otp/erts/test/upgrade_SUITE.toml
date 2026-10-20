@@ -113,9 +113,9 @@ skipped: "no previous release available"
 dream_reason = """
 skipped: Need a real release running to create other releases
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+upgrade_SUITE:init_per_suite/1 checks release_handler:which_releases() after starting sasl. In DREAM's boot environment, no full OTP release package is registered in release_handler, returning [{_, _, [], _}] and causing init_per_suite and all dependent cases to skip with "Need a real release running to create other releases". Real SASL release handler metadata initialization gap to address.
 """
 
 [[suite.divergence]]
@@ -128,9 +128,9 @@ ok
 dream_reason = """
 skipped: Need a real release running to create other releases
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+upgrade_SUITE:init_per_suite/1 checks release_handler:which_releases() after starting sasl. In DREAM's boot environment, no full OTP release package is registered in release_handler, returning [{_, _, [], _}] and causing init_per_suite and all dependent cases to skip with "Need a real release running to create other releases". Real SASL release handler metadata initialization gap to address.
 """
 
 [[suite.divergence]]
@@ -143,9 +143,9 @@ ok
 dream_reason = """
 skipped: "Need a real release running to create other releases"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+upgrade_SUITE:init_per_suite/1 checks release_handler:which_releases() after starting sasl. In DREAM's boot environment, no full OTP release package is registered in release_handler, returning [{_, _, [], _}] and causing init_per_suite and all dependent cases to skip with "Need a real release running to create other releases". Real SASL release handler metadata initialization gap to address.
 """
 
 [[suite.divergence]]
@@ -158,9 +158,9 @@ skipped: "no previous release available"
 dream_reason = """
 skipped: Need a real release running to create other releases
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+upgrade_SUITE:init_per_suite/1 checks release_handler:which_releases() after starting sasl. In DREAM's boot environment, no full OTP release package is registered in release_handler, returning [{_, _, [], _}] and causing init_per_suite and all dependent cases to skip with "Need a real release running to create other releases". Real SASL release handler metadata initialization gap to address.
 """
 
 [[suite.divergence]]
@@ -173,7 +173,7 @@ failed:{badarg,[{io,format,[user,"\\n-------------------------------------------
 dream_reason = """
 skipped: Need a real release running to create other releases
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+upgrade_SUITE:init_per_suite/1 checks release_handler:which_releases() after starting sasl. In DREAM's boot environment, no full OTP release package is registered in release_handler, returning [{_, _, [], _}] and causing init_per_suite and all dependent cases to skip with "Need a real release running to create other releases". Real SASL release handler metadata initialization gap to address.
 """

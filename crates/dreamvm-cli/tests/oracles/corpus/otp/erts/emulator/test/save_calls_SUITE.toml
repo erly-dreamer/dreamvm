@@ -99,7 +99,7 @@ ok
 dream_reason = """
 failed:{test_case_failed,{l21,[]}},[{save_calls_SUITE,save_calls_1,113},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+process_flag(save_calls, N) call saving parity gap. The case tests that enabling save_calls records recent function calls and exposes them via process_info(Pid, last_calls). DREAM returned an empty list ([]) where recent calls were expected, failing {l21, []} at line 113.
 """

@@ -97,7 +97,7 @@ failed:{{badmatch,{error,{open_error,-10}}},[{send_term_SUITE,start_driver,2,[{f
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{send_term_SUITE,load_driver,2,[{file,"send_term_SUITE.erl"},{line,175}]},{send_term_SUITE,start_driver,2,[{file,"send_term_SUITE.erl"},{line,171}]},{send_term_SUITE,basic,1,[{file,"send_term_SU ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+send_term_SUITE requires loading a linked-in C driver (send_term_drv) via erl_ddll:try_load/3. Arbitrary .so driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025.
 """

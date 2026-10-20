@@ -127,7 +127,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erl_print_SUITE,get_chnl_no,1,[{file,"erl_print_SUITE.erl"},{line,176}]},{erl_print_SUITE,mk_pid_xstr,3,[{file,"erl_print_SUITE.erl"},{line,202}]},{erl_print_SUITE,erlang_display,1,[{file,"erl_print_SUITE.erl"},{line,107}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+erl_print_SUITE:get_chnl_no/1 calls erts_debug:get_internal_state({channel_number, NodeName}) to inspect C BEAM's internal distribution channel index. DREAM does not maintain C BEAM's internal channel table, and internal state introspection via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """

@@ -306,9 +306,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -321,9 +321,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -336,9 +336,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -351,9 +351,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -366,9 +366,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -381,9 +381,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -396,9 +396,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -411,9 +411,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -426,9 +426,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -441,9 +441,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -456,9 +456,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -471,9 +471,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -486,9 +486,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -501,9 +501,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -516,9 +516,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -531,9 +531,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -546,9 +546,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -561,9 +561,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -576,9 +576,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -591,9 +591,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -606,9 +606,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -621,9 +621,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -636,9 +636,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -651,9 +651,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -666,9 +666,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -681,9 +681,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -696,9 +696,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -711,9 +711,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -726,9 +726,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -741,9 +741,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -756,9 +756,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -771,9 +771,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -786,9 +786,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -801,9 +801,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -816,9 +816,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -831,9 +831,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -846,9 +846,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -861,9 +861,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -876,9 +876,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -891,9 +891,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -906,9 +906,9 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """
 
 [[suite.divergence]]
@@ -921,7 +921,7 @@ auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{{test_case_failed,{err
 dream_reason = """
 auto_skipped:{failed,{port_trace_SUITE,init_per_testcase,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{port_trace_SUITE,reload_drv,1,[{file,"port_trace_SUITE.erl"},{line,660}]},{port_trace_SUITE,init_per_testcase,2,[{file,"port_trace_SUITE.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_trace_SUITE:init_per_testcase/2 unloads and reloads the test C driver port_trace_drv via erl_ddll:try_unload/2 and erl_ddll:do_load_driver/3. Dynamic linked-in C driver management via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025, and is OUT-OF-DOMAIN. In OTP, the test driver binary was missing from the run directory, producing {open_error,-10}.
 """

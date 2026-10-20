@@ -117,7 +117,7 @@ ok
 dream_reason = """
 failed:[{test_case_failed,noproc},{end_per_testcase,{"Leaked connections",[<node>]}}],[{unique_SUITE,unique_monotonic_integer_white_box}]
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Asserts internal structure and multi-scheduler composition of erlang:unique_integer([monotonic]) values across peer nodes. The BEAM contract specifies uniqueness and monotonic ordering without constraining the internal counter representation. Reproducing C BEAM's internal word layout and counter packing is C-BEAM internal observability under ADR 0016.
 """

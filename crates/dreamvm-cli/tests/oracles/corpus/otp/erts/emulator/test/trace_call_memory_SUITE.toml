@@ -226,9 +226,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[{<pid>,131073,0}]}},[{trace_call_memory_SUITE,big_words,1,[{file,"trace_call_memory_SUITE.erl"},{line,450}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,big_words,450},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -269,9 +282,22 @@ ok
 dream_reason = """
 failed:{badarg,[{trace_call_memory_SUITE,<path>,2,[{file,"trace_call_memory_SUITE.erl"},{line,476}]},{trace_call_memory_SUITE,delayed_gc,1,[{file,"trace_call_memory_SUITE.erl"},{line,485}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -312,9 +338,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[{<pid>,1,3}]}},[{trace_call_memory_SUITE,late_trace,1,[{file,"trace_call_memory_SUITE.erl"},{line,229}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,late_trace,229},{test_ser ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -355,9 +394,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[{<pid>,1,0}]}},[{trace_call_memory_SUITE,message,1,[{file,"trace_call_memory_SUITE.erl"},{line,295}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,message,295},{test_server,ts ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -398,9 +450,22 @@ ok
 dream_reason = """
 failed:{{bad_generator,false},[{trace_call_memory_SUITE,<path>,1,[{file,"trace_call_memory_SUITE.erl"},{line,182}]},{trace_call_memory_SUITE,<path>,1,[{file,"trace_call_memory_SUITE.erl"},{line,182}]},{trace_call_memory_SUITE,'-on_load/1-fun-3-',1,[{file,"trace_call_memory_SUITE.erl"},{line,183}]},{trace_call_memory_SUITE,on_load,1,[{file,"trace_call_memory_SUITE.erl"},{line,195}]},{test_server,ts ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -441,9 +506,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{7,8,0}},[{trace_call_memory_SUITE,parallel_map,1,[{file,"trace_call_memory_SUITE.erl"},{line,321}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,parallel_map,321},{test_server,ts_tc,1799}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -484,9 +562,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[{<pid>,1,0}]}},[{trace_call_memory_SUITE,skip,1,[{file,"trace_call_memory_SUITE.erl"},{line,250}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,skip,250},{test_server,ts_tc,17 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -527,9 +618,22 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[]}},[{trace_call_memory_SUITE,spawn_memory,1,[{file,"trace_call_memory_SUITE.erl"},{line,393}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,spawn_memory,393},{test_server,ts_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """
 
 [[suite.divergence]]
@@ -570,7 +674,20 @@ ok
 dream_reason = """
 failed:{{badmatch,{call_memory,[]}},[{trace_call_memory_SUITE,spawn_memory_lambda,1,[{file,"trace_call_memory_SUITE.erl"},{line,405}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_memory_SUITE,spawn_memory_lambda,405},{t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+STALE MECHANISM, PENDING RE-RECORD. This note says the group fails because `trace:send/3` answers 0. That is FIXED: it answers 1, and three further defects behind it are fixed too (the pattern now gates emission, the session lookup uses the resident identity, and the entry run's VM is restored rather than cleared on the first process exit). Only `port_trace_SUITE` and `trace_call_count_SUITE` were re-recorded and verified. Everything here is unverified against the fix, so treat the verdicts as the last measurement and the mechanism as known-wrong until `cargo xtask corpus regen` has run over this suite.
 
+Auto-skipped, not failed: `dream = "skipped"` here means Common Test never
+started the case because its group's `init_per_group` raised first.
+
+That hook is `trace_sessions:init_group/2`, and it raises on
+`1 = trace:send(S, false, [])`, which answers 0 under DREAM and 1 under OTP
+29.0.5. The two `ok -> failed` rows in this same suite are that assertion and
+the teardown it wrecks; every other row in the file, including this one, is a
+case that has never run in either direction.
+
+ADDRESS, recorded against the same mechanism rather than given a guess of its
+own. Nothing here says whether DREAM traces correctly: that becomes measurable
+the moment `trace:send/3` reports what it set.
 """

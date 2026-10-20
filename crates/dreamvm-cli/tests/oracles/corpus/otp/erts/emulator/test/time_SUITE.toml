@@ -141,9 +141,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,{{2008,7,31},{23,0,0}}},[{time_SUITE,local_to_univ_utc,1,[{file,"time_SUITE.erl"},{line,113}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>]}}],[{time_SUITE,local_to_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:localtime_to_universaltime/2 DST flag / TZ parity gap. In a node configured with -env TZ UTC, localtime_to_universaltime({{2008,8,1},{0,0,0}}, false) returned {{2008,7,31},{23,0,0}} instead of {{2008,8,1},{0,0,0}}. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -156,9 +156,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{time_unit_conversion_inconsistency,1787130670463339050,9223372036854775807,1787130670463339050000}},[{time_SUITE,do_check_res_convs,683},{time_SUITE,time_unit_conversion,647},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:time_offset/1 high-resolution time unit conversion overflow. When converting a large time offset to high resolution Res, erlang:time_offset(Res) saturated at i64::MAX (9223372036854775807) rather than computing the bignum value (1787130670463339050000), failing check_time_offset_res_conv/2. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -171,7 +171,7 @@ ok
 dream_reason = """
 failed:[{{badmatch,volatile},[{time_SUITE,check_time_offset,2,[{file,"time_SUITE.erl"},{line,537}]},{time_SUITE,check_time_warp_mode,2,[{file,"time_SUITE.erl"},{line,496}]},{time_SUITE,time_warp_modes,1,[{file,"time_SUITE.erl"},{line,449}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_info(time_offset) time warp mode parity gap. Under no_time_warp mode, system_info(time_offset) returned volatile instead of final. DREAM does not track no_time_warp time offset finality correctly. ADDRESS.
 """

@@ -142,7 +142,12 @@ ok
 dream_reason = """
 failed:{{badmatch,{meta,false}},[{trace_call_count_SUITE,combo_test,0,[{file,"trace_call_count_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{trace_call_count_SUITE,combo_test,268},{test_server,ts_tc,1799},{t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+STALE MECHANISM, PENDING RE-RECORD. The last
+measurement fails at line 268 because `trace_info(MFA, meta)` returns
+`false`. Canonical meta publication, event delivery, and tracer read-back
+now use the installed per-MFA record. The focused deferred-meta and custom
+Rustler tracer differentials cover that mechanism. This Common Test case
+has not been re-recorded, so its recorded verdict remains unchanged.
 """

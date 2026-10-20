@@ -137,9 +137,9 @@ failed:{undef,[{driver_SUITE,get_check_io_total,[[[{name,erts_poll},{primary,pol
 dream_reason = """
 failed:{undef,[{driver_SUITE,get_check_io_total,[[[{name,erts_poll},{primary,tokio},{kernel_poll,false},{memory_size,0},{total_poll_set_size,0},{lazy_updates,false},{pending_updates,0},{batch_updates,false},{concurrent_updates,true},{fallback,false},{max_fds,524288},{active_fds,0},{poll_threads,0}]]],[]},{z_SUITE,get_check_io_info,0,[{file,"z_SUITE.erl"},{line,396}]},{z_SUITE,check_io_debug_test,0 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+check_io_debug tests C BEAM internal poll implementation details (erts_poll structures NoDrvSelStructs, NoDrvEvStructs) via erts_debug:get_internal_state(check_io_debug). Probing C BEAM poll internals via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -152,9 +152,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erts_debug,lc_graph,0,[{file,"erts_debug.erl"},{line,452}]},{z_SUITE,lc_graph,1,[{file,"z_SUITE.erl"},{line,348}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erts_debug,lc_graph,452},{z_SUITE,lc_graph,348},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+erts_debug:lc_graph/0 raises badarg. The case dumps the C emulator's lock-checker graph, which only exists in a build compiled with lock checking (--enable-lock-checking). C BEAM lock ordering and lock-checker internals are outside DREAM's ownership under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -167,9 +167,9 @@ ok
 dream_reason = """
 failed:{function_clause,[{literal_area_collector_test,find_save_literal_area_collector,[[]],[{file,"literal_area_collector_test.erl"},{line,66}]},{literal_area_collector_test,find_literal_area_collector,0,[{file,"literal_area_collector_test.erl"},{line,62}]},{literal_area_collector_test,check_idle,1,[{file,"literal_area_collector_test.erl"},{line,31}]},{test_server,ts_tc,3,[{file,"test_server.erl" ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Searches processes() for C BEAM's internal erts_literal_area_collector system process. DREAM manages literals and garbage collection differently without a dedicated erts_literal_area_collector Erlang process. Expecting C BEAM's internal collector process is C-BEAM internal architecture and observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -182,7 +182,7 @@ ok: Number of schedulers 32
 dream_reason = """
 failed:{{badmatch,[]},[{z_SUITE,schedulers_alive,1,[{file,"z_SUITE.erl"},{line,135}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{z_SUITE,schedulers_alive,135},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_info(normal_multi_scheduling_blockers) parity gap. After erlang:system_flag(multi_scheduling, block_normal) was invoked by a child process, system_info(normal_multi_scheduling_blockers) returned [] instead of listing the blocking pid [Blocker]. ADDRESS.
 """

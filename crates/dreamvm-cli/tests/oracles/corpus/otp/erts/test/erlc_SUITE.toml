@@ -237,9 +237,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_all,1,[{file,"erlc_SUITE.erl"},{line,906}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_all,906}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -277,9 +277,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_disable,1,[{file,"erlc_SUITE.erl"},{line,889}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_disab ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -317,9 +317,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_include,1,[{file,"erlc_SUITE.erl"},{line,1036}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_incl ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -357,9 +357,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_load,1,[{file,"erlc_SUITE.erl"},{line,939}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_load,939 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -397,9 +397,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_macros,1,[{file,"erlc_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_macros ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -437,7 +437,7 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{erlc_SUITE,features_runtime,1,[{file,"erlc_SUITE.erl"},{line,972}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{erlc_SUITE,features_runti ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Ten cases fail with {erpc, noconnection} in the features_* family, where the case needs a second node and does not get one. The features_* rows belong with the node-start rows elsewhere in this batch and say nothing about feature flags. ADDRESS.
 """

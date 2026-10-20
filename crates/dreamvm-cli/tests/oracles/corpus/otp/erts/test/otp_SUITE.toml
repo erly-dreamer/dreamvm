@@ -143,9 +143,9 @@ ok: 74 calls to deprecated functions
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -158,9 +158,9 @@ failed:{{badmatch,{error,enoent}},[{otp_SUITE,read_otp_version_table,1,[{file,"o
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -173,9 +173,9 @@ failed:{{badmatch,{error,enoent}},[{otp_SUITE,read_otp_version_table,1,[{file,"o
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -188,9 +188,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -203,9 +203,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -218,9 +218,9 @@ ok: Ignored applications:[diameter]Ignored failures:[{missing_runtime_dependency
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -233,9 +233,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -248,7 +248,7 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,is_builtin,['$M_EXPR','$F_EXPR',-1],[{error_info,#{module => erl_erts_errors}}]},{xref_utils,is_builtin,3,[{file,"xref_utils.erl"},{line,357}]},{sofs,specification,3,[{file,"sofs.erl"},{line,3249}]},{sofs,specification,2,[{file,"sofs.erl"},{line,728}]},{xref_base,make_builtins,1,[{file,"xref_base.erl"},{line,1788}]},{xref_base,make_libs,5,[{file,"xref_bas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:is_builtin/3 negative arity validation parity gap. OTP accepts any small integer for Arity (including negative arities like -1) and returns false if not a recognized builtin. DREAM raises badarg on negative arity, crashing xref_utils:is_builtin('$M_EXPR', '$F_EXPR', -1) and aborting xref analysis in all otp_SUITE cases. ADDRESS.
 """

@@ -265,9 +265,9 @@ failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_demonitor_signal,57
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under busy distribution channels. The case attempts to suspend the TCP input controller via make_busy/3, which returns undefined under DREAM and causes erlang:suspend_process(undefined) to raise badarg. In OTP the peer startup times out. Signal delivery and distribution flow control gap to address.
 """
 
 [[suite.divergence]]
@@ -280,9 +280,9 @@ failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_down_signal,624},{t
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under busy distribution channels. The case attempts to suspend the TCP input controller via make_busy/3, which returns undefined under DREAM and causes erlang:suspend_process(undefined) to raise badarg. In OTP the peer startup times out. Signal delivery and distribution flow control gap to address.
 """
 
 [[suite.divergence]]
@@ -295,9 +295,9 @@ failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_exit_signal,528},{t
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under busy distribution channels. The case attempts to suspend the TCP input controller via make_busy/3, which returns undefined under DREAM and causes erlang:suspend_process(undefined) to raise badarg. In OTP the peer startup times out. Signal delivery and distribution flow control gap to address.
 """
 
 [[suite.divergence]]
@@ -310,9 +310,9 @@ failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_spawn_reply_signal,
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,suspend_process,[undefined],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under busy distribution channels. The case attempts to suspend the TCP input controller via make_busy/3, which returns undefined under DREAM and causes erlang:suspend_process(undefined) to raise badarg. In OTP the peer startup times out. Signal delivery and distribution flow control gap to address.
 """
 
 [[suite.divergence]]
@@ -325,9 +325,9 @@ failed: timeout,[{peer,start_it,927},{signal_SUITE,busy_dist_unlink_ack_signal,7
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under busy distribution channels. The case attempts to suspend the TCP input controller via make_busy/3, which returns undefined under DREAM and causes erlang:suspend_process(undefined) to raise badarg. In OTP the peer startup times out. Signal delivery and distribution flow control gap to address.
 """
 
 [[suite.divergence]]
@@ -340,9 +340,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,contended_signal_hand
 dream_reason = """
 failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,contended_signal_handling,1,[{file,"signal_SUITE.erl"},{line,268}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server. ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery under contention. The case asserts move_dirty_signal_handlers_to_first_scheduler/0 and fails {badmatch, false} under DREAM. Real signal delivery contention and scheduler synchronization gap to address.
 """
 
 [[suite.divergence]]
@@ -579,9 +579,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,dirty_signal_handling
 dream_reason = """
 failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race,1,[{file,"signal_SUITE.erl"},{line,316}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery race handling on dirty schedulers. The case asserts move_dirty_signal_handlers_to_first_scheduler/0 and fails {badmatch, false} under DREAM. Real dirty signal synchronization gap to address.
 """
 
 [[suite.divergence]]
@@ -594,9 +594,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{signal_SUITE,dirty_signal_handling
 dream_reason = """
 failed:{{badmatch,false},[{signal_SUITE,move_dirty_signal_handlers_to_first_scheduler,0,[{file,"signal_SUITE.erl"},{line,479}]},{signal_SUITE,dirty_signal_handling_race_dirty_access_test,1,[{file,"signal_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Signal delivery race handling on dirty schedulers with dirty memory access. The case asserts move_dirty_signal_handlers_to_first_scheduler/0 and fails {badmatch, false} under DREAM. Real dirty signal synchronization gap to address.
 """
 
 [[suite.divergence]]

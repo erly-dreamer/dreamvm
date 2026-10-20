@@ -116,9 +116,9 @@ failed: timeout,[{system_profile_SUITE,echo_message,431},{system_profile_SUITE,d
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{system_profile_SUITE,echo,1,[{file,"system_profile_SUITE.erl"},{line,420}]},{system_profile_SUITE,do_runnable_ports,2,[{file,"system_profile_SUITE.erl"},{line,136}]},{system_profile_SUITE,'-run ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+runnable_ports profiling requires loading a test C driver via erl_ddll and inspects C BEAM's internal port run queue transitions. C driver loading via erl_ddll is a non-goal (ADR 0025) and C-BEAM internal port run queue observability is OUT-OF-DOMAIN under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -131,7 +131,7 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_timestamp,{1787,124533,383982}}},[{system_profile_SUITE,check_ts,498},{system_profile_SUITE,'-has_runnable_event/2-fun-0-',554},{lists,any,2349},{system_profile_SUITE,do_runnable_procs,111},{system_profile_SUITE,'-runnable_procs/1-fun-0-',88},{lists,foreach_1,2641},{test_server,ts_tc,1799}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_profile/2 timestamp format parity gap. When profiling runnable processes with monotonic_timestamp, DREAM emitted a legacy 3-tuple {MegaSec, Sec, MicroSec} ({1787, 124533, 383982}) instead of an integer monotonic timestamp, failing check_ts/2. ADDRESS.
 """

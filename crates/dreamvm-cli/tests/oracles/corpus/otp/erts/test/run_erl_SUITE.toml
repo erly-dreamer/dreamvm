@@ -117,7 +117,7 @@ ok
 dream_reason = """
 failed: timeout,[{run_erl_SUITE,defunct_2,237},{run_erl_SUITE,defunct,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+run_erl_SUITE:defunct_2/2 runs an external run_erl pipeline via os:cmd/1 (run_erl_test.pl and defuncter.pl) to test defunct process handling on Unix named pipes. Under DREAM, the command blocks indefinitely in os:cmd/1 and trips the test server timetrap. Real external pipe/command execution gap to address.
 """

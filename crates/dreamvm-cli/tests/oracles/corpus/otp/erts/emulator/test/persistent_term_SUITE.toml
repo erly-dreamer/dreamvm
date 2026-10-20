@@ -190,9 +190,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,basic,1,[{file,"persistent_term_SUITE.erl"},{line,87}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -205,9 +205,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,collisions,1,[{file,"persistent_term_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -220,9 +220,9 @@ failed:{{badmatch,{error,{load_failed,"Failed to load NIF library: <path> cannot
 dream_reason = """
 failed:{{badmatch,{error,{load,not_supported}}},[{persistent_term_SUITE,destruction,1,[{file,"persistent_term_SUITE.erl"},{line,224}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{persistent_term_SUITE,destruction,224},{test_server ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Requires loading a test C-NIF (persistent_term_SUITE.c) to verify NIF resource destruction stored in persistent terms. C-NIF ABI and arbitrary dynamic C-NIF loading are a permanent non-goal under ADR 0025.
 """
 
 [[suite.divergence]]
@@ -235,9 +235,9 @@ ok
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Uses gar_getter and gar_setter worker loops that call erts_debug:set_internal_state(reds_left, 1) to manipulate reductions during concurrent persistent_term:get/0 and put/2. Manipulating reduction counters via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -250,9 +250,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,internal_hash,1,[{file,"persistent_term_SUITE.erl"},{line,751}]},{persistent_term_SUITE,colliding_keys,0,[{file,"persistent_term_SUITE.erl"},{line,738}]},{persistent_term_SUITE,get_put_colliding_bucket,1,[{file,"persistent_term_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls internal_hash/1, which invokes erts_debug:get_internal_state({internal_hash, Term}) to force hash collisions in C BEAM's internal hash table. C-BEAM internal hash table layout and internal state probing is OUT-OF-DOMAIN under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -265,9 +265,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,get_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,330}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]} ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -280,9 +280,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info,1,[{file,"persistent_term_SUITE.erl"},{line,377}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -295,9 +295,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,info_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,461}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -310,9 +310,9 @@ ok
 dream_reason = """
 failed: timeout,[{persistent_term_SUITE,init_restart,778},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+init:restart/0 external node execution timeout. The case executes os:cmd/1 starting an external node with -run persistent_term_SUITE test_init_restart_cmd to test persistent term persistence across init:restart, which timed out under the test harness. Real node lifecycle / CLI execution gap to address.
 """
 
 [[suite.divergence]]
@@ -325,9 +325,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,keys,1,[{file,"persistent_term_SUITE.erl"},{line,573}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -340,9 +340,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,killed_while_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,511}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{lin ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -355,9 +355,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_erase/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,968}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{fil ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls do_puts_iter/3, which invokes erts_debug:set_internal_state(reds_left, rand:uniform(250)) to manipulate C BEAM's reduction counter and force trapping inside BIFs. Reductions manipulation via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -370,9 +370,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,'-killed_while_trapping_put/1-fun-1-',0,[{file,"persistent_term_SUITE.erl"},{line,937}]},{persistent_term_SUITE,repeat,2,[{file,"persistent_term_SUITE.erl"},{line,1013}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file, ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls do_puts_iter/3, which invokes erts_debug:set_internal_state(reds_left, rand:uniform(250)) to manipulate C BEAM's reduction counter and force trapping inside BIFs. Reductions manipulation via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -385,9 +385,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{persistent_term_SUITE,non_message_signal_test,1,[{file,"persistent_term_SUITE.erl"},{line,1169}]},{persistent_term_SUITE,non_message_signal,1,[{file,"persistent_term_SUITE.erl"},{line,1163}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_se ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Scheduler pinning via process_flag(scheduler, 1). In DREAM, binding a process to a specific scheduler returns badarg. Real ERTS process scheduler pinning parity gap to address.
 """
 
 [[suite.divergence]]
@@ -400,9 +400,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,off_heap_values,1,[{file,"persistent_term_SUITE.erl"},{line,548}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -415,9 +415,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,purging,1,[{file,"persistent_term_SUITE.erl"},{line,151}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -430,9 +430,9 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,do_puts_iter,3,[{file,"persistent_term_SUITE.erl"},{line,997}]},{persistent_term_SUITE,put_erase_trapping,1,[{file,"persistent_term_SUITE.erl"},{line,982}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls do_puts_iter/3, which invokes erts_debug:set_internal_state(reds_left, rand:uniform(250)) to manipulate C BEAM's reduction counter and force trapping inside BIFs. Reductions manipulation via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -445,7 +445,7 @@ ok
 dream_reason = """
 failed:{badarg,[{persistent_term_SUITE,xtra_info,0,[{file,"persistent_term_SUITE.erl"},{line,903}]},{persistent_term_SUITE,chk,0,[{file,"persistent_term_SUITE.erl"},{line,869}]},{persistent_term_SUITE,sharing,1,[{file,"persistent_term_SUITE.erl"},{line,302}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls xtra_info(), which invokes erts_debug:get_internal_state(persistent_term) to inspect C BEAM's internal persistent term hash table and allocator structures. Probing internal hash table structures via erts_debug:get_internal_state/1 is C-BEAM internal observability under ADR 0016.
 """

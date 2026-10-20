@@ -138,9 +138,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,command,1,[{file,"port_bif_SU ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -153,9 +153,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,connect,1,[{file,"port_bif_SU ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -168,9 +168,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,control,1,[{file,"port_bif_SU ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -183,9 +183,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,echo_to_busy,1,[{file,"port_b ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -198,9 +198,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info1,1,[{file,"port_bif ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -213,7 +213,7 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_bif_SUITE,load_control_drv,1,
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_bif_SUITE,load_driver,2,[{file,"port_bif_SUITE.erl"},{line,438}]},{port_bif_SUITE,load_control_drv,1,[{file,"port_bif_SUITE.erl"},{line,435}]},{port_bif_SUITE,port_info2,1,[{file,"port_bif ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+port_bif_SUITE cases require loading an external linked-in C driver (control_drv / echo_drv) via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is an explicit durable non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """

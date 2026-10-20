@@ -104,9 +104,9 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{smoke_test_SUITE,chk_boot,128},{smoke_test_SUITE,boot_combo,71},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+peer:start/1,2 node boot combination timeout. chk_boot/1 attempts to spawn an Erlang peer node with specific boot arguments via peer:start_it, but the spawned node fails to establish communication within the timetrap window. Real peer/distribution lifecycle gap to address.
 """
 
 [[suite.divergence]]

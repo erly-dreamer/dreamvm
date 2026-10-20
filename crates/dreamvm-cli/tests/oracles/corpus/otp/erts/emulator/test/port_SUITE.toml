@@ -51,9 +51,9 @@ budget_secs = 8105
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+port_SUITE aborted on both engines during the conformance run: C BEAM timed out looking for uncompiled test binary port_SUITE_data/port_test, recovering 33 cases. DREAM deadlocked in stream_big/1 (stream_receive_all1/2) waiting for port stream output, wedging the boot executor after recovering 4 cases. Real port stream I/O deadlock and process lifetime bug to ADDRESS.
 """
 
 [[incomplete.abort]]
@@ -216,9 +216,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -228,9 +228,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -240,9 +240,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -252,9 +252,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -264,9 +264,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -276,9 +276,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,basic_ping,313},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -288,9 +288,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,cd,1133},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -300,9 +300,9 @@ dream = "absent"
 otp_reason = """
 failed:{test_case_failed,{cd_relative,"ERROR:{#Port<>,{exit_status,1}}"}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -312,9 +312,9 @@ dream = "absent"
 otp_reason = """
 failed:{{badmatch,{error,enoent}},[{port_SUITE,'-count_fds/1-fun-0-',3,[{file,"port_SUITE.erl"},{line,693}]},{port_SUITE,count_fds,1,[{file,"port_SUITE.erl"},{line,696}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,'-co ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -324,9 +324,9 @@ dream = "absent"
 otp_reason = """
 failed:{{badmatch,{error,{open_error,-10}}},[{port_SUITE,dropped_commands,3,[{file,"port_SUITE.erl"},{line,588}]},{port_SUITE,dropped_commands,1,[{file,"port_SUITE.erl"},{line,581}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{por ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -336,9 +336,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -348,9 +348,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -360,9 +360,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -372,9 +372,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -384,9 +384,9 @@ dream = "absent"
 otp_reason = """
 failed:{test_case_failed,unexpected_message},[{port_SUITE,receive_all,2286},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,exit_status,1533},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -396,9 +396,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -408,9 +408,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,input_only,435},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -420,9 +420,9 @@ dream = "absent"
 otp_reason = """
 ok: Max ports: 2043
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -432,9 +432,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,mul_basic,481},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -444,9 +444,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,mul_slow_writes,493},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -456,9 +456,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,name1,402},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -471,9 +471,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{port_SUITE,otp_6224,1,[{file,"port
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{port_SUITE,load_driver,2,[{file,"port_SUITE.erl"},{line,2514}]},{port_SUITE,otp_6224,1,[{file,"port_SUITE.erl"},{line,1969}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Requires loading a linked-in C driver via erl_ddll:try_load/3. Arbitrary dynamic C driver loading via erl_ddll is a permanent non-goal under DREAM's safe-Rust boundary per ADR 0025 and is OUT-OF-DOMAIN.
 """
 
 [[suite.divergence]]
@@ -483,9 +483,9 @@ dream = "absent"
 otp_reason = """
 failed:{{badmatch,{error,enoent}},[{port_SUITE,output_only,1,[{file,"port_SUITE.erl"},{line,454}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,output_only,454},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -495,9 +495,9 @@ dream = "absent"
 otp_reason = """
 failed:{test_case_failed,{bad_exit,{'EXIT',<pid>,{timetrap_timeout,300000,[{port_SUITE,wait_for,526},{port_SUITE,parallell,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]}}}},[{port_SUITE,parallell,520},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -507,9 +507,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -519,9 +519,9 @@ dream = "absent"
 otp_reason = """
 failed:{{badmatch,{error,enoent}},[{port_SUITE,port_program_with_path,1,[{file,"port_SUITE.erl"},{line,639}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{port_SUITE,port_program_with_path,639},{test_server,ts_tc,1799},{test_server ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -531,9 +531,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,slow_writes,323},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -543,9 +543,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,stream_receive_all1,2296},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,stream_big,303},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -555,9 +555,9 @@ dream = "absent"
 otp_reason = """
 failed: timeout,[{port_SUITE,receive_all,2263},{port_SUITE,port_expect,2233},{port_SUITE,port_expect,2221},{port_SUITE,t_binary,384},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -567,7 +567,7 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted early at stream_big/1 (stream_receive_all1/2), which deadlocked the boot executor after recovering 4 cases. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """

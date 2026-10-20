@@ -122,9 +122,9 @@ ok
 dream_reason = """
 failed:{{badmatch,8192},[{system_info_SUITE,ets_limit,1,[{file,"system_info_SUITE.erl"},{line,526}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{system_info_SUITE,ets_limit,526},{test_server,ts_tc,1799},{test_server,run_test_case_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_info(ets_limit) configuration parity gap. The test starts a peer node with ERL_MAX_ETS_TABLES=12345 and expects system_info(ets_limit) to return 12345. DREAM returned default 8192, failing to honor ERL_MAX_ETS_TABLES. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -137,7 +137,7 @@ ok
 dream_reason = """
 failed:{badarg,[{system_info_SUITE,cmp_memory,2,[{file,"system_info_SUITE.erl"},{line,454}]},{system_info_SUITE,memory_test,1,[{file,"system_info_SUITE.erl"},{line,230}]},{system_info_SUITE,memory,1,[{file,"system_info_SUITE.erl"},{line,205}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+system_info_SUITE:cmp_memory/2 invokes erts_debug:set_internal_state(wait, deallocations) and erts_debug:get_internal_state(memory) to synchronize C BEAM allocators and compare erlang:memory() against internal crash dump allocator structures. Probing internal allocator synchronization via erts_debug internal state is C-BEAM internal observability under ADR 0016.
 """

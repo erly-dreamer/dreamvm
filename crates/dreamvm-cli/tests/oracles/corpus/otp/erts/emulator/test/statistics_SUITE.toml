@@ -147,9 +147,9 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls msb_swt_hog/1 which invokes erts_debug:dirty_cpu(wait, 10) and erts_debug:dirty_io(wait, 10) to test dirty schedulers. erts_debug:dirty_cpu/2 and erts_debug:dirty_io/2 are C BEAM internal test hooks with no counterpart in DREAM; internal state and test hooks under erts_debug are C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -162,9 +162,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{statistics_SUITE,run_queues_lengths_active_tasks,1,[{file,"statistics_SUITE.erl"},{line,624}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,run_queues_lengths_active_tasks,624},{test_serv ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+statistics(total_active_tasks) parity gap. DREAM returned fewer than 11 active tasks where 11 runnable hogs were spawned, failing true = TATs0 >= 11. Scheduler run queue and active task statistics gap to address.
 """
 
 [[suite.divergence]]
@@ -177,9 +177,9 @@ ok
 dream_reason = """
 failed:{'EXIT',{undef,{erts_debug,dirty_cpu,[alive_waitexitingonly,<pid>],[]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Invokes erts_debug:dirty_cpu(alive_waitexitingonly, Pid) to test dirty CPU schedulers. Internal scheduler test BIFs in erts_debug are C-BEAM internal observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -192,9 +192,9 @@ ok
 dream_reason = """
 failed:{{badmatch,[{1,1541174,4585885},{2,0,4585885},{3,0,4585885},{4,0,4585885},{5,0,4585885},{6,0,4585885},{7,0,4585885},{8,0,4585885},{9,0,4585885},{10,0,4585885},{11,0,4585885},{12,0,4585885},{13,0,4585885},{14,0,4585885},{15,0,4585885},{16,0,4585885},{17,0,4585885},{18,0,4585885},{19,0,4585885},{20,0,4585885},{21,0,4585885},{22,0,4585885},{23,0,4585885},{24,0,4585885},{25,0,4585885},{26,0,458 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+statistics(scheduler_wall_time_all) reported 0 active time for all schedulers other than scheduler 1, failing the weighted scheduler utilization check. Multi-scheduler wall time accounting gap to address.
 """
 
 [[suite.divergence]]
@@ -207,7 +207,7 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{statistics_SUITE,wall_clock_sanity,1,[{file,"statistics_SUITE.erl"},{line,86}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{statistics_SUITE,wall_clock_sanity,86},{test_server,ts_tc,1799},{test_server,ru ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+statistics(wall_clock) drift parity gap. WallClock lagged erlang:monotonic_time() by more than 100ms, failing true = Time - 100 =< WallClock. Real clock statistics drift gap to address.
 """

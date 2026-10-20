@@ -51,9 +51,9 @@ budget_secs = 2063
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+receive_SUITE aborted under DREAM during multi_recv_opt_clear_cla/1: process 156 stalled inside erpc:call/5 waiting on a remote peer node, wedging the test driver after recovering 10 cases. C BEAM completed the suite. Real peer erpc / message queue receive optimization stall to ADDRESS.
 """
 
 [[incomplete.abort]]
@@ -202,9 +202,9 @@ ok: Ratio: 1.18938700823421772412e+00
 dream_reason = """
 failed: timeout,[{receive_SUITE,call,185},{receive_SUITE,calls,180},{timer,tc,599},{receive_SUITE,time_calls,168},{receive_SUITE,call_with_huge_message_queue_1,150},{receive_SUITE,call_with_huge_message_queue,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Receive optimization on huge message queue parity gap. In DREAM, selective receive without message queue optimization scanned the 10,000+ message mailbox sequentially and timed out under receive_SUITE:calls/1. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -214,9 +214,9 @@ dream = "absent"
 otp_reason = """
 ok: Ratio: 1.02562161532638440598e+00
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -226,9 +226,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -238,9 +238,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -250,9 +250,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -262,9 +262,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -274,9 +274,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -286,9 +286,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -298,9 +298,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -313,9 +313,9 @@ ok: Ratio: 4.59128424944531265961e-01
 dream_reason = """
 failed: timeout,[{receive_SUITE,multi_receive,592},{receive_SUITE,multi_call,588},{receive_SUITE,multi_call,587},{receive_SUITE,time_multi_call,565},{receive_SUITE,multi_recv_opt_test,528},{receive_SUITE,multi_recv_opt,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Multi-reference selective receive optimization parity gap. DREAM timed out in multi_receive/2 / multi_call/2 when receiving across multiple active references. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -325,9 +325,9 @@ dream = "absent"
 otp_reason = """
 ok: Ratio: 5.81799552685938081709e-01
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -340,9 +340,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1384}]},{receive_SUITE,multi_recv_opt_cla,1,[{file,"receive_SUITE.erl"},{line,496}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1384},{receive_SUITE,mul ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Remote peer node erpc call failure. The case failed with {{erpc, noconnection}, [{erpc, call, 5, ...}]} attempting to test cross-node receive optimization. Real peer distribution / erpc gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -352,9 +352,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -367,9 +367,9 @@ ok: Ratio: 1.08329450537286819944e+00
 dream_reason = """
 failed: timeout,[{receive_SUITE,multi_receive,592},{receive_SUITE,multi_call,588},{receive_SUITE,time_multi_call,565},{receive_SUITE,multi_recv_opt_clear_test,659},{receive_SUITE,multi_recv_opt_clear,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Selective receive optimization clear parity gap. DREAM timed out in multi_receive/2 / multi_call/2 when clearing receive marks. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -379,9 +379,9 @@ dream = "absent"
 otp_reason = """
 ok: Ratio: 1.00026388943301558498e+00
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -391,9 +391,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -403,9 +403,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -415,9 +415,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -427,9 +427,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -442,9 +442,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{badarg,[{receive_SUITE,'-receive_opt_deferred_save/1-fun-2-',1,[{file,"receive_SUITE.erl"},{line,305}]}]}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Deferred save receive optimization parity gap. The test failed with badarg at receive_SUITE:'-receive_opt_deferred_save/1-fun-2-'/1. ADDRESS.
 """
 
 [[suite.divergence]]
@@ -454,9 +454,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -466,9 +466,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -478,9 +478,9 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """
 
 [[suite.divergence]]
@@ -490,7 +490,7 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Case was not reached by DREAM because the suite run aborted at multi_recv_opt_clear_cla/1 when process 156 wedged inside erpc:call/5. The abort prevents execution of subsequent cases and is classified as ADDRESS under the incomplete suite abort.
 """

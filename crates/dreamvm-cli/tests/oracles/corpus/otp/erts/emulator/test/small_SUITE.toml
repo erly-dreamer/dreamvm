@@ -146,9 +146,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,addition,146},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -161,9 +161,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,division,744},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -176,9 +176,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,mul_add,526},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -191,9 +191,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,multiplication,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -206,9 +206,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,subtraction,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -221,9 +221,9 @@ ok
 dream_reason = """
 failed: timeout,[{small_SUITE,test_bitwise}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
@@ -236,9 +236,9 @@ ok
 dream_reason = """
 failed: timeout,[{compile,do_compile,1127},{merl,compile_and_load,449},{small_SUITE,test_bsl,1215},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Small integer arithmetic tests dynamically generate Erlang AST forms and invoke merl:compile_and_load/1 to compile and load them in-VM. Under DREAM, running the Erlang compiler pipeline (compile:do_compile/2) in-process for generated forms times out under the test server's timetrap. Real compiler execution/evaluation performance gap to ADDRESS.
 """
 
 [[suite.divergence]]
