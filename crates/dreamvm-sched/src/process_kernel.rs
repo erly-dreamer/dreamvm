@@ -3229,7 +3229,10 @@ impl ProcessKernel {
             .expect("runtime helper resident capacity");
         let resident = seat.install();
         assert!(publication.try_publish(), "runtime helper PID publication");
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         pid
     }
 

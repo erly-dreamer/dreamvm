@@ -5460,6 +5460,12 @@ impl Process {
         self.generation_claim.as_ref()
     }
 
+    /// Borrow the claim for an owner-held route update.
+    #[doc(hidden)]
+    pub fn generation_claim_mut(&mut self) -> Option<&mut crate::ResidentGenerationClaim> {
+        self.generation_claim.as_mut()
+    }
+
     /// Install the unique generation claim at the publication edge.
     #[doc(hidden)]
     pub fn install_generation_claim(&mut self, claim: crate::ResidentGenerationClaim) {

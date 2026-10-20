@@ -685,6 +685,7 @@ impl ProcessPublication {
     fn begin_close(
         self: &Arc<Self>,
         pid: &Pid,
+        claim: Option<&GenerationCellClaim>,
         generation: Option<DirectoryGeneration>,
         notify_resources: bool,
     ) -> Option<ClosingProcessPublication> {
@@ -697,7 +698,9 @@ impl ProcessPublication {
             .get(&key)
             .and_then(PublicationEntry::live)
             .cloned()?;
-        if generation.is_some_and(|generation| generation != cell.generation) {
+        if claim.is_some_and(|claim| !Arc::ptr_eq(&claim.cell, &cell))
+            || generation.is_some_and(|generation| generation != cell.generation)
+        {
             return None;
         }
         let mut state = cell
@@ -705,6 +708,13 @@ impl ProcessPublication {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let decoded = cell.decode(&state).ok()?;
+        if claim.is_some_and(|claim| {
+            decoded.epoch != claim.epoch
+                || (!matches!(decoded.phase, ArrivalPhase::Closing)
+                    && decoded.home != claim.home)
+        }) {
+            return None;
+        }
         let (newly_closing, source_phase) = match decoded.phase {
             ArrivalPhase::PendingSpawn | ArrivalPhase::Active | ArrivalPhase::Moving => {
                 let source_phase = PublicationPhase::from_arrival(decoded.phase)
@@ -1122,11 +1132,18 @@ impl ProcessPublication {
 
     fn prepare_initial_route(
         &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
+        claim: &GenerationCellClaim,
         home: usize,
     ) -> Result<PreparedInitialRoute<'_>, PidRouteUpdateError> {
-        let key = self.local_key(pid).ok_or(PidRouteUpdateError::ForeignPid)?;
+        if !claim
+            .cell
+            .owner
+            .upgrade()
+            .is_some_and(|owner| core::ptr::eq(owner.as_ref(), self))
+        {
+            return Err(PidRouteUpdateError::ForeignPid);
+        }
+        let key = claim.cell.key;
         let home = checked_route_home(home)?;
         let guard = self.shards[shard_of_key(key)]
             .write()
@@ -1140,7 +1157,7 @@ impl ProcessPublication {
             .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(PidRouteUpdateError::NotLive)?;
-        if cell.generation != generation {
+        if !Arc::ptr_eq(&cell, &claim.cell) {
             return Err(PidRouteUpdateError::StaleGeneration);
         }
         let state = cell
@@ -1787,6 +1804,11 @@ impl GenerationCellClaim {
     pub(crate) fn matches_pid(&self, live_set: &LiveSet, pid: &Pid) -> bool {
         self.belongs_to(live_set) && live_set.publication.local_key(pid) == Some(self.cell.key)
     }
+
+    pub(crate) fn install_initial_route(&mut self, home: usize) {
+        assert!(self.home.is_none());
+        self.home = Some(u16::try_from(home).expect("a prepared route has a bounded home"));
+    }
 }
 
 /// Capacity-free initial route publication pinned to one live directory row.
@@ -2229,12 +2251,10 @@ impl LiveSet {
 
     pub(crate) fn prepare_initial_route(
         &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
+        claim: &GenerationCellClaim,
         home: usize,
     ) -> Result<PreparedInitialRoute<'_>, PidRouteUpdateError> {
-        self.publication
-            .prepare_initial_route(pid, generation, home)
+        self.publication.prepare_initial_route(claim, home)
     }
 
     pub(crate) fn route_len(&self) -> usize {
@@ -2262,6 +2282,17 @@ impl LiveSet {
             .sum()
     }
 
+    pub(crate) fn begin_close_claim(
+        &self,
+        pid: &Pid,
+        claim: &GenerationCellClaim,
+        notify_resources: bool,
+    ) -> Option<ClosingProcessPublication> {
+        self.publication
+            .begin_close(pid, Some(claim), None, notify_resources)
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_close(
         &self,
         pid: &Pid,
@@ -2269,7 +2300,7 @@ impl LiveSet {
         notify_resources: bool,
     ) -> Option<ClosingProcessPublication> {
         self.publication
-            .begin_close(pid, generation, notify_resources)
+            .begin_close(pid, None, generation, notify_resources)
     }
 
     /// Complete an immediate close used by unit-level lifecycle callers.

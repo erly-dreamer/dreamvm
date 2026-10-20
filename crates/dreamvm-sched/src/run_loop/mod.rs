@@ -533,7 +533,10 @@ impl ReservedBeamProcess<'_> {
                 crate::host_attachment::retire_panic_contained(incident);
             }
         };
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         if let Some(arguments) = arguments
             && let Some(incident) =
                 crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
@@ -9553,10 +9556,9 @@ impl Scheduler {
                                 }
                             }
                             Err(InterpError::ProcessBifSettlementReady) => {
-                                let completion = task
-                                    .interp
-                                    .take_process_bif_completion()
-                                    .expect("a ProcessBifSettlementReady stop names its completion");
+                                let completion = task.interp.take_process_bif_completion().expect(
+                                    "a ProcessBifSettlementReady stop names its completion",
+                                );
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
                                 *slot.deleted_modules_scratch = iteration_deleted_modules;

@@ -1390,7 +1390,10 @@ impl ProcessKernel {
         if !publication.try_publish() {
             return Err(dreamvm_process::SpawnLimitError);
         }
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         Ok(pid)
     }
 

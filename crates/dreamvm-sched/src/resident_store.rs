@@ -3082,6 +3082,16 @@ pub(crate) struct CommittedResidentInitialRoute<'store> {
 
 #[cfg(feature = "beam")]
 impl CommittedResidentInitialRoute<'_> {
+    pub(crate) fn generation_claim_mut(&mut self) -> &mut ResidentGenerationClaim {
+        self.store
+            .as_deref_mut()
+            .expect("an uncommitted route retains its resident store")
+            .resident_body_mut(self.address)
+            .process
+            .generation_claim_mut()
+            .expect("a published resident owns its generation")
+    }
+
     pub(crate) fn commit(mut self) {
         self.store = None;
     }
@@ -4651,7 +4661,10 @@ impl ResidentStore {
         if !publication.try_publish() {
             return Err(SpawnLimitError);
         }
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         Ok(child)
     }
 
@@ -4768,7 +4781,10 @@ impl ResidentStore {
             .as_mut()
             .expect("published birth retains its source")
             .lifecycle = publication.take_published_lifecycle_permit();
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         SelectedBeamBirthReply::Accepted(receipt)
     }
 
@@ -4972,7 +4988,10 @@ impl ResidentStore {
             trace_token,
         });
         state.commit_selected_dist_spawn_reply(reply);
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         Ok((child, events))
     }
 
@@ -5091,7 +5110,10 @@ impl ResidentStore {
         if !publication.try_publish() {
             return false;
         }
-        let _ = resident.commit();
+        let claim = publication
+            .take_published_generation_claim()
+            .expect("a published resident owns its generation");
+        let _ = resident.commit(claim);
         true
     }
 
@@ -12111,7 +12133,8 @@ impl ActiveBeamResidentScope<'_> {
         // succeeds. A revoked publication invokes no prepared parent effect.
         let mut resident = Some(resident);
         let mut alias_reservation = alias_reservation;
-        let mut commit_parent = || {
+        let mut commit_parent = |claim| {
+            let _ = resident.take().expect("one private resident").commit(claim);
             self.process.commit_selected_local_spawn_parent(
                 child.clone(),
                 linked,
@@ -12122,7 +12145,6 @@ impl ActiveBeamResidentScope<'_> {
                 alias_mode,
             );
             commit_parent_result(self.process);
-            let _ = resident.take().expect("one private resident").commit();
             if let Some(alias) = alias_reservation.take() {
                 assert!(
                     alias.commit(),
@@ -12130,7 +12152,7 @@ impl ActiveBeamResidentScope<'_> {
                 );
             }
         };
-        match publication.try_publish_with(&mut commit_parent) {
+        match publication.try_publish_with_claim(&mut commit_parent) {
             Some(true) => {}
             Some(false) => return Err(SpawnLimitError),
             None => {
@@ -13458,8 +13480,12 @@ mod tests {
             )));
             #[cfg(not(feature = "beam"))]
             let execution = ResidentExecution::Active(ActiveExecution::Taskless);
-            let body = ResidentBody::new(process, heap, execution);
+            let mut body = ResidentBody::new(process, heap, execution);
             assert!(publication.try_publish());
+            let claim = publication
+                .take_published_generation_claim()
+                .expect("fixture publication owns its generation");
+            body.process.install_generation_claim(claim);
             (pid, generation, body)
         }
 
@@ -13588,15 +13614,16 @@ mod tests {
     fn route_fixture_residents(fixture: &mut Fixture) -> Arc<PidDirectory> {
         let directory = fixture.table.pid_directory_handle();
         directory.enable_inbox_routes();
+        let home = fixture.store.home();
         for (pid, generation) in fixture.store.stopped_resident_routes() {
-            let route = directory
-                .prepare_initial_route(&pid, generation, fixture.store.home())
-                .unwrap();
-            let seat = fixture
+            let mut seat = fixture
                 .store
-                .install_initial_route(&pid, generation, fixture.store.home())
+                .install_initial_route(&pid, generation, home)
                 .unwrap();
-            route.publish();
+            directory
+                .prepare_initial_route(seat.generation_claim_mut(), home)
+                .unwrap()
+                .publish();
             seat.commit();
         }
         directory

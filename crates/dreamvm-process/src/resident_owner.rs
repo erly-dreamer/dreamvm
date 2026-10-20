@@ -74,6 +74,15 @@ pub trait ResidentOwner {
         visit: impl FnOnce(&mut Process) -> R,
     ) -> Option<R>;
 
+    /// Borrow the independent state and the exact current resident together.
+    /// This lets a prepared close withdraw its generation claim only after all
+    /// fallible state preparation succeeds under the alias lock.
+    fn with_resident_and_state_mut<R>(
+        &mut self,
+        pid: &Pid,
+        visit: impl FnOnce(&mut ProcessState, &mut Process) -> R,
+    ) -> Option<R>;
+
     /// Whether an exact VM-local PID names a resident of this owner.
     fn contains(&self, pid: &Pid) -> bool {
         self.with_resident(pid, |_| ()).is_some()

@@ -5506,15 +5506,15 @@ impl Scheduler {
     pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
         let directory = self.kernel.state.pid_directory_handle();
         for (pid, generation) in self.kernel.residents.stopped_resident_routes() {
-            let directory_route = directory
-                .prepare_initial_route(&pid, generation, home)
-                .expect("scheduler assembly preflights one exact directory route");
-            let resident_route = self
+            let mut resident_route = self
                 .kernel
                 .residents
                 .install_initial_route(&pid, generation, home)
                 .expect("scheduler assembly updates the same exact resident route");
-            directory_route.publish();
+            directory
+                .prepare_initial_route(resident_route.generation_claim_mut(), home)
+                .expect("scheduler assembly preflights one exact directory route")
+                .publish();
             resident_route.commit();
         }
     }

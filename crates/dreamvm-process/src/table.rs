@@ -5913,9 +5913,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .try_reserve_exact(snapshot.selected_monitor_tag_refs.len())
         .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let mut detach = Some(detach);
-    let prepared_close = owner.state_mut().prepare_selected_resident_close(
+    let prepared_close = owner.with_resident_and_state_mut(&exact_pid, |state, process| state.prepare_selected_resident_close(
         &exact_pid,
-        generation,
         false,
         trace_lifecycle,
         |term_domain_lease, off_vm_count| {
@@ -6606,7 +6605,14 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             Ok((detached, off_vm_callers))
         },
-    );
+        || {
+            let claim = process
+                .take_generation_claim()
+                .expect("a selected resident owns its published generation");
+            assert_eq!(claim.generation(), generation);
+            claim
+        },
+    )).expect("the selected resident remains owned during close preparation");
     let (close, detached) = match prepared_close {
         Ok(prepared) => prepared,
         Err(SelectedOwnerExitPrepareCause::Storage) => {
@@ -9532,13 +9538,13 @@ impl ProcessState {
     pub fn prepare_selected_resident_close<Prepared, PrepareError>(
         &mut self,
         pid: &Pid,
-        generation: DirectoryGeneration,
         vm_halt: bool,
         trace_lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         prepare: impl FnOnce(
             &SchedulerTermLease,
             usize,
         ) -> Result<(Prepared, Vec<SelectedClosedCaller>), PrepareError>,
+        take_claim: impl FnOnce() -> crate::ResidentGenerationClaim,
     ) -> Result<(ResidentStateClose, Prepared), PrepareError> {
         let mut aliases = self
             .alias_table
@@ -9554,14 +9560,14 @@ impl ProcessState {
                     >= off_vm_count,
             "selected close pre-reserves every monitored channel sender"
         );
+        let generation_claim = take_claim();
         let claim = if vm_halt {
             self.pid_directory
-                .claim_resident_close_for_vm_halt(pid, generation)
+                .claim_resident_close_for_vm_halt(generation_claim, pid)
         } else {
             self.pid_directory
-                .claim_resident_close_with_lifecycle(pid, generation, trace_lifecycle)
-        }
-        .expect("a prevalidated selected resident retains exact close authority");
+                .claim_resident_close_with_lifecycle(generation_claim, pid, trace_lifecycle)
+        };
         aliases.take_selected_channel_monitors_into(pid, &mut off_vm_callers);
         aliases.remove_owned_by(pid);
         drop(aliases);
@@ -13089,6 +13095,16 @@ impl crate::ResidentOwner for ProcessTable {
         self.get_mut(pid).map(visit)
     }
 
+    fn with_resident_and_state_mut<R>(
+        &mut self,
+        pid: &Pid,
+        visit: impl FnOnce(&mut ProcessState, &mut Process) -> R,
+    ) -> Option<R> {
+        let key = self.packed_local_pid_key(pid)?;
+        let process = self.processes.get_mut_by_key(key)?;
+        Some(visit(&mut self.state, stored_process_mut(process)))
+    }
+
     fn contains(&self, pid: &Pid) -> bool {
         self.get(pid).is_some()
     }
@@ -13320,34 +13336,33 @@ impl Drop for ProcessTable {
         let resident: Vec<_> = self.processes.pids().collect();
         let mut first_panic = None;
         for pid in resident {
-            if let Some(key) = self.packed_local_pid_key(&pid)
-                && let Some(process) = self.processes.get_mut_by_key(key)
-            {
-                process.transition_to_exiting(ExitStatusReason { is_normal: true });
-            }
-            let closing = self.pid_directory.begin_close_for_vm_halt(&pid);
-            if let Some(key) = self.packed_local_pid_key(&pid) {
-                self.pending_work_limited_processes.remove(&key);
-                if let Some(process) = self.processes.remove_by_key(key) {
-                    let closing = ResidentCloseClaim::from_closing(
-                        closing.expect("a teardown resident retains exact close authority"),
-                    );
-                    let dropped = drop_resident_then_finish_close(
-                        process,
-                        closing,
-                        "VM teardown completes its exact PID close",
-                    );
-                    if first_panic.is_none() {
-                        first_panic = dropped.err();
-                    }
-                    continue;
-                }
-            }
-            if let Some(closing) = closing {
-                assert!(
-                    closing.finish(),
-                    "VM teardown completes its exact PID close"
-                );
+            let key = self
+                .packed_local_pid_key(&pid)
+                .expect("a table resident retains its local identity");
+            let process = self
+                .processes
+                .get_mut_by_key(key)
+                .expect("a listed resident remains seated until removal");
+            process.transition_to_exiting(ExitStatusReason { is_normal: true });
+            let generation = process
+                .process
+                .take_generation_claim()
+                .expect("a table resident owns its published generation");
+            let closing = self
+                .pid_directory
+                .claim_resident_close_for_vm_halt(generation, &pid);
+            self.pending_work_limited_processes.remove(&key);
+            let process = self
+                .processes
+                .remove_by_key(key)
+                .expect("a closing resident remains seated until removal");
+            let dropped = drop_resident_then_finish_close(
+                process,
+                closing,
+                "VM teardown completes its exact PID close",
+            );
+            if first_panic.is_none() {
+                first_panic = dropped.err();
             }
         }
         if let Some(payload) = first_panic {
@@ -16397,6 +16412,10 @@ pub fn remove_process_halted(
 
     // Drain alias_table entries owned by the halting process (same reason
     // as in exit_process: prevents stale dead-pid entries accumulating).
+    let generation_claim = owner
+        .with_resident_mut(&exact_pid, Process::take_generation_claim)
+        .flatten()
+        .expect("a halted resident owns its published generation");
     let (abandoned_callers, closing_pid) = {
         let mut aliases = owner
             .state()
@@ -16411,7 +16430,7 @@ pub fn remove_process_halted(
         let closing = owner
             .state()
             .pid_directory
-            .begin_close_for_vm_halt(&exact_pid);
+            .claim_resident_close_for_vm_halt(generation_claim, &exact_pid);
         (callers, closing)
     };
 
@@ -16429,9 +16448,7 @@ pub fn remove_process_halted(
     // Return the exact terminal authority to the physical resident owner.
     Some(ResidentRetirement {
         pid: exact_pid,
-        directory: ResidentCloseClaim::from_closing(
-            closing_pid.expect("a halted resident retains exact close authority"),
-        ),
+        directory: closing_pid,
     })
 }
 
@@ -17414,15 +17431,20 @@ mod selected_tests {
         let generation = reservation
             .prepare_publication(None, PublicationPhase::Active)
             .expect("the fixture prepares one active directory generation");
-        reservation.publish();
+        assert!(reservation.try_publish());
+        let mut generation_claim = Some(
+            reservation
+                .take_published_generation_claim()
+                .expect("fixture publication mints one resident claim"),
+        );
 
         for refusal in ["first refusal", "second refusal"] {
             let result = state.prepare_selected_resident_close(
                 &pid,
-                generation,
                 false,
                 &mut None,
                 |_, _| -> Result<((), Vec<SelectedClosedCaller>), &'static str> { Err(refusal) },
+                || generation_claim.take().expect("a refusal cannot consume the claim"),
             );
             let Err(observed) = result else {
                 panic!("the injected preparation must refuse");
@@ -17438,10 +17460,10 @@ mod selected_tests {
         let (mut close, marker) = state
             .prepare_selected_resident_close(
                 &pid,
-                generation,
                 false,
                 &mut None,
                 |_, _| -> Result<_, ()> { Ok((37_u8, Vec::<SelectedClosedCaller>::new())) },
+                || generation_claim.take().expect("the successful close takes the claim"),
             )
             .expect("the admitted retry prepares the exact close");
         assert_eq!(marker, 37);

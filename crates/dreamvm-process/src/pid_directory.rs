@@ -95,6 +95,8 @@ pub struct PidDirectory {
 #[must_use = "an initial route remains absent until its resident adopts it"]
 pub struct PreparedRuntimeInitialRoute<'a> {
     prepared: PreparedInitialRoute<'a>,
+    claim: &'a mut ResidentGenerationClaim,
+    home: usize,
 }
 
 impl PreparedRuntimeInitialRoute<'_> {
@@ -102,6 +104,7 @@ impl PreparedRuntimeInitialRoute<'_> {
     #[doc(hidden)]
     pub fn publish(self) {
         self.prepared.publish();
+        self.claim.cell.install_initial_route(self.home);
     }
 }
 
@@ -379,39 +382,18 @@ impl PidDirectory {
 
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
-    pub fn prepare_initial_route(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
+    pub fn prepare_initial_route<'a>(
+        &'a self,
+        claim: &'a mut ResidentGenerationClaim,
         home: usize,
-    ) -> Result<PreparedRuntimeInitialRoute<'_>, PidRouteUpdateError> {
+    ) -> Result<PreparedRuntimeInitialRoute<'a>, PidRouteUpdateError> {
         self.live_set
-            .prepare_initial_route(pid, generation, home)
-            .map(|prepared| PreparedRuntimeInitialRoute { prepared })
-    }
-
-    /// Fill the initial route of one already-live directory generation once.
-    ///
-    /// This is the single-step form of [`Self::prepare_initial_route`] for
-    /// assembly paths that seat no resident between prevalidation and
-    /// publication. It exists only for residents created before scheduler-set
-    /// assembly enables cross-scheduler routing, and it cannot create liveness,
-    /// accept a stale generation, or overwrite an existing route.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PidRouteUpdateError`] when routing is disabled or the PID,
-    /// generation, lifecycle phase, producer, or empty-route precondition does
-    /// not match.
-    #[doc(hidden)]
-    pub fn seed_initial_route(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        home: usize,
-    ) -> Result<(), PidRouteUpdateError> {
-        self.prepare_initial_route(pid, generation, home)
-            .map(PreparedRuntimeInitialRoute::publish)
+            .prepare_initial_route(&claim.cell, home)
+            .map(|prepared| PreparedRuntimeInitialRoute {
+                prepared,
+                claim,
+                home,
+            })
     }
 
     /// Resolve the complete route state of one exact live PID.
@@ -626,22 +608,25 @@ impl PidDirectory {
 
     #[cfg(test)]
     pub(crate) fn begin_close(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
-        self.begin_close_exact(pid, None, true)
-    }
-
-    pub(crate) fn begin_close_for_vm_halt(self: &Arc<Self>, pid: &Pid) -> Option<ClosingPid> {
-        self.begin_close_exact(pid, None, false)
+        self.live_set.begin_close(pid, None, true).map(|inner| ClosingPid {
+            owner: Arc::clone(self),
+            inner: Some(inner),
+            lifecycle: None,
+        })
     }
 
     /// Claim terminal publication for one exact scheduler resident generation.
     #[doc(hidden)]
     pub fn claim_resident_close(
         self: &Arc<Self>,
+        claim: ResidentGenerationClaim,
         pid: &Pid,
-        generation: DirectoryGeneration,
-    ) -> Result<Option<ResidentCloseClaim>, PidReserveError> {
-        let mut lifecycle = self.try_admit_lifecycle()?;
-        Ok(self.claim_resident_close_with_lifecycle(pid, generation, &mut lifecycle))
+    ) -> Result<ResidentCloseClaim, (PidReserveError, ResidentGenerationClaim)> {
+        let mut lifecycle = match self.try_admit_lifecycle() {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => return Err((error, claim)),
+        };
+        Ok(self.claim_resident_close_with_lifecycle(claim, pid, &mut lifecycle))
     }
 
     /// Complete an already admitted close without a second lifecycle admission.
@@ -649,10 +634,10 @@ impl PidDirectory {
     #[doc(hidden)]
     pub fn claim_resident_close_with_lifecycle(
         self: &Arc<Self>,
+        claim: ResidentGenerationClaim,
         pid: &Pid,
-        generation: DirectoryGeneration,
         lifecycle: &mut Option<TraceLifecyclePermit>,
-    ) -> Option<ResidentCloseClaim> {
+    ) -> ResidentCloseClaim {
         match (self.trace_lifecycle.get(), lifecycle.as_ref()) {
             (Some(control), Some(permit)) => {
                 assert!(permit.belongs_to(control), "exact original close admission")
@@ -660,11 +645,9 @@ impl PidDirectory {
             (None, None) => {}
             _ => panic!("a VM close retains the exact original lifecycle admission"),
         }
-        self.begin_close_exact(pid, Some(generation), true)
-            .map(|mut inner| {
-                inner.lifecycle = lifecycle.take();
-                ResidentCloseClaim { inner }
-            })
+        let mut inner = self.begin_close_claim(&claim, pid, true);
+        inner.lifecycle = lifecycle.take();
+        ResidentCloseClaim { inner }
     }
 
     /// Claim terminal publication for one exact resident during VM halt.
@@ -675,26 +658,29 @@ impl PidDirectory {
     #[doc(hidden)]
     pub fn claim_resident_close_for_vm_halt(
         self: &Arc<Self>,
+        claim: ResidentGenerationClaim,
         pid: &Pid,
-        generation: DirectoryGeneration,
-    ) -> Option<ResidentCloseClaim> {
-        self.begin_close_exact(pid, Some(generation), false)
-            .map(|inner| ResidentCloseClaim { inner })
+    ) -> ResidentCloseClaim {
+        ResidentCloseClaim {
+            inner: self.begin_close_claim(&claim, pid, false),
+        }
     }
 
-    fn begin_close_exact(
+    fn begin_close_claim(
         self: &Arc<Self>,
+        claim: &ResidentGenerationClaim,
         pid: &Pid,
-        generation: Option<DirectoryGeneration>,
         notify_resources: bool,
-    ) -> Option<ClosingPid> {
+    ) -> ClosingPid {
+        assert!(claim.matches_resident(self, pid));
         self.live_set
-            .begin_close(pid, generation, notify_resources)
+            .begin_close_claim(pid, &claim.cell, notify_resources)
             .map(|inner| ClosingPid {
                 owner: Arc::clone(self),
                 inner: Some(inner),
                 lifecycle: None,
             })
+            .expect("a seated generation retains exact close authority")
     }
 
     #[cfg(test)]
@@ -2543,14 +2529,17 @@ mod tests {
         let generation = replacement
             .prepare_publication(None, PublicationPhase::Active)
             .expect("same private publication");
-        replacement.publish();
+        assert!(replacement.try_publish());
+        let generation_claim = replacement
+            .take_published_generation_claim()
+            .expect("replacement publication mints one resident claim");
         let blocked = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("close exclusion"));
-        assert!(matches!(
-            directory.claim_resident_close(&pid, generation),
-            Err(PidReserveError::Lifecycle(TraceLifecycleRefusal::Busy))
-        ));
+        let generation_claim = match directory.claim_resident_close(generation_claim, &pid) {
+            Err((PidReserveError::Lifecycle(TraceLifecycleRefusal::Busy), claim)) => claim,
+            _ => panic!("busy lifecycle admission retains the original claim"),
+        };
         assert_eq!(
             directory.directory_generation(&pid),
             Some(generation),
@@ -2558,9 +2547,8 @@ mod tests {
         );
         drop(blocked);
         let closing = directory
-            .claim_resident_close(&pid, generation)
-            .expect("ordinary close is admitted")
-            .expect("original exact close");
+            .claim_resident_close(generation_claim, &pid)
+            .unwrap_or_else(|_| panic!("ordinary close is admitted"));
         let exclusion = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("accepted close drains"));
