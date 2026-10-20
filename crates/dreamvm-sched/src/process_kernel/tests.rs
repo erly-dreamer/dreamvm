@@ -1414,6 +1414,102 @@ impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
     }
 }
 
+#[cfg(feature = "beam")]
+#[test]
+fn accepted_owner_transfer_rings_exact_offer_and_reply_homes() {
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+    let mut schedulers = crate::SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
+    let source_bell = schedulers[1].scheduler_doorbell();
+    let destination_bell = schedulers[0].scheduler_doorbell();
+    schedulers[0].kernel.claim_resident_home().unwrap();
+    let source = &mut schedulers[1];
+    let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .unwrap();
+    let portable =
+        dreamvm_ir::lower(&beam, source.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = source.activate_portable_module(Arc::new(portable)).unwrap();
+    let receiver = source.spawn_activated_module(
+        module,
+        crate::EntryPoint {
+            function: source.atom_table().intern("receive_two").unwrap(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    assert!(
+        (0..32).any(
+            |_| matches!(source.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver)
+        ),
+        "the real BEAM receiver parks before movement"
+    );
+    source
+        .kernel
+        .with_resident_mut(&receiver, |process| process.set_scheduler_binding(1))
+        .expect("the source still owns its seated receiver");
+    assert_eq!(
+        source
+            .kernel
+            .residents
+            .binding_migration_destination(&receiver)
+            .unwrap(),
+        Some(0)
+    );
+    source
+        .kernel
+        .migration_home
+        .as_mut()
+        .expect("the source has its original migration home")
+        .binding_nominations
+        .push_back(receiver.clone());
+    let _ = source_bell.take();
+    let _ = destination_bell.take();
+    let environment = source.arc_environment();
+    source
+        .kernel
+        .service_offline_owner_transfers(true, &environment.halt_cell);
+    assert!(
+        destination_bell.has_pending(),
+        "accepted offer rings its destination"
+    );
+    assert!(!source_bell.has_pending(), "offer does not ring its source");
+    assert!(
+        !schedulers[0]
+            .kernel
+            .migration_home
+            .as_ref()
+            .expect("destination keeps original transport")
+            .receiver
+            .is_empty(),
+        "the destination queue owns the accepted offer"
+    );
+
+    let _ = destination_bell.take();
+    let destination = &mut schedulers[0];
+    let environment = destination.arc_environment();
+    destination
+        .kernel
+        .service_offline_owner_transfers(false, &environment.halt_cell);
+    assert!(source_bell.has_pending(), "accepted reply rings its source");
+    assert!(
+        !destination_bell.has_pending(),
+        "reply does not ring its destination"
+    );
+    assert!(destination.kernel.contains_resident(&receiver));
+
+    let _ = source_bell.take();
+    let source = &mut schedulers[1];
+    let environment = source.arc_environment();
+    source
+        .kernel
+        .service_offline_owner_transfers(false, &environment.halt_cell);
+    assert!(!source.kernel.contains_resident(&receiver));
+    assert!(schedulers[0].kernel.contains_resident(&receiver));
+}
+
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 #[test]
 fn exhausted_owner_route_selects_terminal_before_withdrawal() {
@@ -1421,6 +1517,7 @@ fn exhausted_owner_route_selects_terminal_before_withdrawal() {
     bifs.extend_process_bif_resolver();
     let primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
     let mut schedulers = crate::SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
+    let destination_bell = schedulers[0].scheduler_doorbell();
     let scheduler = &mut schedulers[1];
     let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "selected_send_destinations",
@@ -1476,10 +1573,15 @@ fn exhausted_owner_route_selects_terminal_before_withdrawal() {
         .expect("a scheduler set installs owner-transfer custody")
         .binding_nominations
         .push_back(pid.clone());
+    let _ = destination_bell.take();
     let environment = scheduler.arc_environment();
     scheduler
         .kernel
         .service_offline_owner_transfers(true, &environment.halt_cell);
+    assert!(
+        !destination_bell.has_pending(),
+        "pre-withdrawal refusal cannot announce an unpublished offer"
+    );
     assert!(
         scheduler
             .kernel
