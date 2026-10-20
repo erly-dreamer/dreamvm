@@ -131,3 +131,44 @@ fn flat_copied_sizes_match_pinned_otp() {
         actual.combined()
     );
 }
+
+#[test]
+fn flat_size_hamt_small_integers_matches_pinned_otp() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    let eval = concat!(
+        "M40 = maps:from_list([{I, I} || I <- lists:seq(1, 40)]),\n",
+        "M64 = maps:from_list([{I, I} || I <- lists:seq(1, 64)]),\n",
+        "io:format(\"m40=~p~nm64=~p~n\", [erts_debug:flat_size(M40), erts_debug:flat_size(M64)]),\n",
+        "halt()."
+    );
+    let run = |dream: bool| {
+        let mut command = if dream {
+            let mut command = Command::new(support::dream_bin());
+            command.arg("erl");
+            command
+        } else {
+            Command::new(otp.root().join("bin/erl"))
+        };
+        command
+            .args(["+S", "1", "-noshell", "-eval", eval])
+            .env("DREAM_OTP_ROOT", otp.root())
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off");
+        support::run_bounded(command, Duration::from_secs(30))
+    };
+    let stock = run(false);
+    assert!(!stock.timed_out, "stock OTP: {}", stock.combined());
+    assert_eq!(stock.code(), 0, "stock OTP: {}", stock.combined());
+    let actual = run(true);
+    assert!(!actual.timed_out, "DREAM: {}", actual.combined());
+    assert_eq!(actual.code(), 0, "DREAM: {}", actual.combined());
+    assert_eq!(
+        actual.stdout.trim(),
+        stock.stdout.trim(),
+        "DREAM flat sizes must match pinned OTP: {}",
+        actual.combined()
+    );
+    assert_eq!(stock.stdout.trim(), "m40=148\nm64=234");
+}

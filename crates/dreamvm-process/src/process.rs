@@ -4939,6 +4939,11 @@ pub struct Process {
     /// This affects OTP observation only; explicit suspension holds stay separate.
     pub busy_port_wait: Option<dreamvm_error::BusyPortWait>,
 
+    /// A synchronous port command or control call is in flight.
+    /// This affects OTP observation: `process_info(P, status)` must report
+    /// `running` rather than `waiting` while inside synchronous port operations.
+    pub synchronous_port_call: bool,
+
     // `pending_introspect` and `pending_purge_scan`
     // live on `ProcessRareState`; reach them via the non-materialising helper
     // methods below or, for purge, via [`Process::rare_mut`] /
@@ -5500,6 +5505,13 @@ impl Process {
     fn selected_process_info_status(&self, observed: &ProcessStatus) -> SelectedProcessInfoStatus {
         if self.busy_port_wait.is_some() && matches!(observed, ProcessStatus::TrapWaiting) {
             SelectedProcessInfoStatus::Suspended
+        } else if self.synchronous_port_call
+            && matches!(
+                observed,
+                ProcessStatus::Waiting | ProcessStatus::TrapWaiting
+            )
+        {
+            SelectedProcessInfoStatus::Running
         } else {
             SelectedProcessInfoStatus::from_process_status(observed)
         }
@@ -7686,6 +7698,7 @@ impl Process {
                 pending_owner_exit_reason: None,
                 trap_wants_mailbox: false,
                 busy_port_wait: None,
+                synchronous_port_call: false,
 
                 initial_call: None,
                 reductions: 0,
@@ -9602,7 +9615,16 @@ impl Process {
     /// Arm the rootless request-position status before fallible admission.
     #[doc(hidden)]
     pub fn prepare_selected_introspect_admission_status(&mut self) {
-        let status = self.status.clone();
+        let status = if self.synchronous_port_call
+            && self.busy_port_wait.is_none()
+            && matches!(
+                self.status,
+                ProcessStatus::Waiting | ProcessStatus::TrapWaiting
+            ) {
+            ProcessStatus::Running
+        } else {
+            self.status.clone()
+        };
         let rare = self.rare_mut();
         if rare.selected_introspect_admission_status.is_none() {
             rare.selected_introspect_admission_status = Some(status);
@@ -9623,7 +9645,19 @@ impl Process {
         let observed_status = self
             .rare_opt_mut()
             .and_then(|rare| rare.selected_introspect_admission_status.take())
-            .unwrap_or_else(|| self.status.clone());
+            .unwrap_or_else(|| {
+                if self.synchronous_port_call
+                    && self.busy_port_wait.is_none()
+                    && matches!(
+                        self.status,
+                        ProcessStatus::Waiting | ProcessStatus::TrapWaiting
+                    )
+                {
+                    ProcessStatus::Running
+                } else {
+                    self.status.clone()
+                }
+            });
         let Some(mut request) = self.inbox.take_next_selected_introspect_request() else {
             return false;
         };
@@ -11583,6 +11617,7 @@ pub struct ProcessOwnerTransfer {
     pending_owner_exit_reason: Option<ExitReason>,
     trap_wants_mailbox: bool,
     busy_port_wait: Option<dreamvm_error::BusyPortWait>,
+    synchronous_port_call: bool,
     initial_call: Option<(AtomIndex, AtomIndex, u32)>,
     reductions: u64,
     rare: Option<ProcessRareOwnerFlight>,
@@ -11641,6 +11676,7 @@ impl Process {
             pending_owner_exit_reason,
             trap_wants_mailbox,
             busy_port_wait,
+            synchronous_port_call,
             initial_call,
             reductions,
             rare,
@@ -11674,6 +11710,7 @@ impl Process {
                 pending_owner_exit_reason,
                 trap_wants_mailbox,
                 busy_port_wait,
+                synchronous_port_call,
                 initial_call,
                 reductions,
                 rare,
@@ -11759,6 +11796,7 @@ impl ProcessOwnerTransfer {
             pending_owner_exit_reason,
             trap_wants_mailbox,
             busy_port_wait,
+            synchronous_port_call,
             initial_call,
             reductions,
             rare,
@@ -11788,6 +11826,7 @@ impl ProcessOwnerTransfer {
             pending_owner_exit_reason,
             trap_wants_mailbox,
             busy_port_wait,
+            synchronous_port_call,
             initial_call,
             reductions,
             rare,

@@ -388,22 +388,10 @@ waiting(P, N) ->
         {status,waiting} -> ok;
         _ -> timer:sleep(1), waiting(P, N-1)
     end.
-%% A process is parked on the receive slot once it waits inside prim_inet's
-%% reply receive: its control call has returned, so the slot is taken. Status
-%% alone is not that state. DREAM also reports `waiting` for a process that is
-%% still in inet_db:lookup_socket/1 or in the port control itself, and a probe
-%% that raced ahead of it took the slot instead.
-parked(P, 0) -> erlang:error({not_parked,P});
-parked(P, N) ->
-    case process_info(P, [status,current_function]) of
-        [{status,waiting},{current_function,{prim_inet,F,3}}]
-          when F =:= recv0; F =:= recvfrom0 -> ok;
-        _ -> timer:sleep(1), parked(P, N-1)
-    end.
 exercise(Tag, _S, Transfer, Recv, Send) ->
     Parent = self(),
     First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
-    parked(First, 1000),
+    waiting(First, 1000),
     Busy = Recv(100),
     ok = Send(<<"first">>),
     Original = receive {first,V} -> V after 3000 -> no_original end,
@@ -412,7 +400,7 @@ exercise(Tag, _S, Transfer, Recv, Send) ->
     Reuse = Recv(3000),
     io:format("~p_slot -> ~0p~n", [Tag,{Busy,Original,Timeout,Reuse}]),
     Dead = spawn(fun() -> Recv(infinity) end),
-    parked(Dead, 1000),
+    waiting(Dead, 1000),
     DeadRef = monitor(process, Dead),
     exit(Dead, kill),
     receive {'DOWN',DeadRef,process,Dead,killed} -> ok after 3000 -> error(no_down) end,
@@ -425,7 +413,7 @@ exercise(Tag, _S, Transfer, Recv, Send) ->
     OwnerRef = monitor(process, Owner),
     ok = Transfer(Owner),
     Last = spawn(fun() -> Parent ! {last,Recv(infinity)} end),
-    parked(Last, 1000),
+    waiting(Last, 1000),
     exit(Owner, kill),
     receive {'DOWN',OwnerRef,process,Owner,killed} -> ok after 3000 -> error(no_owner_down) end,
     Closed = receive {last,V2} -> V2 after 3000 -> no_close end,
@@ -564,4 +552,56 @@ fn passive_receive_slot_preserves_original_completion_and_reuse() {
     } else {
         eprintln!("Pinned OTP lacks classic SCTP support; TCP and UDP remain paired");
     }
+}
+
+#[test]
+fn synchronous_port_calls_never_report_waiting_status() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    const SYNC_PORT_STATUS_SRC: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, S} = gen_udp:open(0, [binary, {active, false}]),
+    Worker = spawn(fun() -> spin(S) end),
+    Samples = sample(Worker, 500, []),
+    exit(Worker, kill),
+    gen_udp:close(S),
+    HasWaiting = lists:member(waiting, Samples),
+    io:format("waiting_observed=~p~n", [HasWaiting]),
+    halt(0).
+
+spin(S) ->
+    _ = prim_inet:getstatus(S),
+    spin(S).
+
+sample(_Worker, 0, Acc) -> Acc;
+sample(Worker, N, Acc) ->
+    Status = case process_info(Worker, status) of
+        {status, St} -> St;
+        _ -> undefined
+    end,
+    timer:sleep(1),
+    sample(Worker, N - 1, [Status | Acc]).
+"#;
+    let script = executable_tempfile("sync-port-status-probe", ".escript", SYNC_PORT_STATUS_SRC);
+    let oracle = support::run_bounded(
+        escript_command(&script, false, &otp_root),
+        Duration::from_secs(30),
+    );
+    assert!(!oracle.timed_out, "oracle timed out: {}", oracle.combined());
+    assert_eq!(oracle.stdout.trim(), "waiting_observed=false");
+
+    let actual = support::run_bounded(
+        escript_command(&script, true, &otp_root),
+        Duration::from_secs(30),
+    );
+    assert!(!actual.timed_out, "actual timed out: {}", actual.combined());
+    assert_eq!(
+        actual.stdout.trim(),
+        "waiting_observed=false",
+        "DREAM: {}\nOTP: {}",
+        actual.combined(),
+        oracle.combined()
+    );
 }

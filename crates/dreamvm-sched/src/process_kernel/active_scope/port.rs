@@ -869,7 +869,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Retry(pending);
             }
             task.interp.park_selected_busy_port_send(original);
-            self.process_mut().busy_port_wait = Some(dreamvm_error::BusyPortWait::Send(resume));
+            let process = self.process_mut();
+            process.busy_port_wait = Some(dreamvm_error::BusyPortWait::Send(resume));
+            process.synchronous_port_call = false;
             observation.commit();
             let _ = bang.request.take();
             let containment = bang
@@ -1084,7 +1086,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 call: *call,
                 completion: completion.into(),
             });
-            self.process_mut().busy_port_wait = Some(dreamvm_error::BusyPortWait::Command(resume));
+            let process = self.process_mut();
+            process.busy_port_wait = Some(dreamvm_error::BusyPortWait::Command(resume));
+            process.synchronous_port_call = false;
             observation.commit();
             return RunningResidentMaterialization::Retry(pending);
         }

@@ -1722,6 +1722,7 @@ impl Scheduler {
             ProcessStatus::Waiting => {
                 self.kernel.with_rescheduled_resident_mut(pid, |process| {
                     process.status = ProcessStatus::Runnable;
+                    process.synchronous_port_call = false;
                 });
                 self.kernel.ensure_beam_queued(pid, false)
             }
@@ -2006,6 +2007,13 @@ impl Scheduler {
                     process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
                 })
                 .unwrap_or(false);
+            let in_flight_synchronous_port_call = self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.status == ProcessStatus::TrapWaiting
+                        && process.pending_trap.is_none()
+                })
+                .unwrap_or(false);
             let hibernating = self
                 .kernel
                 .with_beam_task(pid, |task| task.interp.hibernate_park.is_some())
@@ -2023,7 +2031,7 @@ impl Scheduler {
                 .complete_parked_selected_introspect(&self.env.bifs.process_bif_table, pid, Some(&self.io.port_table))
             {
                 Ok(true) => {
-                    if resume_target && !trap_parked_requester {
+                    if resume_target && !trap_parked_requester && !in_flight_synchronous_port_call {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {
                             process.status = ProcessStatus::Waiting;
                         });
@@ -2041,6 +2049,7 @@ impl Scheduler {
                         .with_beam_task(pid, |task| task.has_active_lexical_semantic_workspace())
                         .unwrap_or(false);
                     if !trap_parked_requester
+                        && !in_flight_synchronous_port_call
                         && (resume_target || semantic_resume)
                         && !self.wake_lexical_semantic_service(pid)
                     {

@@ -6589,6 +6589,7 @@ impl Scheduler {
                 {
                     let proc = active_kernel.process_mut();
                     proc.status = ProcessStatus::Running;
+                    proc.synchronous_port_call = false;
                     if sig_cap > 0 {
                         signal_queue_len = proc.pending_signal_len();
                         sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
@@ -6691,7 +6692,9 @@ impl Scheduler {
                             .and_then(|seat| seat[0].as_ref())
                             .is_some_and(|pending| matches!(pending, PendingGc::SystemTask(_)))
                     {
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = true;
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
@@ -6736,13 +6739,17 @@ impl Scheduler {
                         && (active_kernel.process().has_pending_signals()
                             || active_kernel.has_current_staged_arrival())
                     {
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = true;
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
                     if gc_purpose_live && terminal_signal_pending {
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = true;
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
@@ -6775,14 +6782,18 @@ impl Scheduler {
                                 task.interp
                                     .charge_resident_system_task_reductions(completion.reductions);
                                 if let Some(incident) = completion.publication_incident {
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    let process = active_kernel.process_mut();
+                                    process.status = ProcessStatus::Waiting;
+                                    process.synchronous_port_call = true;
                                     selected_system_task_containment
                                         .replace(Some((erl_pid.clone(), incident)));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                             }
                             Err(()) => {
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -7545,30 +7556,38 @@ impl Scheduler {
                                 }
                                 PendingResidentMaterializationAttempt::ClassicDatagramSendPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::Send(pending)));
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    let process = active_kernel.process_mut();
+                                    process.status = ProcessStatus::Waiting;
+                                    process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ClassicDatagram(pending)));
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    let process = active_kernel.process_mut();
+                                    process.status = ProcessStatus::Waiting;
+                                    process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    let process = active_kernel.process_mut();
+                                    process.status = ProcessStatus::Waiting;
+                                    process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::PortHomePostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::PortHome(pending)));
-                                    active_kernel.process_mut().status = if active_kernel.process().pending_trap.is_some() {
+                                    let process = active_kernel.process_mut();
+                                    process.status = if process.pending_trap.is_some() {
                                         ProcessStatus::TrapWaiting
                                     } else {
                                         ProcessStatus::Waiting
                                     };
+                                    process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
@@ -7581,7 +7600,9 @@ impl Scheduler {
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
                                         PendingResidentMaterialization::ClassicBirth(pending)));
-                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    let process = active_kernel.process_mut();
+                                    process.status = ProcessStatus::Waiting;
+                                    process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
@@ -7677,7 +7698,9 @@ impl Scheduler {
                             // before the exact caller owner folds the signal prefix.
                             // The same Service retains fatal priority and the sealed
                             // arrival frontier; the yielding roots remain untouched.
-                            active_kernel.process_mut().status = ProcessStatus::Waiting;
+                            let process = active_kernel.process_mut();
+                            process.status = ProcessStatus::Waiting;
+                            process.synchronous_port_call = true;
                             selected_signal_service.replace(Some(erl_pid.clone()));
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
@@ -8436,7 +8459,9 @@ impl Scheduler {
                                 continue;
                             }
                         };
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_lexical_semantic_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -8524,7 +8549,9 @@ impl Scheduler {
                                 } else {
                                     0
                                 };
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_lexical_semantic_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -8548,7 +8575,9 @@ impl Scheduler {
                                 } else {
                                     0
                                 };
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_lexical_semantic_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -8621,7 +8650,9 @@ impl Scheduler {
                                 } else {
                                     0
                                 };
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_lexical_semantic_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -8782,7 +8813,9 @@ impl Scheduler {
                                 } else {
                                     0
                                 };
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_lexical_semantic_retry
                                     .replace(Some((erl_pid.clone(), attempt)));
                                 finish_slot!(RunResult::Waiting(erl_pid));
@@ -9098,13 +9131,17 @@ impl Scheduler {
                                 match settlement {
                             crate::process_kernel::RunningResidentSendSettlement::PortHome(pending) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PortHome(pending)));
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -9738,21 +9775,27 @@ impl Scheduler {
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::PrimitivePortConnect(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::PrimitivePortConnect(pending)));
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::PortHome(pending)) => {
                                 task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::PortHome(pending)));
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
                                 task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::ClassicBirth(pending)));
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                 selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -9977,7 +10020,9 @@ impl Scheduler {
                                 // The boxed request remains at the exact Inbox front.
                                 // Park this user slice while the purpose-bound Service
                                 // nomination retries both holder reservations.
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -9991,7 +10036,9 @@ impl Scheduler {
                                 // The boxed task remains at the exact Inbox front.
                                 // Park the user slice while the purpose-bound Service
                                 // nomination retries holder reservation.
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -10005,7 +10052,9 @@ impl Scheduler {
                                 // The accepted internal CPC is the exact signal-stream
                                 // cutoff. Park before user code and service it before a
                                 // later public system-task suffix can be admitted.
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_system_task_retry.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -10021,7 +10070,9 @@ impl Scheduler {
                                 // nominate its owner Service before the same IP may be
                                 // dispatched again; no signal payload or mailbox token
                                 // crosses this boundary.
-                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                let process = active_kernel.process_mut();
+                                process.status = ProcessStatus::Waiting;
+                                process.synchronous_port_call = true;
                                 selected_signal_service.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -11474,7 +11525,9 @@ impl Scheduler {
                         // Process blocked on receive. Park it in the Store without
                         // re-enqueuing it. The process will be woken when a
                         // message arrives (via a future send that generates a wakeup).
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = false;
                         // Store the resume IP so the process resumes at the correct point.
                         task.interp.ip = resume_ip;
                         // Delivery-arrived-while-running race (OTP
@@ -11523,7 +11576,9 @@ impl Scheduler {
                         // OTP: `wait.execute` parks at the LoopRec label and the proc
                         // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
                         // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
-                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = false;
                         task.interp.ip = resume_ip;
                         let deadline = dreamvm_timer::now_ms().saturating_add(timeout_ms);
                         active_kernel.arm_receive_timer(&erl_pid, deadline, timeout_ip);

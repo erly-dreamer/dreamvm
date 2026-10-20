@@ -748,6 +748,7 @@ impl ResidentCallbackContext<'_, '_> {
                 return false;
             }
             process.busy_port_wait = None;
+            process.synchronous_port_call = false;
             process.pending_trap = future.take();
             process.status = ProcessStatus::TrapWaiting;
             true

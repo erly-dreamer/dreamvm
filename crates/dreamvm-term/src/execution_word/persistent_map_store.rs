@@ -5034,17 +5034,32 @@ fn finish_semantic_object_hash(
     Ok(hasher.finish())
 }
 
+#[inline]
+fn otp_ihash_mix64(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
+    hash
+}
+
 pub(super) fn hash_scalar(
     routing: &FixedMapKeyState,
     scalar: &SemanticScalar<'_>,
     work: &mut SemanticWork,
 ) -> Result<u64, PersistentMapRejection> {
+    if let SemanticScalar::Small(value) = scalar {
+        work.mixer_finishes = work
+            .mixer_finishes
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let tagged = ((value.value() as u64) << 4) | 0x0f;
+        return Ok(otp_ihash_mix64(tagged));
+    }
     let mut hasher = routing.build_hasher();
     match scalar {
-        SemanticScalar::Small(value) => {
-            0_u8.hash(&mut hasher);
-            value.value().hash(&mut hasher);
-        }
+        SemanticScalar::Small(_) => unreachable!(),
         SemanticScalar::BigInt(value) => {
             1_u8.hash(&mut hasher);
             value.hash(&mut hasher);

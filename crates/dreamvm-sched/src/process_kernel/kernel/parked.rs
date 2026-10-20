@@ -1526,6 +1526,7 @@ impl ProcessKernel {
                 let _ = task.interp.finish_parked_direct_process_bif_resume();
             }
             resident.process_mut().busy_port_wait = None;
+            resident.process_mut().synchronous_port_call = false;
             resident.process_mut().status = ProcessStatus::Runnable;
             true
         });
