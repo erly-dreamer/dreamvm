@@ -91,6 +91,7 @@ fn counting_table_callbacks() -> ResidentCallbacks<ProcessTable> {
     callbacks.visit_process_mut = count_table_process_mut;
     callbacks.visit_process_by_key = count_table_process_by_key;
     callbacks.visit_process_by_key_mut = count_table_process_by_key_mut;
+    callbacks.visit_current = count_table_process_by_key;
     callbacks
 }
 
@@ -98,6 +99,8 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
     let callbacks = ResidentCallbacks::new(
         visit_table_process,
         visit_table_process_mut,
+        visit_table_process_by_key,
+        visit_table_process_by_key_mut,
         visit_table_process_by_key,
         visit_table_process_by_key_mut,
         ProcessTable::identity_domain,
@@ -157,4 +160,72 @@ fn callback_backend_matches_table_addressing_and_semantics() {
     assert_eq!(PID_READS.load(Ordering::Relaxed), 1);
     assert_eq!(PID_WRITES.load(Ordering::Relaxed), 1);
     assert!(table.get(&peer).unwrap().flags.trap_exit);
+}
+
+#[test]
+fn current_binding_rejects_a_valid_peer_of_the_executing_resident() {
+    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+    let current = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("reserve current")
+        .publish(&mut table);
+    let peer = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("reserve peer")
+        .publish(&mut table);
+    let peer_key = table.local_pid_key(&peer).expect("peer key");
+    let mut callbacks = table_callbacks();
+    // Model a scheduler projection which always returns its actual leased
+    // process, even when supplied a valid key for another seated resident.
+    callbacks.visit_current = |table, _key, visit| {
+        let pid = table
+            .iter_pids()
+            .min_by_key(Pid::id)
+            .expect("current resident");
+        visit(table.get(&pid));
+    };
+    assert!(current.id() < peer.id());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ResidentOps::with_callbacks(
+            &mut table,
+            &callbacks,
+            Some(CurrentResident::new(&peer, &peer_key)),
+            |_| panic!("an invalid binding must not enter the operation body"),
+        );
+    }));
+    let panic = result.expect_err("a peer cannot bind a different current projection");
+    let message = panic
+        .downcast_ref::<String>()
+        .expect("binding assertion diagnostic");
+    assert!(message.contains("backend's current process"));
+}
+
+#[test]
+fn current_mailbox_observations_do_not_use_generic_addressing() {
+    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+    let current = table
+        .reserve_direct_process(SpawnOpts::default())
+        .expect("reserve current")
+        .publish(&mut table);
+    let key = table.local_pid_key(&current).expect("current key");
+    let mut callbacks = table_callbacks();
+    callbacks.visit_process = |_, _, _| panic!("current operation cannot use pid lookup");
+    callbacks.visit_process_mut = |_, _, _| panic!("current operation cannot use pid lookup");
+    callbacks.visit_process_by_key =
+        |_, _, _| panic!("current operation cannot use generic key lookup");
+    callbacks.visit_process_by_key_mut =
+        |_, _, _| panic!("current operation cannot use generic key lookup");
+    ResidentOps::with_callbacks(
+        &mut table,
+        &callbacks,
+        Some(CurrentResident::new(&current, &key)),
+        |ops| {
+            assert!(!ops.exact_current_has_pending_signal());
+            assert!(!ops.exact_current_has_unscanned_message());
+            assert!(ops.reserve_exact_current_recv_marker().is_none());
+            ops.bind_exact_current_recv_marker(0, None);
+            assert!(!ops.use_exact_current_recv_marker(None));
+            ops.clear_exact_current_recv_marker(None, Some(0));
+        },
+    );
 }

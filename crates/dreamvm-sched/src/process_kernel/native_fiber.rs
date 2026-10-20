@@ -4253,7 +4253,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let pid = residents
                 .current_pid()
                 .expect("one current-resident operation retains its bound pid");
-            residents.commit_exact_current_fiber_receive_removal(pid, removal)
+            residents.commit_exact_current_fiber_receive_removal(removal)
         });
         if let Some(timer) = timer {
             self.context.cancel_receive_timer_ref(&timer);

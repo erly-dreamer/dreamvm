@@ -460,6 +460,8 @@ impl ResidentCallbackContext<'_, '_> {
             Self::visit_process_mut,
             Self::visit_process_by_key,
             Self::visit_process_by_key_mut,
+            Self::visit_current,
+            Self::visit_current_mut,
             |context| context.state.identity_domain(),
             |context| context.state.atom_table(),
             |context| context.state.arc_atom_table(),
@@ -628,6 +630,28 @@ impl ResidentCallbackContext<'_, '_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
         self.residents.visit_any_process_by_key_mut(key, visit);
+    }
+
+    fn visit_current(
+        &self,
+        _key: &LocalPidKey,
+        visit: &mut dyn for<'r> FnMut(Option<&'r dreamvm_process::Process>),
+    ) {
+        match &self.residents {
+            ResidentAccess::Current(scope) => visit(Some(scope.process())),
+            ResidentAccess::Unleased(_) => visit(None),
+        }
+    }
+
+    fn visit_current_mut(
+        &mut self,
+        _key: &LocalPidKey,
+        visit: &mut dyn for<'r> FnMut(Option<&'r mut dreamvm_process::Process>),
+    ) {
+        match &mut self.residents {
+            ResidentAccess::Current(scope) => visit(Some(scope.process_mut())),
+            ResidentAccess::Unleased(_) => visit(None),
+        }
     }
 
     fn record_demonitor(&mut self) {

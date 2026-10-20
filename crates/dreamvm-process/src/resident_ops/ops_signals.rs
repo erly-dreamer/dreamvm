@@ -15,15 +15,11 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         recipe: ResidentSignalPublicationRecipe,
     ) -> Result<PreparedResidentSignalPublication, ResidentSignalPublicationPreparationError> {
-        let pid = self
-            .current_pid()
-            .cloned()
-            .expect("resident signal preparation requires one exact current process");
         let placeholder = self
             .current_heap
             .expect("resident signal preparation requires the exact current heap controller")
             .nil();
-        self.write_process(&pid, |process| {
+        self.write_current_process(|process| {
             process
                 .expect("the exact current resident remains seated during signal preparation")
                 .prepare_resident_signal_publication(placeholder, recipe)
@@ -53,14 +49,8 @@ impl<'a> ResidentOps<'a> {
     /// the ProcessKernel service to fold and consume that prefix.
     #[doc(hidden)]
     #[must_use]
-    pub fn exact_current_has_pending_signal(&self, pid: &Pid) -> bool {
-        if !self.addresses_current(pid) {
-            return false;
-        }
-        let current = self
-            .current
-            .expect("addresses_current qualifies the current resident");
-        visit_process_by_key_owned(self.backend, current.key, |process| {
+    pub fn exact_current_has_pending_signal(&self) -> bool {
+        self.read_current_process(|process| {
             process.is_some_and(|process| process.pending_signal_len() != 0)
         })
     }

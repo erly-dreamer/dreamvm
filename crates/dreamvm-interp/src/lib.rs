@@ -9545,9 +9545,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|context| context.running_slot)
                 .is_some_and(|slot| slot.drain_high_priority_signals_before_dispatch)
         {
-            let caller = &self.process.pid;
             if let Some(context) = self.proc_ctx.as_deref_mut() {
-                drain_signals(context, caller)?;
+                drain_signals(context)?;
             }
         }
 
@@ -9609,9 +9608,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // own old-code kill. The scan is gone by this final completion
             // slot, so carry one exact drain obligation through the private
             // handshake and never execute post-load bytecode first.
-            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, caller)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -9623,9 +9621,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // signal queued so neither soft-scan waits nor hard-purge victim
             // batches can be discarded. Now that the barrier is complete,
             // apply the signal before the post-purge continuation can execute.
-            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, caller)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -9643,9 +9640,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         if deferred_message {
-            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, caller)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -9668,9 +9664,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // per victim. `ets_SUITE:evil_rename` kills 30 000 such processes
         // through `wait_for_test_procs(true)`.
         if self.process.hibernate_park.is_some() {
-            let caller = &self.process.pid;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx, caller)?;
+                drain_signals(ctx)?;
             }
         }
 
@@ -10207,8 +10202,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
                 if !receive_candidate_active && let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                    let caller_erl_pid = &self.process.pid;
-                    drain_signals(ctx, caller_erl_pid)?;
+                    drain_signals(ctx)?;
                 }
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
@@ -10658,8 +10652,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;
             if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                let caller_erl_pid = &self.process.pid;
-                drain_signals(ctx, caller_erl_pid)?;
+                drain_signals(ctx)?;
             }
         }
         Ok(self_signal_drain)
@@ -10782,8 +10775,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // converted to a mailbox message, or a normal exit silently consumed)
         // drains harmlessly and the process still Halts with X[0].
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            let caller_erl_pid = &self.process.pid;
-            drain_signals(ctx, caller_erl_pid)?;
+            drain_signals(ctx)?;
         }
         Ok(DispatchStep::Halt)
     }
@@ -14978,7 +14970,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !self.process.has_active_resident_receive_candidate()
             && let Some(context) = self.proc_ctx.as_deref_mut()
         {
-            drain_signals(context, &self.process.pid)?;
+            drain_signals(context)?;
         }
         Ok(())
     }
@@ -18136,11 +18128,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || self
                     .process
                     .pending_native_external_call_matches(self.cur_module.owner(), self.process.ip))
-            && self.proc_ctx.as_ref().is_some_and(|context| {
-                context
-                    .resident_ops
-                    .exact_current_has_pending_signal(&self.process.pid)
-            })
+            && self
+                .proc_ctx
+                .as_ref()
+                .is_some_and(|context| context.resident_ops.exact_current_has_pending_signal())
     }
 
     fn call_prebody_stop_due(&self) -> bool {
@@ -20657,12 +20648,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if self.process.resident_receive_candidate.is_some() {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
             }
-            let caller = self.process.pid.clone();
             let Some(ctx) = self.proc_ctx.as_mut() else {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
                 return Ok(DispatchStep::Continue);
             };
-            drain_signals(ctx, &caller)?;
+            drain_signals(ctx)?;
             let destination = match self.process.reserve_operand_destination(*dst) {
                 Ok(destination) => destination,
                 Err(_) => {
@@ -20675,7 +20665,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let target = self.process.prepared_operand_destination_slot(destination);
             let candidate = ctx
                 .resident_ops
-                .install_exact_current_receive_candidate(&caller, target)
+                .install_exact_current_receive_candidate(target)
                 .map_err(|_| ResidentReceiveFailure::MailboxChanged)?;
             dreamvm_process::observe_selective_receive_scan!(
                 &mut ctx.resident_ops,
@@ -20706,7 +20696,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         {
-            let caller = &self.process.pid;
             let holder = self
                 .process
                 .resident_receive_candidate
@@ -20716,7 +20705,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(ResidentReceiveFailure::StaleCandidate.into());
             };
             ctx.resident_ops
-                .advance_exact_current_receive_candidate(caller, &holder.candidate)
+                .advance_exact_current_receive_candidate(&holder.candidate)
                 .map_err(|_| ResidentReceiveFailure::MailboxChanged)?;
             self.process.resident_receive_candidate = None;
             self.process.charge_reductions(1);
@@ -20749,7 +20738,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             let removed = ctx
                 .resident_ops
-                .try_remove_tokenless_current_receive(&self.process.pid, &holder.candidate);
+                .try_remove_tokenless_current_receive(&holder.candidate);
             if removed {
                 self.process.finish_resident_receive_removal(request);
                 if let Some(term_ctx) = ctx.term_context {
@@ -20776,9 +20765,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            // The PID stays borrowed while the disjoint context checks signals.
-            let caller = &self.process.pid;
-            drain_signals(ctx, caller)?;
+            drain_signals(ctx)?;
         }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
@@ -20873,16 +20860,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            // The PID stays borrowed while the disjoint context checks signals.
-            let caller = &self.process.pid;
-            drain_signals(ctx, caller)?;
+            drain_signals(ctx)?;
         }
 
         let has_msg = start_scans_mailbox
-            && self.proc_ctx.as_ref().is_some_and(|ctx| {
-                ctx.resident_ops
-                    .exact_current_has_unscanned_message(&self.process.pid)
-            });
+            && self
+                .proc_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.resident_ops.exact_current_has_unscanned_message());
 
         if has_msg {
             // A message is waiting: retry the receive match at LoopRec.
@@ -22282,11 +22267,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         };
 
-        drain_signals(ctx, &self.process.pid)?;
+        drain_signals(ctx)?;
 
-        let token = ctx
-            .resident_ops
-            .reserve_exact_current_recv_marker(&self.process.pid);
+        let token = ctx.resident_ops.reserve_exact_current_recv_marker();
         let word = if let Some(token) = token {
             dreamvm_term::execution_word_proof()
                 .small(token)
@@ -22327,11 +22310,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let ref_words = ctx
                     .term_context
                     .and_then(|terms| terms.owner_lexical_internal_ref_words(ref_word));
-                ctx.resident_ops.bind_exact_current_recv_marker(
-                    &self.process.pid,
-                    token,
-                    ref_words,
-                );
+                ctx.resident_ops
+                    .bind_exact_current_recv_marker(token, ref_words);
             }
         }
         self.process.ip += 1;
@@ -22360,7 +22340,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 };
             ctx.resident_ops
-                .clear_exact_current_recv_marker(&self.process.pid, ref_words, token);
+                .clear_exact_current_recv_marker(ref_words, token);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -22376,13 +22356,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
 
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            drain_signals(ctx, &self.process.pid)?;
+            drain_signals(ctx)?;
             let ref_word = self.process.resident_process_word(*reference)?;
             let ref_words = ctx
                 .term_context
                 .and_then(|terms| terms.owner_lexical_internal_ref_words(ref_word));
-            ctx.resident_ops
-                .use_exact_current_recv_marker(&self.process.pid, ref_words);
+            ctx.resident_ops.use_exact_current_recv_marker(ref_words);
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -22607,14 +22586,8 @@ pub fn run(
 
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-fn drain_signals(
-    ctx: &mut ProcessBifCtx<'_>,
-    caller_erl_pid: &dreamvm_term::Pid,
-) -> Result<(), InterpError> {
-    if ctx
-        .resident_ops
-        .exact_current_has_pending_signal(caller_erl_pid)
-    {
+fn drain_signals(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+    if ctx.resident_ops.exact_current_has_pending_signal() {
         Err(InterpError::ResidentSignalServiceBoundary)
     } else {
         Ok(())

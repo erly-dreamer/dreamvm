@@ -567,7 +567,7 @@ fn selected_mailbox_await_admission_refusal_returns_the_exact_recipe() {
 }
 
 #[test]
-fn selected_exact_current_mailbox_observations_are_scalar_and_pid_bound() {
+fn selected_exact_current_mailbox_observations_follow_the_binding() {
     let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
     let current = table
         .reserve_direct_process(SpawnOpts::default())
@@ -578,10 +578,6 @@ fn selected_exact_current_mailbox_observations_are_scalar_and_pid_bound() {
         .expect("peer resident reservation")
         .publish(&mut table);
     let current_key = table.local_pid_key(&current).expect("current resident key");
-    let foreign_domain = VmIdentityDomain::new();
-    let foreign = foreign_domain
-        .mint_pid(current.id(), current.serial())
-        .expect("same-number foreign resident identity");
     let payload = dreamvm_term::execution_word_proof()
         .small(17)
         .expect("fixture payload");
@@ -601,14 +597,30 @@ fn selected_exact_current_mailbox_observations_are_scalar_and_pid_bound() {
         &callbacks,
         Some(CurrentResident::new(&current, &current_key)),
         |ops| {
-            assert!(ops.exact_current_has_pending_signal(&current));
-            assert!(ops.exact_current_has_unscanned_message(&current));
-            assert!(!ops.exact_current_has_pending_signal(&peer));
-            assert!(!ops.exact_current_has_unscanned_message(&peer));
-            assert!(!ops.exact_current_has_pending_signal(&foreign));
-            assert!(!ops.exact_current_has_unscanned_message(&foreign));
+            assert!(ops.exact_current_has_pending_signal());
+            assert!(ops.exact_current_has_unscanned_message());
         },
     );
+    let peer_key = table.local_pid_key(&peer).expect("peer resident key");
+    ResidentOps::with_callbacks(
+        &mut table,
+        &callbacks,
+        Some(CurrentResident::new(&peer, &peer_key)),
+        |ops| {
+            assert!(!ops.exact_current_has_pending_signal());
+            assert!(!ops.exact_current_has_unscanned_message());
+        },
+    );
+    ResidentOps::with_callbacks(&mut table, &callbacks, None, |ops| {
+        assert!(!ops.exact_current_has_pending_signal());
+        assert!(!ops.exact_current_has_unscanned_message());
+        let mut target = payload;
+        assert!(matches!(
+            ops.install_exact_current_receive_candidate(&mut target),
+            Err(crate::ResidentReceiveCandidateRejection::Stale)
+        ));
+        assert!(ops.reserve_exact_current_recv_marker().is_none());
+    });
 }
 
 fn install_plan(
@@ -1065,7 +1077,7 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
         &callbacks,
         Some(CurrentResident::new(&pid, &key)),
         |ops| {
-            assert!(!ops.try_remove_tokenless_current_receive(&pid, &candidate));
+            assert!(!ops.try_remove_tokenless_current_receive(&candidate));
         },
     );
     let process = table.get_mut(&pid).expect("retained receive resident");
@@ -1078,8 +1090,8 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
         &callbacks,
         Some(CurrentResident::new(&pid, &key)),
         |ops| {
-            assert!(ops.try_remove_tokenless_current_receive(&pid, &candidate));
-            assert!(!ops.try_remove_tokenless_current_receive(&pid, &candidate));
+            assert!(ops.try_remove_tokenless_current_receive(&candidate));
+            assert!(!ops.try_remove_tokenless_current_receive(&candidate));
         },
     );
     assert_eq!(

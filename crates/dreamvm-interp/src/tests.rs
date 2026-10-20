@@ -6466,10 +6466,7 @@ fn link_exit_for_unlinking_link_is_dropped() {
         Err(InterpError::ResidentSignalServiceBoundary)
     ));
     assert_eq!(process.ip, 1, "the receive remains at its service entry");
-    assert!(
-        ctx.resident_ops
-            .exact_current_has_pending_signal(&caller_erl_pid)
-    );
+    assert!(ctx.resident_ops.exact_current_has_pending_signal());
     assert!(ctx.resident_ops.has_link(&caller_erl_pid, &sender));
     assert!(
         ctx.resident_ops

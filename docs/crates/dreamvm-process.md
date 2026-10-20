@@ -366,6 +366,16 @@ There is no runtime selector between these owners. Production always uses the
 Store callback backend behind `ResidentOps`; direct process-layer fixtures use
 the standalone table backend.
 
+The exact-current receive, receive-marker, signal-observation and mailbox
+commit operations carry no pid argument. A scope binds its supplied pid and
+VM-qualified key to the backend's actual current projection before its body
+runs. Scheduler callbacks then visit that leased process directly; the table
+backend uses the bound key. A peer remains an explicit input to generic
+operations. Missing current bindings produce absence or stale-candidate
+results for observations and preparation; mandatory commit terminals reject
+a missing current process. This binding does not replace directory custody
+validation at scheduler acquisition, projection or disposition.
+
 ### One body, either owner: the `ResidentOwner` seam
 
 `ResidentOwner` is how a body that needs both halves at once runs under either

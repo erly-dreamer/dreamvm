@@ -58,15 +58,11 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         message: ResidentStagedMessage,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
-        let pid = self
-            .current_pid()
-            .cloned()
-            .expect("resident mailbox preparation requires one exact current process");
         let placeholder = self
             .current_heap
             .expect("resident mailbox preparation requires the exact current heap controller")
             .nil();
-        self.write_process(&pid, |process| {
+        self.write_current_process(|process| {
             process
                 .expect("the exact current resident remains seated during mailbox preparation")
                 .prepare_resident_message_publication(placeholder, message)
@@ -79,10 +75,7 @@ impl<'a> ResidentOps<'a> {
     /// process term heap or exposes the resident message word.
     #[doc(hidden)]
     pub fn has_exact_current_delivered_monitor_down(&self, monitor_ref: &DreamRef) -> bool {
-        let pid = self
-            .current_pid()
-            .expect("selected monitor-DOWN lookup requires one exact current process");
-        self.read_process(pid, |process| {
+        self.read_current_process(|process| {
             process.is_some_and(|process| process.inbox.has_delivered_monitor_down(monitor_ref))
         })
     }
@@ -94,11 +87,7 @@ impl<'a> ResidentOps<'a> {
     /// message count, and resident root count unchanged.
     #[doc(hidden)]
     pub fn remove_exact_current_delivered_monitor_down(&mut self, monitor_ref: &DreamRef) -> bool {
-        let pid = self
-            .current_pid()
-            .cloned()
-            .expect("selected monitor-DOWN removal requires one exact current process");
-        self.write_process(&pid, |process| {
+        self.write_current_process(|process| {
             process.is_some_and(|process| process.inbox.remove_delivered_monitor_down(monitor_ref))
         })
     }
@@ -126,14 +115,8 @@ impl<'a> ResidentOps<'a> {
     /// sole operation that may install an exact candidate into a Task root.
     #[doc(hidden)]
     #[must_use]
-    pub fn exact_current_has_unscanned_message(&self, pid: &Pid) -> bool {
-        if !self.addresses_current(pid) {
-            return false;
-        }
-        let current = self
-            .current
-            .expect("addresses_current qualifies the current resident");
-        visit_process_by_key_owned(self.backend, current.key, |process| {
+    pub fn exact_current_has_unscanned_message(&self) -> bool {
+        self.read_current_process(|process| {
             process.is_some_and(|process| process.inbox.has_unscanned_message())
         })
     }
@@ -173,14 +156,10 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn install_exact_current_receive_candidate(
         &self,
-        pid: &Pid,
         target: &mut ExecutionWord,
     ) -> Result<Option<crate::ResidentReceiveCandidate>, crate::ResidentReceiveCandidateRejection>
     {
-        if !self.addresses_current(pid) {
-            return Err(crate::ResidentReceiveCandidateRejection::Stale);
-        }
-        self.read_process(pid, |process| {
+        self.read_current_process(|process| {
             process
                 .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
                 .inbox
@@ -192,13 +171,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn advance_exact_current_receive_candidate(
         &mut self,
-        pid: &Pid,
         candidate: &crate::ResidentReceiveCandidate,
     ) -> Result<(), crate::ResidentReceiveCandidateRejection> {
-        if !self.addresses_current(pid) {
-            return Err(crate::ResidentReceiveCandidateRejection::Stale);
-        }
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             process
                 .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?
                 .inbox
@@ -217,13 +192,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn try_remove_tokenless_current_receive(
         &mut self,
-        pid: &Pid,
         candidate: &crate::ResidentReceiveCandidate,
     ) -> bool {
-        if !self.addresses_current(pid) {
-            return false;
-        }
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             let Some(process) = process else {
                 return false;
             };
@@ -254,14 +225,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn commit_exact_current_receive_removal(
         &mut self,
-        pid: &Pid,
         prepared: PreparedResidentReceiveRemoval,
     ) -> Option<DreamRef> {
-        assert!(
-            self.addresses_current(pid),
-            "a selected receive commit remains bound to the exact current resident"
-        );
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             let process = process.expect("the exact current resident remains installed");
             commit_prepared_resident_receive_removal_from(process, prepared)
         })
@@ -271,14 +237,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn commit_exact_current_fiber_receive_removal(
         &mut self,
-        pid: &Pid,
         prepared: PreparedResidentFiberReceiveRemoval,
     ) -> Option<DreamRef> {
-        assert!(
-            self.addresses_current(pid),
-            "a selected fiber receive commit remains bound to the exact current resident"
-        );
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             let process = process.expect("the exact current resident remains installed");
             commit_prepared_resident_fiber_receive_removal_from(process, prepared)
         })
@@ -293,14 +254,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn commit_exact_current_selected_mailbox_await(
         &mut self,
-        pid: &Pid,
         generation: core::num::NonZeroU64,
     ) -> Option<crate::SelectedMailboxAwaitCleanup> {
-        assert!(
-            self.addresses_current(pid),
-            "a selected mailbox-await commit remains bound to the exact resident"
-        );
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             let process = process.expect("the exact mailbox-await resident remains installed");
             let (cleanup, token) = process
                 .commit_selected_mailbox_await_terminal(generation)
@@ -317,14 +273,9 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn commit_exact_current_inet_control_forward(
         &mut self,
-        pid: &Pid,
         prepared: PreparedResidentInetControlForward,
     ) {
-        assert!(
-            self.addresses_current(pid),
-            "an inet mailbox commit remains bound to the exact current resident"
-        );
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             let process = process.expect("the exact inet old owner remains installed");
             commit_prepared_resident_receive_payload_from(process, prepared.removal);
         });
@@ -577,20 +528,13 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Reserve a receive marker slot at current watermarks on the current process.
-    pub fn reserve_exact_current_recv_marker(&mut self, pid: &Pid) -> Option<i64> {
-        self.write_process(pid, |process| {
-            process.and_then(|p| p.inbox.reserve_recv_marker())
-        })
+    pub fn reserve_exact_current_recv_marker(&mut self) -> Option<i64> {
+        self.write_current_process(|process| process.and_then(|p| p.inbox.reserve_recv_marker()))
     }
 
     /// Bind a reserved receive marker token to reference words on the current process.
-    pub fn bind_exact_current_recv_marker(
-        &mut self,
-        pid: &Pid,
-        token: i64,
-        ref_words: Option<[u32; 3]>,
-    ) {
-        self.write_process(pid, |process| {
+    pub fn bind_exact_current_recv_marker(&mut self, token: i64, ref_words: Option<[u32; 3]>) {
+        self.write_current_process(|process| {
             if let Some(process) = process {
                 process.inbox.bind_recv_marker(token, ref_words);
             }
@@ -598,12 +542,8 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Activate a bound receive marker on the current process.
-    pub fn use_exact_current_recv_marker(
-        &mut self,
-        pid: &Pid,
-        ref_words: Option<[u32; 3]>,
-    ) -> bool {
-        self.write_process(pid, |process| {
+    pub fn use_exact_current_recv_marker(&mut self, ref_words: Option<[u32; 3]>) -> bool {
+        self.write_current_process(|process| {
             process.is_some_and(|p| p.inbox.use_recv_marker(ref_words))
         })
     }
@@ -611,11 +551,10 @@ impl<'a> ResidentOps<'a> {
     /// Clear receive marker slots on the current process.
     pub fn clear_exact_current_recv_marker(
         &mut self,
-        pid: &Pid,
         ref_words: Option<[u32; 3]>,
         token: Option<i64>,
     ) {
-        self.write_process(pid, |process| {
+        self.write_current_process(|process| {
             if let Some(process) = process {
                 process.inbox.clear_recv_marker(ref_words, token);
             }

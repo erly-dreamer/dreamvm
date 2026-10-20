@@ -869,7 +869,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let pid = residents
                 .current_pid()
                 .expect("one current-resident operation retains its bound pid");
-            residents.commit_exact_current_selected_mailbox_await(pid, generation)
+            residents.commit_exact_current_selected_mailbox_await(generation)
         });
         let cleanup = cleanup.expect(
             "validated mailbox-await destination commits its exact generation after trace publication",

@@ -214,6 +214,20 @@ trait ResidentBackend: ResidentSemanticBackend {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     );
 
+    /// Visit the binding already validated by `validate_current`.
+    /// The key supports backends without a dedicated current projection.
+    fn visit_current(
+        &self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
+    );
+
+    fn visit_current_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
+    );
+
     fn identity_domain(&self) -> &VmIdentityDomain;
 
     fn atom_table(&self) -> &dreamvm_atom_table::AtomTable;
@@ -1057,7 +1071,15 @@ impl<'a> ResidentOps<'a> {
             .pid
             .local_parts(domain)
             .expect("a current resident pid must retain provenance for the exact resident VM");
-        visit_process_by_key_owned(backend, current.key, |seated| {
+        assert_eq!(
+            current.key.local_parts(domain),
+            Some(supplied_parts),
+            "a current resident key must qualify the supplied pid in the exact VM"
+        );
+        let mut visited = false;
+        backend.visit_current(current.key, &mut |seated| {
+            assert!(!visited, "one current resident binding visit");
+            visited = true;
             let seated =
                 seated.expect("a current resident key must resolve in the exact resident backend");
             let seated_parts = seated
@@ -1066,9 +1088,10 @@ impl<'a> ResidentOps<'a> {
                 .expect("a seated process must retain exact VM-local pid provenance");
             assert_eq!(
                 supplied_parts, seated_parts,
-                "a current resident pid and key must identify the same exact resident row"
+                "a current resident binding must identify the backend's current process"
             );
         });
+        assert!(visited, "a resident backend must invoke its visitor once");
     }
 
     fn with_backend<R>(
@@ -1101,6 +1124,36 @@ impl<'a> ResidentOps<'a> {
             _thread_bound: PhantomData,
         };
         run(&mut residents)
+    }
+
+    fn read_current_process<R>(
+        &self,
+        read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
+    ) -> R {
+        let Some(current) = self.current else {
+            return read(None);
+        };
+        let mut read = Some(read);
+        let mut output = None;
+        self.backend.visit_current(current.key, &mut |process| {
+            output = Some(read.take().expect("one current resident visit")(process));
+        });
+        output.expect("a resident backend must invoke its visitor once")
+    }
+
+    fn write_current_process<R>(
+        &mut self,
+        write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
+    ) -> R {
+        let Some(current) = self.current else {
+            return write(None);
+        };
+        let mut write = Some(write);
+        let mut output = None;
+        self.backend.visit_current_mut(current.key, &mut |process| {
+            output = Some(write.take().expect("one current resident visit")(process));
+        });
+        output.expect("a resident backend must invoke its visitor once")
     }
 
     #[inline]

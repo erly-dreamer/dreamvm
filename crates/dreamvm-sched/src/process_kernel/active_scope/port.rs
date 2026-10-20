@@ -231,7 +231,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let pid = residents
                 .current_pid()
                 .expect("one current-resident operation retains its bound pid");
-            residents.commit_exact_current_inet_control_forward(pid, forward.removal);
+            residents.commit_exact_current_inet_control_forward(forward.removal);
         });
         let target = pending.new_owner.clone();
         RunningResidentInetControlSettlement::Send(PendingResidentSend::inet_control_owned(
