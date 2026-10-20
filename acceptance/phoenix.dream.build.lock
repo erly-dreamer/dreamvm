@@ -1565,6 +1565,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",
+ "dreamvm-interp",
  "dreamvm-logging",
  "dreamvm-messaging",
  "dreamvm-nif",
@@ -1829,6 +1830,7 @@ dependencies = [
  "erly-etf",
  "erly-node-substrate",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
  "tokio",
 ]
