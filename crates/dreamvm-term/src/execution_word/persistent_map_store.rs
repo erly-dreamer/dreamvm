@@ -4196,6 +4196,19 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
+    pub(super) fn borrowed_map_store(
+        &self,
+        object: PreparedSemanticObject,
+    ) -> Result<Option<&'source PersistentMapStore>, PersistentMapRejection> {
+        match object {
+            PreparedSemanticObject::Map(SemanticMapLocation::Store(store)) => {
+                self.require_available_store(store)?;
+                Ok(Some(self.nested_store_edge(store)?.store()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn root_value_borrowed(
         &self,
     ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
@@ -4772,7 +4785,7 @@ fn scalar_equal(left: &SemanticScalar<'_>, right: &SemanticScalar<'_>) -> bool {
     }
 }
 
-fn compare_object_headers<Left, Right>(
+pub(super) fn compare_object_headers<Left, Right>(
     left_source: &Left,
     left_object: Left::Object,
     left: SemanticObjectHeader<'_>,
@@ -4880,7 +4893,7 @@ where
 }
 
 #[derive(Clone, Copy)]
-enum SemanticHashHeader {
+pub(super) enum SemanticHashHeader {
     Fun(u64),
     Tuple,
     NativeRecord(u64),
@@ -4888,7 +4901,7 @@ enum SemanticHashHeader {
     Map(usize),
 }
 
-fn hash_object_header<Source>(
+pub(super) fn hash_object_header<Source>(
     routing: &FixedMapKeyState,
     source: &Source,
     object: Source::Object,
@@ -4962,7 +4975,7 @@ where
     }
 }
 
-fn finish_semantic_object_hash(
+pub(super) fn finish_semantic_object_hash(
     routing: &FixedMapKeyState,
     header: SemanticHashHeader,
     children: &[u64],
@@ -8126,6 +8139,50 @@ impl PersistentSemanticPlan {
         Ok((plan, fragment_edges, nested_stores, dense_nested_schedule))
     }
 
+    /// Resolve a map pair through the immutable publication schedule while
+    /// retaining the actual root's borrowed backing and manifest authority.
+    pub(super) fn borrowed_fragment_map_pair(
+        &self,
+        root: &PersistentRoot,
+        object: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
+        let identity = root
+            .fragment_storage_identity()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let owner = *self
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        if self.fragment_bindings.get(owner).is_none_or(|binding| binding.identity() != identity) {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        let schedule = self
+            .fragment_owner_schedule_indices
+            .get(owner)
+            .copied()
+            .flatten()
+            .and_then(|index| self.fragment_schedules.get(index))
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if schedule.identity != identity {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        let view = FragmentMapScheduleView::from_canonical(schedule);
+        let map = view.map_index(object).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = view.order(map).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let physical = *view.pair_indices.get(
+            order.order_start.checked_add(index).ok_or(PersistentMapRejection::CounterOverflow)?
+        ).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let PersistentRootProjection::Fragment { backing, .. } = root.project()? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        backing.structural_map_projection(object)?.pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn prepared_source<'source>(
         &'source self,
         root: &'source PersistentRoot,
@@ -8609,6 +8666,17 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
 }
 
 impl PersistentSemanticForestRoot<'_> {
+    pub(super) fn borrowed_map_store(
+        &self,
+        object: PreparedSemanticObject,
+    ) -> Result<Option<&PersistentMapStore>, PersistentMapRejection> {
+        self.forest.source_for(self.root)?.borrowed_map_store(object)
+    }
+
+    pub(super) fn borrowed_plan(&self) -> &PersistentSemanticPlan {
+        &self.forest.plan
+    }
+
     pub(super) fn object_loader_field_value(
         &self,
         object: PreparedSemanticObject,
@@ -17465,6 +17533,12 @@ impl PersistentMapStore {
                 })
             }
         }
+    }
+
+    pub(super) fn borrowed_entries(
+        &self,
+    ) -> crate::otp_hamt::OtpHamtIter<'_, PersistentRoot, PersistentRoot> {
+        self.map.iter()
     }
 
     pub(super) fn borrowed_candidates(

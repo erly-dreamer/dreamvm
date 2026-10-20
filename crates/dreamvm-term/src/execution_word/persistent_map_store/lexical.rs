@@ -1147,6 +1147,14 @@ pub(in crate::execution_word) fn socket_persistent_field(
     object: SocketPersistentObject<'_>,
     index: usize,
 ) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
+    socket_persistent_field_with_plan(object, index, None)
+}
+
+pub(in crate::execution_word) fn socket_persistent_field_with_plan<'root>(
+    object: SocketPersistentObject<'root>,
+    index: usize,
+    plan: Option<&PersistentSemanticPlan>,
+) -> Result<SemanticValue<'root, SocketPersistentObject<'root>>, PersistentMapRejection> {
     match object {
         SocketPersistentObject::Map(store) => {
             let count = store.len();
@@ -1195,9 +1203,12 @@ pub(in crate::execution_word) fn socket_persistent_field(
             ) {
                 let map = backing.structural_map_projection(resolved)?;
                 let count = map.pair_count();
-                let pair = map
-                    .pair(if index < count { index } else { index - count })
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let pair_index = if index < count { index } else { index - count };
+                let pair = match plan {
+                    Some(plan) => plan.borrowed_fragment_map_pair(root, resolved, pair_index)?,
+                    None => map.pair(pair_index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                };
                 if index < count { pair.0 } else { pair.1 }
             } else if resolved.shape() == FragmentObjectShape::NativeRecord {
                 backing

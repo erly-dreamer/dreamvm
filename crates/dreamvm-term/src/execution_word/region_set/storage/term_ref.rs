@@ -2957,7 +2957,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         other: &RegionSetTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.semantic_equal(other, SemanticEquality::Exact)
+        self.exact_equal_synchronous(other)
     }
 
     /// Compare one resident root with one activated value using BEAM `=:=`.
@@ -2970,7 +2970,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        self.semantic_equal_activated(other, SemanticEquality::Exact)
+        self.exact_equal_activated_synchronous(other)
     }
 
     /// Compare two lexical resident roots with BEAM `==` semantics.

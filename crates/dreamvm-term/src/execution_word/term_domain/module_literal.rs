@@ -1161,6 +1161,18 @@ impl ActivatedModuleLiteralSelection<'_> {
     }
 }
 
+impl ActivatedModuleLiteralTermRef<'_> {
+    pub(in crate::execution_word) fn borrowed_exact_map_store(
+        &self,
+        object: PreparedSemanticObject,
+    ) -> Result<Option<(&PersistentMapStore, &super::super::persistent_map_store::PersistentSemanticPlan)>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(source.borrowed_map_store(object)?.map(|store| (store, source.borrowed_plan())))
+    }
+}
+
 impl ExactMapKeySemanticSource for ActivatedModuleLiteralTermRef<'_> {
     type Object = PreparedSemanticObject;
 
