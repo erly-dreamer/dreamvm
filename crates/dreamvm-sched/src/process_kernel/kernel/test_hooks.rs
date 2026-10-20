@@ -338,6 +338,23 @@ impl ProcessKernel {
         requester: &DreamPid,
         request_id: i64,
     ) -> bool {
+        self.test_request_gc(
+            target,
+            requester,
+            request_id,
+            dreamvm_process::GcRequest::Major,
+        )
+    }
+
+    /// Stage either real collection mode through the selected system task.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_request_gc(
+        &mut self,
+        target: &DreamPid,
+        requester: &DreamPid,
+        request_id: i64,
+        mode: dreamvm_process::GcRequest,
+    ) -> bool {
         let route = self
             .state
             .prepare_resident_delivery_route(target)
@@ -354,9 +371,7 @@ impl ProcessKernel {
             .prepare_system_task(
                 roots,
                 requester.clone(),
-                SystemTaskKind::GarbageCollect {
-                    mode: dreamvm_process::GcRequest::Major,
-                },
+                SystemTaskKind::GarbageCollect { mode },
                 None,
             )
             .expect("prepare selected test GC request");

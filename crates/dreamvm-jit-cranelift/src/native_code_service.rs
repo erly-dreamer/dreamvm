@@ -6729,7 +6729,7 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     fn real_scheduler_opaque_parent_term(
         native_capacity: Option<usize>,
-        collect: bool,
+        collect: Option<dreamvm_process::GcRequest>,
     ) -> execution_word_invocation::observation::Counts {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
@@ -6788,10 +6788,10 @@ mod tests {
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original runtime process");
         execution_word_invocation::observation::begin(source, native_capacity.unwrap_or(256));
-        if collect {
+        if let Some(mode) = collect {
             // Actual schedule tracing requires a physical boundary at each
             // reduction turn, so the first retained parent cannot disappear
-            // inside a quiet refill before the major-GC request is posted.
+            // inside a quiet refill before the GC request is posted.
             scheduler
                 .test_with_resident_mut_preserving_membership(&pid, |process| {
                     process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
@@ -6823,8 +6823,18 @@ mod tests {
                 wedge.contains("callers=rec_hold:hold/2 <- rec_hold:hold/2"),
                 "stopped diagnostic renders frozen native parents before canonical callers: {wedge}"
             );
+            let heap_before = scheduler
+                .test_selected_process_heap_observation(&pid)
+                .expect("the frozen parent belongs to the selected process heap");
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
-            assert!(scheduler.test_request_major_gc(&pid, &pid, 97003));
+            match mode {
+                dreamvm_process::GcRequest::Major => {
+                    assert!(scheduler.test_request_major_gc(&pid, &pid, 97003));
+                }
+                dreamvm_process::GcRequest::Minor => {
+                    assert!(scheduler.test_request_minor_gc(&pid, &pid, 97004));
+                }
+            }
             let mut collected = false;
             for _ in 0..1000 {
                 scheduler.run_one();
@@ -6842,12 +6852,21 @@ mod tests {
                 collected,
                 "the original complete root inventory is collected"
             );
+            let heap_after = scheduler
+                .test_selected_process_heap_observation(&pid)
+                .expect("the collected process remains seated");
+            if mode == dreamvm_process::GcRequest::Minor {
+                assert!(
+                    heap_after.minor_gcs > heap_before.minor_gcs,
+                    "the requested pass is a minor collection, not a full sweep"
+                );
+            }
             let rewritten_parent = scheduler
                 .test_frozen_native_integer_parent_word(&pid)
                 .expect("moving GC preserves the frozen bank before native reentry");
             assert_ne!(
                 rewritten_parent, frozen_parent,
-                "major GC rewrites the actual opaque parent slot while native control is frozen"
+                "moving GC rewrites the actual opaque parent slot while native control is frozen"
             );
         }
         for _ in 0..10000 {
@@ -7087,7 +7106,18 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_opaque_parent_survives_yield_and_major_gc() {
-        let counts = real_scheduler_opaque_parent_term(Some(4096), true);
+        let counts =
+            real_scheduler_opaque_parent_term(Some(4096), Some(dreamvm_process::GcRequest::Major));
+        assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
+        assert_eq!(counts.exits[4], 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_opaque_parent_survives_yield_and_minor_gc() {
+        let counts =
+            real_scheduler_opaque_parent_term(Some(4096), Some(dreamvm_process::GcRequest::Minor));
         assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
         assert_eq!(counts.exits[4], 0);
     }
@@ -7096,13 +7126,13 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_opaque_parent_capacity_deopt_matches_interpreter() {
-        let counts = real_scheduler_opaque_parent_term(Some(1), false);
+        let counts = real_scheduler_opaque_parent_term(Some(1), None);
         assert!(
             counts.calls > 0 && counts.exits[3] > 0,
             "actual capacity deopt: {counts:?}"
         );
         assert_eq!(counts.exits[4], 0);
-        let interpreter = real_scheduler_opaque_parent_term(None, false);
+        let interpreter = real_scheduler_opaque_parent_term(None, None);
         assert_eq!(
             interpreter.calls, 0,
             "the independent control executes no native text"

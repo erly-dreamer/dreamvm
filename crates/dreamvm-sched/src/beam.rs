@@ -5077,6 +5077,24 @@ impl Scheduler {
             .test_request_major_gc(target, requester, request_id)
     }
 
+    /// Submit a minor collection through the selected system-task protocol.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_request_minor_gc(
+        &mut self,
+        target: &DreamPid,
+        requester: &DreamPid,
+        request_id: i64,
+    ) -> bool {
+        self.claim_test_resident_home();
+        self.kernel.test_request_gc(
+            target,
+            requester,
+            request_id,
+            dreamvm_process::GcRequest::Minor,
+        )
+    }
+
     /// Publish an owned test message through selected destination ingress.
     ///
     /// This uses a system-message source and preserves the receiver's current

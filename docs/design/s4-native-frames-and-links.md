@@ -198,6 +198,9 @@ word change when GC moves the value, and checks the returned value. The
 process-owned bank supplies those roots without publishing interpreter
 parents at each yield. The real debugger fixture also asserts that its
 requester encounters a frozen bank before asking for frame observations.
+The companion minor-GC fixture uses the selected system-task request,
+observes a completed minor pass through the heap's minor counter, and
+checks the same frozen-parent rewrite before native resume.
 
 **Physical owner and live extents.** Keep the bank with the existing
 `ProcessImpl::native_local_call` state. Allocate it lazily for an admitted
