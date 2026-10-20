@@ -4877,6 +4877,9 @@ mod tests {
                         DeferredMessageBuildDisposition::Complete { message_count } => {
                             TestDisposition::Complete(message_count)
                         }
+                        DeferredMessageBuildDisposition::CompleteSignal { .. } => {
+                            unreachable!("a socket builder publishes data messages, not signals")
+                        }
                     },
                 }
             }

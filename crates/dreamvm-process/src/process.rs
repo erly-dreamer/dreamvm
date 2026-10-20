@@ -9087,6 +9087,36 @@ impl Process {
         None
     }
 
+    /// Withdraw only a source-free owned-input builder for one lexical build.
+    /// Its original object returns on refusal or leaves through postlease retirement.
+    #[doc(hidden)]
+    pub fn take_owned_deferred_message_builder(
+        &mut self,
+        id: u64,
+    ) -> Option<Box<dyn DeferredMessageBuilder>> {
+        let builders = &mut self.rare.as_deref_mut()?.deferred_message_builders;
+        let builder = builders.get(&id)?;
+        if builder.owned_inputs().is_none() || builder.term_root_count() != 0 {
+            return None;
+        }
+        builders.remove(&id)
+    }
+
+    /// Restore the exact original input without allocating or repeating preparation.
+    #[doc(hidden)]
+    pub fn restore_owned_deferred_message_builder(
+        &mut self,
+        id: u64,
+        builder: Box<dyn DeferredMessageBuilder>,
+    ) {
+        assert!(
+            self.rare_mut()
+                .deferred_message_builders
+                .insert(id, builder)
+                .is_none()
+        );
+    }
+
     /// Publish one committed yielded slice into its private partial-root slot.
     #[doc(hidden)]
     pub fn commit_selected_deferred_message_yield(
@@ -9110,7 +9140,11 @@ impl Process {
     /// Complete one selected deferred publication after the inbox atomically
     /// replaced its retained placeholder.
     #[doc(hidden)]
-    pub fn finish_selected_deferred_message_builder(&mut self, id: u64, reductions: u32) {
+    pub fn finish_selected_deferred_message_builder(
+        &mut self,
+        id: u64,
+        reductions: u32,
+    ) -> Box<dyn DeferredMessageBuilder> {
         let removed = self
             .rare_opt_mut()
             .and_then(|rare| rare.deferred_message_builders.remove(&id));
@@ -9119,6 +9153,7 @@ impl Process {
             "completion retires its exact deferred builder"
         );
         self.reductions = self.reductions.saturating_add(u64::from(reductions));
+        removed.expect("a completed deferred builder retains its original source")
     }
 
     /// Whether this process owns unfinished mailbox construction.

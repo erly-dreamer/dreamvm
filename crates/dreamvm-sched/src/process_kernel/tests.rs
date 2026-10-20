@@ -9116,7 +9116,8 @@ fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
     assert!(matches!(
         kernel.drive_selected_deferred_message(&pid),
         DeferredMessageSliceOutcome::Installed {
-            retirement_incident: false
+            retirement_incident: false,
+            ..
         }
     ));
     kernel
@@ -9232,7 +9233,8 @@ fn taskless_http_delivery_roots_partial_charlist_in_both_queue_modes() {
         assert!(matches!(
             kernel.drive_selected_deferred_message(&pid),
             DeferredMessageSliceOutcome::Installed {
-                retirement_incident: false
+                retirement_incident: false,
+                ..
             }
         ));
         kernel

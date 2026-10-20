@@ -1994,6 +1994,9 @@ pub enum DeferredMessageBuildDisposition {
         /// Exact number of adjacent ordinary messages in the tuple.
         message_count: usize,
     },
+    /// One converted signal message, optionally followed by its owned token
+    /// label in the same result tuple. The label is never another message.
+    CompleteSignal { has_trace_label: bool },
 }
 
 impl PreparedDeferredMessageBuild {
@@ -2046,6 +2049,13 @@ impl PreparedDeferredMessageBuild {
 /// original builder, including its slice progress, moves without reconstruction.
 #[doc(hidden)]
 pub trait DeferredMessageBuilder: Send + 'static {
+    /// Original immutable sources for a deferred staged signal. These are not
+    /// resident roots. The selected consumer retains this exact builder until
+    /// heap and resident loans end, including rejection and cancellation.
+    fn owned_inputs(&self) -> Option<&[dreamvm_term::OwnedTerm]> {
+        None
+    }
+
     /// Prepare one bounded selected construction slice without changing the
     /// retained source or any resident root.
     fn prepare_selected(

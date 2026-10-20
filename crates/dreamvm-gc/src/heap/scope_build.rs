@@ -1551,102 +1551,14 @@ impl ProcessTermScope<'_> {
     where
         Resolve: AtomResolver<Error = ResolveError>,
     {
-        self.prepare_borrowed_owned_term_term_build_with_root_map(
-            lease,
-            owned,
-            plan,
-            resolve_atom,
-            None,
-            build,
-        )
-    }
-
-    /// Prepare resident roots followed by borrowed owned roles in the same
-    /// original import transaction. The caller retains the owned input cohort
-    /// through destination restoration, including refusal and unwind.
-    ///
-    /// # Errors
-    /// Returns the ordinary domain, source, plan, or inventory refusal before
-    /// any destination publication.
-    #[doc(hidden)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the mixed transaction retains both source cohorts and its actual inventory"
-    )]
-    pub fn prepare_borrowed_owned_term_term_build_with_roots<
-        'heap,
-        'roots,
-        InventoryError,
-        Resolve,
-        ResolveError,
-    >(
-        &'heap mut self,
-        lease: &'heap SchedulerTermLease,
-        owned: &[OwnedTerm],
-        plan: PreparedTermBuildPlan,
-        resolve_atom: Resolve,
-        root_map: TermBuildRootMap,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots>,
-        ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
-    >
-    where
-        Resolve: AtomResolver<Error = ResolveError>,
-    {
-        self.prepare_borrowed_owned_term_term_build_with_root_map(
-            lease,
-            owned,
-            plan,
-            resolve_atom,
-            Some(root_map),
-            build,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one implementation prepares the actual imported-only or mixed root binding"
-    )]
-    fn prepare_borrowed_owned_term_term_build_with_root_map<
-        'heap,
-        'roots,
-        InventoryError,
-        Resolve,
-        ResolveError,
-    >(
-        &'heap mut self,
-        lease: &'heap SchedulerTermLease,
-        owned: &[OwnedTerm],
-        plan: PreparedTermBuildPlan,
-        resolve_atom: Resolve,
-        root_map: Option<TermBuildRootMap>,
-        build: impl for<'scan> FnOnce(
-            &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
-    ) -> Result<
-        ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots>,
-        ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError>,
-    >
-    where
-        Resolve: AtomResolver<Error = ResolveError>,
-    {
         let identity = self
             .region
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain)?;
-        let prepared = match root_map {
-            Some(root_map) => plan.prepare_same_vm_owned_term_term_build_borrowed_with_roots(
-                owned,
-                resolve_atom,
-                root_map,
-            ),
-            None => plan.prepare_borrowed_owned_term_term_build(owned, resolve_atom),
-        }
-        .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
+        let prepared = plan
+            .prepare_borrowed_owned_term_term_build(owned, resolve_atom)
+            .map_err(ProcessRegionOwnedTermTermBuildPreparationFailure::Build)?;
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)

@@ -951,7 +951,7 @@ impl ProcessKernel {
             return DeferredMessageSliceOutcome::Absent;
         };
         let atom_table = Arc::clone(&self.atom_table);
-        match kind {
+        let outcome = match kind {
             ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
                 let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
                     return DeferredMessageSliceOutcome::Retry;
@@ -1080,6 +1080,24 @@ impl ProcessKernel {
             ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
                 DeferredMessageSliceOutcome::Retry
             }
+        };
+        match outcome {
+            DeferredMessageSliceOutcome::Installed {
+                mut retirement_incident,
+                retired,
+            } => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired)))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    retirement_incident = true;
+                }
+                DeferredMessageSliceOutcome::Installed {
+                    retirement_incident,
+                    retired: None,
+                }
+            }
+            other => other,
         }
     }
 
@@ -2435,6 +2453,7 @@ impl ProcessKernel {
                 }
                 | DeferredMessageSliceOutcome::Installed {
                     retirement_incident,
+                    ..
                 } => {
                     progressed = true;
                     if retirement_incident {

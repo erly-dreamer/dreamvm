@@ -2365,8 +2365,13 @@ pub(crate) struct RunningRootInventory<'roots> {
 pub(crate) enum DeferredMessageSliceOutcome {
     Absent,
     Retry,
-    Yielded { retirement_incident: bool },
-    Installed { retirement_incident: bool },
+    Yielded {
+        retirement_incident: bool,
+    },
+    Installed {
+        retirement_incident: bool,
+        retired: Option<Box<dyn dreamvm_error::DeferredMessageBuilder>>,
+    },
 }
 
 /// Result of one bounded process-owned signal-fold message build.
@@ -2538,6 +2543,37 @@ fn build_deferred_message_slice<'roots>(
     Ok((built, retirement_incident))
 }
 
+fn build_owned_deferred_message_slice<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    plan: dreamvm_term::PreparedTermBuildPlan,
+    owned: &[dreamvm_term::OwnedTerm],
+    admit: impl FnOnce(
+        &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError>,
+) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope
+        .prepare_borrowed_owned_term_term_build(
+            term_lease,
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            |admission| {
+                let inventory = admit(admission).map_err(|_| ())?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero);
+                Ok::<_, ()>(roots)
+            },
+        )
+        .map_err(|_| ())?;
+    let commit = prepared.install().map_err(|_| ())?;
+    let (built, _, _, incident) = commit.into_parts();
+    drop(retained_zero_roots);
+    Ok((built, incident))
+}
+
 fn drive_deferred_message_slice(
     scope: RootScope<'_>,
     root_plan: RootCountPlan,
@@ -2563,15 +2599,35 @@ fn drive_deferred_message_slice(
         return DeferredMessageSliceOutcome::Retry;
     };
     let (plan, local_roots, reductions, disposition) = prepared.into_parts();
-    let Ok(root_map) = root_plan.deferred_message_term_build_root_map(builder_offset, local_roots)
-    else {
+    let mut owned_builder = process.take_owned_deferred_message_builder(id);
+    if owned_builder.is_some()
+        && matches!(
+            disposition,
+            dreamvm_error::DeferredMessageBuildDisposition::Yielded
+        )
+    {
+        process.restore_owned_deferred_message_builder(
+            id,
+            owned_builder
+                .take()
+                .expect("the owned input remains intact"),
+        );
         return DeferredMessageSliceOutcome::Retry;
+    }
+    let root_map = if owned_builder.is_some() {
+        None
+    } else {
+        match root_plan.deferred_message_term_build_root_map(builder_offset, local_roots) {
+            Ok(map) => Some(map),
+            Err(_) => return DeferredMessageSliceOutcome::Retry,
+        }
     };
     let message_count = match disposition {
         dreamvm_error::DeferredMessageBuildDisposition::Yielded => None,
         dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
             Some(message_count)
         }
+        dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. } => Some(1),
     };
     let mut publication = match message_count {
         None => None,
@@ -2581,28 +2637,65 @@ fn drive_deferred_message_slice(
                 .reserve_deferred_message_publication(index, id, message_count)
             {
                 Ok(publication) => Some(publication),
-                Err(()) => return DeferredMessageSliceOutcome::Retry,
+                Err(()) => {
+                    if let Some(builder) = owned_builder.take() {
+                        process.restore_owned_deferred_message_builder(id, builder);
+                    }
+                    return DeferredMessageSliceOutcome::Retry;
+                }
             }
         }
     };
-    let build_scope = RootScope {
-        process: ProcessRootScope {
-            process: &mut *process,
-        },
-        execution,
-        table,
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let build_scope = RootScope {
+            process: ProcessRootScope {
+                process: &mut *process,
+            },
+            execution,
+            table,
+        };
+        if let Some(builder) = &owned_builder {
+            build_owned_deferred_message_slice(
+                heap_scope,
+                term_lease,
+                atom_table,
+                plan,
+                builder
+                    .owned_inputs()
+                    .expect("the withdrawn builder retains its owned roles"),
+                |admission| RootInventory::admit(build_scope, root_plan, admission),
+            )
+        } else {
+            build_deferred_message_slice(
+                heap_scope,
+                term_lease,
+                atom_table,
+                plan,
+                root_map.expect("resident-input builders retain their exact root map"),
+                |admission| RootInventory::admit(build_scope, root_plan, admission),
+            )
+        }
+    }));
+    let built = match built {
+        Ok(result) => result,
+        Err(incident) => {
+            if let Some(builder) = owned_builder.take() {
+                process.restore_owned_deferred_message_builder(id, builder);
+            }
+            if let Some(publication) = publication.take() {
+                let _ = process
+                    .inbox
+                    .cancel_deferred_message_publication(publication);
+            }
+            std::panic::resume_unwind(incident);
+        }
     };
-    let built = build_deferred_message_slice(
-        heap_scope,
-        term_lease,
-        atom_table,
-        plan,
-        root_map,
-        |admission| RootInventory::admit(build_scope, root_plan, admission),
-    );
     let (built, retirement_incident) = match built {
         Ok(built) => built,
         Err(()) => {
+            if let Some(builder) = owned_builder.take() {
+                process.restore_owned_deferred_message_builder(id, builder);
+            }
             if let Some(publication) = publication.take() {
                 let _ = process
                     .inbox
@@ -2618,7 +2711,17 @@ fn drive_deferred_message_slice(
                 retirement_incident,
             }
         }
-        dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
+        dreamvm_error::DeferredMessageBuildDisposition::Complete { .. }
+        | dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. } => {
+            let message_count = match disposition {
+                dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
+                    message_count
+                }
+                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
+                    has_trace_label,
+                } => 1 + usize::from(has_trace_label),
+                _ => unreachable!(),
+            };
             let mut messages = [heap_scope.nil(); 2];
             if heap_scope
                 .unpack_built_tuple_into_slice(built, &mut messages[..message_count])
@@ -2632,9 +2735,15 @@ fn drive_deferred_message_slice(
                     .expect("a complete deferred slice reserved publication"),
                 &messages[..message_count],
             );
-            process.finish_selected_deferred_message_builder(id, reductions);
+            let retired = if let Some(builder) = owned_builder.take() {
+                process.reductions = process.reductions.saturating_add(u64::from(reductions));
+                builder
+            } else {
+                process.finish_selected_deferred_message_builder(id, reductions)
+            };
             DeferredMessageSliceOutcome::Installed {
                 retirement_incident,
+                retired: Some(retired),
             }
         }
     }
