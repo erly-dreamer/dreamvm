@@ -437,29 +437,9 @@ impl ResidentBinaryMatchSource<'_> {
         if bit_len > self.bits_remaining() {
             return None;
         }
-        #[cfg(dreamvm_resident_binary_reader_candidate)]
-        if bit_len <= 64 {
-            let magnitude = self.fixed_width_unsigned_at(self.bit_position, bit_len, flags)?;
-            let value = if flags.signed && bit_len != 0 && magnitude & (1_u64 << (bit_len - 1)) != 0
-            {
-                i128::from(magnitude) - (1_i128 << bit_len)
-            } else {
-                i128::from(magnitude)
-            };
-            let result = if (i128::from(crate::execution_word::SMALL_MIN)
-                ..=i128::from(crate::execution_word::SMALL_MAX))
-                .contains(&value)
-            {
-                PreparedResidentBinaryMatchValue::Small(value as i64)
-            } else {
-                PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(value))
-            };
-            self.bit_position += bit_len;
-            return Some(result);
-        }
-        // Only unsigned big-endian fields guaranteed to fit the canonical
-        // small range use this scalar path. All other shapes retain the
-        // original arbitrary-width and endian conversion below.
+        // Keep the established unsigned big-endian path ahead of the
+        // generalized reader. It folds aligned whole-byte fields directly
+        // from the backing slice and covers the canonical small range.
         let small_bits = u64::from((crate::execution_word::SMALL_MAX as u64).ilog2() + 1);
         if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
             let absolute = self.backing_bit_start().checked_add(self.bit_position)?;
@@ -484,6 +464,25 @@ impl ResidentBinaryMatchSource<'_> {
             };
             self.bit_position += bit_len;
             return Some(PreparedResidentBinaryMatchValue::Small(magnitude as i64));
+        }
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        if bit_len != 0 && bit_len <= 64 {
+            let magnitude = self.fixed_width_unsigned_at(self.bit_position, bit_len, flags)?;
+            let value = if flags.signed && magnitude & (1_u64 << (bit_len - 1)) != 0 {
+                i128::from(magnitude) - (1_i128 << bit_len)
+            } else {
+                i128::from(magnitude)
+            };
+            let result = if (i128::from(crate::execution_word::SMALL_MIN)
+                ..=i128::from(crate::execution_word::SMALL_MAX))
+                .contains(&value)
+            {
+                PreparedResidentBinaryMatchValue::Small(value as i64)
+            } else {
+                PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(value))
+            };
+            self.bit_position += bit_len;
+            return Some(result);
         }
         if bit_len == 0 {
             return Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
