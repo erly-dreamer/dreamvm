@@ -140,6 +140,11 @@ thread_local! {
     };
 }
 
+#[cfg(test)]
+thread_local! {
+    static PANIC_BEFORE_HALTED_CLOSE_CLAIM: Cell<bool> = const { Cell::new(false) };
+}
+
 use crate::process::{PendingInternalSystemTask, PreparedResidentSeqTraceExit, ProcessAdmission};
 use crate::process_services::{self, ProcessServices};
 use crate::resident_owner::ResidentOwner;
@@ -13609,28 +13614,9 @@ impl RuntimePidPublication {
         self.phase
     }
 
-    /// Attempt the final directory publication.
-    ///
-    /// This is the sole source-guarded L6/L7 publication call. False leaves
-    /// this token armed so concrete L7 rollback completes first.
-    #[doc(hidden)]
-    pub fn try_publish(&mut self) -> bool {
-        self.reservation.try_publish()
-    }
-
-    /// Check source eligibility under the original live-directory shard loan.
-    ///
-    /// The predicate may inspect inert publication cells and commit already
-    /// reserved placement. It must not allocate, acquire another lock, retire
-    /// sources, or invoke user code. Declining preserves the private process,
-    /// directory generation and `+P` reservation for a source refresh.
-    #[doc(hidden)]
-    pub fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
-        self.reservation.try_publish_if(ready)
-    }
-
     /// Publish only while the source predicate remains true and install the
     /// minted generation into its resident in the same admission closure.
+    /// Declining leaves publication and its rollback owners private.
     #[doc(hidden)]
     pub fn try_publish_if_with_claim(
         &mut self,
@@ -13640,31 +13626,18 @@ impl RuntimePidPublication {
         self.reservation.try_publish_if_with_claim(ready, commit)
     }
 
-    /// Publish an allocation-complete resident and its prepared parent edges
-    /// under the same original lifecycle publication loan. The borrowed commit
-    /// runs only after exact PID publication succeeds, and may not allocate,
-    /// retire sources, invoke user callbacks, or acquire lifecycle admission.
-    /// None denotes lifecycle takeover; Some(false) denotes stale private
-    /// publication. Both leave rollback authority and borrowed sources intact.
-    #[doc(hidden)]
-    pub fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
-        self.reservation.try_publish_with(commit)
-    }
-
     /// Publish and transfer the sole generation claim to the installed seat
-    /// within the original birth admission closure.
+    /// within the original birth admission closure. The callback must install
+    /// the claim before publishing any other prepared effects. It must not
+    /// allocate, acquire lifecycle admission, retire sources or invoke user code.
+    /// `None` denotes lifecycle takeover; `Some(false)` denotes stale private
+    /// publication. Either refusal retains the original rollback owners.
     #[doc(hidden)]
     pub fn try_publish_with_claim(
         &mut self,
         commit: &mut impl FnMut(crate::ResidentGenerationClaim),
     ) -> Option<bool> {
         self.reservation.try_publish_with_claim(commit)
-    }
-
-    /// Take the claim after a plain or predicate-guarded publication.
-    #[doc(hidden)]
-    pub fn take_published_generation_claim(&mut self) -> Option<crate::ResidentGenerationClaim> {
-        self.reservation.take_published_generation_claim()
     }
 
     /// Move the exact published birth admission into its original completion.
@@ -16430,27 +16403,35 @@ pub fn remove_process_halted(
 
     // Drain alias_table entries owned by the halting process (same reason
     // as in exit_process: prevents stale dead-pid entries accumulating).
-    let generation_claim = owner
-        .with_resident_mut(&exact_pid, Process::take_generation_claim)
-        .flatten()
-        .expect("a halted resident owns its published generation");
-    let (abandoned_callers, closing_pid) = {
-        let mut aliases = owner
-            .state()
-            .alias_table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let callers = aliases.take_channel_monitors(&exact_pid);
-        aliases.remove_owned_by(&exact_pid);
-        // See `exit_process`: this lock pairing closes the registration vs
-        // exit race. Halt does not deliver DOWN, so dropping these senders
-        // makes callers observe VM closure instead of a fabricated reason.
-        let closing = owner
-            .state()
-            .pid_directory
-            .claim_resident_close_for_vm_halt(generation_claim, &exact_pid);
-        (callers, closing)
-    };
+    let (abandoned_callers, closing_pid) = owner
+        .with_resident_and_state_mut(&exact_pid, |state, process| {
+            let mut aliases = state
+                .alias_table
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Keep the alias census frozen while admitting every caller seat.
+            // An allocation failure or unwind still leaves the unique claim
+            // in the physical process and leaves all channel aliases installed.
+            let mut callers = Vec::with_capacity(aliases.channel_monitor_count(&exact_pid));
+            #[cfg(test)]
+            PANIC_BEFORE_HALTED_CLOSE_CLAIM.with(|fault| {
+                if fault.replace(false) {
+                    panic!("injected halted-close preparation unwind");
+                }
+            });
+            let generation_claim = process
+                .take_generation_claim()
+                .expect("a halted resident owns its published generation");
+            aliases.take_channel_monitors_into(&exact_pid, &mut callers);
+            aliases.remove_owned_by(&exact_pid);
+            // The lock pairing closes registration versus halt. Every caller
+            // seat exists before claim consumption; this tail cannot allocate.
+            let closing = state
+                .pid_directory
+                .claim_resident_close_for_vm_halt(generation_claim, &exact_pid);
+            (callers, closing)
+        })
+        .expect("a halted resident closes under its exact physical owner");
 
     // Unregister any name held by the halting process. After the live-set
     // removal above, for the reason `exit_process` spells out.
@@ -16622,6 +16603,67 @@ mod selected_tests {
     /// Take one category of the claim, unwrapped from its stamps.
     fn claimed<T>(category: impl Iterator<Item = Stamped<T>>) -> Vec<T> {
         category.map(Stamped::into_entry).collect()
+    }
+
+    #[test]
+    fn halted_close_preparation_unwind_preserves_claim_and_monitored_callers() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let target = table
+            .reserve_direct_process(SpawnOpts::default())
+            .expect("reserve halted target")
+            .publish(&mut table);
+        let alias = table
+            .identity_domain()
+            .mint_ref([617, 0, 0])
+            .expect("one monitored caller alias");
+        table
+            .insert_monitored_channel_alias(
+                alias.clone(),
+                target.clone(),
+                CompletionSender::new_owned(drop),
+            )
+            .expect("the live target accepts its monitored caller");
+        let directory = table.pid_directory_handle();
+        let generation = directory
+            .directory_generation(&target)
+            .expect("live generation");
+        PANIC_BEFORE_HALTED_CLOSE_CLAIM.with(|fault| fault.set(true));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.remove_process_halted(&target);
+        }));
+        assert!(outcome.is_err());
+        let process = table
+            .get(&target)
+            .expect("preparation leaves the body seated");
+        assert_eq!(
+            process
+                .generation_claim()
+                .expect("preparation retains the claim")
+                .generation(),
+            generation
+        );
+        assert_eq!(directory.directory_generation(&target), Some(generation));
+        assert_eq!(
+            table
+                .state
+                .alias_table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .channel_monitor_count(&target),
+            1
+        );
+        table.remove_process_halted(&target);
+        assert!(table.get(&target).is_none());
+        assert!(directory.directory_generation(&target).is_none());
+        assert_eq!(
+            table
+                .state
+                .alias_table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .channel_monitor_count(&target),
+            0
+        );
     }
 
     #[test]

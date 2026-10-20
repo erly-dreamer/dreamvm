@@ -13398,11 +13398,12 @@ mod tests {
             #[cfg(not(feature = "beam"))]
             let execution = ResidentExecution::Active(ActiveExecution::Taskless);
             let mut body = ResidentBody::new(process, heap, execution);
-            assert!(publication.try_publish());
-            let claim = publication
-                .take_published_generation_claim()
-                .expect("fixture publication owns its generation");
-            body.process.install_generation_claim(claim);
+            assert_eq!(
+                publication.try_publish_with_claim(&mut |claim| {
+                    body.process.install_generation_claim(claim);
+                }),
+                Some(true)
+            );
             (pid, generation, body)
         }
 
@@ -14537,7 +14538,12 @@ mod tests {
             .expect("the matching private seat preflights");
         let resident = seat.install();
         publication.corrupt_private_publication_for_test();
-        assert!(!publication.try_publish());
+        assert_eq!(
+            publication.try_publish_with_claim(&mut |_| {
+                panic!("a refused publication cannot transfer a generation claim");
+            }),
+            Some(false)
+        );
         drop(resident);
         assert_eq!(store.stopped_len(), 0);
         assert!(store.arena.is_empty());

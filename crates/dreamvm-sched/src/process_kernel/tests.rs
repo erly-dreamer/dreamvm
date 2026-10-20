@@ -3563,8 +3563,7 @@ fn seat_runtime_resident(
         )
         .expect("the matching runtime seat preflights");
     let resident = seat.install();
-    assert!(publication.try_publish());
-    let _ = resident.commit();
+    assert!(resident.try_publish(&mut publication));
     pid
 }
 

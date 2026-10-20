@@ -484,9 +484,12 @@ visible half starts:
   matching `RuntimePidPublication`, and answers `RuntimeAdmissionMismatch`
   otherwise. `prepare_beam_child` preflights the parent mutation for a linked
   child while both halves are still private.
-- `RuntimePidPublication` performs the final directory publication. It stays
-  armed when `try_publish` fails, so the caller can roll back concrete seats
-  before the token drops the private cell and restores `+P`.
+- `RuntimePidPublication` performs the final directory publication only with
+  a callback that receives the unique generation claim. The callback installs
+  that claim in the physical resident before publishing other prepared effects.
+  Refusal leaves publication armed so concrete seats roll back before the
+  private cell and `+P` reservation retire. There is no public plain-publication
+  or later optional claim-take path.
 - `PreparedRuntimeInitialRoute` splits initial-route publication into
   prevalidation and an infallible tail, so a resident can adopt its route epoch
   before the directory route becomes visible. An interrupted publication that
@@ -499,6 +502,10 @@ visible half starts:
   performs alias and registered-name cleanup, and returns `ResidentStateClose`
   carrying the claim plus the detached off-VM callers to notify after resident
   effects are folded.
+  Halt likewise holds the alias write lock while reserving its complete caller
+  vector, then takes the physical process's generation claim and drains aliases
+  in the allocation-free closing tail. A preparation unwind leaves the claim
+  and monitored caller registrations with their original owners.
 - `ResidentRetirement` joins the exact PID selected by a common exit or halt
   walk to its `ResidentCloseClaim`. It grants no resident lookup or removal.
   The physical owner must consume it through the table row or exact
