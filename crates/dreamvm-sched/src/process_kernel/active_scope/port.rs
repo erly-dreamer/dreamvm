@@ -228,9 +228,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         self.with_resident_ops(heap_scope, |residents| {
-            let pid = residents
-                .current_pid()
-                .expect("one current-resident operation retains its bound pid");
             residents.commit_exact_current_inet_control_forward(forward.removal);
         });
         let target = pending.new_owner.clone();

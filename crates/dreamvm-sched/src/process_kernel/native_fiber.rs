@@ -4250,9 +4250,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         let timer = self.with_resident_ops(heap_scope, |residents| {
-            let pid = residents
-                .current_pid()
-                .expect("one current-resident operation retains its bound pid");
             residents.commit_exact_current_fiber_receive_removal(removal)
         });
         if let Some(timer) = timer {

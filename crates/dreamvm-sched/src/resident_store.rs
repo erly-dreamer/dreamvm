@@ -5460,12 +5460,13 @@ impl ResidentStore {
         else {
             return Ok(None);
         };
-        self.writable_address_by_resident_key(key)
+        self.writable_address_by_resident_key_with_runtime(key, runtime_owner)
     }
 
-    fn writable_address_by_resident_key(
+    fn writable_address_by_resident_key_with_runtime(
         &self,
         key: ResidentKey,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
