@@ -2920,6 +2920,7 @@ fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
                         state: &mut kernel.state,
                         residents: ResidentAccess::Current(resident),
                         current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                        pending_selected_timer_delivery: None,
                     };
                     exercise(&mut context);
                 })
@@ -2930,6 +2931,7 @@ fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
                 state: &mut kernel.state,
                 residents: ResidentAccess::Unleased(&mut kernel.residents),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             exercise(&mut context);
         }
@@ -2959,6 +2961,7 @@ fn selected_monitor_projects_two_noncurrent_peer_endpoints() {
                 state: &mut kernel.state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             assert!(
                 context
@@ -3361,6 +3364,7 @@ fn selected_exit_releases_both_suspend_directions_and_preserves_named_down_fifo(
             state: &mut kernel.state,
             residents: ResidentAccess::Unleased(&mut kernel.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         context.register_name(name.clone(), dying.clone()).unwrap();
         assert!(
@@ -5651,6 +5655,7 @@ fn store_name_monitor_reassignment_demonitors_the_exact_original_ref() {
         state: &mut state,
         residents: ResidentAccess::Unleased(&mut store),
         current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        pending_selected_timer_delivery: None,
     };
 
     context
@@ -5783,6 +5788,7 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 state: &mut state,
                 residents: ResidentAccess::Current(residents),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
 
             assert!(
@@ -5843,6 +5849,7 @@ fn the_lease_callback_context_answers_process_aware_operations() {
         state: &mut state,
         residents: ResidentAccess::Unleased(&mut store),
         current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        pending_selected_timer_delivery: None,
     };
     assert!(
         dreamvm_process::ResidentOwner::with_resident_and_state_mut(
@@ -8861,6 +8868,7 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
                     state,
                     residents: ResidentAccess::Current(resident),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: None,
                 };
                 ResidentOps::with_callbacks_with_current_heap(
                     &mut context,
@@ -9534,6 +9542,7 @@ fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks(
                 &mut context,
@@ -9742,6 +9751,7 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap(
                 &mut context,
@@ -11944,6 +11954,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                 state: &mut kernel.state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             let effect = dreamvm_process::SelectedProcessBifEffect::Demonitor {
                 reference: Some(reference.clone()),

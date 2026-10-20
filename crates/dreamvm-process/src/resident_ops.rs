@@ -215,7 +215,13 @@ trait ResidentBackend: ResidentSemanticBackend {
 
     /// Actual current/store work at one native budget boundary. A table-only
     /// context has no running Store lease and declines.
-    fn native_quiet_ready(&self, _key: &LocalPidKey, _now_ms: u64) -> bool {
+    fn native_quiet_ready(
+        &self,
+        _key: &LocalPidKey,
+        _now_ms: u64,
+        _stack_words: usize,
+        _heap: dreamvm_gc::ProcessHeapObservation,
+    ) -> bool {
         false
     }
 
@@ -1323,9 +1329,15 @@ impl<'a> ResidentOps<'a> {
     /// table context or absent current binding always declines.
     #[doc(hidden)]
     #[must_use]
-    pub fn native_quiet_ready(&self, now_ms: u64) -> bool {
+    pub fn native_quiet_ready(
+        &self,
+        now_ms: u64,
+        stack_words: usize,
+        heap: dreamvm_gc::ProcessHeapObservation,
+    ) -> bool {
         self.current.as_ref().is_some_and(|current| {
-            self.backend.native_quiet_ready(current.key, now_ms)
+            self.backend
+                .native_quiet_ready(current.key, now_ms, stack_words, heap)
         })
     }
 

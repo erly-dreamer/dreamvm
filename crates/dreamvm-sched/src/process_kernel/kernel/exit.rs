@@ -269,6 +269,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let incident =
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
@@ -363,6 +364,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let incident =
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
@@ -579,6 +581,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let incident =
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
@@ -772,6 +775,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let incident =
             dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
@@ -1944,6 +1948,7 @@ impl ProcessKernel {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             let arrival_incident = arrival_containment
                 .as_mut()
@@ -2371,6 +2376,7 @@ impl ProcessKernel {
                     state,
                     residents: ResidentAccess::Current(resident),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(
                     &mut context,
@@ -3745,6 +3751,7 @@ impl ProcessKernel {
                     state,
                     residents: ResidentAccess::Current(resident),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::contain_prepared_selected_owner_exit(&mut context, owner_exit)
             });
@@ -3858,6 +3865,7 @@ impl ProcessKernel {
                     state,
                     residents: ResidentAccess::Current(resident),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: None,
                 };
                 dreamvm_process::commit_selected_owner_exit(&mut context, owner_exit)
             });

@@ -357,10 +357,69 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
     pub(crate) state: &'context mut ProcessState,
     pub(crate) residents: ResidentAccess<'store>,
     pub(crate) current_disposition: Cell<CurrentLeaseDisposition>,
+    /// The actual removed timer FIFO head during a selected BEAM slice.
+    /// Boundary contexts cannot admit a private native continuation.
+    pub(crate) pending_selected_timer_delivery:
+        Option<&'context Option<PendingSelectedTimerDelivery>>,
 }
 
 impl ResidentCallbackContext<'_, '_> {
     pub(crate) const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
+
+    /// Pure selected-slot readiness check used after a native heap loan
+    /// closes. Other callback contexts lack the actual removed timer head and
+    /// therefore cannot admit a private continuation.
+    fn native_quiet_ready(
+        &self,
+        key: &LocalPidKey,
+        now_ms: u64,
+        stack_words: usize,
+        heap: dreamvm_gc::ProcessHeapObservation,
+    ) -> bool {
+        let Some(pending_delivery) = self.pending_selected_timer_delivery else {
+            return false;
+        };
+        if pending_delivery.is_some()
+            || self
+                .state
+                .timers()
+                .peek_earliest_deadline()
+                .is_some_and(|deadline| deadline <= now_ms)
+        {
+            return false;
+        }
+        let ResidentAccess::Current(lease) = &self.residents else {
+            return false;
+        };
+        if !lease.native_quiet_ready(key) {
+            return false;
+        }
+        let process = lease.process();
+        let fragments = process.inbox.received_fragment_words();
+        let geometry = dreamvm_gc::OtpHeapGeometry::new(
+            heap.young_limit,
+            heap.max_heap_old_limit,
+            heap.young_contiguous_len,
+            stack_words,
+            heap.old_len,
+            fragments,
+        );
+        !heap.cold_allocation_pressure
+            && heap.bin_vheap <= heap.bin_vheap_size
+            && !geometry.should_collect_minor(0)
+            && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
+            && !process
+                .flags
+                .max_heap_size
+                .is_some_and(|limit| {
+                    geometry.exceeds_max_heap(limit)
+                        || geometry
+                            .young_occupancy()
+                            .saturating_add(geometry.old_used)
+                            .saturating_add(geometry.fragment_words)
+                            > limit
+                })
+    }
 
     fn with_term_domain_lease(
         &mut self,

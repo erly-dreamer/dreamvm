@@ -195,7 +195,8 @@ pub struct ResidentCallbacks<C> {
     pub(super) visit_process_mut: VisitProcessMut<C>,
     pub(super) visit_current: VisitProcessByKey<C>,
     pub(super) visit_current_mut: VisitProcessByKeyMut<C>,
-    native_quiet_ready: fn(&C, &LocalPidKey, u64) -> bool,
+    native_quiet_ready:
+        fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
     identity_domain: IdentityDomain<C>,
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
@@ -226,7 +227,8 @@ impl<C> ResidentCallbacks<C> {
         visit_process_mut: VisitProcessMut<C>,
         visit_current: VisitProcessByKey<C>,
         visit_current_mut: VisitProcessByKeyMut<C>,
-        native_quiet_ready: fn(&C, &LocalPidKey, u64) -> bool,
+        native_quiet_ready:
+            fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
         identity_domain: IdentityDomain<C>,
         atom_table: AtomTable<C>,
         atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
@@ -440,8 +442,14 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         (self.callbacks.visit_current_mut)(self.context, key, visit);
     }
 
-    fn native_quiet_ready(&self, key: &LocalPidKey, now_ms: u64) -> bool {
-        (self.callbacks.native_quiet_ready)(self.context, key, now_ms)
+    fn native_quiet_ready(
+        &self,
+        key: &LocalPidKey,
+        now_ms: u64,
+        stack_words: usize,
+        heap: dreamvm_gc::ProcessHeapObservation,
+    ) -> bool {
+        (self.callbacks.native_quiet_ready)(self.context, key, now_ms, stack_words, heap)
     }
 
     fn identity_domain(&self) -> &VmIdentityDomain {

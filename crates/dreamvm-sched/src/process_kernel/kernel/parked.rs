@@ -1805,6 +1805,7 @@ impl ProcessKernel {
             state,
             residents: ResidentAccess::Unleased(residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let mut first = None;
         let public_code_count = deliveries.len().saturating_sub(gc_count);
@@ -2558,6 +2559,7 @@ impl ProcessKernel {
             state,
             residents: ResidentAccess::Unleased(residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let mut first = None;
         for delivery in deliveries {
@@ -3263,6 +3265,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let publication =
             ResidentCallbackContext::publish_process_liveness_reply(&mut context, reply, result);
@@ -3424,6 +3427,7 @@ impl ProcessKernel {
             state,
             residents: ResidentAccess::Unleased(residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let mut first = None;
         let public_count = deliveries.len();

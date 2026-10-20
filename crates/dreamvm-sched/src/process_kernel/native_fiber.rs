@@ -4800,6 +4800,7 @@ impl ProcessKernel {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             let mut resident = ActiveBeamKernelResidentScope {
                 native_executor: None,
@@ -5241,6 +5242,7 @@ impl ProcessKernel {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap(
                 &mut context,
@@ -5385,6 +5387,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         if let Some(delivery) = delivery
             && let Err(incident) =
@@ -7031,6 +7034,7 @@ impl ProcessKernel {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
         };
         let established = if let Some(monitor) = routed_monitor {
             match dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, monitor) {

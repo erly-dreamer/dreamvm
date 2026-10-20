@@ -11423,6 +11423,46 @@ impl ActiveBeamResidentScope<'_> {
         self.addresses_pid(pid)
     }
 
+    /// Read the exact current seat and its pending local work before a native
+    /// budget refill. The selected scheduler remains responsible for its
+    /// separate clock, I/O, timer-delivery, and external-work predicates.
+    #[cfg(feature = "beam")]
+    pub(crate) fn native_quiet_ready(&self, key: &dreamvm_process::LocalPidKey) -> bool {
+        if ResidentKey::from_local_key(&self.store.identity_domain, key) != Some(self.address.key)
+            || self.store.queued_count() != 0
+            || *self.pending_self_gc
+            || *self.pending_self_system_task
+            || *self.pending_self_signal_drain
+            || self.pending_service.is_some()
+        {
+            return false;
+        }
+        if [
+            PendingResidentKind::Spawn,
+            PendingResidentKind::Introspect,
+            PendingResidentKind::Trap,
+            PendingResidentKind::OwnerExit,
+            PendingResidentKind::Service,
+            PendingResidentKind::Action,
+        ]
+        .into_iter()
+        .any(|kind| self.store.has_pending(kind))
+        {
+            return false;
+        }
+        let process = &*self.process;
+        !process.has_staged_arrival()
+            && !self.generation_has_staged_arrival()
+            && !process.has_pending_signals()
+            && !process.has_pending_owner_exit_reason()
+            && !process.has_pending_selected_system_tasks()
+            && !process.has_pending_system_code_checks()
+            && !process.has_pending_persistent_literal_release()
+            && !process.has_pending_suspension_timer_pause()
+            && process.pending_introspect_is_empty()
+            && process.flags.gc_request.is_none()
+    }
+
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         // A prepared terminal still occupies its indexed seat after live route
         // withdrawal. Qualify its original close authority before observing

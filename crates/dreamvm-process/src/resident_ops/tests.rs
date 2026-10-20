@@ -100,7 +100,7 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
         visit_table_process_mut,
         visit_table_process_by_key,
         visit_table_process_by_key_mut,
-        |_, _, _| false,
+        |_, _, _, _, _| false,
         ProcessTable::identity_domain,
         ProcessTable::atom_table,
         |table| crate::ProcessState::arc_atom_table(table),

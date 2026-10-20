@@ -1953,6 +1953,7 @@ impl ProcessKernel {
                             state: &mut self.state,
                             residents: ResidentAccess::Unleased(&mut self.residents),
                             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            pending_selected_timer_delivery: None,
                         };
                         ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
                             &mut context,
@@ -2842,6 +2843,7 @@ impl ProcessKernel {
                                 state: &mut *state,
                                 residents: ResidentAccess::Current(resident),
                                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                                pending_selected_timer_delivery: None,
                             };
                             ResidentOps::with_callbacks_with_current_heap(
                                 &mut context,
@@ -2928,6 +2930,7 @@ impl ProcessKernel {
                             state: &mut *state,
                             residents: ResidentAccess::Unleased(&mut *residents),
                             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                            pending_selected_timer_delivery: None,
                         };
                         if let Err(incident) =
                             dreamvm_process::commit_prepared_resident_signal_delivery(

@@ -157,6 +157,7 @@ impl FileDeviceServiceContext<'_, '_> {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
             };
             ResidentOps::with_callbacks_with_current_heap(
                 &mut context,

@@ -285,7 +285,7 @@ impl ProcessKernel {
                 quiescence_wake: _,
             pending_quiescence_acks: _,
 
-            pending_selected_timer_delivery: _,
+            pending_selected_timer_delivery,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_call: _,
             #[cfg(feature = "beam")]
@@ -393,6 +393,7 @@ impl ProcessKernel {
                     state,
                     residents: ResidentAccess::Current(resident),
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: Some(pending_selected_timer_delivery),
                 };
                 run(ActiveBeamKernelScope {
                     task,
