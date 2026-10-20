@@ -25,10 +25,7 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
         .activate_portable_module(Arc::new(lowered))
         .unwrap();
     let entry = scheduler
-        .prepare_selected_direct_entry(
-            scheduler.atom_table().intern(function).unwrap(),
-            arguments,
-        )
+        .prepare_selected_direct_entry(scheduler.atom_table().intern(function).unwrap(), arguments)
         .unwrap();
     let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
     // Argument import, module loading and result projection lie outside this
@@ -55,7 +52,9 @@ fn run_size(term: &Term) -> (Term, StorageAccessCounts) {
 }
 
 fn assert_boolean(term: &Term, expected: bool) {
-    let Term::Atom(atom) = term else { panic!("expected boolean, got {term:?}"); };
+    let Term::Atom(atom) = term else {
+        panic!("expected boolean, got {term:?}");
+    };
     assert_eq!(atom.as_str(), if expected { "true" } else { "false" });
 }
 
@@ -131,7 +130,9 @@ fn actual_iovec_scatter_reads_no_payload_and_preserves_original_leaf_across_gc()
     for width in [1024, 1_048_576] {
         let original = Term::Binary(vec![0x5a; width]);
         let (result, reads) = run_fixture("iovec_identity", std::slice::from_ref(&original));
-        let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+        let Term::Tuple(fields) = &result else {
+            panic!("expected identity result");
+        };
         assert_eq!(fields.len(), 3);
         assert_boolean(&fields[0], true);
         assert_boolean(&fields[1], true);
@@ -145,7 +146,9 @@ fn actual_iovec_subbinary_reuses_its_original_descriptor_before_and_after_gc() {
     let bytes: Vec<u8> = (0..8192).map(|index| index as u8).collect();
     let expected = Term::Binary(bytes[1..bytes.len() - 1].to_vec());
     let (result, reads) = run_fixture("iovec_subbinary_identity", &[Term::Binary(bytes)]);
-    let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+    let Term::Tuple(fields) = &result else {
+        panic!("expected identity result");
+    };
     assert_eq!(fields.len(), 3);
     assert_boolean(&fields[0], true);
     assert_boolean(&fields[1], true);
@@ -160,27 +163,50 @@ fn actual_iovec_partial_and_unaligned_sources_preserve_wire_geometry() {
     *partial.last_mut().unwrap() &= 0xf8;
     let partial = Term::BitBinary(erly_etf::BitBinary::new(partial, 5).unwrap());
     let (result, reads) = run_fixture("iovec_partial_identity", &[Term::Binary(bytes.clone())]);
-    let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+    let Term::Tuple(fields) = &result else {
+        panic!("expected identity result");
+    };
     assert_eq!(fields.len(), 3);
     assert_boolean(&fields[0], false);
     assert_boolean(&fields[1], false);
     assert_iovec_wire(&fields[2], &partial);
-    assert!(reads.etf_binary_chunk_reads > 0, "partial fallback reads actual payload");
-    let unaligned: Vec<u8> = bytes.windows(2).map(|pair| (pair[0] << 3) | (pair[1] >> 5)).collect();
+    assert!(
+        reads.etf_binary_chunk_reads > 0,
+        "partial fallback reads actual payload"
+    );
+    let unaligned: Vec<u8> = bytes
+        .windows(2)
+        .map(|pair| (pair[0] << 3) | (pair[1] >> 5))
+        .collect();
     let (result, reads) = run_fixture("iovec_unaligned", &[Term::Binary(bytes)]);
     assert_iovec_wire(&result, &Term::Binary(unaligned));
-    assert!(reads.etf_binary_chunk_reads > 0, "unaligned fallback reads actual payload");
+    assert!(
+        reads.etf_binary_chunk_reads > 0,
+        "unaligned fallback reads actual payload"
+    );
 }
 
 #[test]
 fn actual_iovec_nested_map_preserves_original_value_and_output_leaf_across_gc() {
-    let term = Term::Map((0..64).map(|key| {
-        let value = if key == 42 { Term::Binary(vec![0x5a; 8192]) }
-            else { Term::SmallInteger(key) };
-        (Term::SmallInteger(key), value)
-    }).collect());
-    let (result, reads) = run_fixture("iovec_map_identity", &[term.clone(), Term::SmallInteger(42)]);
-    let Term::Tuple(fields) = result else { panic!("expected map identity result"); };
+    let term = Term::Map(
+        (0..64)
+            .map(|key| {
+                let value = if key == 42 {
+                    Term::Binary(vec![0x5a; 8192])
+                } else {
+                    Term::SmallInteger(key)
+                };
+                (Term::SmallInteger(key), value)
+            })
+            .collect(),
+    );
+    let (result, reads) = run_fixture(
+        "iovec_map_identity",
+        &[term.clone(), Term::SmallInteger(42)],
+    );
+    let Term::Tuple(fields) = &result else {
+        panic!("expected map identity result");
+    };
     assert_eq!(fields.len(), 4);
     assert_boolean(&fields[0], true);
     assert_boolean(&fields[1], true);
