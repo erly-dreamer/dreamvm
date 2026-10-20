@@ -886,11 +886,12 @@ impl Scheduler {
         if runnable
             && self
                 .kernel
-                .with_beam_task(pid, |task| task.pending_resident_materialization.is_some())
+                .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
                 .unwrap_or(false)
         {
             // The queued Task owns the fiber's issued effect until its
-            // materialization settles. Preserve that exact run-lane receipt:
+            // materialization, relationship or collection settles. Preserve
+            // that exact run-lane receipt:
             // parking it here would strand the effect, and publishing the
             // body trap could resume the coroutine before its result exists.
             // Arriving signals remain retained for their ordinary owner turn.
@@ -17811,6 +17812,110 @@ mod immediate_service_wake_tests {
             dreamvm_bif_erlang::BifTable::new(),
         )
         .expect("qualified test VM clock")
+    }
+
+    #[test]
+    fn incoming_publication_preserves_real_fiber_relationship_service() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut scheduler = scheduler();
+        let peer = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
+        let completed = Arc::new(AtomicBool::new(false));
+        let body_completed = Arc::clone(&completed);
+        let body = dreamvm_fiber::FiberFuture::from_body(
+            dreamvm_fiber::FiberBuild {
+                label: "relationship-service-publication".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                fiber.link(peer.clone()).expect("link live peer");
+                fiber.unlink(peer.clone()).expect("unlink live peer");
+                let monitor = fiber.monitor(peer).expect("monitor live peer");
+                assert!(fiber.demonitor(&monitor).expect("remove live monitor"));
+                let dreamvm_messaging::Delivery::Info(value) = fiber.recv::<u64>() else {
+                    panic!("the actual incoming message reaches the Fiber body");
+                };
+                assert_eq!(value, 42);
+                body_completed.store(true, Ordering::SeqCst);
+                dreamvm_fiber::selected_normal_completion()
+            },
+        )
+        .expect("allocate actual Fiber stack");
+        let pid = crate::fiber::spawn_fiber(&mut scheduler, body);
+        for _ in 0..16 {
+            if scheduler
+                .kernel
+                .with_resident(&pid, |process| process.pending_trap.is_some())
+                == Some(true)
+            {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.pending_trap.is_some()),
+            Some(true)
+        );
+
+        // Stop at the real body's first Link desire, before its queued Task
+        // can settle that relationship. No test fabricates the pending holder.
+        assert_eq!(
+            scheduler.kernel.pids_with_pending_traps(),
+            vec![pid.clone()]
+        );
+        scheduler.poll_fiber_trap(&pid);
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_beam_task(&pid, |task| task.pending_fiber_relationship.is_some()),
+            Some(true)
+        );
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.status.clone()),
+            Some(ProcessStatus::Runnable)
+        );
+        let message = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let value = builder.small(42)?;
+            builder.select_result(value)
+        })
+        .expect("prepare incoming publication");
+        scheduler
+            .kernel
+            .publish_selected_message_build_plan(&pid, message, true)
+            .expect("publish into the actual Fiber inbox")
+            .expect("the actual Fiber remains live");
+        assert!(scheduler.kernel.resident_has_pending_service(&pid));
+        scheduler.drain_pending_resident_services();
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.status.clone()),
+            Some(ProcessStatus::Runnable),
+            "owner Service preserves the relationship's original run-lane turn"
+        );
+        assert_eq!(scheduler.kernel.runnable_resident_count(), 1);
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_beam_task(&pid, |task| task.pending_fiber_relationship.is_some()),
+            Some(true)
+        );
+        for _ in 0..1024 {
+            if completed.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "actual relationship effects settle before the queued message resumes the body"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

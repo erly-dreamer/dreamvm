@@ -3368,8 +3368,10 @@ scheduler controls such as suspend release and autoload readiness.
 A BEAM-backed Fiber can own a runnable Task while a send, relationship or
 collection retries. Direct mailbox publication borrows that actual Task and
 preserves its existing run-lane membership. It does not replace the retained
-effect with a parked body wake. Ordinary Fiber body and receive waits still
-use owner Service and their original trap notification.
+effect with a parked body wake. Owner Service consults that same Task holder
+before selecting its wake, so publication and Service agree about retained
+materialization, relationship and collection work. Ordinary Fiber body and
+receive waits still use owner Service and their original trap notification.
 
 With one scheduler, routes remain disabled. Exact resident-address
 revalidation appends the prebuilt batch to the process's same arrival-owner
