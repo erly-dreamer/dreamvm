@@ -15,6 +15,7 @@
 //! - `characters_to_list/2` on flat binary `<= UNICODE_SLICE_BYTE_BUDGET`:
 //!   - `Latin1`: builds the cons list directly in `call.return_built` in reverse from byte values without allocating `UnicodeListTrapState` or intermediate `Vec<char>`.
 //!   - `Utf8`: validates via `std::str::from_utf8` and builds the cons list directly from `s.chars().rev()` in `call.return_built` without allocating `UnicodeListTrapState` or intermediate `Vec<char>`.
+//!
 //! Invalid UTF-8 sequences and inputs exceeding the budget fall through to the streaming trap
 //! continuation, preserving exact OTP `{error, ...}` and `{incomplete, ...}` error tails.
 
@@ -520,16 +521,16 @@ fn selected_unicode_body<'call>(
             // Fast path 2 (characters_to_binary/2 on a flat binary <= 4000 bytes):
             // When input == InEnc::Utf8 (where in_enc == out_enc == utf8): if valid UTF-8,
             // return argument 0 directly via call.return_argument(args, 0) with zero copy/allocation.
-            if seed.input == InEnc::Utf8 {
-                if let Some(work) = fast_work {
-                    call.charge_extra_reductions(SelectedUnicodeContinuation::reductions(work));
-                    match call.return_argument(args, 0) {
-                        Ok(outcome) => return outcome,
-                        Err(rejection) => {
-                            return call
-                                .raise(crate::arith::selected_install_exception(rejection))
-                                .expect("unicode failure terminal available");
-                        }
+            if seed.input == InEnc::Utf8
+                && let Some(work) = fast_work
+            {
+                call.charge_extra_reductions(SelectedUnicodeContinuation::reductions(work));
+                match call.return_argument(args, 0) {
+                    Ok(outcome) => return outcome,
+                    Err(rejection) => {
+                        return call
+                            .raise(crate::arith::selected_install_exception(rejection))
+                            .expect("unicode failure terminal available");
                     }
                 }
             }
