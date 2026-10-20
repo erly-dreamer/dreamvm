@@ -543,13 +543,12 @@ fn nested_store<'a>(
     map: Option<ResolvedFragmentRoot>,
     forest: Option<&'a crate::execution_word::persistent_map_store::PersistentSemanticForest>,
 ) -> Result<&'a PersistentMapStore, RegionSetTermProjectionRejection> {
-    if let (Some(map), Some(forest)) = (map, forest) {
-        if let Some(store) = forest
+    if let (Some(map), Some(forest)) = (map, forest)
+        && let Some(store) = forest
             .borrowed_fragment_map_store(root, map)
             .map_err(|_| invalid())?
-        {
-            return Ok(store);
-        }
+    {
+        return Ok(store);
     }
     match map {
         Some(map) => root
@@ -1314,17 +1313,16 @@ impl RegionSetTermReadLoan<'_> {
                         Ok(pair)
                     }
                     SocketPersistentObject::Fragment { root, resolved } => {
-                        if let Some(forest) = source.forest {
-                            if let Some(store) = forest
+                        if let Some(forest) = source.forest
+                            && let Some(store) = forest
                                 .borrowed_fragment_map_store(root, resolved)
                                 .map_err(|_| invalid())?
-                            {
-                                let pair = store_next(value, store, Some(resolved), cursor)?;
-                                if pair.is_none() {
-                                    cursor.phase = MapPhase::Complete;
-                                }
-                                return Ok(pair);
+                        {
+                            let pair = store_next(value, store, Some(resolved), cursor)?;
+                            if pair.is_none() {
+                                cursor.phase = MapPhase::Complete;
                             }
+                            return Ok(pair);
                         }
                         let index = match cursor.phase {
                             MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
