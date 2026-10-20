@@ -364,6 +364,92 @@ mod hamt {
             .unwrap()
     }
 
+    fn exact_pair(
+        left: &RegionSetOwner,
+        left_word: ExecutionWord,
+        right: &RegionSetOwner,
+        right_word: ExecutionWord,
+    ) -> bool {
+        left.with_owner_term_ref(left_word, |left| {
+            right
+                .with_owner_term_ref(right_word, |right| left.exact_equal(&right))
+                .unwrap()
+                .unwrap()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn synchronous_exact_reconciles_hybrid_partitions_and_mixed_nested_map_keys() {
+        let domain = Domain::new();
+        let pairs = (0..40)
+            .map(|index| {
+                (
+                    Shape::Map(vec![(Shape::Small(index), Shape::Small(index + 1))]),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let overlay = |start: usize| {
+            pairs[start..]
+                .iter()
+                .map(|(key, value)| OverlayEntry {
+                    hash: hash_of(&domain, key),
+                    key: key.clone(),
+                    value: *value,
+                })
+                .collect::<Vec<_>>()
+        };
+        let flat = Shape::Map(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.clone(), Shape::Small(*value)))
+                .collect(),
+        );
+        let (left, left_word, probes) = fixture(&domain, &pairs[..32], &overlay(32), &[flat]);
+        let (right, right_word, _) = fixture(&domain, &pairs[..20], &overlay(20), &[]);
+        assert!(exact_pair(&left, left_word, &right, right_word));
+        assert!(exact_pair(&right, right_word, &left, left_word));
+        assert!(exact_pair(&left, probes[0], &right, right_word));
+        assert!(exact_pair(&right, right_word, &left, probes[0]));
+        let mut changed = overlay(20);
+        changed.last_mut().unwrap().value = -1;
+        let (unequal, unequal_word, _) = fixture(&domain, &pairs[..20], &changed, &[]);
+        assert!(!exact_pair(&left, left_word, &unequal, unequal_word));
+        assert!(!exact_pair(&left, probes[0], &unequal, unequal_word));
+        left.close();
+        right.close();
+        unequal.close();
+    }
+
+    #[test]
+    fn synchronous_exact_retries_colliding_candidate_keys_before_comparing_values() {
+        let domain = Domain::new();
+        let entries = |reversed: bool| {
+            (0..4)
+                .map(|ordinal| {
+                    let key = if reversed { 3 - ordinal } else { ordinal };
+                    OverlayEntry {
+                        hash: 7,
+                        key: Shape::Small(key),
+                        value: key + 100,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let (left, left_word, _) = fixture(&domain, &[], &entries(false), &[]);
+        let (right, right_word, _) = fixture(&domain, &[], &entries(true), &[]);
+        assert!(exact_pair(&left, left_word, &right, right_word));
+        assert!(exact_pair(&right, right_word, &left, left_word));
+        let mut changed = entries(true);
+        changed.last_mut().unwrap().value = -1;
+        let (unequal, unequal_word, _) = fixture(&domain, &[], &changed, &[]);
+        assert!(!exact_pair(&left, left_word, &unequal, unequal_word));
+        left.close();
+        right.close();
+        unequal.close();
+    }
+
     #[derive(Debug, PartialEq)]
     enum Truth {
         Overlay(i64),

@@ -288,6 +288,15 @@ fn run_selected_bool(
     function: &str,
     args: Vec<EtfTerm>,
 ) -> bool {
+    decode_bool(run_selected_value(scheduler, owner, function, args))
+}
+
+fn run_selected_value(
+    scheduler: &mut Scheduler,
+    owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    function: &str,
+    args: Vec<EtfTerm>,
+) -> OwnedTerm {
     let function_atom = scheduler
         .atom_table()
         .intern(function)
@@ -299,7 +308,7 @@ fn run_selected_bool(
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                return decode_bool(value);
+                return value;
             }
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("selected compare fixture exited abnormally: {reason:?}")
@@ -390,6 +399,41 @@ fn selected_exact_dispatch_sites_preserve_both_results_past_the_old_bound() {
             negate,
             "{function}: exact numeric types"
         );
+    }
+}
+
+#[test]
+fn exact_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
+    struct ContinuedVisitor(Vec<String>);
+    impl OwnedTermVisitor for ContinuedVisitor {
+        type Error = &'static str;
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            match event {
+                OwnedTermVisitEvent::BeginTuple { arity: 2 } | OwnedTermVisitEvent::End => Ok(()),
+                OwnedTermVisitEvent::Atom(atom) => {
+                    self.0.push(atom.as_str().to_owned());
+                    Ok(())
+                }
+                _ => Err("dynamic apply has its boolean and continuation marker"),
+            }
+        }
+    }
+    let (mut scheduler, owner) = scenario();
+    for (operator, expected) in [(b"=:=".as_slice(), true), (b"=/=".as_slice(), false)] {
+        let value = EtfTerm::Tuple(vec![EtfTerm::Integer(1); 8_192]);
+        let args = vec![
+            EtfTerm::Atom(Atom::from_utf8(operator).unwrap()),
+            value.clone(),
+            value,
+        ];
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, "apply_compare", args.clone()),
+            expected
+        );
+        let result = run_selected_value(&mut scheduler, &owner, "apply_compare_nontail", args);
+        let mut visitor = ContinuedVisitor(Vec::new());
+        result.visit_consuming(&mut visitor).unwrap();
+        assert_eq!(visitor.0, [expected.to_string(), "continued".to_owned()]);
     }
 }
 
@@ -620,7 +664,19 @@ fn run_pinned_otp() -> Option<String> {
           compare:max_nested_hybrid_first(), compare:min_nested_hybrid_first()]]), \
          io:format(\"~0p~n\", [{{comparison_bif_sites:bif_eq(1,1.0), \
           comparison_bif_sites:gc_bif_eq(1,1.0), \
-          comparison_bif_sites:call_ext_eq(1,1.0)}}]), halt().",
+          comparison_bif_sites:call_ext_eq(1,1.0)}}]), \
+         A=lists:duplicate(8192,1), B=lists:duplicate(8192,1), \
+         io:format(\"~0p~n\", [[ \
+          comparison_bif_sites:bif_exact_eq(A,B), \
+          comparison_bif_sites:gc_bif_exact_eq(A,B), \
+          comparison_bif_sites:call_ext_exact_eq(A,B), \
+          comparison_bif_sites:bif_exact_ne(A,B), \
+          comparison_bif_sites:gc_bif_exact_ne(A,B), \
+          comparison_bif_sites:call_ext_exact_ne(A,B), \
+          comparison_bif_sites:exact_guard(A,B), \
+          comparison_bif_sites:exact_ne_guard(A,B), \
+          compare:apply_compare('=:=',A,B), \
+          compare:apply_compare_nontail('=:=',A,B)]]), halt().",
         fixture_stem.display(),
         site_fixture_stem.display(),
     );
@@ -645,7 +701,7 @@ fn compare_cases_match_pinned_otp() {
     };
     assert_eq!(
         output,
-        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n"
+        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n[true,true,true,false,false,false,true,false,true,{true,continued}]\n"
     );
 }
 
