@@ -82,24 +82,11 @@ flagged inside a row is tracked in `backlog.md`.
 
 ### ADDRESS: parity gaps to close
 
-No open rows. Message fragment counting and post-BIF `ERTS_IS_GC_DESIRED`
-collection scheduling (`dreamvm-process`, `dreamvm-interp`, `dreamvm-sched`),
-`persistent_term` map literal borrowing and binary-origin accounting
-(`dreamvm-term`, `dreamvm-persistent-term`, locked by
-`dream_max_heap_size_policy_diff`), direct `prim_inet:open/3,4` linked-driver
-control opcodes including `INET_REQ_GETSTATUS` (`dreamvm-bif-inet`, locked by
-`dream_prim_inet_open_diff`), and `erlang` BIF provider/error-blame parity
-(`dreamvm-bif-erlang`, `dreamvm-interp`, locked by
-`dream_error_info_enumeration_diff`) closed the remaining open rows.
+No open rows.
 
 ### VERIFY: behavior still to prove
 
-No open rows. Common Test breadth was the last one: the `event_handler`
-`#event{}` stream is differential-locked
-(`dream_ct_event_handler_diff::dream_ct_event_handler_stream_matches_otp`), and
-the distributed conventions (`?CT_PEER()` and `ct_master:run/1`) are locked by
-`dream_ct_peer_diff` and `dream_ct_master_diff`, after the
-`erlang:monitor_node/{2,3}` defect underneath them was fixed.
+No open rows.
 
 ### FEATURE-FLAG: explicit optional capabilities
 
@@ -340,11 +327,10 @@ actually returns.
 
 ### Open work and follow-ons
 
-The detailed rows above are authoritative for what each deviation is. Sequencing
-belongs to the [OTP parity closure plan](../plans/otp-parity-closure.md), which
-orders the ADDRESS rows by impact — silent wrong behaviour ahead of
-loudly-missing capability — and records which items are held against the runtime
-architecture program's pending register-storage and call-convention decisions.
+The detailed rows above are authoritative for what each deviation is. Any newly
+discovered `ADDRESS` or `VERIFY` gap against pinned OTP is treated as a bug to
+close with a differential test against live OTP, prioritizing silent wrong
+results and resource/lifecycle failures ahead of loudly missing features.
 
 The generated status pages — [OTP](conformance/otp.md) and
 [Elixir](conformance/elixir.md) — render the same baselines as a per-suite

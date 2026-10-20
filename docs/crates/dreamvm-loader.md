@@ -205,8 +205,7 @@ plus `.erl`; named Line-table files retain their names.
 The ordinary erly tooling parse and disassembly APIs keep their own chunk,
 source-name and header projections. The executable differential uses actual
 loading, execution, reflection and runtime MD5 rather than treating tooling
-output as a certificate of executable admission. Remaining concrete gaps stay
-in the [parity register](../reference/otp-parity-gaps.md#address-parity-gaps-to-close).
+output as a certificate of executable admission.
 
 ## Boundaries
 

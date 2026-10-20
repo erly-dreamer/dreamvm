@@ -172,10 +172,11 @@ preserves transfer between service turns without retaining a runtime lease.
 
 Trace readback retains the original source. Lint renders term-bearing errors
 from the execution source and translates numeric variable diagnostics back to
-the original labels. Rewriting that collapses map keys returns a typed compiler
-refusal instead of publishing a silently shortened canonical map. OTP's
-malformed duplicate-key result remains an explicit parity gap, alongside its
-in-place large-map hash footgun.
+the original labels. Rewriting that collapses constant map keys returns a typed
+compiler refusal instead of publishing a silently shortened canonical map or
+producing a malformed map with duplicate keys (see
+[Intentional deviations](../reference/otp-parity-gaps.md#intentional-deviations)).
+Runtime variable map keys are dynamically evaluated and deduplicated at runtime.
 
 The completed program is retained in the canonical magic-reference payload;
 result import builds the reference before the source holder retires.

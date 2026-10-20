@@ -125,10 +125,9 @@ processes that still retain it to collect; reads keep their original values
 through that release.
 
 DREAM borrows a binding only when its complete key and value graph consists
-of nonempty tuples, lists, numbers, ordinary references, PIDs, Ports, binaries
-and immediates. A map, native record, empty tuple, fun, resource or magic
+of nonempty tuples, lists, maps, numbers, ordinary references, PIDs, Ports,
+binaries and immediates. A native record, empty tuple, fun, resource or magic
 reference anywhere in the binding selects owning copies for the whole graph.
-Those accepted values retain the [identity and accounting limitations](../reference/otp-parity-gaps.md).
 
 Use the same typed-import route as the BEAM operations above. This store fits
 configuration installed at startup; frequent writes usually belong in ETS or

@@ -284,9 +284,6 @@ bytes when the callback has withdrawn write interest, even if the old event
 registration survives. The borrowed donor stays open. A Port `DOWN` is not a
 flush acknowledgement.
 
-Other descriptor-state transitions remain in the
-[linked-driver compatibility gaps](otp-parity-gaps.md).
-
 ## Modern socket protocol names
 
 A local stream reports its default protocol through the same name table as
@@ -325,8 +322,7 @@ Installed message-fragment words appear in `mbuf_size` until collection
 incorporates them into the contiguous `heap_size`. The stack reading includes
 saved continuation words. Remote `process_info/2` replies are built outside the
 target heap, so constructing the response does not add words to the target or
-trigger its garbage collection. Other boxed-cold and literal geometry remain tracked in the
-[parity gaps](otp-parity-gaps.md).
+trigger its garbage collection.
 
 Repeated boxed integers, finite floats, ordinary references and external
 PID, Port or reference values copy independently in nonliteral tuple or cons
@@ -335,15 +331,14 @@ messages also copy their qualified reason graphs independently. On-heap fit
 uses the complete copied quantity, and GC-info reports their allocated words
 in the contiguous heap or message buffer as appropriate. Internal PIDs and
 Ports remain zero-word immediate identities, including independently obtained
-values compared with `erts_debug:same/2`. Other cold leaves and unqualified
-literal graphs retain their [parity gaps](otp-parity-gaps.md).
+values compared with `erts_debug:same/2`.
 
 `maps:put/3` on a received large map preserves the binary header for an
 unchanged value. Keeping both map versions alive does not charge that binary
 again when it survives collection.
 
 For complete `persistent_term` bindings built from supported nonempty tuples,
-lists, scalar identities and binaries, repeated point lookups retain the
+lists, maps, scalar identities and binaries, repeated point lookups retain the
 original value. `get/0` builds fresh list and pair containers and copies keys
 while retaining stored values. Replacing or erasing a retained value preserves
 existing BEAM and Rust-hosted readers. Unread messages keep their original
@@ -353,9 +348,8 @@ keep their aliases. Bare literal messages copy in either queue mode without a
 full (Major) garbage collection; resident message shells can require that
 collection.
 
-Borrowing is selected for the complete key and value graph. Map, native-record,
-empty-tuple, fun, resource and magic-reference bindings retain owning copies
-and their [global identity and accounting gaps](otp-parity-gaps.md). The
+Borrowing is selected for the complete key and value graph. Native-record,
+empty-tuple, fun, resource and magic-reference bindings retain owning copies. The
 [persistent-term scope](../crates/dreamvm-persistent-term.md) defines the
 supported graph boundary.
 
@@ -363,8 +357,7 @@ Ordinary running-process and parked-process GCs check `max_heap_size` before
 copying. A limit kill emits collection start and `gc_max_heap_size`, without
 an end event or completed-GC accounting. A Minor attempt checks its limit
 before Full fallback. Remote request replies preserve their original kill
-ordering. Remaining collection-kind and heap geometry differences are tracked
-in the [parity gaps](otp-parity-gaps.md).
+ordering.
 
 `erlang:system_info(allocated_areas)` reports `[{process_heap, Bytes}]`.
 `Bytes` is the requested backing size of published DREAM process heaps,

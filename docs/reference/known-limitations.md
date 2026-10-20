@@ -54,14 +54,14 @@ contributors validating a source-development toolchain.
 ### Deep debugger inspection
 
 Debugger attachment, breakpoints, suspension, resume, breakpoint enumeration
-(`breakpoints/1,3`), and `breakpoint/3`'s line-level verdicts are available:
-DREAM retains the executable-line markers a debug-info build emits.
-
-What is not available is deep inspection of a suspended process's saved
-registers and stack-frame slots — `stack_frames/2`, `peek_stack_frame_slot/4`,
-`xregs_count/1`, and `peek_xreg/3`. Those need a register snapshot taken at the
-suspend point and a frame view over DREAM's separate call and Y stacks, and they
-raise `undef` rather than answering with an approximation.
+(`breakpoints/1,3`), `breakpoint/3` verdicts (including per-module load-time
+`{unsupported, Module}` snapshots via `toggle_instrumentations/1`), and
+suspended-process register and stack inspection (`stack_frames/2`,
+`peek_stack_frame_slot/4`, `xregs_count/1`, and `peek_xreg/3`) are available
+when booted with `+D`. Receive, hibernate, breakpoint, admitted BEAM-call, and
+BIF-prebody stops expose their original registers and logical frames; other
+intercepted, trapped, or internal-pressure suspension points raise
+`error:system_limit` while preserving the suspended target.
 
 ### Default regular-expression backend
 

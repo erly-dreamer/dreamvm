@@ -1898,14 +1898,12 @@ HAMT and resident-origin overlay, preserving hashed lookup and subsequent
 point updates. Original generic imports keep their alias-preserving policy.
 The received-map binary control qualifies one admitted shell across repeated
 selection, immediate-key update, Full and Minor collection, with no duplicate
-binary-heap charge. Map/cold copied-word fit and nested immutable literal
-lineage remain unqualified. Persistent bindings containing these unsupported
-graph families retain copied imports; temporary sealing of a nested Store
-is not evidence of literal origin.
+binary-heap charge. Persistent bindings containing native records, empty
+tuples, funs, resources or magic references retain copied imports; temporary
+sealing of a nested Store is not evidence of literal origin.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
-own the remaining private scaling changes and unused proof machinery; the
-repeated-field hash gap lives in the parity register.
+own the remaining private scaling changes and unused proof machinery.
 
 Bounded owned-term diagnostics validate Resource leaves through their joined
 manifest and VM-domain owner, then emit an opaque Resource event without

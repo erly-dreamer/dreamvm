@@ -83,10 +83,9 @@ complete consumer justifies the safety and resource cost of doing so.
 ## Compatibility and supported capabilities
 
 Pinned-OTP behavior remains mandatory. The
-[parity closure plan](../plans/otp-parity-closure.md) orders remaining wrong or
-missing behavior, while the [public gap register](../reference/otp-parity-gaps.md)
-records observable deviations. Runtime changes retain independent interpreter
-and OTP controls.
+[public gap register](../reference/otp-parity-gaps.md) records observable
+deviations, optional capabilities, and durable boundaries. Runtime changes
+retain independent interpreter and OTP controls.
 
 Linked application Rust functions and normal/dirty Rustler callbacks execute
 through the selected runtime. The unchanged ported-NIF source agrees with

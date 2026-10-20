@@ -30,12 +30,11 @@ Moving a module literal into a register adds no reduction surcharge for
 literal lookup or admission. Its enclosing calls and returns keep their
 ordinary charges.
 
-Allocation profiles using `call_memory` include committed tuple, list,
-identity and large-integer construction. A boxed integer contributes its
-header and normalized magnitude words; a Small integer contributes no box.
-Reused terms and garbage-collection relocation are not new allocations.
-Direct binary construction and other cold-object allocation costs remain
-incomplete; see the [compatibility gaps](../reference/otp-parity-gaps.md).
+Allocation profiles using `call_memory` include committed tuple, list, map,
+binary, float, fun, record, identity and large-integer construction. A boxed
+integer contributes its header and normalized magnitude words; a Small integer
+contributes no box. Reused terms and garbage-collection relocation are not new
+allocations.
 
 ### Observe a remote collection
 
@@ -53,8 +52,7 @@ event. The refused attempt adds no completed collection or reclaimed words to
 `erlang:statistics(garbage_collection)`. Its request can still return `true`
 while the target is killed; that reply alone does not prove collection
 completion. A Minor attempt checks its own limit before falling back to a
-Full collection. Remaining collection-kind and heap-sizing differences are
-tracked in the [compatibility gaps](../reference/otp-parity-gaps.md).
+Full collection.
 
 ## Logging and tracing
 

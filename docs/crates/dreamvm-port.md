@@ -487,20 +487,11 @@ as the atom the caller wrote and a port name as the port.
 `Port ! {Owner, {command, Data}}` and `erlang:send/2,3` to a port distinguish
 the two answers the way `do_send` does. A command an idle port accepts returns
 at once and its write completes on its own task, matching OTP's
-`ERTS_PORT_OP_DONE`. A command that finds the port busy suspends its sender
-until the port drains below its low watermark, so a flooding writer feels the
-back-pressure rather than running ahead of the port. `port_command/2` parks its
-caller on both answers, because its OTP counterpart blocks on both the busy and
-the scheduled result.
-
-The park is on the write DREAM already accepted, which is the shape of OTP's
-other busy answer (`ERTS_PORT_OP_BUSY_SCHEDULED`: the message was sent, the
-sender yields and returns) rather than of `ERTS_PORT_OP_BUSY` (nothing was sent,
-the sender yields and the send re-runs from the top). One observable follows
-from that choice: a `send`-traced writer emits one event per command here and
-one per ATTEMPT on OTP, because OTP's re-run reaches `trace_send` again. The
-difference is registered as a parity gap rather than papered over with a second
-emit, which would report a send that was never re-attempted.
+`ERTS_PORT_OP_DONE`. A command that finds the port busy retains the unsent
+command, reports `suspended` while parked until the port drains below its low
+watermark, and traces each real retry, matching OTP's `ERTS_PORT_OP_BUSY`.
+`port_command/2` parks its caller on both answers, because its OTP counterpart
+blocks on both the busy and the scheduled result.
 
 The command path flattens iodata with an explicit heap work stack, so long
 charlists and deeply nested lists do not consume one native stack frame per
@@ -817,11 +808,10 @@ the same driver validation and their OTP wrapper-specific error envelopes.
   3/4 communication, or descriptor-level stderr merging. They need
   target-native child-handle implementations and matching OTP or Elixir
   differentials.
-- DREAM models one port link: the owner-to-port link `open_port` establishes.
-  `erlang:unlink(Port)` removes it, and a port's exit then reaches nobody.
-  `erlang:link(Port)` from any process, including the owner re-linking after an
-  unlink, is not modelled and still raises `badarg`; OTP accepts it and adds a
-  further linked pid.
+- `erlang:link/1` and `erlang:link/2` (`[priority]`) accept local Ports,
+  including repeated and non-owner links. Port and process link readback share
+  the same graph; linked exits fan out to its endpoints, and an unlinked
+  controlling owner's exit leaves the Port live.
 - `port_info` reports live ownership, registration, byte, OS pid, and queue
   data. `memory` is an explicit estimate because DREAM does not use OTP's port
   allocation layout. `monitored_by` reports the processes currently monitoring
@@ -1266,9 +1256,10 @@ The physical `kill` versus literal `killed` control agrees with pinned OTP.
 
 Linked inet control queries in `prepare_inet_driver_control` handle legacy
 interface and service opcodes (`GETHOSTNAME`, `GETSERVBYNAME`, `GETSERVBYPORT`,
-`GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`, `GETSTAT`, `GETLADDRS`, `GETPADDRS`,
-`TCP_REQ_UNRECV`) matching pinned OTP `inet_drv.c`. Service, hostname, and
-initial zero-counter statistics queries succeed on unopened descriptors before
-socket promotion, while interface and address lookups enforce exact `exbadport`
-and `enotconn` reply semantics without admitting fake host state.
+`GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`, `GETSTAT`, `GETSTATUS`, `GETLADDRS`,
+`GETPADDRS`, `TCP_REQ_UNRECV`) matching pinned OTP `inet_drv.c`. Service,
+hostname, and initial zero-counter statistics queries succeed on unopened
+descriptors before socket promotion, while interface and address lookups enforce
+exact `exbadport` and `enotconn` reply semantics without admitting fake host
+state.
 

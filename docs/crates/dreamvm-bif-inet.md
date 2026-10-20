@@ -1854,12 +1854,9 @@ claims that the behavior is permanently out of scope.
   a `ctrl` entry DREAM cannot encode returns the `{invalid, {msg, ctrl, ...}}`
   error rather than reaching the wire. A control buffer too small for the
   ancillary data is a truncated success carrying the `ctrunc` flag, as it is on
-  OTP, and not `{error, enobufs}`; the control messages that *fit* before the
-  cut are not recovered, because this crate decodes through `nix`'s typed
-  iterator, which refuses to run at all once the kernel set `MSG_CTRUNC`. A
-  buffer that fits nothing (the common shape) therefore matches OTP exactly,
-  and a partially-truncating one reports an empty `ctrl` list where OTP reports
-  the messages that fit. That partial control-list case remains a parity gap.
+  OTP, and not `{error, enobufs}`; `received_control_header` walks the raw
+  `cmsghdr` prefix and recovers the control messages that fit before the cut,
+  matching OTP.
   The selected `prim_socket:nif_sendmsg/5` producer checks the exact socket
   resource, reference, message-map shape, and C-integer flags before the
   descriptor state and writer FIFO. Address, binary IOV prefix, and control

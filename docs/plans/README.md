@@ -14,7 +14,6 @@ evidence limits.
 | [Term preparation and ownership](term-preparation-and-ownership.md) | Evaluate remaining preparation, copying and scratch optimizations through measured workloads |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the Rust interop path and qualify the integrated product |
 | [Performance recovery](otp-performance-gap-closure.md) | Delete the attributed structural costs (S1 to S5), land the tunables and boot work, and recover every original row with exact OTP semantics |
-| [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 
 Plans describe unfinished outcomes, dependencies, and acceptance. They do not
@@ -25,7 +24,7 @@ outcomes and owning validation pass, update the durable design, scope and public
 contracts, then delete the completed plan and repair its references before
 starting the next. Shared dependencies remain in their owning plans; deleting
 a completed implementation plan does not declare shared shipping evidence done.
-Work on OTP parity closure and conformance coverage last.
+Work on conformance coverage after the functional interop outcomes land.
 
 The performance recovery plan runs alongside the interop plans. Its
 [interop compatibility analysis](../design/structural-change-interop-compatibility.md)

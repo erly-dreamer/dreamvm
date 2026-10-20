@@ -71,8 +71,7 @@ nested stores are traversed once with duplicate stores deduped.
 
 A native record, empty tuple, fun, resource or magic reference anywhere
 in either key or value selects ordinary owning copies for the whole binding.
-These values remain accepted with the existing global identity/accounting
-gap. They emit no borrow origins or literal-release task, and no partial or
+They emit no borrow origins or literal-release task, and no partial or
 zero area authorizes OLD reservation. Direct table-value qualification masks
 older inherited origins even when the binding is copied-only or retired.
 
@@ -132,8 +131,7 @@ Physical OLD BinRef placement does not immediately credit binary vheap. The
 retained tuple/binary control keeps zero credit through release and Minor;
 Full then reports the retained payload in young usage. Unreachable borrowed
 custody still retires in ordinary collection. Source-cell expiry never changes
-that policy. General off-heap automatic-pressure timing remains unqualified
-at the existing arrival/admission boundary recorded in the parity register.
+that policy.
 
 Final import captures each source cell's eligibility once per destination
 attempt. Refusal discards those invocation-local carriers; retry reconstructs

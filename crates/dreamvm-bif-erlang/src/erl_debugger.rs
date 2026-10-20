@@ -13,12 +13,10 @@
 //! - `supported/0` - the selected runtime reads the per-VM `+D` boot mode,
 //!   returning `false` by default and `true` with `+D`, as OTP does.
 //! - `instrumentations/0` / `toggle_instrumentations/1` - the
-//!   `line_breakpoint` instrumentation, which DREAM applies to every module it
-//!   loads. OTP snapshots the flag into each module's code header at load
-//!   (`erts/emulator/beam/emu/emu_load.c`, `hdr->debugger_flags =
-//!   erts_debugger_flags`), so toggling it off affects only modules loaded
-//!   afterwards. DREAM has no per-module off state to snapshot, so late
-//!   instrumentation changes remain outside the selected debugger mode cut.
+//!   `line_breakpoint` instrumentation flag, snapshotted per module at load
+//!   time (`line_breakpoint_instrumented()`), matching OTP's
+//!   `hdr->debugger_flags = erts_debugger_flags` (`erts/emulator/beam/emu/emu_load.c`),
+//!   so toggling it off affects modules loaded afterwards.
 //! - `register/1`, `unregister/2`, `whereis/0` - the single-debugger
 //!   registration, mirroring OTP's `debugger_pid` / `debugger_ref` globals.
 //! - `breakpoint/3` - install or remove a line breakpoint at `(Module, Line)`.
@@ -27,7 +25,8 @@
 //!   delivering the same `{breakpoint, Pid, {M,F,A}, Line, Resume}` event OTP's
 //!   `+beam_debug_info` executable line raises; no explicit
 //!   `erts_internal:breakpoint/4` call is needed. The whole error taxonomy
-//!   (`{badkey, Module}`, `{badkey, Line}`, `{unsupported, Line}`) is supplied
+//!   (`{badkey, Module}`, `{unsupported, Module}`, `{badkey, Line}`,
+//!   `{unsupported, Line}`) is supplied
 //!   by the interpreter intercept `try_intercept_erl_debugger_breakpoint`,
 //!   which sees the code table this layer-6 BIF cannot; argument-shape `badarg`
 //!   stays here.
@@ -47,13 +46,10 @@
 //! distinguish "no such line" (`badkey`) from "that line cannot hold a
 //! breakpoint" (`unsupported`), exactly as OTP's line table does.
 //!
-//! `{unsupported, Module}` is the one verdict DREAM does not produce. OTP
-//! raises it when a module's code-header snapshot of the global
-//! line-breakpoint instrumentation flag was off at load time, which needs the
-//! module-load / `toggle_instrumentations` substrate DREAM does not model.
-//! It is NOT the verdict for a module compiled without `+beam_debug_info`: OTP answers
-//! that with `{badkey, Line}` / `{unsupported, Line}` off the module's location
-//! table, which is what DREAM answers too.
+//! `{unsupported, Module}` is returned when a module's load-time snapshot of
+//! the global `line_breakpoint` instrumentation flag was off at load time.
+//! A module compiled without `+beam_debug_info` answers `{badkey, Line}` /
+//! `{unsupported, Line}` off the module's location table, matching OTP.
 //!
 //! ## Suspended-process inspection
 //!
@@ -80,9 +76,8 @@
 //! `error:system_limit`. It preserves the target's roots and suspension so
 //! the caller can resume or terminate that same process.
 //!
-//! Load-time instrumentation snapshots and their `{unsupported, Module}`
-//! verdict also remain incomplete. The registration, breakpoint and
-//! enumeration operations above retain their existing behavior.
+//! The registration, breakpoint and enumeration operations above retain their
+//! existing behavior.
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
 

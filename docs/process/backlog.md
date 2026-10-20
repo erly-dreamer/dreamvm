@@ -968,8 +968,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   contexts to remaining tail, post-body, intercepted, trapped, internal and
   native stops through their original execution owners. A missing context
   currently refuses only the query and preserves the suspended target.
-  Per-module load-time instrumentation flags remain separate work in
-  [parity closure](../plans/otp-parity-closure.md#debugger-and-frame-introspection).
 
 - **Message-delivery observability counters have no producers.** Under
   `test-observability`, the local-delivery, mailbox-enqueue, payload/off-heap

@@ -4,9 +4,9 @@ Status: active.
 
 This plan expands useful upstream coverage and turns it into accurate support
 claims. The [conformance harness](../design/testing/conformance-harness.md)
-describes the implemented mechanism. [Parity closure](otp-parity-closure.md)
-owns behavior fixes, and the [parity register](../reference/otp-parity-gaps.md)
-owns each deviation and its classification.
+describes the implemented mechanism, and the
+[parity register](../reference/otp-parity-gaps.md) owns each deviation and its
+classification.
 
 The existing runners, pinned acquisition, PropEr provisioning, per-case
 recording, partial-run records, generated status, and parallel harvesting are
