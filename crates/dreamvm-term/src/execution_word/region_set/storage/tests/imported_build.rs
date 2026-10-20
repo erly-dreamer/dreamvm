@@ -3113,7 +3113,13 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     };
     // Each process owns its resident-origin overlay. The empty Store is
     // implementation metadata; exact literal identity belongs to its roots.
-    assert_eq!(*first_observation, *second_observation);
+    let mut first_shape = *first_observation;
+    let mut second_shape = *second_observation;
+    // The physical overlay fingerprint includes process-local root words.
+    // Compare all resource fields, then inspect actual values below.
+    first_shape.origins.content_fingerprint = 0;
+    second_shape.origins.content_fingerprint = 0;
+    assert_eq!(first_shape, second_shape);
     let mut roots = vec![first_commit.exported_roots[0]];
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
@@ -6914,13 +6920,27 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
             0,
         );
         let mut pairs = vec![
-            (persistent_small(0), binary.clone()),
+            (persistent_small(0), binary),
             (persistent_small(1), persistent_small(1)),
             (persistent_small(2), distinct),
         ];
         pairs.extend((3..40).map(|value| (persistent_small(value), persistent_small(value))));
         let store =
             PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap();
+        let binary = store
+            .materialize_resident_copy_rows()
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, key, value)| match key {
+                PersistentMapPairRoot::Inline(key) if key.as_small() == Some(0) => {
+                    let PersistentMapPairRoot::Fragment(root) = value else {
+                        panic!("binary field must retain its original root")
+                    };
+                    Some(PersistentRoot::from_owned_semantic_fragment(root))
+                }
+                _ => None,
+            })
+            .unwrap();
         // Join the second field through the production cohort point-update
         // authority, rather than mislabeling repeated roots as independent.
         let (store, release) = store
