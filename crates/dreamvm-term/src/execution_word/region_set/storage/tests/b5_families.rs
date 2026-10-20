@@ -2809,9 +2809,54 @@ mod collection_lease_resources {
             _ => RegionSetCollectionKind::Full,
         };
         let before = accounting.snapshot().unwrap();
-        let prepared = {
+        let (
+            prepared,
+            receipt_entries,
+            receipt_initial_capacity,
+            receipt_final_capacity,
+            receipt_allocation_calls,
+        ) = {
             let _collection = CollectionScope::enter(kind);
-            context.with_scope(prepare)
+            context.with_scope(|| {
+                // Split the existing preparation at its ordinary deferred
+                // boundary to inspect only the private receipt scalars. The
+                // same source and candidate authorities still do all work.
+                let mut trace = match owner
+                    .prepare_stopped_collection_with_admission(
+                        None,
+                        roots,
+                        mode,
+                        None,
+                        &RelocationFaultSelector::default(),
+                        |_| false,
+                    )
+                    .unwrap()
+                {
+                    PreparedB5CollectionAttempt::Deferred(trace) => trace,
+                    _ => panic!("the observer retains the original preparation trace"),
+                };
+                let prepared = owner
+                    .finish_stopped_collection_trace(
+                        None,
+                        roots,
+                        LiveB5Source::open(owner).unwrap(),
+                        &mut trace,
+                        None,
+                        &RelocationFaultSelector::default(),
+                    )
+                    .unwrap();
+                #[cfg(feature = "collection-lease-census")]
+                let receipt = (
+                    trace.lease_totals.successful.len(),
+                    trace.lease_totals.initial_capacity,
+                    trace.lease_totals.successful.capacity(),
+                    trace.lease_totals.reserve_allocation_calls,
+                );
+                #[cfg(not(feature = "collection-lease-census"))]
+                let receipt = (0usize, 0usize, 0usize, 0u64);
+                drop(trace);
+                (prepared, receipt.0, receipt.1, receipt.2, receipt.3)
+            })
         };
         let returned = accounting.snapshot().unwrap();
         let (phase, during) = PHASE.with(|state| state.borrow_mut().take().unwrap().1.unwrap());
@@ -2830,8 +2875,20 @@ mod collection_lease_resources {
         // All non-receipt requests use Processes. The actual candidate backing
         // request is reported by the existing source/candidate observer.
         let prepared_non_candidate = during.processes.checked_sub(phase.candidate_bytes).unwrap();
+        let prepared_scratch = during.total.checked_sub(returned.total).unwrap();
+        // These bounded resource cases admit at most two top-level Stores.
+        // One observed allocation and unchanged capacity rule out a resize;
+        // only then is the retained receipt request also its requested peak.
+        assert!(
+            receipt_entries <= 2,
+            "resource evidence is bounded to one/two Store cases"
+        );
+        assert_eq!(receipt_allocation_calls, u64::from(receipt_entries != 0));
+        assert_eq!(receipt_initial_capacity, receipt_final_capacity);
+        let receipt_peak = during.system;
+
         eprintln!(
-            "collection_lease_resources allocation_and_reallocation_calls={allocations} prepared_current_requested_bytes={} prepared_candidate_backing_requested_bytes={} prepared_non_candidate_requested_bytes={prepared_non_candidate} prepared_receipt_table_requested_bytes={} returned_current_requested_bytes={} after_drop_current_requested_bytes={} observed_phase_max_requested_bytes={} true_peak_requested_bytes=unavailable allocator_metadata_bytes=unavailable rss_bytes=unavailable",
+            "collection_lease_resources allocation_and_reallocation_calls={allocations} prepared_current_requested_bytes={} prepared_candidate_backing_requested_bytes={} prepared_non_candidate_requested_bytes={prepared_non_candidate} prepared_scratch_requested_bytes={prepared_scratch} prepared_receipt_table_requested_bytes={} receipt_entries={receipt_entries} receipt_initial_capacity={receipt_initial_capacity} receipt_final_capacity={receipt_final_capacity} receipt_reserve_allocation_calls={receipt_allocation_calls} bounded_receipt_peak_requested_bytes={receipt_peak} returned_current_requested_bytes={} after_drop_current_requested_bytes={} observed_phase_max_requested_bytes={} true_peak_requested_bytes=unavailable allocator_metadata_bytes=unavailable rss_bytes=unavailable",
             during.total,
             phase.candidate_bytes,
             during.system,
