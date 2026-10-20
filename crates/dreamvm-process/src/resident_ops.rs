@@ -213,20 +213,6 @@ trait ResidentBackend: ResidentSemanticBackend {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     );
 
-    /// Visit the binding already validated by `validate_current`.
-    /// The key supports backends without a dedicated current projection.
-    fn visit_current(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    );
-
-    fn visit_current_mut(
-        &mut self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    );
-
     fn identity_domain(&self) -> &VmIdentityDomain;
 
     fn atom_table(&self) -> &dreamvm_atom_table::AtomTable;
