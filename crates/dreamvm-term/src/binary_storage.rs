@@ -1600,19 +1600,28 @@ mod tests {
                     continue;
                 }
                 let iterations = (OWNER_WORK_BYTES / byte_count) * repeat_scale;
+                let prefix = (0..byte_count + 1)
+                    .map(|index| (index as u8).wrapping_mul(29).wrapping_add(7))
+                    .collect::<Vec<_>>();
+                let prefix_bits = (byte_count as u64) * 8 + 1;
                 let tail = vec![0x93; byte_count];
                 let capacity = if workload == "growth" {
-                    1
+                    byte_count + 1
                 } else {
-                    byte_count + 2
+                    (byte_count * 2) + 2
                 };
                 let mut cases = Vec::with_capacity(iterations);
                 for _ in 0..iterations {
                     let mut owner = BinaryOwnerLease::try_active_writable(capacity).unwrap();
-                    assert_eq!(owner.append_active_writable(&[0x80], 1, None), Ok(0));
+                    assert_eq!(
+                        owner.append_active_writable(&prefix, prefix_bits, None),
+                        Ok(0)
+                    );
                     let snapshot = (workload == "cow").then(|| owner.clone_exact());
                     cases.push((owner, snapshot));
                 }
+                let case_slot_bytes = cases.capacity() * std::mem::size_of_val(&cases[0]);
+                let setup_backing_capacity_bytes = iterations * capacity;
 
                 let started = Instant::now();
                 for (owner, _) in &mut cases {
@@ -1626,31 +1635,55 @@ mod tests {
                             (byte_count as u64) * 8,
                             Some(replacement)
                         ),
-                        Ok(1)
+                        Ok(prefix_bits)
                     );
                     std::hint::black_box(owner);
                 }
                 let elapsed = started.elapsed();
 
+                let mut expected_prefix = vec![0; capacity];
+                copy_bits_reference(&mut expected_prefix, 0, &prefix, 0, prefix_bits);
+                let mut expected = vec![0; capacity];
+                copy_bits_reference(&mut expected, 0, &prefix, 0, prefix_bits);
+                copy_bits_reference(
+                    &mut expected,
+                    prefix_bits,
+                    &tail,
+                    0,
+                    (byte_count as u64) * 8,
+                );
                 let mut digest = 0xcbf2_9ce4_8422_2325u64;
                 for (index, (owner, snapshot)) in cases.iter().enumerate() {
                     assert_eq!(
                         owner.accessible_bit_len(),
-                        Some(1 + (byte_count * 8) as u64)
+                        Some(prefix_bits + (byte_count as u64) * 8)
                     );
                     owner.validate_active_writable().unwrap();
+                    assert_eq!(
+                        owner.accessible_bytes(),
+                        &expected[..(prefix_bits + (byte_count as u64) * 8).div_ceil(8) as usize]
+                    );
                     if let Some(snapshot) = snapshot {
-                        assert_eq!(snapshot.accessible_bit_len(), Some(1));
-                        assert_eq!(snapshot.accessible_bytes(), &[0x80]);
+                        assert_eq!(snapshot.accessible_bit_len(), Some(prefix_bits));
+                        assert_eq!(
+                            snapshot.accessible_bytes(),
+                            &expected_prefix[..prefix_bits.div_ceil(8) as usize]
+                        );
                     }
                     if index == 0 || index == cases.len() / 2 || index + 1 == cases.len() {
                         digest = fold_digest(digest, sampled_byte_digest(owner.accessible_bytes()));
+                        if let Some(snapshot) = snapshot {
+                            digest = fold_digest(
+                                digest,
+                                sampled_byte_digest(snapshot.accessible_bytes()),
+                            );
+                        }
                     }
                 }
                 add_work_digest(&mut work_digest, workload, byte_count, iterations, digest);
                 measured_rows += 1;
                 println!(
-                    "copy_bits mode={configuration} workload={workload} bytes={byte_count} iterations={iterations} elapsed_ns={} digest={digest:016x}",
+                    "copy_bits mode={configuration} workload={workload} bytes={byte_count} iterations={iterations} elapsed_ns={} case_slot_bytes={case_slot_bytes} setup_backing_capacity_bytes={setup_backing_capacity_bytes} digest={digest:016x}",
                     elapsed.as_nanos(),
                 );
             }
