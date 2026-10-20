@@ -26,16 +26,15 @@
 %%      `restart_appls` -> `restart_appl` -> `start_distributed` ->
 %%      `find_start_node` re-election -> `ac_failover/3` (`:947-949`).)
 %%
-%%   4. On `{nodeup, Node}` records that the node is back and, if `Node` is
-%%      higher priority (earlier in the app's `[Nodes]` list) than this node and
-%%      this node currently holds the app `local`, hands it back: sends
-%%      `{ac_change_application_req, Name, stop_it}` and marks the app
-%%      `{distributed, Node}` (R6b takeover).  The returning node reboots with
-%%      the same config and starts the app as primary via the boot-time
-%%      placement pass.
-%%      (OTP: `dist_ac.erl:130,325` takeover_application + `:941-944`
-%%      `ac_takeover` + `:511-538` the dist_ac_new_node/dist_ac_app_started
-%%      reconnect exchange.)
+%%   4. When a rejoining primary node starts the app (or explicit takeover is
+%%      invoked), the primary broadcasts `{dist_ac_app_started, Primary, Name,
+%%      Res}`.  The node holding the app `local` stops its copy via
+%%      `{ac_change_application_req, Name, {started, Primary}}` and marks the
+%%      app `{distributed, Primary}` (R6b takeover).  Healed network partitions
+%%      do not hand back: dist_ac has no `{nodeup, _}` handler and ignores
+%%      `{nodeup, Node}` per OTP `dist_ac.erl:708`, so both nodes keep running
+%%      until explicit `application:takeover/2` or `application:permit/2` is
+%%      invoked (matching OTP `dist_ac.erl:271-277`).
 %%
 %% ## Boot-time placement (R5a)
 %%
@@ -118,20 +117,12 @@
 %%     falls back to positional order over the flattened list.
 %%   - Permission model (`permit_application`, `permit_only_loaded_application`):
 %%     DREAM does not yet expose these; they are no-op stubs.
-%%   - Partition HEAL reconciliation is a KNOWN DIVERGENCE from OTP, not a
-%%     parity gap that has been closed.  Real `dist_ac` has no `nodeup` clause
-%%     at all, and its own source says it "does _not_ handle partitioned nets"
-%%     (`dist_ac.erl:271-277`): after a heal, two halves that each ran the app
-%%     during the partition both keep running it until a node restarts or
-%%     `application:takeover/2` is called.  This controller's `{nodeup, Node}`
-%%     clause instead hands the app back when a HIGHER-PRIORITY node returns
-%%     while this node holds it `local`.  That is strictly more eager than OTP.
-%%     It predates the `sync_dacs` / `dist_ac_app_started` protocol above and is
-%%     retained because it is additive to it (a hand-back leaves the app
-%%     `{distributed, Node}`, which the commit broadcast then confirms rather
-%%     than contradicts).  Reconciling it with OTP's do-nothing behaviour needs
-%%     its own partition/heal differential; see the backlog.  DREAM matches that rather than inventing a reconciliation OTP
-%%     does not perform.
+%%   - Partition HEAL reconciliation matches OTP (`dist_ac.erl:271-277` and
+%%     `:708`): dist_ac "does _not_ handle partitioned nets". After a network
+%%     partition heals, any node that ran the application during the partition
+%%     continues to run it. `{nodeup, Node}` is ignored per OTP `dist_ac.erl:708`
+%%     (`handle_info(_, S) -> {noreply, S}`); takeover after a healed partition
+%%     requires explicit `application:takeover/2` or `application:permit/2`.
 %%
 %% OTP source reference:
 %%   ~/github/erlang/otp/lib/kernel/src/dist_ac.erl
@@ -612,54 +603,6 @@ handle_info({nodedown, Node}, S) ->
     restart_appls(Candidates),
     {noreply, S#state{appls = NAppls, known = NKnown, remote_started = NRStarted}};
 
-%% handle_info({nodeup, Node}, State) -- record new peer + drive takeover.
-%%
-%% R6b -- TAKEOVER.  When a higher-priority node (one earlier in the app's
-%% configured `[Nodes]` list) rejoins, the temporary failover holder hands the
-%% app back: it tells the AC to stop the local copy and marks the app
-%% `{distributed, Node}` (Node is the new primary).  The returning node, having
-%% rebooted with the same config, runs the boot-time placement pass and starts
-%% the app as the primary (its `find_start_node` elects itself).  The net effect
-%% matches OTP: the app moves back to the higher-priority node and stops on the
-%% temporary one.
-%%
-%% OTP equivalent: on reconnect the nodes exchange `dist_ac_new_node` and the
-%% returning primary's `takeover_application`/`start_distributed` path drives
-%% `ac_takeover` -> on the old node `{dist_ac_app_started, NewPrimary, ...}`
-%% transitions id `local -> {distributed, NewPrimary}` and stops the local copy
-%% (dist_ac.erl:325-338,521-538,830).  The full path rides `global:trans/2` for
-%% cluster-wide serialisation; DREAM's simplified form (no permissions/weights,
-%% deterministic positional election) drives the handoff directly off the nodeup
-%% event.  The brief two-running overlap during the swap is the same window OTP
-%% has (the doc notes "two instances run simultaneously during the takeover",
-%% application.erl:617).
-%%
-%% Only a node holding the app `local` (i.e. it is the current active site --
-%% the failover holder, or the boot-time primary) and only when `Node` is
-%% strictly higher priority than this node hands back.  This makes the handoff
-%% idempotent and avoids a lower-priority rejoin stealing the app.
-handle_info({nodeup, Node}, S) ->
-    NKnown = case lists:member(Node, S#state.known) of
-        true  -> S#state.known;
-        false -> [Node | S#state.known]
-    end,
-    NAppls = lists:map(
-        fun(#appl{id = local, name = Name, nodes = Nodes} = Appl) ->
-                case higher_priority(Node, node(), flat_nodes(Nodes)) of
-                    true ->
-                        %% Hand the app back to the returning primary.
-                        %% OTP: `ac_stop_it/1` (dist_ac.erl:938-939).
-                        ?AC ! {ac_change_application_req, Name, stop_it},
-                        Appl#appl{id = {distributed, Node}};
-                    false ->
-                        Appl
-                end;
-           (Appl) ->
-                Appl
-        end,
-        S#state.appls
-    ),
-    {noreply, S#state{appls = NAppls, known = NKnown}};
 
 %% handle_info({internal_restart_appl, Name}, State) -- delayed failover fire +
 %% re-election.
@@ -698,7 +641,7 @@ handle_info({internal_restart_appl, Name}, S) ->
                     {distributed, NewPrimary};
                 not_started ->
                     %% No reachable surviving node; leave it failover-pending so
-                    %% a later nodeup can re-drive placement.
+                    %% a later reconnect or takeover can re-drive placement.
                     {failover, FoNode}
             end,
             NAppls = lists:keyreplace(Name, #appl.name, S#state.appls,
@@ -778,37 +721,67 @@ mark_sync_done() ->
 do_start_application_req(AppName, S) ->
     case lists:keyfind(AppName, #appl.name, S#state.appls) of
         #appl{nodes = Nodes} = Appl ->
-            NId = case already_started_elsewhere(AppName, S) of
-                {ok, RNode} ->
-                    ?AC ! {ac_start_application_reply, AppName, {started, RNode}},
-                    {distributed, RNode};
-                false ->
-                    case find_start_node(flat_nodes(Nodes)) of
-                        {ok, Node} when Node =:= node() ->
+            {NId, NewS} = case find_start_node_priority(flat_nodes(Nodes), AppName, S) of
+                {ok, Node} when Node =:= node() ->
+                    case already_started_elsewhere(AppName, S) of
+                        {ok, RNode} ->
+                            %% Lower-priority node is running the app; take it over.
+                            %% OTP: dist_ac.erl:831-837 & :814.
+                            ?AC ! {ac_start_application_reply, AppName, {takeover, RNode}},
+                            NRStarted = [E || {_, A} = E <- S#state.remote_started, A =/= AppName],
+                            {Appl#appl.id, S#state{remote_started = NRStarted}};
+                        false ->
                             ?AC ! {ac_start_application_reply, AppName, start_it},
-                            %% `local` is confirmed by the AC's
-                            %% `ac_application_run` ack, which is also where the
-                            %% commit is broadcast.
-                            Appl#appl.id;
-                        {ok, Node} ->
-                            ?AC ! {ac_start_application_reply, AppName,
-                                   {started, Node}},
-                            {distributed, Node};
-                        not_started ->
-                            %% No reachable node in the list yet; leave it loaded.
-                            ?AC ! {ac_start_application_reply, AppName, not_started},
-                            Appl#appl.id
-                    end
+                            {Appl#appl.id, S}
+                    end;
+                {already_started, Node} ->
+                    ?AC ! {ac_start_application_reply, AppName, {started, Node}},
+                    {{distributed, Node}, S};
+                {ok, Node} ->
+                    ReplyNode = case already_started_elsewhere(AppName, S) of
+                        {ok, RNode} -> RNode;
+                        false -> Node
+                    end,
+                    ?AC ! {ac_start_application_reply, AppName, {started, ReplyNode}},
+                    {{distributed, ReplyNode}, S};
+                not_started ->
+                    %% No reachable node in the list yet; leave it loaded.
+                    ?AC ! {ac_start_application_reply, AppName, not_started},
+                    {Appl#appl.id, S}
             end,
-            NAppls = lists:keyreplace(AppName, #appl.name, S#state.appls,
+            NAppls = lists:keyreplace(AppName, #appl.name, NewS#state.appls,
                                       Appl#appl{id = NId}),
-            {noreply, S#state{appls = NAppls}};
+            {noreply, NewS#state{appls = NAppls}};
         false ->
             %% Not a distributed app we control (should not happen since the AC
             %% only routes controlled apps here).  Tell the AC to proceed.
             ?AC ! {ac_start_application_reply, AppName, start_it},
             {noreply, S}
     end.
+
+%% find_start_node_priority/3 -- walk configured nodes in priority order,
+%% checking whether a higher-priority node is reachable or already running.
+%%
+%% OTP `dist_ac.erl:1067-1084` (`find_start_node/5`).
+find_start_node_priority([Node | Rest], AppName, S) ->
+    case is_reachable(Node) of
+        true ->
+            case is_started_on_node(Node, AppName, S) of
+                true ->
+                    {already_started, Node};
+                false ->
+                    {ok, Node}
+            end;
+        false ->
+            find_start_node_priority(Rest, AppName, S)
+    end;
+find_start_node_priority([], _AppName, _S) ->
+    not_started.
+
+is_started_on_node(Node, AppName, S) ->
+    lists:member({Node, AppName}, S#state.remote_started) andalso
+        lists:member(Node, S#state.known).
+
 
 %% already_started_elsewhere/2 -- is a live peer already running this app?
 %%
@@ -1008,26 +981,6 @@ find_start_node([]) ->
 is_reachable(Node) ->
     Node =:= node() orelse lists:member(Node, nodes()).
 
-%% higher_priority/3 -- is `Candidate` strictly earlier than `Self` in the
-%% configured node list?  The node list IS the failover/takeover priority order
-%% (OTP `dist_ac.erl:1067` `find_start_node` walks it positionally), so an
-%% earlier index means higher priority.  Used by the R6b takeover path: a
-%% returning node earlier in the list than the current failover holder reclaims
-%% the app.  Nodes not present in the list (e.g. a transient hidden node) are
-%% never higher priority.
-higher_priority(Candidate, Self, FlatNodes) ->
-    case {index_of(Candidate, FlatNodes), index_of(Self, FlatNodes)} of
-        {Ci, Si} when is_integer(Ci), is_integer(Si) -> Ci < Si;
-        _ -> false
-    end.
-
-%% index_of/2 -- 1-based position of Elem in List, or `not_found`.
-index_of(Elem, List) ->
-    index_of(Elem, List, 1).
-
-index_of(_Elem, [], _N) -> not_found;
-index_of(Elem, [Elem | _], N) -> N;
-index_of(Elem, [_ | T], N) -> index_of(Elem, T, N + 1).
 
 %% flat_nodes/1 -- flatten a dist node list that may contain `{N1, N2, ...}`
 %% equal-preference groups into a plain ordered node list.

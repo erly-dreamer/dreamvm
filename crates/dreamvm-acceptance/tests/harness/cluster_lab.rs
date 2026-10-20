@@ -901,6 +901,36 @@ impl ClusterLab {
         }
     }
 
+    /// Poll until both nodes report the other disconnected.
+    pub fn await_peer_disconnected(&self, first: &str, second: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.peer_connected(first, second) && !self.peer_connected(second, first) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Disconnect `target` from `from` via `erlang:disconnect_node/1`.
+    pub fn disconnect_node(&self, from: &str, target: &str) -> bool {
+        match self.rpc(from, "erlang", "disconnect_node", &[target]) {
+            Ok(reply) => reply.contains("true"),
+            Err(_) => false,
+        }
+    }
+
+    /// Connect `target` from `from` via `net_kernel:connect_node/1`. Returns `true` on connect.
+    pub fn connect_peer(&self, from: &str, target: &str) -> bool {
+        match self.rpc(from, "net_kernel", "connect_node", &[target]) {
+            Ok(reply) => reply.contains("true"),
+            Err(_) => false,
+        }
+    }
+
     /// `app-status` of `app` on `node` via the fixed `cluster app-status` verb:
     /// `running` / `loaded` / `absent`, or `None` on a failed dial.
     pub fn app_status(&self, app: &str, node: &str) -> Option<String> {
