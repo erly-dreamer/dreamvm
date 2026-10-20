@@ -381,7 +381,7 @@ holds only term words, scalar coordinates, the original dispatch owner and
 the attached return custody. No `CodeBindingLease` enters `dreamvm-interp`.
 Fresh bank capacity and the return frame's place in the stack are admitted
 before the existing caller bank moves; failure leaves the caller and its
-control intact. The original native control records the exact missing return-frame storage
+control intact. The process native-call control records the exact missing return-frame storage
 reserved for retained attachments. Ordinary return-stack growth preserves that
 slack before its existing infallible mutation; explicit fallible reservations
 include it as well. Pop, truncation, return and one-way materialization release
@@ -395,7 +395,8 @@ those fixed holes through the original verified publisher and splice only
 return metadata below the live callee. Catch, trace, callback and nested-native
 return depths are repaired before any canonical walker proceeds. Existing
 callback effects materialize first, before creating external scalar depth
-receipts. The logical BEAM stack words remain those of the sealed source.
+receipts. Loaded NIF entry instructions materialize before instruction debit
+and provider effects, including entries reached through local calls. The logical BEAM stack words remain those of the sealed source.
 Every bank normalizes dead X to nil and inactive Y to
 NonValue before becoming a GC-visible attachment. The call's sealed
 continuation roles, not its pre-call live-X mask or every physical cell,

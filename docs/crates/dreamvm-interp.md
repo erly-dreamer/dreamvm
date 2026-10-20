@@ -3865,6 +3865,8 @@ banks by their sealed masks and actual active parent prefix. Preadmitted inert c
 while retained banks alone own caller terms. Missing return-frame storage
 remains reserved through ordinary stack growth. Initializing the holes remains
 O(depth). Callback effects materialize before creating external depth receipts.
+Loaded NIF entries request the same materialization before instruction debit
+and provider effects, including local entry paths.
 Normal return installs actual X0 in the original bank and resumes its original
 control without collecting native parents from canonical frames. Canonical
 frame observers fill the original Y holes once and splice return metadata,

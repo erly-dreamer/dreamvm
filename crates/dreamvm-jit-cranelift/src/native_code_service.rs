@@ -6801,7 +6801,7 @@ mod tests {
                 declaration(plan.limits()),
             ));
             assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            if head == "hold_native" {
+            if matches!(head, "hold_native" | "hold_retire") {
                 let entry = nested
                     .resolve_exported_function(&erly_symbols::Atom::known("hold_unwind"), 2)
                     .unwrap();
@@ -6850,7 +6850,15 @@ mod tests {
             let repeated = depth != 0 && action == RetainedCallerAction::Repeat;
             let function = scheduler
                 .atom_table()
-                .intern(if repeated { "repeat" } else { head })
+                .intern(if repeated {
+                    if head == "hold_retire" {
+                        "repeat_retire"
+                    } else {
+                        "repeat"
+                    }
+                } else {
+                    head
+                })
                 .unwrap();
             let entry = scheduler
                 .prepare_selected_direct_entry(
@@ -6864,11 +6872,13 @@ mod tests {
                     entry,
                 )
                 .unwrap();
-            scheduler
-                .test_with_resident_mut_preserving_membership(&pid, |process| {
-                    process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
-                })
-                .unwrap();
+            if action != RetainedCallerAction::Repeat {
+                scheduler
+                    .test_with_resident_mut_preserving_membership(&pid, |process| {
+                        process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+                    })
+                    .unwrap();
+            }
             let before = scheduler.vm_registries().runtime_metrics.reductions_total();
             let mut inspected = None;
             let mut acted = depth == 0;
@@ -7037,7 +7047,7 @@ mod tests {
                 let counts = execution_word_invocation::deep_external_observation::finish();
                 if native {
                     assert!(
-                        counts.retained_calls > 0 && counts.retained_parents > 0,
+                        counts.retained_calls > 0 && counts.retained_parents == 0,
                         "{counts:?}"
                     );
                 }
@@ -7074,6 +7084,7 @@ mod tests {
             T=jit_retained_external:hold(64,T),
             T=jit_retained_external:hold_native(64,T),
             {{'EXIT',_}}=catch jit_retained_external:hold_raise(64,T),
+            {{'EXIT',{{{{badmatch,T}},_}}}}=catch jit_retained_external:hold_badmatch(64,T),
             P=spawn(jit_retained_external,hold_pause,[64,T]),
             Wait=fun W(0)->erlang:error(wait_timeout); W(N)->
                 case process_info(P,status) of {{status,waiting}}->ok;
@@ -7099,6 +7110,7 @@ mod tests {
             ("hold", RetainedCallerAction::Return),
             ("hold_native", RetainedCallerAction::Return),
             ("hold_raise", RetainedCallerAction::Return),
+            ("hold_badmatch", RetainedCallerAction::Return),
             ("hold_pause", RetainedCallerAction::Observe),
             ("hold_pause", RetainedCallerAction::Cancel),
             ("hold_native", RetainedCallerAction::CodeBarrier),
@@ -7152,9 +7164,17 @@ mod tests {
             native.retained_calls >= 32 && native.retained_parents == 0,
             "{native:?}"
         );
+        assert!(native.max_owned_controls <= 4, "{native:?}");
+        let retired =
+            real_scheduler_retained_external(true, "hold_retire", RetainedCallerAction::Repeat);
+        let control =
+            real_scheduler_retained_external(false, "hold_retire", RetainedCallerAction::Repeat);
+        assert_eq!(retired.outcome, control.outcome);
+        assert_eq!(retired.reductions, control.reductions);
+        assert!(retired.retained_calls >= 32, "{retired:?}");
         assert!(
-            native.max_owned_controls <= 4,
-            "retired Boxes remain bounded across repeated calls: {native:?}"
+            retired.max_owned_controls > 0 && retired.max_owned_controls <= 4,
+            "actual retired owners stay bounded through untraced native work: {retired:?}"
         );
     }
 

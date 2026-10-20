@@ -10109,6 +10109,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
             };
+            if matches!(instr, Instruction::NifStartBifIntercept { .. })
+                && self.process.has_retained_native_callers()
+            {
+                // Loaded native entries can bypass the MFA funnel, including
+                // through local calls. Publish before provider effects or this
+                // instruction's debit, preserving the original unpaid source.
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                self.save_dispatch_module();
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: ip,
+                    allocation_retry: false,
+                });
+            }
             let mut fcalls_before_instruction = fcalls;
             let (
                 resumed_local_entry,
@@ -15058,6 +15072,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         native_entry: Option<usize>,
         has_trace_mark: bool,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
+        let local_bif = self.local_public_bif(arity, label, target_ip);
+        if self.process.has_retained_native_callers()
+            && (local_bif.is_some()
+                || Self::module_may_intercept(self.cur_module.module_name().as_str()))
+        {
+            // The local target and its return frame already commit. Retain
+            // the existing entry receipt so publication retries only these
+            // hooks, without replaying the call or skipping its native body.
+            *self.process.gates.admitted_beam_call_entry_mut() = Some(AdmittedBeamCallEntry {
+                owner: Arc::clone(&self.cur_module.owner().record),
+                ip: target_ip,
+                arity,
+                hooks: AdmittedBeamEntryHooks::Local { label, kind },
+            });
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: target_ip,
+                allocation_retry: false,
+            });
+        }
         if arity == 1
             && let Some(result) = self.try_intercept_local_code_query(arity, label, target_ip)
         {
@@ -15068,7 +15101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
-        if let Some(bif) = self.local_public_bif(arity, label, target_ip) {
+        if let Some(bif) = local_bif {
             match self.op_nif_start_bif_intercept(bif, arity) {
                 Err(InterpError::ProcessBifNotHandled) => {}
                 result => return result.map(NativeTermCallOnlyStep::Dispatch),
