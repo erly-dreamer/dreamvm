@@ -35,9 +35,13 @@ Exact counter laws (all on real `.beam` fixtures, test-observability builds):
 | L8 reductions, yields and `context_switches` against pinned OTP | equal | equal |
 | L9 reductions and `context_switches`, in-slot against forced slot end | equal | equal |
 
-L5 does not yet close the O(depth) `verify_parent_records` calls at machine
-entry and after projected host operations. `ScalarCalls` still searches its
-site list and derives external entry cost for projected calls. The mixed
+Same-loan quiet budget refills reuse the preceding machine exit's parent
+coordinate verification. Their entry keeps constant-time extent checks;
+first entry and physical resume still verify the bank. Every machine exit,
+freeze, materialization and observer retains its existing validation. L5
+therefore remains open for the other O(depth) `verify_parent_records` calls,
+including checks after projected host operations. `ScalarCalls` still searches
+its site list and derives external entry cost for projected calls. The mixed
 external-caller cut removes publication and re-collection at the real
 non-tail `CallExt` handoff; it does not claim L3, all of L5, or L6. Those laws
 tighten only when their actual producer and consumer are deleted.

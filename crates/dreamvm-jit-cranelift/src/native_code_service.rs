@@ -7908,6 +7908,10 @@ mod tests {
             .expect("actual nested native observation");
         assert!(nested.calls > 0 && nested.quiet_refills > 0, "{nested:?}");
         assert!(
+            nested.quiet_refill_parent_records > 0,
+            "real same-loan quiet refills retain nonempty recursive parents: {nested:?}"
+        );
+        assert!(
             native.max_owned_controls > 0 && native.max_owned_controls <= 4,
             "{native:?}"
         );

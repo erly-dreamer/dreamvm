@@ -934,6 +934,7 @@ impl SelectedNativeContinuation for Continuation {
                                             .module()
                                             .metadata
                                             .source_identity,
+                                        quiet.frame.parent_count,
                                     );
                                     scratch.metadata[0] = i64::from(budget) as u64;
                                     private_resume = true;
@@ -1316,9 +1317,18 @@ fn execute(
         .with_integer_bank_read_scope(|bank, reader| {
             let active = u32::try_from(parent_count).map_err(|_| ())?;
             let capacity = u32::try_from(capacity).map_err(|_| ())?;
-            packet
-                .verify_parent_records(&bank.parents, active, capacity)
-                .map_err(|_| ())?;
+            if active > capacity || bank.parents.len() != capacity as usize {
+                return Err(());
+            }
+            if !private_resume {
+                packet
+                    .verify_parent_records(&bank.parents, active, capacity)
+                    .map_err(|_| ())?;
+            }
+            // A private resume follows a verified machine exit and a successful
+            // quiet budget refill under this same loan, packet and binding.
+            // The refill changes accounting only; no parent coordinate changes.
+            // First entry and every physical resume still verify the full bank.
             let mut inputs = IntegerEntryInputs::new(
                 reader.code_epoch(),
                 &mut bank.x,
@@ -1472,7 +1482,8 @@ fn execute(
         // A valid Refused exit is reached before the body writes X, Y or a
         // parent row. The generated return dispatcher also has a defensive
         // unmatched-coordinate edge after a parent pop. The host verifies
-        // every active coordinate before entry, and that edge changes the
+        // every active coordinate on first entry and each machine exit; a
+        // same-loan quiet refill preserves that proof. That edge changes the
         // scalar parent count if reached, so this unchanged check rejects it
         // as a protocol incident. No per-entry parent snapshot is needed.
         let unchanged = loan
@@ -1822,6 +1833,7 @@ pub(super) mod observation {
         pub resumes: u64,
         pub scoped_entries: u64,
         pub quiet_refills: u64,
+        pub quiet_refill_parent_records: u64,
         pub exits: [u64; 5],
         pub prepared_entries: u64,
         pub prepared_effects: u64,
@@ -1841,7 +1853,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -1858,6 +1870,7 @@ pub(super) mod observation {
                 resumes: 0,
                 scoped_entries: 0,
                 quiet_refills: 0,
+                quiet_refill_parent_records: 0,
                 exits: [0; 5],
                 prepared_entries: 0,
                 prepared_effects: 0,
@@ -2003,10 +2016,11 @@ pub(super) mod observation {
             WATCH.set(watch);
         }
     }
-    pub(super) fn record_quiet_refill(source: BeamSourceIdentity) {
+    pub(super) fn record_quiet_refill(source: BeamSourceIdentity, parents: usize) {
         let mut watch = WATCH.get();
         if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
             watch.counts.quiet_refills += 1;
+            watch.counts.quiet_refill_parent_records += parents as u64;
             WATCH.set(watch);
         }
     }
