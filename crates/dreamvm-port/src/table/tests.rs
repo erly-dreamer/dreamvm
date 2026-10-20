@@ -2012,11 +2012,30 @@ fn selected_link_publication_joins_caller_close_snapshot() {
             .publish(&mut processes)
     };
     let owner = spawn();
-    let before_close = spawn();
-    let after_close = spawn();
+    // Keep each caller's concrete body outside the standalone table so the
+    // test can hold Closing across endpoint admission, then retire the body
+    // before finishing its original directory claim.
+    let mut spawn_caller = || {
+        let reserved = dreamvm_process::ProcessState::reserve_direct_process(
+            &mut processes,
+            dreamvm_process::SpawnOpts::default(),
+            0,
+        )
+        .expect("original caller reservation");
+        let pid = reserved.pid().clone();
+        let generation = reserved.directory_generation();
+        let (candidate, mut publication) = reserved.into_runtime_admission().unwrap();
+        let (mut process, heap) = candidate.into_process_parts(&publication).unwrap();
+        assert_eq!(
+            publication
+                .try_publish_with_claim(&mut |claim| process.install_generation_claim(claim)),
+            Some(true),
+        );
+        (pid, generation, process, heap)
+    };
+    let (before_close, before_generation, mut before_process, before_heap) = spawn_caller();
+    let (after_close, after_generation, mut after_process, after_heap) = spawn_caller();
     let directory = processes.pid_directory_handle();
-    let before_generation = directory.directory_generation(&before_close).unwrap();
-    let after_generation = directory.directory_generation(&after_close).unwrap();
     let mut table = PortTable::new(domain);
     let port = table.register_ram_file(true, owner).unwrap();
 
@@ -2030,16 +2049,20 @@ fn selected_link_publication_joins_caller_close_snapshot() {
             .is_some()
     );
     let closing = directory
-        .claim_resident_close(&before_close, before_generation)
-        .unwrap()
-        .expect("original close claim");
+        .claim_resident_close(
+            before_process
+                .take_generation_claim()
+                .expect("original caller claim"),
+            &before_close,
+        )
+        .unwrap_or_else(|_| panic!("original close claim"));
     assert_eq!(
         table.linked_ports_for_owner(&before_close).unwrap(),
         vec![port.clone()],
         "the original close snapshot includes an earlier accepted endpoint"
     );
-    drop(closing);
-    processes.remove_process_halted(&before_close);
+    drop((before_process, before_heap));
+    assert!(closing.finish());
 
     let mut prepared = Some(
         table
@@ -2048,9 +2071,13 @@ fn selected_link_publication_joins_caller_close_snapshot() {
             .unwrap(),
     );
     let closing = directory
-        .claim_resident_close(&after_close, after_generation)
-        .unwrap()
-        .expect("original close precedes endpoint admission");
+        .claim_resident_close(
+            after_process
+                .take_generation_claim()
+                .expect("original caller claim"),
+            &after_close,
+        )
+        .unwrap_or_else(|_| panic!("original close precedes endpoint admission"));
     assert!(
         directory
             .with_port_link_publication(&after_close, after_generation, || prepared
@@ -2071,8 +2098,8 @@ fn selected_link_publication_joins_caller_close_snapshot() {
             .is_empty(),
         "Closing cannot acquire an endpoint after its terminal snapshot"
     );
-    drop(closing);
-    processes.remove_process_halted(&after_close);
+    drop((after_process, after_heap));
+    assert!(closing.finish());
 }
 
 #[test]
