@@ -5179,7 +5179,8 @@ impl Scheduler {
                             Ok(installer) => installer,
                             Err(
                                 ImportFailure::Inventory(_)
-                                | ImportFailure::RootScratchAllocationFailure,
+                                | ImportFailure::RootScratchAllocationFailure
+                                | ImportFailure::EncodeFenced,
                             ) => return SelectedFreshChildImport::Retry,
                             Err(
                                 ImportFailure::TermDomain(_)
@@ -5388,7 +5389,8 @@ impl Scheduler {
                             Ok(installer) => installer,
                             Err(
                                 ImportFailure::Inventory(_)
-                                | ImportFailure::RootScratchAllocationFailure,
+                                | ImportFailure::RootScratchAllocationFailure
+                                | ImportFailure::EncodeFenced,
                             ) => return SelectedFreshChildImport::Retry,
                             Err(
                                 ImportFailure::TermDomain(_)

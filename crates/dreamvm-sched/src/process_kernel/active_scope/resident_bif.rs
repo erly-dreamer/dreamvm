@@ -579,7 +579,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Ok(installer) => installer,
                             Err(
                                 PreparationFailure::Inventory(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
+                                | PreparationFailure::RootScratchAllocationFailure | PreparationFailure::EncodeFenced,
                             ) => {
                                 return Err(Failure::RootInventory);
                             }
@@ -2005,7 +2005,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Ok(installer) => installer,
                             Err(
                                 PreparationFailure::Inventory(_)
-                                | PreparationFailure::RootScratchAllocationFailure,
+                                | PreparationFailure::RootScratchAllocationFailure | PreparationFailure::EncodeFenced,
                             ) => return Err(Failure::RootInventory),
                             Err(PreparationFailure::Build(rejection)) => {
                                 let allocation = matches!(

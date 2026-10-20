@@ -180,7 +180,11 @@ fn encode_fence_preserves_guarded_sources_and_fitting_destination() {
     let mut owned = Some(vec![OwnedTerm::portable_small(17).unwrap()]);
     let original_source = owned.as_ref().unwrap().as_ptr();
     let mut plan = Some(
-        PreparedTermBuildPlan::build(1, |builder, roots| builder.select_result(roots[0])).unwrap(),
+        PreparedTermBuildPlan::build(1, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            builder.select_result(source)
+        })
+        .unwrap(),
     );
     heap.with_term_scope(|mut scope| {
         let nil = scope.nil();

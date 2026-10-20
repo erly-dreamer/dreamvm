@@ -2435,7 +2435,8 @@ impl ProcessKernel {
                     drop(retained_zero_roots);
                     match failure {
                         PreparationFailure::Inventory(_)
-                        | PreparationFailure::RootScratchAllocationFailure => {
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced => {
                             let mut roles = owned.expect("retry retains the custom reply tag");
                             let reply_tag = roles
                                 .pop()

@@ -762,6 +762,8 @@ impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentInboxPublicationRetry<InventoryError> {
+    /// The destination retains an encode read claim; the original recipe is unchanged.
+    EncodeFenced,
     /// The complete holder inventory was temporarily unavailable.
     Inventory(InventoryError),
     /// Exact root scratch could not be reserved before source transit.
@@ -1317,11 +1319,14 @@ impl PrevalidatedResidentInboxPublication {
                             ),
                         });
                     }
-                    Err(
-                        ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
-                    ) => {
+                    Err(refusal @ (ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced)) => {
                         return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                            failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                            failure: if matches!(refusal, ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                             message: restore_prevalidated_message(
                                 credit,
                                 ResidentStagedMessageSource::Owned(
@@ -1444,13 +1449,16 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                     },
                 );
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(
                     ResidentInboxPublicationInstallFailure::RetrySystemTaskReply {
-                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                        failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                         recipe: ResidentSystemTaskReplyRecipe::from_prepared_parts(
                             request_id.expect("scratch rejection retains the request identifier"),
                             tag,
@@ -1567,12 +1575,15 @@ impl PrevalidatedResidentCallTracePublication {
                     ),
                 });
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(ResidentInboxPublicationInstallFailure::RetryCallTrace {
-                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                     recipe: ResidentCallTraceRecipe::from_prepared_parts(
                         roots
                             .take()
@@ -1687,12 +1698,15 @@ impl PrevalidatedResidentExitTracePublication {
                     ),
                 });
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(ResidentInboxPublicationInstallFailure::RetryExitTrace {
-                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                     recipe: ResidentExitTraceRecipe::from_prepared_parts(
                         reason.expect("scratch rejection retains the trace reason"),
                         tracee,
@@ -1811,12 +1825,15 @@ impl PrevalidatedResidentSendTracePublication {
                     recipe: restore(roots.expect("inventory rejection retains the send root")),
                 });
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(ResidentInboxPublicationInstallFailure::RetrySendTrace {
-                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                     recipe: restore(roots.expect("scratch rejection retains the send root")),
                 });
             }
@@ -1933,12 +1950,15 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                     recipe: restore(roots.expect("inventory rejection retains seq SEND roots")),
                 });
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(ResidentInboxPublicationInstallFailure::RetrySeqTraceSend {
-                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                    failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                     recipe: restore(roots.expect("scratch rejection retains seq SEND roots")),
                 });
             }
@@ -2059,13 +2079,16 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                     },
                 );
             }
-            Err(
-                ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure,
-            ) => {
+            Err(refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced)) => {
                 drop(reservation);
                 return Err(
                     ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive {
-                        failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                        failure: if matches!(refusal, ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                         recipe: restore(
                             roots.expect("scratch rejection retains both receive-trace roots"),
                         ),
@@ -2245,11 +2268,14 @@ impl PrevalidatedResidentSignalPublication {
                                 ),
                             });
                         }
-                        Err(
-                            ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure,
-                        ) => {
+                        Err(refusal @ (ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced)) => {
                             return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                failure: if matches!(refusal, ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                                 recipe: restore_prevalidated_signal(
                                     credit,
                                     owned.take().map(ResidentSignalOwnedRoots::Cohort),
@@ -2304,11 +2330,14 @@ impl PrevalidatedResidentSignalPublication {
                                 ),
                             });
                         }
-                        Err(
-                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
-                        ) => {
+                        Err(refusal @ (ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced)) => {
                             return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                failure: if matches!(refusal, ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                                 recipe: restore_prevalidated_signal(
                                     credit,
                                     roles.take().map(ResidentSignalOwnedRoots::Batch),
@@ -2386,15 +2415,18 @@ impl PrevalidatedResidentSignalPublication {
                                 ),
                             });
                         }
-                        Err(
-                            ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure,
-                        ) => {
+                        Err(refusal @ (ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure
+                | ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced)) => {
                             let mut roles = roles
                                 .take()
                                 .expect("scratch rejection preserves replacement roles")
                                 .into_iter();
                             return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                failure: if matches!(refusal, ProcessRegionOwnedTermImportBatchInstallPreparationFailure::EncodeFenced) {
+                            ResidentInboxPublicationRetry::EncodeFenced
+                        } else {
+                            ResidentInboxPublicationRetry::RootScratchAllocation
+                        },
                                 recipe: restore_prevalidated_signal(
                                     credit,
                                     Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {
@@ -2427,6 +2459,12 @@ impl PrevalidatedResidentSignalPublication {
                 Err(ProcessRegionFragmentInstallPreparationFailure::Inventory(failure)) => {
                     return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
                         failure: ResidentInboxPublicationRetry::Inventory(failure),
+                        recipe: restore_prevalidated_signal(credit, None, target),
+                    });
+                }
+                Err(ProcessRegionFragmentInstallPreparationFailure::EncodeFenced) => {
+                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                        failure: ResidentInboxPublicationRetry::EncodeFenced,
                         recipe: restore_prevalidated_signal(credit, None, target),
                     });
                 }

@@ -146,7 +146,8 @@ pub(crate) fn import_message_trace_argument(
             PreparationFailure::Inventory(_) => Failure::RootInventory,
             PreparationFailure::Build(_)
             | PreparationFailure::TermDomain(_)
-            | PreparationFailure::RootScratchAllocationFailure => Failure::TerminalInstall,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced => Failure::TerminalInstall,
         })?;
     let zero = retained_zero.expect("message operand admits its complete owner inventory");
     let commit = prepared.install().map_err(|_| Failure::TerminalInstall)?;

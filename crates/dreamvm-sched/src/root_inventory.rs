@@ -3023,7 +3023,8 @@ impl<'roots> RustHostRootInventory<'roots> {
                     PreparationFailure::Inventory(_) => {
                         RustHostOwnedBuildPrecommitFailure::Inventory
                     }
-                    PreparationFailure::RootScratchAllocationFailure => {
+                    PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::EncodeFenced => {
                         RustHostOwnedBuildPrecommitFailure::RootScratchAllocation
                     }
                 };

@@ -3315,7 +3315,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             Err(PreparationFailure::TermDomain(_)) => {
                                 return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                             }
-                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            Err(PreparationFailure::RootScratchAllocationFailure | PreparationFailure::EncodeFenced) => {
                                 return Err(dreamvm_error::YieldingResumeFailure::Allocation);
                             }
                         };

@@ -1478,7 +1478,8 @@ where
             PreparationFailure::TermDomain(_)
             | PreparationFailure::OwnedTerm(_)
             | PreparationFailure::OutputArity { .. }
-            | PreparationFailure::RootScratchAllocationFailure,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::ImportPreparation),
     };
     let retained_zero_roots = retained_zero_roots
@@ -1532,7 +1533,8 @@ where
             PreparationFailure::TermDomain(_)
             | PreparationFailure::OwnedTerm(_)
             | PreparationFailure::OutputArity { .. }
-            | PreparationFailure::RootScratchAllocationFailure,
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::ImportPreparation),
     };
     let retained_zero_roots = retained_zero_roots
@@ -1725,7 +1727,9 @@ where
             return Err(ResidentMailboxPublicationFailure::ImportPreparation);
         }
         Err(
-            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::RootScratchAllocationFailure
+            | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
     let retained_zero_roots =
@@ -1872,7 +1876,9 @@ pub(crate) fn install_selected_device_apply_mailbox_message<'roots>(
                 retirement_incident: false,
             });
         }
-        Err(PreparationFailure::RootScratchAllocationFailure) => {
+        Err(
+            PreparationFailure::RootScratchAllocationFailure | PreparationFailure::EncodeFenced,
+        ) => {
             return Err(SelectedDeviceApplyInstallFailure::Retry {
                 failure: ResidentMailboxPublicationFailure::RootScratchAllocation,
             });

@@ -236,6 +236,7 @@ impl ProcessKernel {
                                     crate::root_inventory::RootInventoryAdmissionError::Allocation,
                                 )
                                 | ImportFailure::RootScratchAllocationFailure
+                                | ImportFailure::EncodeFenced
                                 | ImportFailure::OwnedTerm(OwnedFailure::Storage) => {
                                     ProcessApplyAdmissionFailure::Resources
                                 }

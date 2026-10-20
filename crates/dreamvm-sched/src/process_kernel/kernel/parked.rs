@@ -88,7 +88,8 @@ impl ProcessKernel {
                         }
                         Err(
                             PreparationFailure::TermDomain(_)
-                            | PreparationFailure::RootScratchAllocationFailure,
+                            | PreparationFailure::RootScratchAllocationFailure
+                            | PreparationFailure::EncodeFenced,
                         ) => return Err(ResumeFailure::new(ResumeFailureKind::Install, false)),
                     };
                 let retained_zero_roots = retained_zero_roots
@@ -236,7 +237,8 @@ impl ProcessKernel {
                     }
                     Err(
                         PreparationFailure::TermDomain(_)
-                        | PreparationFailure::RootScratchAllocationFailure,
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::EncodeFenced,
                     ) => {
                         return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
                     }
@@ -1164,7 +1166,8 @@ impl ProcessKernel {
                 }
                 Err(
                     PreparationFailure::TermDomain(_)
-                    | PreparationFailure::RootScratchAllocationFailure,
+                    | PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::EncodeFenced,
                 ) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
                 }
@@ -1300,7 +1303,8 @@ impl ProcessKernel {
                 }
                 Err(
                     PreparationFailure::TermDomain(_)
-                    | PreparationFailure::RootScratchAllocationFailure,
+                    | PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::EncodeFenced,
                 ) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
                 }
@@ -1955,7 +1959,8 @@ impl ProcessKernel {
                         ImportPreparationFailure::Inventory(_)
                         | ImportPreparationFailure::Build(_)
                         | ImportPreparationFailure::TermDomain(_)
-                        | ImportPreparationFailure::RootScratchAllocationFailure => {
+                        | ImportPreparationFailure::RootScratchAllocationFailure
+                        | ImportPreparationFailure::EncodeFenced => {
                             process.clear_selected_taskless_introspect_source();
                             return Err(SelectedIntrospectTargetBuildFailure::Retry);
                         }
@@ -2273,7 +2278,7 @@ impl ProcessKernel {
                                 ImportPreparationFailure::Inventory(_)
                                 | ImportPreparationFailure::Build(_)
                                 | ImportPreparationFailure::TermDomain(_)
-                                | ImportPreparationFailure::RootScratchAllocationFailure => {
+                                | ImportPreparationFailure::RootScratchAllocationFailure | ImportPreparationFailure::EncodeFenced => {
                                     task.interp.clear_resident_introspect_source();
                                     return Err(SelectedIntrospectTargetBuildFailure::Retry);
                                 }

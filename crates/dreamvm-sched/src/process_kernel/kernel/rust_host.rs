@@ -2479,7 +2479,8 @@ impl ProcessKernel {
                         ImportPreparationFailure::Inventory(_)
                         | ImportPreparationFailure::Build(_)
                         | ImportPreparationFailure::TermDomain(_)
-                        | ImportPreparationFailure::RootScratchAllocationFailure => {
+                        | ImportPreparationFailure::RootScratchAllocationFailure
+                        | ImportPreparationFailure::EncodeFenced => {
                             process.clear_selected_taskless_introspect_source();
                             return Err(SelectedIntrospectTargetBuildFailure::Retry);
                         }

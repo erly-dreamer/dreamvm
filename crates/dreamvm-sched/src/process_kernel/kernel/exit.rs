@@ -4590,7 +4590,8 @@ impl ProcessKernel {
                 Ok(installer) => installer,
                 Err(
                     PreparationFailure::Inventory(_)
-                    | PreparationFailure::RootScratchAllocationFailure,
+                    | PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::EncodeFenced,
                 ) => return Ok(None),
                 Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
                     return Err(());

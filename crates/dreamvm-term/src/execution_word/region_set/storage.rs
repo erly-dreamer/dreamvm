@@ -17109,6 +17109,7 @@ fn map_term_build_fragment_rejection(
         | RegionSetTermBuildRejection::PortIdentity
         | RegionSetTermBuildRejection::PidIdentity => FragmentHeapCopyRejection::InvalidReference,
         RegionSetTermBuildRejection::Root { .. }
+        | RegionSetTermBuildRejection::EncodeFenced
         | RegionSetTermBuildRejection::OwnerStorageInvariant => {
             FragmentHeapCopyRejection::Destination
         }
