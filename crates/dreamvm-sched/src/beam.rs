@@ -5476,7 +5476,8 @@ impl Scheduler {
         &self,
         pid: &DreamPid,
     ) -> Option<(usize, usize, usize, Option<dreamvm_term::ExecutionWord>)> {
-        self.kernel.with_beam_task(pid, |task| task.interp.test_retained_native_integer_banks())
+        self.kernel
+            .with_beam_task(pid, |task| task.interp.test_retained_native_integer_banks())
     }
 
     /// Exercise the installed trace/code barrier before native reentry.
