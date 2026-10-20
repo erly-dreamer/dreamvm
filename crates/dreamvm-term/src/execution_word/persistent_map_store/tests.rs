@@ -9434,8 +9434,8 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
         store_production
             .matches("PersistentMapBulkCohortPolicy::ModuleLiteralShared {")
             .count(),
-        2,
-        "the shared literal cohort policy must have one mint and one validation role"
+        3,
+        "shared literal cohorts have one mint, qualification, and schedule preparation"
     );
     assert_eq!(
         store_production
