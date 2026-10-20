@@ -3127,6 +3127,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        if self.heap_scope.is_encode_fenced() {
+            return Err(Failure::Allocation);
+        }
         if owned.is_empty() {
             return self.install_term_plan(plan, local_roots, target);
         }
@@ -3183,7 +3186,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             PreparationFailure::Inventory(_) => Failure::RootInventory,
                             PreparationFailure::Build(_) => Failure::Build,
                             PreparationFailure::TermDomain(_) => Failure::BackendInvariant,
-                            PreparationFailure::RootScratchAllocationFailure => Failure::Allocation,
+                            PreparationFailure::RootScratchAllocationFailure
+                            | PreparationFailure::EncodeFenced => Failure::Allocation,
                         })?;
                     let commit = prepared.install().map_err(|_| Failure::Allocation)?;
                     let (built, _objects, _words, incident) = commit.into_parts();
