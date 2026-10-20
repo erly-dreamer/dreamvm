@@ -971,17 +971,30 @@ ordered progress; Minor cannot use the new exclusion invariant before that
 boundary completes. The inverse transition and later receive use the same
 actual root and message-publication owners.
 
-Once all physical old direct objects have charged semantic extents, its
+Once every physical old direct object has a charged semantic extent, its
 fixed buffer can cover every promotion that the same OTP old block admits.
-The current direct families have equal physical and semantic word extents,
-except each binary window has one extra physical word
-(`collection.rs::direct_object_heap_words`). Every such object has at least
-two semantic words. Reserving `old_heap_sz + old_heap_sz / 2` physical words,
-with checked arithmetic, therefore covers the complete direct subset of that
-semantic block. Old cold extents only reduce that subset. This is a proved
-representation bound, not speculative headroom. New direct families must
-preserve or revise the bound before admission. Literal release creates its
-charged old block through the same bound. A real allocation refusal remains
+This prerequisite includes canonical zero-charge objects, not just literal
+bodies and unread graphs. Today's `tuple_from_prepared_children` stages a
+physical empty tuple; that is not proof of a charged OTP allocation. Pinned
+OTP's `external.c` uses `ERTS_GLOBAL_LIT_EMPTY_TUPLE` for empty tuples and
+empty map keys. The complete producer cut must represent zero-charge originals
+outside process direct storage before relying on a semantic capacity bound.
+
+For charged direct families, physical and semantic word extents are equal
+except each binary window has one extra physical word and at least two
+semantic words (`collection.rs::direct_object_heap_words`). The checked bound
+`old_heap_sz + old_heap_sz / 2` therefore covers their complete direct subset.
+It need not reserve direct seats for already promoted off-heap HAMT charges:
+after the permitted young trace at old-block creation, let `P` be its actual
+physical direct promotion, `S` its complete promoted semantic occupancy and
+`R = old_heap_sz - S`. Reserving `P + R + R / 2` covers that promotion and
+every later admitted direct promotion. Old semantic occupancy, including
+garbage, never decreases before Full, so at most `R` semantic words remain
+available. Checked arithmetic and the complete family proof are required.
+The capacity bound does not select a density or growth policy; those need
+evidence for the actual safe buffers and off-heap storage. New direct families
+must preserve or revise it before admission. Literal release creates its
+charged old block through the same rule. A real allocation refusal remains
 an allocation refusal; physical shortage cannot masquerade as OTP escalation.
 
 #### 3.4.2 The minor commit
@@ -1138,7 +1151,8 @@ Every place DREAM could write a reference into an existing object:
 | Cold-slot and record-byte reuse | No: reuse installs a new object; complete roots prevent legal stale references, and generation-bearing leases reject a mismatched generation | ADR 0041 reuse law |
 | `update_record`, `setelement` | No: both copy | `dispatch/records.rs:755-761` |
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
-| HAMT origin overlay | Must not: a new map version gets a new overlay `Arc` | Property 8.4 asserts the shared overlay is unchanged by updates |
+| Flat-map merge reuses map2 and adopts map1's literal keys tuple | No young keys edge is allowed: admit and age the complete literal source cohort with the existing target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` mutates `mp2->keys` when map1 has literal keys and map2 wins; abandoned process keys remain occupied until their next collecting generation |
+| HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | The current Store/overlay union still needs the complete logical-root cut of 3.4.6; property 8.4 must exercise the replacement |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
 | Literal areas | Immutable (L1) | |
 
@@ -1181,7 +1195,7 @@ on `RegionSetHeapWordObservation` is also stale.
 | BinRefs and binary vheap | The original process-owned BinRef shell counts once, independently of payload sharing; retained payload credit and its young/old generation remain separate quantities |
 | Magic refs, resources, local/external funs, match contexts and native records | `TermBuildNode::allocation_words`, `shared_copy_size` and the owning term/GC contracts identify current shell/zero-charge conventions; geometry must establish the retained extent and source purpose for each, including extensions without an OTP type counterpart |
 | Flat-map containers and keys tuples | Count each actual container and original keys tuple once; a replacing point update can share keys, while equal key sequences alone do not prove the same keys allocation |
-| HAMT heads, internal nodes, collision shells and entries | The existing physical-event formulas distinguish their OTP word extents; count original shared allocation identities once across live versions and preserve their actual process generation |
+| HAMT heads, internal nodes, collision shells and entries | Physical-event formulas give OTP-shaped extents for the nodes visited, but current routing does not prove the pinned OTP topology; both routing and original shared process ownership must be established |
 | Literal areas and private implementation records | Literal seats/area bodies contribute no process heap words after Part E; map-origin bookkeeping and other implementation bytes acquire no invented OTP charge |
 
 The replacement is committed semantic occupancy owned by the same
@@ -1195,6 +1209,11 @@ extent alongside existing slot age/placement; direct young objects can be
 classified during their permitted scan. The owner retains the committed old
 total, including old garbage until Full, instead of recounting old payloads.
 No new address registry or second semantic graph is selected.
+Dropping a map version or its last Rust `Arc` does not reclaim occupied OTP
+words. A committed young allocation remains charged until collection resets
+young occupancy; an old allocation remains charged until Full. Physical Rust
+retirement and semantic occupancy are distinct even when their objects share
+one original node authority.
 
 Every producer and consumer must satisfy the following transaction contract:
 
@@ -1232,10 +1251,64 @@ subtree without an old walk. Flat-map `FlatMapKeys` sequence equality likewise
 does not prove original keys-tuple allocation identity. The actual map
 producer/update/copy/retirement boundary must establish original process-owned
 extent and age metadata before this proposal can supply exact bounded geometry.
-This source audit does not select that representation or declare preserving
-Minor implementation-ready. Acceptance remains blocked until the shared-map
-cut is proved without an old census, false double counting or a new address
-registry. Extending the current partial census is insufficient.
+
+For HAMTs, `HamtDescriptor` combines a detached Store with a resident origin
+overlay. Updating one literal key can create a pruned Store and an overlay,
+where OTP creates one changed path with original off-path literal children.
+Counting both DREAM tries overcounts containers; declaring the whole pruned
+Store literal misses the changed path. The required boundary is one logical
+root whose owned paths retain original literal subtree handles, rather than
+another accounting trie alongside the union. `otp_hamt.rs` already owns the
+actual immutable `Arc` topology and path-copy preparation. A typed projection
+there can borrow original Store entries and clone their existing node handles
+while owned entries use the actual owner-qualified origin slots. It must
+cover heads, bitmap children, entries and collision sequences. A replacement
+collision shell path-copies its Rust rope; untouched rope branches can cover
+arbitrarily many old entries. Those zero-charge owned rope nodes need the
+same shallow age stopping rule as charged nodes. Literal handles retain their
+original immutable backing and canonical area/binding qualification, not a
+rebuilt graph or an address registry. Proving that qualification without
+splitting genuine shared originals remains necessary.
+
+This is a complete producer/consumer change, not a descriptor-age field.
+Every `HamtDescriptor::fresh`/`activated` fallback, point update, complete copy,
+semantic/physical reader and detach must use the one root. Cross-owner copies
+establish destination-owned nodes and origin slots; retained literal edges
+establish the destination area's release-qualified anchor. Full and literal
+release must share one original-source forwarding authority with direct
+literal roots, including roots and grafted subtrees reached by different map
+versions. The existing topology rewrite memo only rewrites same-payload
+overlays. Contained consuming visitors must retire original and owned edges
+without leaving hidden area holders. These boundaries are not yet proved.
+
+Routing is a separate correctness gate. The kernel explicitly uses
+`MapKeyHasher64` over DREAM's semantic stream, not ERTS hash bits.
+`PersistentMapStore::materialize_resident_copy_rows` keeps those routes, while
+`flat_copy_hamt_words` separately rehashes keys with `otp_internal_hash`.
+Consequently, summing current node extents, even with exact ages, does not
+establish pinned OTP geometry on the same inputs. The sole routing producer
+must establish that hash/topology contract, including runtime-local atom and
+identity inputs, before node extents can be the geometry input. Building a
+second OTP-shaped accounting graph is not the selected solution.
+
+Flat maps have a simpler existing object authority to reuse: a canonical
+keys-tuple execution word and the map's values. Today's interleaved
+`ResidentFlatMapDescriptor` has no separate keys owner; replacing update
+receipts assume shared keys while the census charges a fresh tuple. The
+future actual descriptor and Fragment producers must own/reference the real
+tuple before sealing. Replacement shares that word; insertion/removal creates
+the actual new tuple. Ordinary tuple marking, forwarding and original-source
+copy then preserve its sharing without a keys cache. Readers, order/hash,
+ETF, copy, detach and literal release must consume that same tuple and values,
+rather than retain duplicate interleaved keys as another authority. Equal-key
+sequences are not an allocation identity. OTP's literal-key merge mutation is
+also part of this cut (3.4.5), including an old target and literal release.
+
+This source audit does not declare the typed map cut selected or preserving
+Minor implementation-ready. Acceptance remains blocked until these actual
+boundaries establish exact ownership, routing, identity and bounded stopping
+without an old census, false double counting or a new address registry.
+Extending the current partial census is insufficient.
 
 Once that complete input authority exists, subtract exclusive off-heap unread
 occupancy through its actual root/placement contract; Part E supplies zero

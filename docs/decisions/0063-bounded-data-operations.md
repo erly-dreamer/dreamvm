@@ -287,13 +287,18 @@ invariant. A boolean flag change alone cannot establish it. Pinned
 `erl_proc_sig_queue.c::handle_move_msgq_off_heap` performs this conversion
 without adding a collection. The same Inbox and owner retain authority.
 
-Every remaining direct family has equal physical and semantic extent, except
-binary windows have one extra physical word and at least two semantic words.
-Checked reservation of `old_heap_sz + old_heap_sz / 2` physical words at old
-block creation covers every later promotion admitted into that semantic block.
-New direct families must preserve or revise this proof. This bound does not
-change reported heap sizes; it prevents physical layout from selecting Full
-or fabricating allocation failure.
+The bound also requires canonical zero-charge originals, including empty
+tuples, outside process direct storage. Today's tuple builder does not prove
+this invariant. Charged direct families have equal physical and semantic
+extent, except binary windows have one extra physical word and at least two
+semantic words. At old-block creation let `P` be actual physical direct
+promotion, `S` complete promoted semantic occupancy and
+`R = old_heap_sz - S`. Checked reservation of `P + R + R / 2` covers later
+admitted direct promotions without reserving direct seats for already
+promoted off-heap charges. Old occupancy includes garbage until Full. New
+families must preserve or revise the complete proof; actual safe-owner density
+still needs evidence. This bound does not change reported heap sizes or allow
+physical layout to select Full or fabricate allocation failure.
 
 Minor prepares independent new young storage, the complete writable inventory,
 young-only forwarding and scan state, cold-child rewrites and retirement
@@ -350,13 +355,25 @@ allocation receipts and whole-Store sizes cannot stand in for those stocks.
 
 The shared-map extent/age authority is not yet selected. Existing shared-size
 walkers deduplicate HAMT allocation identities but carry no process generation;
-a young version may share old subtrees. Flat-map equal-key sequences do not
-prove the same original keys tuple. The original producer/update/copy/GC and
-retirement cut must establish exact process-qualified ownership without an old
-walk or new address registry. This is an explicit unresolved design blocker;
-the proposal is not implementation-ready merely because independent buffers
-can preserve old addresses. The complete family and transaction obligations
-are in design 3.4.6. Current partial censuses cannot supply this model.
+a young version may share old subtrees. A pruned Store plus overlay also does
+not represent OTP's single changed path with original literal subtrees.
+The complete cut needs one logical root retaining those original handles,
+owned path/entry ages and bounded stopping even in zero-charge collision-rope
+nodes. Original-source forwarding must preserve aliases across direct literal
+roots, grafted children, copies and release. Current DREAM-local routing and
+the separately OTP-rehashed copied-size helper additionally leave exact
+hash/topology geometry unproved. No second accounting trie is selected.
+
+Flat maps must own the actual keys tuple rather than deduplicate equal key
+sequences. Ordinary tuple ownership can supply that authority when resident
+and Fragment producers create/reference it before publication. Replacement
+shares it; insertion/removal creates a new tuple. The actual literal-key
+`flatmap_merge` mutation retains map2's identity, including when map2 is old,
+and must establish an appropriately aged literal cohort before the write.
+All original producer/update/copy/GC/read/detach/retirement consumers must
+converge together. These are explicit unresolved design blockers; independent
+buffers alone do not make the proposal implementation-ready. Design 3.4.6
+records the concrete boundaries. Current partial censuses cannot supply them.
 
 Heap sizes, collection kind, escalation, `fullsweep_after`, `max_heap_size`
 checks and collection reductions come from one model of OTP's
