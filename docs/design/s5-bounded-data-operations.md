@@ -991,7 +991,7 @@ buffer and cold arena. Every fallible step precedes mutation:
 
 ```text
 prepare (fallible, no mutation):
-    admit Minor using semantic mature extent and old geometry (3.4.6)
+    admit Minor using complete semantic mature extent and old geometry (3.4.6)
     if OTP creates old storage, allocate its words and starts using 3.4.1
     allocate the model's new young storage plus exact unread-fragment extent
     admit the complete writable root inventory and next publication epoch
@@ -1040,14 +1040,35 @@ commit (infallible):
   Old prefixes retain their allocations, addresses and contents. Normal
   allocation failure cannot select a different collection kind.
 
-The work bound is the supplied root inventory plus the live young graph.
-Current `RegionSetRootAdmissionView::admit` and `LiveB5Source::direct_coordinate`
-reject interior, vacant and wrong-kind direct references. An inert
-`ExecutionWord` carries no earlier exact-locus certificate that lets collection
-skip those checks. Retaining their bounded metadata reads preserves this
-boundary without another root registry or producer protocol. Zero old graph
-work does not mean zero old start or slot-metadata reads. Counter laws must
-report that qualification separately from object-word and child traversal.
+The work bound is the supplied root inventory plus live young storage. The
+current `RegionSetRootAdmissionView::admit` does not provide the proposed
+metadata-only boundary. It calls `LiveB5Source::open_region_set_detach`, whose
+`records: None` construction checks geometry without a cold-directory scan.
+The separate `LiveB5Source::open` allocates and reconstructs every cold record.
+Even the detach path calls `validate_external` and
+`with_validated_external`, which project typed payloads and validate such
+records as bignums, funs, maps and match contexts. Reusing either complete
+opening or that payload-validation dispatch would violate the future law.
+
+The safe-owner cut replaces admission with a lexical borrow of its published
+marker, word/start slices and occupied typed-slot metadata. It validates the
+existing `RegionRootScanIdentity`, decodes the word, and checks direct range,
+alignment, initialized extent and exact Boxed/Cons start. External admission
+checks the selected slot's occupancy, root-eligible record kind and legal
+offset/shape; private map-origin and BinRef slots cannot escape as term roots.
+Literal-source seats use the packed start metadata of 3.5.1. A reference that
+actually carries an expected generation retains that comparison. Old storage
+then stops before object-word or child projection. No B5 opener, record-plan
+allocation, typed payload validator or graph census participates in this
+path. The existing exact-locus rejection is retained for standalone and
+collector root admission, with no per-root certificate or new registry.
+
+Typed constructors and mutators must establish payload invariants before
+publication; ordinary semantic readers still validate/project the selected
+payload when they consume it. Moving that work to its real producer is part
+of the complete safe-owner cut, not proof that today's B5 admission is already
+bounded. Count shallow metadata qualification separately from traversal and
+assert that neither hidden opener nor full typed validation runs during Minor.
 
 #### 3.4.3 Cold slots
 
@@ -1144,11 +1165,82 @@ struct OtpHeapGeometry {
 }
 ```
 
-Its inputs are semantic occupancy: direct words plus normalized boxed-integer
-words (`heap_word_observation`, `storage.rs:10179-10227`), minus the exclusive
-off-heap mailbox words the max-heap code already subtracts
-(gc `heap/collection.rs:98-200`), minus literal-area words (none, Part E). Its
-transitions are `erl_gc.c` line for line:
+The inputs must cover every actually occupied OTP-charged allocation, with
+its original sharing, generation and Heap/Fragment placement. The current
+`heap_word_observation` delegates to `semantic_heap_observation`, which walks
+both direct generations and the cold directory. It counts direct objects,
+normalized bignums, floats, identities, Flat maps and owned BinRefs, excluding
+literal origins. `reachable_cold_heap_words` has the same partial cold family
+set. Neither is a complete bounded geometry source; the narrower type comment
+on `RegionSetHeapWordObservation` is also stale.
+
+| Geometry input | Current size/ownership evidence and required coverage |
+| --- | --- |
+| Cons, tuples and binary HeapBits/SubBits | `direct_object_heap_words` distinguishes binary semantic extent from physical words; every actual shell and any canonical nonheap zero-word case must retain its producer's purpose |
+| Bignums, floats, refs, PIDs and ports | Normalized limb extent, `FLOAT_HEAP_WORDS` and the identity's `beam_heap_words`; local immediate identities contribute zero |
+| BinRefs and binary vheap | The original process-owned BinRef shell counts once, independently of payload sharing; retained payload credit and its young/old generation remain separate quantities |
+| Magic refs, resources, local/external funs, match contexts and native records | `TermBuildNode::allocation_words`, `shared_copy_size` and the owning term/GC contracts identify current shell/zero-charge conventions; geometry must establish the retained extent and source purpose for each, including extensions without an OTP type counterpart |
+| Flat-map containers and keys tuples | Count each actual container and original keys tuple once; a replacing point update can share keys, while equal key sequences alone do not prove the same keys allocation |
+| HAMT heads, internal nodes, collision shells and entries | The existing physical-event formulas distinguish their OTP word extents; count original shared allocation identities once across live versions and preserve their actual process generation |
+| Literal areas and private implementation records | Literal seats/area bodies contribute no process heap words after Part E; map-origin bookkeeping and other implementation bytes acquire no invented OTP charge |
+
+The replacement is committed semantic occupancy owned by the same
+`RegionSetOwner`, split into young, survivor, old and Fragment quantities.
+It is not `committed_allocation_words`, an operation's `allocation_words`,
+`flat_copy_hamt_words`, or a sum of whole Store sizes. Those describe different
+copy/allocation work. Exact producer quantities can feed occupancy only when
+the actual writer establishes which original allocation is new, reused,
+shared or moved. Simple typed records can retain their qualified shallow
+extent alongside existing slot age/placement; direct young objects can be
+classified during their permitted scan. The owner retains the committed old
+total, including old garbage until Full, instead of recounting old payloads.
+No new address registry or second semantic graph is selected.
+
+Every producer and consumer must satisfy the following transaction contract:
+
+- **Construct, append, build and import.** Prepare each newly owned semantic
+  shell and its extent/placement with the actual physical publication. Reusing
+  an existing coordinate adds nothing. A copy into another owner establishes
+  destination ownership even when Rust storage is shared; source occupancy
+  does not move. Failed preparation publishes neither object nor quantity.
+- **Point update and sharing.** Preserve the age and extent of original shared
+  keys/nodes; add only newly allocated containers, paths and entries. Scalar
+  cursor changes add no shell. Binary append updates its real new-window and
+  payload-credit quantities through the existing writer-purpose boundary.
+- **Minor.** Retain old occupancy unchanged, count surviving young allocations
+  once, transfer promoted extents to old, and remove dead young occupancy at
+  commit. An old shared map subtree must stop at its original metadata before
+  visiting its nodes. GC movement contributes no construction-profile charge.
+- **Full, Hibernate and literal release.** The allowed complete traversal
+  rebuilds exact retained stocks with original sharing. Literal copies gain
+  ordinary charged ownership. New stocks and roots publish together; refusal
+  retains the source stocks and graph. Vacating/reusing records changes their
+  occupancy only at the same owner commit, before contained retirement.
+- **Unread placement, receive and owner transfer.** Use the actual ordered
+  copy/placement receipts of 3.4.1 and the original Inbox root range. Moving a
+  live shell between Fragment and Heap placement transfers its stock; an old
+  original remains charged until Full even after an unread copy replaces its
+  reference. Whole-owner transfer carries stocks and young indices unchanged;
+  close discards them only with that owner's terminal retirement.
+
+Shared map ownership remains an explicit design blocker. The current
+`shared_copy_size::traverse_hamt_map` and `traverse_hamt_store` deduplicate
+`OtpHamtAllocationIdentity` through a complete walk, but those immutable nodes
+carry no process-qualified generation. A young updated map can share an old
+subtree; neither its descriptor age nor a whole-Store size classifies that
+subtree without an old walk. Flat-map `FlatMapKeys` sequence equality likewise
+does not prove original keys-tuple allocation identity. The actual map
+producer/update/copy/retirement boundary must establish original process-owned
+extent and age metadata before this proposal can supply exact bounded geometry.
+This source audit does not select that representation or declare preserving
+Minor implementation-ready. Acceptance remains blocked until the shared-map
+cut is proved without an old census, false double counting or a new address
+registry. Extending the current partial census is insufficient.
+
+Once that complete input authority exists, subtract exclusive off-heap unread
+occupancy through its actual root/placement contract; Part E supplies zero
+literal-area occupancy. The arithmetic transitions follow pinned OTP's
+`erl_gc.c`:
 
 - the minor or major choice: `GEN_GCS < MAX_GEN_GCS && !F_NEED_FULLSWEEP`
   (`erl_gc.c:800`);
@@ -1621,6 +1713,7 @@ Landed first at today's values, tightened per commit:
 - prefix: zero continuations and zero slot exits for inputs within the budget;
 - minor: zero old object words or cold payload children visited; shallow
   start and slot-metadata checks bounded by roots and reached young fields;
+  zero complete B5 openings or typed-payload validation in admission;
   copied words equal to the live young physical extent; zero old-storage
   replacement allocations when old capacity suffices (young storage still
   changes);
@@ -1697,6 +1790,12 @@ pinned `erlc`, committed with `git add -f`:
   reordered.
 
 ### 8.4 Collection model and fresh-copy oracle
+
+Exact semantic geometry must cover every family in 3.4.6, shared/unshared Flat
+keys, branching HAMT versions across collection generations, cross-owner map
+copies and partially dead versions. Compare actual occupancy after each
+transition; cumulative construction words are not the oracle. The shared-map
+ownership blocker must be resolved before these acceptance laws can pass.
 
 A model over one `ProcessHeap` interleaves construction, every mutation point
 of 3.4.5, imports, literal uses and forced minor, major and hibernate

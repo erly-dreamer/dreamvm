@@ -327,6 +327,37 @@ observation, transfer and retirement consumer; the old physical authority is
 deleted. Fresh property, fault, allocator, density, Miri and pinned-OTP evidence
 must qualify this whole change. Historical B5 measurements do not qualify it.
 
+The current admission view is not the proposed bounded metadata reader.
+`RegionSetRootAdmissionView::admit` uses the geometry-only detach opener,
+which avoids the separate full opener's cold-directory allocation/scan, but
+its external validator still reads typed payloads. The safe-owner cut needs
+an allocation-free lexical admission path over the marker, initialized range,
+packed starts and selected occupied-slot metadata. It checks exact locus,
+root-eligible kind, shape/offset and any explicit expected generation without
+either B5 opener or typed payload validation. Actual typed producers establish
+payload invariants before publication; semantic readers consume them normally.
+No root certificate or parallel validity registry replaces those checks.
+
+Complete semantic occupancy is another prerequisite, not an existing B5
+capability. `heap_word_observation` and `reachable_cold_heap_words` walk storage
+and omit charged cold families. Geometry must include original shells for all
+numbers, identities, binary windows/BinRefs, funs, magic/resource and native
+representations, map containers/keys and HAMT nodes/entries, retaining actual
+sharing, generation, placement and established zero-charge purposes. One
+owner's committed stocks must change atomically with actual construction,
+copy, update, promotion, collection, placement and retirement. Cumulative
+allocation receipts and whole-Store sizes cannot stand in for those stocks.
+
+The shared-map extent/age authority is not yet selected. Existing shared-size
+walkers deduplicate HAMT allocation identities but carry no process generation;
+a young version may share old subtrees. Flat-map equal-key sequences do not
+prove the same original keys tuple. The original producer/update/copy/GC and
+retirement cut must establish exact process-qualified ownership without an old
+walk or new address registry. This is an explicit unresolved design blocker;
+the proposal is not implementation-ready merely because independent buffers
+can preserve old addresses. The complete family and transaction obligations
+are in design 3.4.6. Current partial censuses cannot supply this model.
+
 Heap sizes, collection kind, escalation, `fullsweep_after`, `max_heap_size`
 checks and collection reductions come from one model of OTP's
 `erl_gc.c` arithmetic over semantic occupancy, replacing the current young,
