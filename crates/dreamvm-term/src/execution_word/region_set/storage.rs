@@ -18964,44 +18964,6 @@ fn initialize_term_build_starts(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the private Fragment initializer keeps exact source, destination, extent, and fault authorities explicit"
-)]
-fn initialize_fragment_copy(
-    draft: &mut B5Draft,
-    source: &LiveB5Source<'_>,
-    destination: &DirectLayout,
-    fragment: &FragmentHeapCopySource,
-    plan: &mut FragmentCopyPlan,
-    young_capacity: usize,
-    young_len: usize,
-    copy_faults: &FragmentHeapCopyFaultSelector,
-) -> Result<(), FragmentHeapCopyRejection> {
-    initialize_fragment_copy_objects(
-        draft,
-        source,
-        destination,
-        fragment,
-        plan,
-        source.descriptor.young_len,
-        source.descriptor.cold_len,
-        source.descriptor.cold_len,
-        copy_faults,
-    )?;
-    for index in draft.young_words_initialized..young_capacity {
-        write_relocated_direct_word(
-            draft,
-            DirectSpace::Young,
-            index,
-            ObjectStorageWord::uninitialized(),
-            &RelocationFaultSelector::default(),
-        )
-        .map_err(map_fragment_relocation_rejection)?;
-    }
-    initialize_fragment_starts(draft, source, plan, young_capacity, young_len, copy_faults)
-}
-
-#[allow(
-    clippy::too_many_arguments,
     reason = "multi-source initialization keeps each plan's exact cumulative loci explicit"
 )]
 fn initialize_fragment_copy_objects(
@@ -19389,60 +19351,6 @@ fn copied_map_field_word(
     }
 }
 
-fn initialize_fragment_starts(
-    draft: &mut B5Draft,
-    source: &LiveB5Source<'_>,
-    plan: &FragmentCopyPlan,
-    young_capacity: usize,
-    young_len: usize,
-    copy_faults: &FragmentHeapCopyFaultSelector,
-) -> Result<(), FragmentHeapCopyRejection> {
-    let offset = draft
-        .plan
-        .young_starts_offset
-        .ok_or(FragmentHeapCopyRejection::Destination)?;
-    let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
-    let imported_end_byte = young_len
-        .checked_add(STARTS_PER_BYTE - 1)
-        .ok_or(FragmentHeapCopyRejection::Capacity)?
-        / STARTS_PER_BYTE;
-    for byte_index in 0..draft.plan.young_start_bytes {
-        let packed = pack_start_byte(byte_index, |index| {
-            if index >= young_capacity {
-                return Ok(None);
-            }
-            let shape = if index < source.descriptor.young_len {
-                source
-                    .start_metadata(DirectSpace::Young, index)
-                    .map_err(map_fragment_relocation_rejection)?
-            } else if index < young_len {
-                plan.direct_starts
-                    .get(index - source.descriptor.young_len)
-                    .copied()
-                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?
-            } else {
-                DirectStartMetadata::heap(DirectStartShape::Vacant)
-            };
-            Ok::<_, FragmentHeapCopyRejection>(Some(shape))
-        })?;
-        write_relocated_start_byte(draft, DirectSpace::Young, offset, byte_index, packed)
-            .map_err(map_fragment_relocation_rejection)?;
-        if young_len > source.descriptor.young_len
-            && byte_index >= first_imported_byte
-            && byte_index < imported_end_byte
-        {
-            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedStartByte(
-                byte_index
-                    .checked_sub(first_imported_byte)
-                    .and_then(|index| index.checked_add(1))
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            ))?;
-        }
-    }
-    Ok(())
-}
-
 fn initialize_multi_fragment_starts(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
@@ -19620,24 +19528,6 @@ fn fragment_placed_word(
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
         }
     }
-}
-
-fn fragment_copy_roots(
-    plan: &FragmentCopyPlan,
-    draft: &B5Draft,
-    destination: &DirectLayout,
-    copy_faults: &FragmentHeapCopyFaultSelector,
-) -> Result<Box<[ExecutionWord]>, FragmentHeapCopyRejection> {
-    let mut roots = Vec::new();
-    roots
-        .try_reserve_exact(plan.exported().len())
-        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-    if !has_exact_capacity(&roots, plan.exported().len()) {
-        return Err(FragmentHeapCopyRejection::Allocation);
-    }
-    append_fragment_copy_roots(plan, draft, destination, &mut roots, copy_faults)?;
-    finish_exact_box(roots, plan.exported().len())
-        .map_err(|_| FragmentHeapCopyRejection::Allocation)
 }
 
 fn append_fragment_copy_roots(
