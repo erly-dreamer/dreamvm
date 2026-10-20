@@ -12248,8 +12248,30 @@ impl RegionSetOwner {
     }
 
     fn pin_active_writable_slots(&mut self, slots: &[usize]) {
+        if slots.is_empty() {
+            return;
+        }
+
+        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+        {
+            let source =
+                LiveB5Source::open(self).expect("a published detach source remains a valid owner");
+            for &slot_index in slots {
+                let (_, plan, _) = source
+                    .record_pointer(slot_index)
+                    .expect("detach preflight retained an exact descriptor slot");
+                assert_eq!(plan.kind, DescriptorRecordKind::ResidentBinaryLease);
+            }
+            // Full validation and every selected-kind check finish before the
+            // first pin mutates a descriptor.
+        }
+
         for &slot_index in slots {
             let mut record = {
+                #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .expect("a validated published detach source remains available");
+                #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
                 let source = LiveB5Source::open(self)
                     .expect("a published detach source remains a valid owner");
                 let (_, plan, record) = source
@@ -14597,6 +14619,79 @@ impl RegionSetOwner {
         // allocation geometry remain untouched.
         unsafe {
             (*record.cast::<ResidentFlatMapDescriptor>().as_ptr()).pair_count = usize::MAX;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn corrupt_descriptor_locator_for_test(
+        &mut self,
+        index: usize,
+    ) -> Result<PackedDescriptorRecordLocator, B5RelocationRejection> {
+        let (base, slot_offset, original_locator) = {
+            let source = LiveB5Source::open(self)?;
+            if index >= source.descriptor.cold_len {
+                return Err(B5ProjectionRejection::SlotOutOfBounds.into());
+            }
+            let slot = source.slot(index)?;
+            source.record_pointer(index)?;
+            let slot_offset = source
+                .direct
+                .cold_slots_offset
+                .checked_add(
+                    index
+                        .checked_mul(size_of::<ColdDescriptorSlot>())
+                        .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?,
+                )
+                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+            validate_record_extent(
+                slot_offset,
+                Layout::new::<ColdDescriptorSlot>(),
+                source.allocation.size(),
+            )?;
+            (source.base, slot_offset, slot.locator)
+        };
+
+        // SAFETY: the exclusive owner borrow remains live, and the slot
+        // address and complete extent were checked against its allocation.
+        unsafe {
+            let slot = base.as_ptr().add(slot_offset).cast::<ColdDescriptorSlot>();
+            (*slot).locator = PackedDescriptorRecordLocator(
+                NonZeroU64::new(1).expect("a malformed test locator stays nonzero"),
+            );
+        }
+        Ok(original_locator)
+    }
+
+    #[cfg(test)]
+    fn restore_descriptor_locator_for_test(
+        &mut self,
+        index: usize,
+        locator: PackedDescriptorRecordLocator,
+    ) -> Result<(), B5RelocationRejection> {
+        let (base, allocation) = self.live_base_and_layout()?;
+        let descriptor = read_canonical_descriptor(base, allocation)?;
+        if index >= descriptor.cold_len {
+            return Err(B5ProjectionRejection::SlotOutOfBounds.into());
+        }
+        let direct = DirectLayout::reconstruct(descriptor)?;
+        let slot_offset = direct
+            .cold_slots_offset
+            .checked_add(
+                index
+                    .checked_mul(size_of::<ColdDescriptorSlot>())
+                    .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?,
+            )
+            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
+        validate_record_extent(
+            slot_offset,
+            Layout::new::<ColdDescriptorSlot>(),
+            allocation.size(),
+        )?;
+        // SAFETY: exclusive owner access and the checked cold-slot extent
+        // select this initialized directory entry.
+        unsafe {
+            (*base.as_ptr().add(slot_offset).cast::<ColdDescriptorSlot>()).locator = locator;
         }
         Ok(())
     }

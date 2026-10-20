@@ -1485,36 +1485,43 @@ impl<'owner> RegionSetTermRef<'owner> {
         pair_limit: usize,
         tuple_small_limit: usize,
     ) -> Result<RegionSetBoundedMapProjection, RegionSetTermProjectionRejection> {
-        let project_resident = |word| {
-            let source = LiveRegionSemanticSource::new(self.owner, word)
-                .map_err(map_live_semantic_rejection)?;
-            lexical_bounded_map_field(
-                &source,
-                source.root_value().map_err(map_live_semantic_rejection)?,
-                tuple_small_limit,
-            )
-            .map_err(map_live_semantic_rejection)
-        };
-
         if let DecodedExecutionWord::External(reference) = self
             .word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
-            let live = LiveB5Source::open(self.owner)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let opened;
+            #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+            let live = match self.source {
+                Some(source) => source,
+                None => {
+                    opened = LiveB5Source::open(self.owner)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    &opened
+                }
+            };
+            #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
+            let live = {
+                opened = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            };
+            #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+            let projection_source = Some(live);
+            #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
+            let projection_source = None;
             live.validate_external(reference, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let slot = NonZeroU32::new(reference.owner_slot())
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let qualified = self
                 .owner
-                .descriptor_reference(slot)
+                .descriptor_reference_in_source(slot, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             if qualified.kind == DescriptorRecordKind::HamtMap {
                 let descriptor = self
                     .owner
-                    .project_hamt_descriptor(qualified)
+                    .project_hamt_descriptor_in_source(qualified, projection_source)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 descriptor
                     .validate_vm(live.marker())
@@ -1569,6 +1576,21 @@ impl<'owner> RegionSetTermRef<'owner> {
                             .descriptor
                             .child(qualified.offset)
                             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    };
+                    let project_resident = |word| {
+                        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+                        let source =
+                            LiveRegionSemanticSource::from_open_source(self.owner, live, word)
+                                .map_err(map_live_semantic_rejection)?;
+                        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
+                        let source = LiveRegionSemanticSource::new(self.owner, word)
+                            .map_err(map_live_semantic_rejection)?;
+                        lexical_bounded_map_field(
+                            &source,
+                            source.root_value().map_err(map_live_semantic_rejection)?,
+                            tuple_small_limit,
+                        )
+                        .map_err(map_live_semantic_rejection)
                     };
                     let key =
                         project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
@@ -3415,8 +3437,26 @@ impl<'owner> RegionSetTermRef<'owner> {
     pub fn bitstring_referenced_byte_size(
         &self,
     ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let opened;
+        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
+        let source = {
+            opened = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            &opened
+        };
+        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
+        let projection_source = Some(source);
+        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
+        let projection_source = None;
         let mut source_word = self.word;
         if let DecodedExecutionWord::External(reference) = source_word
             .decode()
@@ -3429,11 +3469,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let qualified = self
                 .owner
-                .descriptor_reference(slot)
+                .descriptor_reference_in_source(slot, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
-                .project_descriptor(qualified)
+                .project_descriptor_in_source(qualified, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
             else {
                 return Ok(None);
@@ -3482,7 +3522,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let qualified = self
             .owner
-            .descriptor_reference(slot)
+            .descriptor_reference_in_source(slot, projection_source)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         if qualified.generation != lease.slot_generation
             || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
@@ -3491,7 +3531,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
         let ResidentDescriptorView::BinaryLease(descriptor) = self
             .owner
-            .project_descriptor(qualified)
+            .project_descriptor_in_source(qualified, projection_source)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         else {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);

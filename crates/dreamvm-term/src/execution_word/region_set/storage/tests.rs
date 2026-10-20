@@ -9,6 +9,7 @@ mod imported_build;
 mod inline_exact;
 mod inline_map_query;
 mod lexical_projection;
+mod local_opener;
 mod map_semantic;
 mod map_update;
 mod pins;
