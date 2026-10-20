@@ -4708,7 +4708,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     fn rollback_nif_init_send_completion(
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) {
         let Some((request, code_server)) = completion.take_nif_init() else {
@@ -4756,7 +4756,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     fn abort_selected_send_completion_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         completion: &mut crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {

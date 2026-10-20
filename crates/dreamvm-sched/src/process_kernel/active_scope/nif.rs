@@ -5,7 +5,7 @@ use crate::process_kernel::*;
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn finalize_running_resident_nif_init(
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
         resources: Option<dreamvm_resources::NativeResourceSet>,

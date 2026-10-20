@@ -3683,7 +3683,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn prepare_running_deferred_monitor_flush_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         references: &[DreamRef],
     ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
         let (prepared, retirement) = self
@@ -3703,7 +3703,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn commit_running_deferred_monitor_flush_on_interp(
         &mut self,
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         prepared: dreamvm_process::PreparedDeferredMonitorFlush,
     ) {
         interp.with_deferred_monitor_flush_retirement(|retirement| {

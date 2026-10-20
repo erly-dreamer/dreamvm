@@ -484,7 +484,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn abort_selected_mailbox_await_send(
         &mut self,
-        interp: &mut dreamvm_interp::InterpreterProcess,
+        interp: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         completion: &mut crate::task::PendingResidentMailboxAwaitStart,
     ) {
         use crate::task::PendingResidentMailboxAwaitMonitor as Monitor;
