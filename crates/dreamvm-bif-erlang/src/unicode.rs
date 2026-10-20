@@ -6,6 +6,17 @@
 //! interpreter redirects UTF-16 and UTF-32 inputs to the BEAM `*_int/2`
 //! helpers, matching the C NIF trap. The native walk retains source roots for
 //! exact error tails and builds its result in the caller's destination.
+//!
+//! Synchronous inline fast paths (Part C of `docs/design/s5-bounded-data-operations.md`)
+//! handle flat binaries within `UNICODE_SLICE_BYTE_BUDGET` (4,000 bytes) without
+//! entering the yielding continuation machinery:
+//! - `characters_to_binary/2` on valid UTF-8 binary `<= UNICODE_SLICE_BYTE_BUDGET`:
+//!   returns argument 0 directly via `call.return_argument(args, 0)` with zero copy and zero allocation.
+//! - `characters_to_list/2` on flat binary `<= UNICODE_SLICE_BYTE_BUDGET`:
+//!   - `Latin1`: builds the cons list directly in `call.return_built` in reverse from byte values without allocating `UnicodeListTrapState` or intermediate `Vec<char>`.
+//!   - `Utf8`: validates via `std::str::from_utf8` and builds the cons list directly from `s.chars().rev()` in `call.return_built` without allocating `UnicodeListTrapState` or intermediate `Vec<char>`.
+//! Invalid UTF-8 sequences and inputs exceeding the budget fall through to the streaming trap
+//! continuation, preserving exact OTP `{error, ...}` and `{incomplete, ...}` error tails.
 
 use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
@@ -440,6 +451,10 @@ struct SelectedUnicodeContinuation {
     fast_binary: Option<YieldingRootId>,
 }
 
+/// Maximum byte length for synchronous inline conversion of a flat binary
+/// before trapping into the streaming continuation (Part C of bounded data operations).
+const UNICODE_SLICE_BYTE_BUDGET: usize = 4000;
+
 fn selected_unicode_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -474,12 +489,100 @@ fn selected_unicode_body<'call>(
         }
         Ok::<_, ExceptionSpec>(SelectedUnicodeSeed { input, output })
     })();
-    match prepared {
-        Ok(seed) => NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed)),
-        Err(error) => call
-            .raise(error)
-            .expect("unicode failure terminal available"),
+    let seed = match prepared {
+        Ok(seed) => seed,
+        Err(error) => {
+            return call
+                .raise(error)
+                .expect("unicode failure terminal available");
+        }
+    };
+
+    let fast_work: Option<usize> = args
+        .with_term_ref(0, |data| {
+            match data.with_binary_bytes(|bytes| {
+                let valid = bytes.len() <= UNICODE_SLICE_BYTE_BUDGET
+                    && match seed.input {
+                        InEnc::Latin1 => true,
+                        InEnc::Utf8 => std::str::from_utf8(bytes).is_ok(),
+                    };
+                valid.then_some(bytes.len())
+            }) {
+                Ok(Some(Some(len))) => Some(len),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+
+    match output {
+        SelectedUnicodeOutput::Binary => {
+            // Fast path 2 (characters_to_binary/2 on a flat binary <= 4000 bytes):
+            // When input == InEnc::Utf8 (where in_enc == out_enc == utf8): if valid UTF-8,
+            // return argument 0 directly via call.return_argument(args, 0) with zero copy/allocation.
+            if seed.input == InEnc::Utf8 {
+                if let Some(work) = fast_work {
+                    call.charge_extra_reductions(SelectedUnicodeContinuation::reductions(work));
+                    match call.return_argument(args, 0) {
+                        Ok(outcome) => return outcome,
+                        Err(rejection) => {
+                            return call
+                                .raise(crate::arith::selected_install_exception(rejection))
+                                .expect("unicode failure terminal available");
+                        }
+                    }
+                }
+            }
+        }
+        SelectedUnicodeOutput::List => {
+            // Fast path 1 (characters_to_list/2 on a flat binary <= 4000 bytes):
+            // - InEnc::Latin1: build cons list directly in call.return_built from byte values in reverse
+            //   without allocating UnicodeListTrapState or intermediate Vec<char>/Vec<u8>.
+            // - InEnc::Utf8: if std::str::from_utf8(bytes) succeeds, build cons list directly from
+            //   s.chars().rev() in call.return_built without allocating UnicodeListTrapState or intermediate Vec<char>/String.
+            //   If invalid UTF-8, fall through to streaming trap path.
+            if let Some(work) = fast_work {
+                call.charge_extra_reductions(SelectedUnicodeContinuation::reductions(work));
+                match call.return_built(args, &[], move |builder| {
+                    let mut list = builder.nil()?;
+                    let build_res = args.with_term_ref(0, |data| {
+                        data.with_binary_bytes(|bytes| match seed.input {
+                            InEnc::Latin1 => {
+                                for &b in bytes.iter().rev() {
+                                    let ch = builder.small(i64::from(b))?;
+                                    list = builder.cons(ch, list)?;
+                                }
+                                Ok::<_, dreamvm_term::RegionSetTermBuildRejection>(())
+                            }
+                            InEnc::Utf8 => {
+                                let s = std::str::from_utf8(bytes).map_err(|_| {
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm
+                                })?;
+                                for ch in s.chars().rev() {
+                                    let cp = builder.small(i64::from(u32::from(ch)))?;
+                                    list = builder.cons(cp, list)?;
+                                }
+                                Ok::<_, dreamvm_term::RegionSetTermBuildRejection>(())
+                            }
+                        })
+                    });
+                    match build_res {
+                        Ok(Ok(Some(Ok(())))) => builder.select(list),
+                        _ => Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
+                    }
+                }) {
+                    Ok(outcome) => return outcome,
+                    Err(rejection) => {
+                        return call
+                            .raise(crate::arith::selected_install_exception(rejection))
+                            .expect("unicode failure terminal available");
+                    }
+                }
+            }
+        }
     }
+
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
 }
 
 /// OTP's unicode:characters_to_binary/2 NIF, with a destination-owned result.

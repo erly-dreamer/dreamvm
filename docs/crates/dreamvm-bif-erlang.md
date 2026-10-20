@@ -496,6 +496,16 @@ The existing rooted continuation, cursor updates, carry handling, output
 publication, and local allocation-to-projection failure mapping remain in
 force. The window path adds no retained state or runtime feature switch.
 
+Synchronous inline fast paths (Part C of bounded data operations) handle flat
+binaries within the 4,000-byte budget (`UNICODE_SLICE_BYTE_BUDGET = 4000`).
+When `unicode:characters_to_binary/2` receives a valid UTF-8 binary up to 4,000 bytes,
+it returns argument 0 directly with zero copy and zero allocation. When
+`unicode:characters_to_list/2` receives a Latin-1 or valid UTF-8 flat binary within
+that budget, it constructs the Erlang cons list directly in the caller's destination
+in reverse without allocating intermediate continuation state or char buffers.
+Inputs that fail validation or exceed the budget fall through to the streaming
+trap path, preserving exact OTP `{error, ...}` and `{incomplete, ...}` tuple semantics.
+
 The private owning-crate bench at
 `crates/dreamvm-bif-erlang/benches/unicode_borrowed_window_consumer.rs`
 uses the committed `unicode_conv_wrapper:ctb2_loop/4` fixture. One Harness entry performs

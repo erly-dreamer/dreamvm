@@ -93,3 +93,70 @@ fn utf8_list_publication_keeps_all_65_codepoints() {
 
     assert_conversion(&harness, "ctl2", input, expected);
 }
+
+fn char_term(c: char) -> Term {
+    let cp = c as u32;
+    if cp <= 255 {
+        Term::SmallInteger(cp as u8)
+    } else {
+        Term::Integer(cp as i32)
+    }
+}
+
+fn assert_call(harness: &Harness, function: &str, input: Term, enc: &str, expected: Term) {
+    let result = harness
+        .call(MODULE, function, &[input, atom(enc)])
+        .expect_ok();
+    let result = dreamvm_etf::owned_to_etf(result)
+        .expect("Unicode result must project to the portable ETF shape");
+    assert_eq!(result, expected, "unicode_conv_wrapper:{function}");
+}
+
+#[test]
+fn fast_path_empty_binary() {
+    let harness = harness();
+    assert_call(&harness, "ctb2", binary(b""), "utf8", binary(b""));
+    assert_call(&harness, "ctl2", binary(b""), "utf8", Term::Nil);
+    assert_call(&harness, "ctl2", binary(b""), "latin1", Term::Nil);
+}
+
+#[test]
+fn fast_path_ascii_and_multibyte_utf8_binary() {
+    let harness = harness();
+    let text = "hello 🌍!";
+    let bytes = text.as_bytes();
+    assert_call(&harness, "ctb2", binary(bytes), "utf8", binary(bytes));
+
+    let codepoints: Vec<Term> = text.chars().map(char_term).collect();
+    let expected_list = Term::List {
+        elements: codepoints,
+        tail: Box::new(Term::Nil),
+    };
+    assert_call(&harness, "ctl2", binary(bytes), "utf8", expected_list);
+}
+
+#[test]
+fn fast_path_latin1_high_bytes_to_list() {
+    let harness = harness();
+    let bytes = &[233u8, 240u8, 255u8];
+    let expected_list = Term::List {
+        elements: vec![
+            Term::SmallInteger(233),
+            Term::SmallInteger(240),
+            Term::SmallInteger(255),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    assert_call(&harness, "ctl2", binary(bytes), "latin1", expected_list);
+}
+
+#[test]
+fn invalid_utf8_fallback_to_streaming_trap() {
+    let harness = harness();
+    let bad_bytes = &[255u8];
+    let expected_ctb = Term::Tuple(vec![atom("error"), binary(b""), binary(bad_bytes)]);
+    assert_call(&harness, "ctb2", binary(bad_bytes), "utf8", expected_ctb);
+
+    let expected_ctl = Term::Tuple(vec![atom("error"), Term::Nil, binary(bad_bytes)]);
+    assert_call(&harness, "ctl2", binary(bad_bytes), "utf8", expected_ctl);
+}
