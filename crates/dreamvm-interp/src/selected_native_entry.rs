@@ -47,6 +47,19 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
         needs_word_transport: bool,
     ) -> bool;
 
+    /// Inspect an already ready integer entry without cold nomination.
+    /// Higher priority products must have an existing final refusal.
+    fn ready_integer_entry(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+        _needs_word_transport: bool,
+    ) -> bool {
+        false
+    }
+
     /// Observe an exact ready sealed term body, or submit its original cold source.
     ///
     /// A cold request returns false. Readiness grants no entry or binding
@@ -254,14 +267,28 @@ pub struct NativeLocalCallEntryRequest {
 }
 /// Transient original entry preparation; commit alone advances the process
 /// generation and installs its actual active state after the callee boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeEntrySelection {
+    Nominate,
+    ReadyInteger,
+}
 struct PreparedNativeLocalCallEntry {
     request: NativeLocalCallEntryRequest,
     commit: NativeLocalCallEntryCommit,
 }
-struct NativeLocalCallEntryCommit {
+pub(super) struct NativeLocalCallEntryCommit {
     source: InstructionSource,
     observed: u64,
     next: core::num::NonZeroU64,
+}
+/// Transient qualification of an unpaid retained user call. It owns no
+/// alternate process state; the candidate owns its original entry request.
+#[doc(hidden)]
+pub struct NativeReadyExternalCall {
+    commit: NativeLocalCallEntryCommit,
+    caller_generation: core::num::NonZeroU64,
+    source: InstructionSource,
+    capacity: Option<usize>,
 }
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2609,6 +2636,211 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .is_some()
     }
 
+    /// Qualify only an existing retained call and a warm ready integer target.
+    /// No cold request, debit, frame or active entry is published here.
+    #[doc(hidden)]
+    pub fn prepare_ready_native_external_call(
+        &self,
+        caller: &NativeLocalCallEntryRequest,
+    ) -> Option<(NativeLocalCallEntryRequest, NativeReadyExternalCall)> {
+        if self.retained_external_caller_requires_materialization()
+            || self.process.native_local_call.active.is_some()
+            || self.process.gates.paid_call_source().is_some()
+            || self.process.gates.saved_call_refresh_pending()
+            || self.slot_steps.saturating_add(1) >= SLOT_STEP_CAP
+            || dreamvm_gc::young_alloc_pressure()
+        {
+            return None;
+        }
+        let attachment = self.process.native_local_call.pending_external.as_ref()?;
+        let state = attachment.state.as_ref()?;
+        if attachment.bank.is_none()
+            || state.generation != caller.generation
+            || !state.owner.same_owner(self.cur_module.owner())
+            || state.paid.is_some()
+        {
+            return None;
+        }
+        let source = state.source;
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let instruction = owner.instructions.get(self.process.ip)?;
+        let Instruction::CallExt { dest, .. } = instruction else {
+            return None;
+        };
+        let cost = self.selected_instruction_cost(instruction, &owner, self.process.ip);
+        if self.preemptible
+            && P::ALLOW_PREEMPTION
+            && P::YieldStrategy::should_yield(self.process.fcalls.saturating_sub(cost as i32))
+        {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_ref()?;
+        let resolution = resolve_direct_mfa_target(
+            &self.cur_module,
+            self.process.ip,
+            ctx.module_table.as_ref(),
+            self.process.code_load_epoch(),
+            ctx.code_server.as_deref(),
+            DirectCallTarget {
+                dest,
+                module: owner.atom(dest.module),
+                function: owner.atom(dest.function),
+            },
+        );
+        let DirectMfaTargetResolution::CurrentExport {
+            owner: target,
+            entry_ip,
+        } = resolution
+        else {
+            return None;
+        };
+        let function_name = owner.atom(dest.function);
+        if target
+            .activated_module()
+            .nif_descriptors()
+            .iter()
+            .any(|nif| nif.name() == function_name && nif.arity() == dest.arity)
+        {
+            return None;
+        }
+        let PreparedNativeLocalCallEntry {
+            mut request,
+            commit,
+        } = self.prepare_native_local_call_entry(
+            &target,
+            dest.arity,
+            entry_ip,
+            NativeLocalCallKind::Call,
+            NativeEntrySelection::ReadyInteger,
+        )?;
+        request.slot_steps = self.slot_steps.saturating_add(1);
+        Some((
+            request,
+            NativeReadyExternalCall {
+                commit,
+                caller_generation: caller.generation,
+                source,
+                capacity: None,
+            },
+        ))
+    }
+
+    /// Preadmit the actual next bank, return record and materialization slack.
+    /// Capacity growth alone may survive a later qualification refusal.
+    #[doc(hidden)]
+    pub fn admit_ready_native_external_call(
+        &mut self,
+        permit: &mut NativeReadyExternalCall,
+        capacity: usize,
+        retirement: Option<Box<dyn NativeExternalCallerRetirement>>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        if capacity > 1 << 20
+            || self.process.native_local_call.active.is_some()
+            || !self
+                .process
+                .native_local_call
+                .pending_external
+                .as_ref()
+                .and_then(|attachment| attachment.state.as_ref())
+                .is_some_and(|state| {
+                    state.generation == permit.caller_generation && state.source == permit.source
+                })
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let y = self
+            .process
+            .y_top
+            .checked_add(capacity)
+            .and_then(|n| n.checked_add(INTEGER_CURRENT_Y_WORDS))
+            .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
+        self.process
+            .try_reserve_y_words(y.saturating_sub(self.process.y_stack.len()))
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        self.process
+            .try_reserve_return_frames(
+                capacity
+                    .checked_add(1)
+                    .ok_or(NativeLocalCallEntryRefusal::Allocation)?,
+            )
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        self.process
+            .x_regs
+            .try_reserve(INTEGER_RUNNING_X_WORDS.saturating_sub(self.process.x_regs.len()))
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        if self
+            .process
+            .native_local_call
+            .bank
+            .as_ref()
+            .is_none_or(|bank| bank.parents.len() != capacity)
+        {
+            let proof = dreamvm_term::execution_word_proof();
+            let bank = NativeIntegerBank::try_new(capacity, proof.nil(), proof.non_value())
+                .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
+            self.process.native_local_call.bank = Some(bank);
+        }
+        if let Some(retirement) = retirement {
+            self.process
+                .prepare_validated_external_caller_storage(retirement)?;
+        }
+        permit.capacity = Some(capacity);
+        Ok(())
+    }
+
+    /// Requalify after all candidate allocation, then commit the ordinary call
+    /// and its exact original entry debit once. Refusal leaves the source unpaid.
+    #[doc(hidden)]
+    pub fn commit_ready_native_external_call(
+        &mut self,
+        caller: &NativeLocalCallEntryRequest,
+        request: &NativeLocalCallEntryRequest,
+        permit: NativeReadyExternalCall,
+    ) -> bool {
+        let Some(capacity) = permit.capacity else {
+            return false;
+        };
+        let Some((current, checked)) = self.prepare_ready_native_external_call(caller) else {
+            return false;
+        };
+        if !current.same_invocation(request)
+            || current.entry_ip != request.entry_ip
+            || checked.source != permit.source
+            || checked.commit.observed != permit.commit.observed
+        {
+            return false;
+        }
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let instruction = &owner.instructions[self.process.ip];
+        let cost = self.selected_instruction_cost(instruction, &owner, self.process.ip);
+        self.process.fcalls = self.process.fcalls.saturating_sub(cost as i32);
+        self.slot_steps = request.slot_steps;
+        #[cfg(feature = "test-observability")]
+        dispatch_observation::note_instruction();
+        self.process.gates.expire_debugger_x_context();
+        let target = ExecutionModuleOwner {
+            record: Arc::clone(&request.owner.0),
+        };
+        let result = self.commit_resolved_user_module_call(
+            target,
+            request.entry_ip,
+            request.arity,
+            Some(NativeLocalCallKind::Call),
+            Some((request, permit.commit)),
+        );
+        assert!(
+            matches!(result, Ok(DispatchStep::Continue)),
+            "qualified ready user call commits without an observer service"
+        );
+        self.process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("committed callee")
+            .capacity = capacity;
+        true
+    }
+
     pub(super) fn request_retained_external_materialization(&mut self, paid: bool) -> InterpError {
         if paid {
             *self.process.gates.paid_call_source_mut() = Some(PaidCallSource {
@@ -2760,9 +2992,13 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 resume_ip: target_ip,
             });
         }
-        let Some(entry) =
-            self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)
-        else {
+        let Some(entry) = self.prepare_native_local_call_entry(
+            self.cur_module.owner(),
+            arity,
+            target_ip,
+            kind,
+            NativeEntrySelection::Nominate,
+        ) else {
             return Ok(DispatchStep::Continue);
         };
         let PreparedNativeLocalCallEntry { request, commit } = entry;
@@ -2776,6 +3012,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         arity: u32,
         target_ip: usize,
         kind: NativeLocalCallKind,
+        selection: NativeEntrySelection,
     ) -> Option<PreparedNativeLocalCallEntry> {
         let owner = target.dispatch_borrow();
         if target.activated_module().is_coverage_instrumented() {
@@ -2798,7 +3035,13 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             if function.arity != arity {
                 return None;
             }
-            probe.should_nominate_prepared_effect_loop(callable, target_ip, arity, self.bif_table)
+            selection == NativeEntrySelection::Nominate
+                && probe.should_nominate_prepared_effect_loop(
+                    callable,
+                    target_ip,
+                    arity,
+                    self.bif_table,
+                )
         };
         #[cfg(not(feature = "prepared-effect-loop-jit"))]
         let prepared_effect_ready = false;
@@ -2817,7 +3060,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 return None;
             }
             // A cold request never grants entry into the general term product.
-            probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table)
+            selection == NativeEntrySelection::Nominate
+                && probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table)
         };
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
@@ -2859,13 +3103,22 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         if function.arity != arity
             || (!context_ready
-                && !probe.should_nominate(
-                    callable,
-                    target_ip,
-                    arity,
-                    self.bif_table,
-                    needs_word_transport,
-                ))
+                && !match selection {
+                    NativeEntrySelection::Nominate => probe.should_nominate(
+                        callable,
+                        target_ip,
+                        arity,
+                        self.bif_table,
+                        needs_word_transport,
+                    ),
+                    NativeEntrySelection::ReadyInteger => probe.ready_integer_entry(
+                        callable,
+                        target_ip,
+                        arity,
+                        self.bif_table,
+                        needs_word_transport,
+                    ),
+                })
         {
             return None;
         }
@@ -2948,7 +3201,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         })
     }
 
-    fn commit_native_local_call_entry(
+    pub(super) fn commit_native_local_call_entry(
         &mut self,
         request: &NativeLocalCallEntryRequest,
         commit: NativeLocalCallEntryCommit,

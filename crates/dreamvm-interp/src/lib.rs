@@ -380,8 +380,8 @@ pub use selected_native_entry::{
     NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
     NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
-    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
-    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeReadyExternalCall, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
+    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 #[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]
@@ -19636,6 +19636,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         entry_ip: usize,
         arity: u32,
         native: Option<NativeLocalCallKind>,
+        prepared: Option<(
+            &NativeLocalCallEntryRequest,
+            selected_native_entry::NativeLocalCallEntryCommit,
+        )>,
     ) -> Result<DispatchStep, InterpError> {
         // Consume the named preflight's synthetic frame before installing the
         // ordinary continuation, retaining its exact return/exception mark.
@@ -19661,7 +19665,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             native_caller,
         });
         self.process.ip = entry_ip;
-        self.finish_resolved_beam_entry(arity, entry_ip, native)
+        if let Some((request, commit)) = prepared {
+            self.process.gates.clear_paid_call_source();
+            self.commit_native_local_call_entry(request, commit);
+            Ok(DispatchStep::Continue)
+        } else {
+            self.finish_resolved_beam_entry(arity, entry_ip, native)
+        }
     }
 
     /// CallExt user-module / autoload tail (Fallback 3), reached when
@@ -19749,6 +19759,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     entry_ip,
                     dest_arity,
                     Some(NativeLocalCallKind::Call),
+                    None,
                 );
             } else {
                 false
@@ -19862,6 +19873,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     target_owner,
                     entry_ip,
                     dest_arity,
+                    None,
                     None,
                 );
             } else {

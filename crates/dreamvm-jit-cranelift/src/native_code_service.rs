@@ -2938,6 +2938,45 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "execution-word-jit")]
+    fn ready_integer_entry_without_nomination(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        // An unobserved or warming preferred product still needs the original
+        // entry probe. Only its existing settled refusal permits this bypass.
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        if !cold_refusal_is_final(
+            &state,
+            callable,
+            source,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21,
+        ) {
+            return false;
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        if !cold_refusal_is_final(
+            &state,
+            callable,
+            source,
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
+        ) {
+            return false;
+        }
+        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity)
+    }
+
+    #[cfg(feature = "execution-word-jit")]
     fn integer_entry_ready_locked(
         &self,
         state: &StoreState,

@@ -375,10 +375,104 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
             return Err(SelectedNativeLoanRefusal::NotBeam);
         };
-        prepare_external_caller(callers, |retirement| {
+        prepare_external_caller(callers, 1, |retirement| {
             dispatcher.prepare_external_caller_storage(request, retirement)
         })
     }
+    /// Qualify a ready callee against the original Dispatcher call source.
+    #[doc(hidden)]
+    pub fn prepare_ready_native_external_call(
+        &self,
+        caller: &dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Option<(
+        dreamvm_interp::NativeLocalCallEntryRequest,
+        dreamvm_interp::NativeReadyExternalCall,
+    )> {
+        if self
+            .parked_native_callers
+            .as_ref()?
+            .iter()
+            .any(NativeExternalCallerControl::retirement_pending)
+        {
+            return None;
+        }
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &self.source else {
+            return None;
+        };
+        dispatcher.prepare_ready_native_external_call(caller)
+    }
+
+    /// Reserve the next bank and original parked-control seats before effects.
+    #[doc(hidden)]
+    pub fn admit_ready_native_external_call(
+        &mut self,
+        permit: &mut dreamvm_interp::NativeReadyExternalCall,
+        capacity: usize,
+        has_external_calls: bool,
+    ) -> Result<Option<PreparedNativeExternalCaller>, SelectedNativeLoanRefusal> {
+        let callers = self
+            .parked_native_callers
+            .as_deref_mut()
+            .ok_or(SelectedNativeLoanRefusal::NotBeam)?;
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
+            return Err(SelectedNativeLoanRefusal::NotBeam);
+        };
+        if has_external_calls {
+            // One seat parks the old caller now; the other belongs to the
+            // prepared callee's next external boundary.
+            prepare_external_caller(callers, 2, |retirement| {
+                dispatcher.admit_ready_native_external_call(permit, capacity, Some(retirement))
+            })
+            .map(Some)
+        } else {
+            callers.try_reserve(1).map_err(|_| {
+                SelectedNativeLoanRefusal::Entry(
+                    dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+                )
+            })?;
+            dispatcher
+                .admit_ready_native_external_call(permit, capacity, None)
+                .map_err(SelectedNativeLoanRefusal::Entry)?;
+            Ok(None)
+        }
+    }
+
+    /// Commit only after all candidate owners exist. A false result retains
+    /// the original unpaid caller source for ordinary dispatch.
+    #[doc(hidden)]
+    pub fn commit_ready_native_external_call(
+        &mut self,
+        caller: &dreamvm_interp::NativeLocalCallEntryRequest,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        permit: dreamvm_interp::NativeReadyExternalCall,
+    ) -> bool {
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
+            return false;
+        };
+        dispatcher.commit_ready_native_external_call(caller, request, permit)
+    }
+
+    /// Move the successful ready transfer's old control to its original Task.
+    /// This operation consumes a seat admitted before the call commit.
+    #[doc(hidden)]
+    pub fn park_ready_native_caller(&mut self, control: NativeExternalCallerControl) {
+        let callers = self
+            .parked_native_callers
+            .as_deref_mut()
+            .expect("original Task callers");
+        assert!(
+            callers.len() < callers.capacity(),
+            "ready transfer preadmits its parked seat"
+        );
+        assert!(
+            !callers
+                .iter()
+                .any(NativeExternalCallerControl::retirement_pending),
+            "ready iteration has no executable control awaiting retirement"
+        );
+        callers.push(control);
+    }
+
     /// Lend the sealed term invocation with this quantum's original services.
     ///
     /// # Errors
@@ -646,6 +740,7 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
 pub struct PreparedNativeExternalCaller(NativeExternalCallerControl);
 fn prepare_external_caller(
     callers: &mut Vec<NativeExternalCallerControl>,
+    additional_callers: usize,
     store: impl FnOnce(
         Box<dyn dreamvm_interp::NativeExternalCallerRetirement>,
     ) -> Result<(), dreamvm_interp::NativeLocalCallEntryRefusal>,
@@ -654,7 +749,9 @@ fn prepare_external_caller(
     let allocation_refusal = || {
         SelectedNativeLoanRefusal::Entry(dreamvm_interp::NativeLocalCallEntryRefusal::Allocation)
     };
-    callers.try_reserve(1).map_err(|_| allocation_refusal())?;
+    callers
+        .try_reserve(additional_callers)
+        .map_err(|_| allocation_refusal())?;
     let control = NativeExternalCallerControl(
         triomphe::Arc::try_new(Mutex::new(NativeExternalCallerControlState::default()))
             .map_err(|_| allocation_refusal())?,
