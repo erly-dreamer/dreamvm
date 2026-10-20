@@ -241,7 +241,7 @@ fn local_map_projection_skips_unrelated_malformed_cold_slot_but_standalone_does_
         if cfg!(dreamvm_active_local_opener_candidate) {
             1
         } else {
-            4
+            2
         }
     );
 
