@@ -155,7 +155,7 @@ impl<'a> ExactSource<'a> {
     fn resident_flat_map(
         &self,
         object: ExactObject<'a>,
-    ) -> Result<Option<&ResidentFlatMapDescriptor>, PersistentMapRejection> {
+    ) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
         let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Descriptor(reference),
         ))) = object
@@ -168,15 +168,15 @@ impl<'a> ExactSource<'a> {
         let Self::Resident(source) = self else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        match source
+        let ResidentDescriptorView::FlatMap(flat) = source
             .live
             .owner
             .project_descriptor_in_source(reference, Some(&source.live.source))
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-        {
-            ResidentDescriptorView::FlatMap(map) => Ok(Some(map)),
-            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
-        }
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(Some(flat))
     }
 
     fn same_source(&self, other: &Self) -> bool {
