@@ -654,7 +654,9 @@ fn equality_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
         );
         let result = run_selected_value(&mut scheduler, &owner, "apply_compare_nontail", args);
         let mut visitor = ContinuedVisitor(Vec::new());
-        result.visit_consuming(&mut visitor).unwrap();
+        result
+            .visit_consuming(&mut visitor)
+            .unwrap_or_else(|_| panic!("the apply fixture returns a proper boolean list"));
         assert_eq!(visitor.0, [expected.to_string(), "continued".to_owned()]);
     }
 }

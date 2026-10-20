@@ -806,7 +806,8 @@ impl BifTable {
     /// The authored call instruction owns that entry. Continuation/body work
     /// is charged separately, and custom providers retain their full declared
     /// cost. Higher and dynamic declarations retain their full work charge.
-    /// Fixed BIF opcodes do not use this external-call policy.
+    /// Call sites that already debit this entry use the same policy,
+    /// including fixed BIF and GC-BIF instructions.
     #[doc(hidden)]
     pub fn external_call_body_cost(&self, bif: BifRef, declared: u32) -> u32 {
         if self
