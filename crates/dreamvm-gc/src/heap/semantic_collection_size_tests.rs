@@ -1055,3 +1055,85 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
     drop(full);
     assert_eq!(heap.observation(), before);
 }
+
+#[test]
+fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
+    for bytes in [8, 1024] {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let binary =
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; bytes]))?;
+            builder.select_result(binary)
+        })
+        .unwrap();
+        let binary = build(&mut heap, &lease, plan);
+        let mut messages = [binary, binary];
+        let semantic_words = if bytes == 8 { 3 } else { 8 };
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            let request = ProcessRegionCollectionRequest {
+                kind,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                capacity: ProcessRegionCollectionCapacity::default(),
+                max_heap: ProcessRegionMaxHeapPolicy {
+                    limit: None,
+                    kill: false,
+                    include_shared_binaries: true,
+                    off_heap_mailbox: true,
+                    check_minor_before_full: false,
+                },
+            };
+            let mut roots = Rootset::with_capacity(messages.len());
+            for message in &mut messages {
+                roots.push(message);
+            }
+            let outcome = heap
+                .parts()
+                .collect_region_set_roots_admitted(
+                    &lease,
+                    ProcessRegionCollectionAdmission::Prepare(request),
+                    &mut roots,
+                    ProcessRegionPostCollection::none(),
+                    Some(RegionSetCollectionRootRange::new(0, 2)),
+                    None,
+                )
+                .unwrap();
+            drop(roots);
+            let ProcessRegionCollectionOutcome::Completed(commit) = outcome else {
+                panic!("unlimited collection completes");
+            };
+            assert_eq!(messages[0], messages[1], "binary aliases survive relocation");
+            assert_eq!(
+                commit.heap_before.young_words + commit.heap_before.old_words,
+                semantic_words,
+            );
+            assert_eq!(
+                commit.excluded.young_heap_words_before,
+                commit.heap_before.young_words,
+            );
+            assert_eq!(
+                commit.excluded.young_survivor_words_before,
+                commit.heap_before.young_survivor_words,
+            );
+            assert_eq!(
+                commit.excluded.old_heap_words_before,
+                commit.heap_before.old_words,
+            );
+            assert_eq!(
+                commit.excluded.young_heap_words_after,
+                commit.heap_after.young_words,
+            );
+            assert_eq!(
+                commit.excluded.old_heap_words_after,
+                commit.heap_after.old_words,
+            );
+        }
+    }
+}
+
