@@ -1092,10 +1092,7 @@ fn collection_prepares_physical_tail_for_its_selected_semantic_reservation() {
     let semantic_limit = heap.observation().young_limit;
     assert!(semantic_limit >= 1128);
     heap.with_term_scope(|mut scope| {
-        let fields = [
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(2).unwrap(),
-        ];
+        let fields = [scope.small(1).unwrap(), scope.small(2).unwrap()];
         for _ in 0..300 {
             assert!(
                 scope.try_put_tuple(&fields).unwrap().is_some(),
@@ -1158,10 +1155,7 @@ fn empty_admitted_collection_publishes_selected_limits_only_after_resume() {
     ));
     assert!(heap.observation().young_limit >= 1000);
     heap.with_term_scope(|mut scope| {
-        let fields = [
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(2).unwrap(),
-        ];
+        let fields = [scope.small(1).unwrap(), scope.small(2).unwrap()];
         for _ in 0..300 {
             assert!(scope.try_put_tuple(&fields).unwrap().is_some());
         }
