@@ -23,17 +23,24 @@ real switch, and leaves generated code only on refusal.
 
 Exact counter laws (all on real `.beam` fixtures, test-observability builds):
 
-| Law | Today (2026-10-18 tip) | S4 |
+| Law | Current accepted cut | Full S4 target |
 | --- | ---: | ---: |
-| L1 native parent records published per quiet yield (Fib 32) | 18.6 | 0 |
-| L2 scheduler slot round trips per quiet budget yield | 1 | 0 |
+| L1 native parent records published per quiet yield (Fib 32) | 0 | 0 |
+| L2 scheduler slot round trips per quiet budget yield | 0 | 0 |
 | L3 native exits per linked `call_ext` (native or BIF callee) | 1 | 0 |
-| L4 scheduler slot transitions per native call to an interpreted callee | 2.15 | 0 |
-| L5 parent records re-collected or re-verified per resume | 18.6 | 0 |
+| L4 scheduler slot transitions per native call to an interpreted callee | Re-measure after in-slot Direct cut; 2.15 was pre-cut | 0 |
+| L5 parent records re-collected or re-verified per resume | 0 re-collected; active parents still packet-verified | 0 |
 | L6 per-site fact derivations per call (`function_at_ip`, `saved_call_dispatch`) | 2 | 0 |
-| L7 materializations per real switch of a native process | 18.6 records | 0 |
+| L7 materializations per real switch of a native process | 0 | 0 |
 | L8 reductions, yields and `context_switches` against pinned OTP | equal | equal |
-| L9 reductions and `context_switches`, in-slot against forced slot end | n/a | equal |
+| L9 reductions and `context_switches`, in-slot against forced slot end | equal | equal |
+
+L5 does not yet close the O(depth) `verify_parent_records` calls at machine
+entry and after projected host operations. `ScalarCalls` still searches its
+site list and derives external entry cost for projected calls. The mixed
+external-caller cut removes publication and re-collection at the real
+`CallExt` handoff; it does not claim L3, all of L5, or L6. Those laws tighten
+only when their actual producer and consumer are deleted.
 
 Targets (instructions:u per op, work only, after the tunables and S1 to S3):
 external calls about 700 to under 173 (historical 173), identity append about
@@ -313,33 +320,103 @@ reductions and logical stack/resource accounting across forced real yields.
 Failure to provide the disjoint lender, complete root inventory,
 allocation-free materialization or original binding lifetime stops this cut.
 
-### 2.1.1 Later mixed extents and cross-binding calls
+### 2.1.1 Next cut: retain a native caller through external dispatch
 
-The remainder of this subsection describes the later whole-S4 design, not
-extra machinery required by the bounded cut above. A `NativeRun` marker,
-cross-binding links and borrowed-binding retirement need their own complete
-producer and consumer cut. In particular, `CodeBindingLease` is currently
-private to the native service: the link-list sketch does not authorize moving
-it into the interpreter or duplicating the Task's existing lease.
+The current integer product now retains one typed X/Y/parent bank across real
+budget yields. It still publishes that entire bank before an unprojected
+`CallExt` or `CallExtOnly`, then parks its original binding control while the
+interpreter dispatches the callee. The next complete consumer cut keeps the
+same ABI and the same Task-owned `CodeBindingLease`, but retains the caller's
+typed Y/parent extent across that actual external call and return. This is a
+production replacement for full-parent publication on the user-module call
+path, not an inactive `NativeStack` or link-cell precursor. BIFs, NIFs,
+autoload and other call targets still use the original interpreter dispatch;
+the first cut materializes before a fallback target's first effect unless its
+actual completion, trap and return paths also consume the retained caller.
 
-**Decision.** Native frames are records in a process-owned `NativeStack`
-segment, in OTP stack order. Each record is `[header, Y0 .. Yn-1]`. The header
-is an immediate-tagged word holding the return coordinate and `n`, so the
-collector can never follow it. The current function's Y frame is the top
-record; a local call writes the caller's return coordinate into its header and
-pushes the callee's record at `allocate`. The interpreter's logical stack
-refers to a run of native records through one `ReturnFrame` of kind
-`NativeRun`. The collector walks the segment directly. Every other frame
-observer calls `ProcessImpl::materialize_native_stack()` first, which converts
-the segment into ordinary interpreter frames through the existing publication
-code, and then walks as today.
+The existing `NativeExternalCallerAttachment` is the move-only handoff. On a
+qualified external site, preadmit the ordinary return frame, attachment and
+bank storage before changing the native bank. Reuse
+`freeze_integer_bank_before_instruction` and the original packet to seal its
+source, live roles, paid debit and exact stack extent. Then move the call's
+argument X prefix into the canonical interpreter registers and retire those X
+roots from the native bank. Move the frozen Y/parent bank and active state into
+the attachment. The current `pending_external` holder owns it until ordinary
+dispatch commits; a non-tail user call then moves it into the actual
+`ReturnFrame::native_caller`. A tail call with surviving native parents needs
+a `NativeRun` return marker for that existing logical parent continuation;
+with no surviving parent it retires the run. A refusal before ordinary dispatch
+restores the exact bank and Task control; no callee effect is replayed.
 
-The segment is process data, not machine state. It holds no machine address,
-register value or borrow, so it survives a real slot end, a park, a migration
-and a resume unchanged. Machine frames still unwind at every exit from
-generated code. The process contract's rule that no machine frame crosses a
-handoff (interop analysis, capabilities table) is kept, and ADR 0033 needs no
-new rule because nothing thread-affine is retained.
+The process may now have one active bank and older frozen banks in pending or
+frame-attached controls. Its root visitor and root counts walk every actual
+bank, using each bank's sealed live X/Y masks and parent prefix, alongside the
+ordinary interpreter prefix. A newly nominated native callee receives a fresh
+active bank, so native, interpreted and native extents can nest without
+overwriting an ancestor. The marker and original Task control join by the
+same exact invocation and stack order already used on return. The Task
+continuation remains the sole binding lease and packet owner; the process
+holds only term words, scalar coordinates, the original dispatch owner and
+the attached return custody. No `CodeBindingLease` enters `dreamvm-interp`.
+Fresh bank capacity and the marker's place in the return stack are admitted
+before the existing caller bank moves; failure leaves the caller and its
+control intact. Every bank normalizes dead X to nil and inactive Y to
+NonValue before becoming a GC-visible attachment. The call's sealed
+continuation roles, not its pre-call live-X mask or every physical cell,
+select suspended caller roots. Return moves X0 from the callee's canonical
+register into the restored bank, retires its former canonical root, and makes
+the other native X cells nil before any later whole-bank materialization. A
+nested callee's minor or major GC must rewrite every retained live bank
+without decoding a dead descriptor word on its eventual return or
+observation. The active Y, parent and
+return words continue to count toward the process's logical `stack_size`,
+memory, GC geometry and `max_heap_size` beside interpreted frames. The
+ordinary catch and saved-X retention ceilings must include those interleaved
+extents, and a materializer must update catch and return indexes before any
+frame walker uses them. A newly allocated bank is a real cost of nested native
+entry, so the first cut's benefit needs a matched external-call workload and
+publication counters rather than an assumed gain.
+
+On normal return the interpreter takes the original attachment from the
+actual return frame, restores X0 into that caller's bank, and requests
+Dispatcher re-entry with the same Task control. It does not reconstruct its
+native parents from interpreter frames. A frame observer takes the original
+control through the scheduler, materializes attached runs in stack order with
+the packet's verified publisher, and retires that control before ordinary
+frame inspection. Exception unwind must request this materialization before
+its resident stacktrace and catch plan reads or truncates a crossed marker;
+the existing scheduler-owned resident-exception unwind boundary can service
+that request and retry the unchanged exception. Soft and hard purge inspect
+the original return-module owner in each marker and the Task's exact binding
+control. Exit, hibernate and cancelled calls retire both attached bank and
+control at their existing terminal boundary. Materialization is a one-way
+transfer; it cannot leave a second rooted copy or continue with a stale
+canonical stack after refusal.
+
+This cut is complete only when normal and tail calls, BIF and intercept
+fallback, nested native callees, moving GC, frame observation, exception
+unwind, purge, cancellation and allocation refusal all consume the same
+attached bank correctly. The current `frozen_bank()` only sees `active`, and
+`park_external_caller` currently moves that state to `pending_external` after
+full publication. Merely retaining the bank there without the additional
+root visitors and frame consumers would lose live roots. The existing
+attachment and parked Task control remain live after this cut; their deletion
+belongs to the later linked product.
+
+### 2.1.2 Later native stack and direct cross-binding calls
+
+The whole-S4 product generalizes those retained runs to records in a
+process-owned `NativeStack`, in OTP stack order. Each record is `[header,
+Y0 .. Yn-1]`. The header is an immediate-tagged word holding the return
+coordinate and `n`, so the collector can never follow it. The interpreter's
+logical stack refers to a run of native records through a `NativeRun` marker.
+The collector walks the segment directly. Other frame observers materialize
+through the packet-qualified publication path before using their existing
+canonical walkers. The segment is process data, not machine state: no machine
+address, register or borrow survives a generated exit, slot end or migration.
+The current product's typed parent records cannot be reinterpreted as this
+future record format; changing that representation requires a new sealed
+product and a complete consumer switch.
 
 **Evidence for the choice.** The outline offered two options: a walkable frame
 kind that every observer understands, or lazy publication on demand. The
@@ -369,22 +446,26 @@ selected design is the second, applied to a retained segment, because:
 
 **Runs and markers.** A run is a maximal sequence of native records entered
 from the dispatcher. Interpreted code above a run returns into it through its
-`NativeRun` marker frame; native code that calls out to interpreted code
-leaves its own record on top of the run and pushes a marker. Runs and markers
-nest in call order, so the marker being popped always owns the segment's top
-run (asserted). A process stack can therefore alternate interpreter and native
-extents any number of times, with one authority per extent.
+`NativeRun` marker frame; a native callout leaves its surviving caller records
+in the run and installs a marker. A tail call removes its current record but
+must keep a marker when native parents remain. Runs and markers nest in call
+order, so a return or unwind always finds the top surviving native run. The
+current-ABI cut keeps each run in its original typed bank and attachment;
+the later product may store them in one process-owned segment. In both cases
+each extent has exactly one term-root authority.
 
-**Bindings.** Records do not name their binding. A small link list records,
-for each run and for each cross-binding call inside a run, the record index
-where that binding's records start and a `LinkBinding`:
-`Unpinned(BindingViewId)` while the slot that created it continues, and
-`Pinned(CodeBindingLease)` after a real slot end. Same-binding recursion adds
-no link. Pinning is O(unpinned links) at the slot epilogue: one Fib run is one
-link. Materialization, purge attribution and return-resume read the link
-list, so each materialized `ReturnFrame` gets its exact `return_module` instead
-of today's `dispatch_module` attribution (`selected_native_entry.rs:3137`),
-which would be wrong once cross-module links exist.
+**Bindings.** Process records name their exact run and source generation but
+do not own a native service lease. The Task's move-only continuation remains
+the sole owner of each run's original `CodeBindingLease` and packet. The later
+direct-link product may add a Task-owned list of borrowed view ids for the
+current slot and pinned leases at a real slot end, paired with scalar run/link
+positions in the process segment. A same-binding recursion adds no binding
+owner. The slot epilogue must pin each borrowed link before its view can
+retire. Materialization, purge attribution and return-resume join the segment
+to those exact Task controls, so a cross-module `ReturnFrame` receives its
+actual caller module rather than the current `dispatch_module`. If that join
+cannot be made without a second lease owner or a raw service address, direct
+links stop at the current interpreter callout boundary.
 
 **Stack accounting.** The frame context carries the segment's record count and
 Y-word count, maintained by generated code at push and pop. `stack_size`,
@@ -398,77 +479,34 @@ recursion is killed at the same depth as interpreted recursion.
 `current_stacktrace`, `backtrace`, the purge scan, the debugger, exception
 unwinding that reaches a marker, and native re-entry refused by admission
 (trace or `save_calls` became active). `erlang:hibernate/3` and process exit
-drop the segment and its leases without materializing. `garbage_collect`,
+drop the segment and its Task-owned controls without materializing.
+`garbage_collect`,
 `stack_size`, `memory` and heap sizes read the segment without materializing.
 
 ### 2.2 In-slot continuation
 
-At budget expiry, both the dispatcher's yield test and generated code's poll
-call `SlotContinuation::try_continue(spent)`. If the scheduler has nothing else
-to do, it performs the same switch accounting a real switch performs and
-returns a fresh budget; execution continues at the same point under the held
-lease and the open segment. Otherwise it returns `None` and the caller yields
-as today.
+The current Direct integer product already refills a quiet budget inside the
+held Dispatcher scope. Its live readiness check reads the resident store,
+current process, timer, slot-local work, code and lifecycle owners, and the
+per-home `AtomicBool` doorbell. Producers ring that bell with Release after
+publishing external work. The ordinary slot head takes it with Acquire before
+its existing ordered drains; the quiet poll loads it with Acquire and drains
+nothing. Bounded suffixes rearm it. The current-ABI boundary above names the
+less common retained and raw-queue owners that must also remain visible.
 
-**One accounting function, two callers.** Commit 3 first extracts from the
-real epilogue and prologue the accounting a yielded-and-repicked process
-receives: the reduction fold (`fold_slot_reductions`, `run_loop/mod.rs:5972-5982`:
-VM metrics and `process.reductions`), `reset_slot_reductions`, reopening
-`SlotReductionAccounting` (`:203-228`), `add_context_switch` (`:6580`), the
-logical slot clock increment (`:5589`), the slot-entry one-shots that S2's
-`ResidentSlotRequests` clears, the slot-step count, and the `long_schedule`
-start time. The real path and the continuation call that one function, so the
-two cannot drift. OTP's `erts_schedule` increments `context_switches`
-unconditionally when it re-picks the same process
-(`erts/emulator/beam/erl_process.c:10178`) and checks timers on the same
-occasion (`:9797-9810`), so the counters match by construction (L8, L9).
+The shared budget-turn accounting folds actual reductions and advances the
+logical slot clock and context-switch count whether the resident was physically
+re-picked or refilled in place. It retains the remaining budget on a cold
+handoff. A runnable sibling, due timer, staged arrival, process-local work,
+boundary GC, tracing or monitoring makes the poll decline, so the real slot
+head services it. The installed clock and virtual-clock controls participate
+in that same readiness decision. A successful refill keeps the same exclusive
+loan and does not invoke a second Dispatcher entry, release the resident,
+drain work or move a machine frame across a yield.
 
-**The quiet predicate.** `try_continue` returns `None` when any of these holds.
-Each item is either a scheduler-local fact or a doorbell bit:
-
-| Condition | Observed through |
-| --- | --- |
-| Another online-runnable resident, nominated native host owner service, runnable `on_load` terminal effect (`Scheduler::has_runnable_work`, `crates/dreamvm-sched/src/beam.rs:3645`) | run-lane count on the store, read through the held `RunLease` |
-| A republished fiber trap, a pending wake nomination, port work, port monitor DOWNs, busy-port suspends, pending owner exits, profile events awaiting delivery | scheduler-local pending bits, set on the owner thread by their producers |
-| A staged cross-owner arrival, signal, kill or request for any resident here, including this one (`claim.has_staged_arrival()`, S1) | doorbell `ARRIVAL` |
-| A cross-scheduler signal, routed pid signal, dist inbox event, socket delivery, autoload or code operation completion, inet control, trace-delivered start or completion | doorbell bit per channel |
-| A due timer or VM clock correction, read through the installed clock so virtual time is honored | local wheel deadline against one clock read |
-| A dirty or offloaded completion, a fiber or host waker | doorbell `COMPLETION` |
-| Halt, trace lifecycle request, crashdump request, code barrier | doorbell bits rung on every scheduler by the VM-global producer |
-| A slot-boundary collection would run (heap pressure, `gc_retry_seat`) | the boundary GC predicate, evaluated as the real path does |
-| This process has schedule trace (`running`, `procs`), `system_profile` or `long_schedule` monitoring, or msacc is enabled | flags; the real path emits the events and timings |
-
-**The doorbell.** One `SchedulerDoorbell(AtomicU64)` per scheduler. Every
-cross-thread producer sets its bit with a `fetch_or(Release)` after publishing
-its payload. The `cross_sched::Channel` sender already keeps an atomic queued
-count per send (`crates/dreamvm-resources/src/cross_sched.rs:3927-3940`, `:3949-3966`); it
-gains the doorbell and bit at construction, so channel producers need no
-per-site edit. The tokio-`Notify` producers (dist inbox, socket delivery,
-completion notify, `crates/dreamvm-sched/src/io.rs:121`, `:649`, `:767`) and
-the VM-global latches ring next to their existing notify. The virtual clock's
-`advance` rings every scheduler, because it can make a timer due without any
-message.
-
-The slot head consumes the doorbell (`swap(0, Acquire)`) and runs only the
-drains whose bit is set, plus the local ones. That makes the doorbell the
-production authority for the real path too: a producer that forgets its bit
-loses wakes in ordinary slots, where today's hang and latency tests catch it,
-not only under in-slot continuation. It also removes the empty drains from
-every real slot.
-
-**Fairness.** Continuation never skips another resident: a runnable sibling
-makes the predicate false at the next expiry, exactly when OTP's `schedule()`
-would pick it. A cross-thread arrival is noticed at most one budget late, which
-is OTP's latency for a running process's signals. Latency laws (section 8.3)
-check that a sibling BEAM process, a fiber, an Async Rust host, a timer and a
-remote arrival each make progress within one budget of a native loop.
-
-**What continuation is not.** It never runs another process, never releases
-the lease, never drains anything, and never changes the yield point: the poll
-placement and reduction charges are those that already match OTP's 39,095 Fib
-slices (39,092 measured). It replaces the deleted fast resume without a raw
-pointer, because the lease already holds the store and the doorbell is a
-shared atomic owned by the scheduler.
+The later linked product reuses this accepted continuation and accounting
+boundary. It must not add a second doorbell, cached readiness snapshot or
+borrowed scheduler pointer to keep a linked call running.
 
 ### 2.3 Link cells
 
@@ -495,7 +533,7 @@ call site k:
   below. A rebind publishes a new pointer; readers never see a torn pair.
 - **Epoch.** `observed_epoch` is the `CodeLoadEpoch` value (`crates/dreamvm-interp/src/lib.rs:8262-8302`)
   that the activation observed at entry and refreshes when a poll sees it
-  move. This is OTP's model exactly: JIT code dispatches through
+  move. OTP uses the analogous active code index: JIT code dispatches through
   `addresses[active_code_ix]` with the index cached in a register that is
   reloaded at schedule-in and on leaving runtime calls
   (`erts/emulator/beam/jit/x86/instr_call.cpp:120-124`,
@@ -522,16 +560,18 @@ call site k:
   at the header coordinate.
 
 **Code lifetime under link cells.** An in-slot activation borrows its binding
-view by id (`Unpinned`), with no atomic per call. Retirement is made safe by a
-slot barrier, which is OTP's code barrier (`erts_schedule_code_barrier`,
-`erts/emulator/beam/beam_bif_load.c:300-320`):
+view by id, with no atomic per call. The borrowed ids and later pinned leases
+belong to the Task control paired to the process's scalar link positions.
+Retirement requires a slot barrier analogous to OTP's
+`erts_schedule_code_barrier` (called from pinned OTP's
+`erts/emulator/beam/beam_bif_load.c` at the code-commit boundary):
 
 1. Purge, delete or replacement closes the generation's callable admission
    (code server, as today) and moves each service binding view to `Closing`.
-   It rings `CODE_BARRIER` on every doorbell.
+   It rings every home doorbell after publishing the close.
 2. Every scheduler ends its current slot within one budget. Its epilogue pins
-   every unpinned link (allowed in `Open` and `Closing`) and publishes its
-   slot generation.
+   every borrowed link into the same Task control (allowed in `Open` and
+   `Closing`) and publishes its slot generation.
 3. The view retires (`Retired`, unmap, free targets and cells) only after
    every scheduler's slot generation has advanced past the close and its lease
    count is zero. An idle scheduler counts as passed.
@@ -616,15 +656,20 @@ after, and Y words already live in the segment.
 | 8 | `BS_START_MATCH(site)`, `BS_MATCH(site)`, `BS_GET_TAIL(site)` | yes | `try_binary_operation` host reader |
 | 9 | `TERM_READ(op, word, arg)`: `get_tuple_element`, `is_tagged_tuple`, `get_list`, `element/2` guard, `get_map_elements`, `has_map_fields` | no | interpreter-only today |
 
-Classification is decided once, at BIF table build, from registration
-metadata (the M8a idiom): pure and env BIFs that cannot trap are
-helper-callable; a BIF with a bounded inline prefix (`length/1` under the
-tunable, `erlang:'++'/2` on a short left operand) is helper-callable when the
-helper can refuse before mutation; everything that may trap, yield, take the
-process (`wants_process`), produce a process effect (`dreamvm:spawn_native`
-among them), call a Rustler NIF, or reenter BEAM is exit-only and binds or
-exits `CallOut`. Helpers call the same Rust function the interpreter calls for
-the operation, including its reduction charge, so they add and skip nothing.
+The future table build needs an explicit, audited helper class for each
+selected operation. The current `BifEntryView` exposes cost, capability,
+visibility and function pointers, but no helper-callability or process-effect
+class. In particular, `bif_may_trap == false` does not prove purity. Pure and
+environment BIFs may be helper-callable only after their actual function and
+argument semantics are qualified. A bounded inline prefix (`length/1` under
+the tunable, `erlang:'++'/2` on a short left operand) must refuse before
+mutation. Anything that may trap, yield, take a process effect, call a Rustler
+NIF or reenter BEAM remains `CallOut`. The current `counters:add/3` projection
+is a once-only resource mutation, so a generic stateless helper cannot inherit
+it. It requires its own prepared result, exactly-once effect and refusal proof
+or stays a callout; the counters projection must reflect that choice. Helpers
+reuse the same operation and reduction charge as the interpreter, with no
+replay after a committed effect.
 `BifRef` indices are stable across capability sets (ADR 0036), so text can name
 a BIF by index; the helper dispatches through the executing VM's table, which
 answers an absent `dreamvm_test` or `dream_extensions` BIF exactly as the
@@ -702,9 +747,13 @@ Native entry happens only inside the dispatcher: at a nominated local call, at
 the dispatcher's resume of a process whose top is native, and at a return into
 a `NativeRun` marker. The activation borrows the dispatcher's lease, segment
 and process for the call; there is no separate drive, no lease hand-off and no
-re-collection. The loader admits indirect calls whose callee is loaded from a
-code-context cell target or a runtime-context helper slot and nothing else, and
-keeps rejecting undefined symbols and foreign relocations.
+re-collection. The new product must prove that every indirect call target
+flows from a code-context cell or runtime-context helper slot. Today's
+`validate_completed_clif` checks the closed local import graph and the safe
+loader checks relocation targets; neither alone proves indirect-target
+provenance. The completed-CLIF producer and an independent artifact consumer
+must seal that flow before admission. Undefined symbols and foreign
+relocations remain rejected.
 
 ## 3. Invariants
 
@@ -712,19 +761,21 @@ keeps rejecting undefined symbols and foreign relocations.
 | --- | --- | --- | --- |
 | N1 | One slot runs per scheduler thread under one exclusive lease; generated code runs only inside it. | `RunLease` holds `&'store mut ResidentStore` and is `!Send` (S1 I1). Term-control entry already runs in-slot (`run_loop/mod.rs:1096-1150`). | Yes; S4 makes in-slot the only entry. |
 | N2 | No machine frame, register value or borrow survives an exit from generated code. | Every exit unwinds to the entry adapter; the segment holds words and coordinates only. | Yes, by publication; S4 keeps it with process-owned records. |
-| N3 | At every collection boundary, every live native term is a writable root selected by the exact site inventory and active parent prefix. Uninitialized NonValue Y cells, inactive records and scalar metadata are not roots. | `gc_root_authorities`, the root visitor and its counts must agree on the bank's qualified extent (2.1). | Publication supplies interpreter roots today; the bounded cut supplies native roots directly. |
+| N3 | At every collection boundary, every live native term is a writable root selected by the exact site inventory and active parent prefix. Uninitialized NonValue Y cells, inactive records and scalar metadata are not roots. | `gc_root_authorities`, the root visitor and its counts agree on the current bank's qualified extent (2.1); mixed extents must add attached banks (2.1.1). | Holds for the active frozen bank; attached banks are next. |
 | N4 | A link target is reached only while its view is `Open` or `Closing` and the caller's scheduler has not passed the barrier that retires it. | Retirement waits for every scheduler's slot generation and zero leases (2.3). | Needs the barrier and pinning. |
 | N5 | Helpers run under the slot's S2 segment and never retain a view, open a second segment, or enter a future, trap, resource or exit record. | Take-once scope cell; `TermRef` borrows the segment (S2 4.3). | Needs S2 commit 2. |
 | N6 | Capability presence is decided per VM. | `BifTable::with_capabilities` and stable `BifRef` indices (`crates/dreamvm-bif-erlang/src/dispatch.rs:539`, ADR 0036). | Yes. |
-| N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The bounded cut has one native top extent (2.1); later mixed extents require marker ownership (2.1.1). | New. |
-| N8 | In-slot continuation and a real switch perform identical accounting. | One extracted function, two callers (2.2). | New; L9 checks it. |
-| N9 | A quiet predicate of `true` means every slot-head drain would be a no-op. | The slot head runs drains by the same doorbell and local bits. | New. |
+| N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The current bank owns one native top extent; section 2.1.1 adds marker-attached mixed extents. | Holds for the current top extent. |
+| N8 | In-slot continuation and a real switch perform identical accounting. | The shared real and quiet budget-turn accounting runs in the current Dispatcher. | Yes for Direct; L9 checks it. |
+| N9 | A quiet predicate of `true` means every slot-head drain would be a no-op. | The current doorbell and live pending-owner checks cover the ordinary drain sources. | Yes for the accepted Direct cut. |
 
 ## 4. Types
 
-These sketches describe the later mixed-extent product. The current-product
-cut in section 2.1 retains Task continuation and parked-caller ownership and
-does not introduce these markers, links or borrowed binding states.
+These sketches describe only the later ABI 4.0 segment. The next current-ABI
+cut in section 2.1.1 keeps typed banks in the existing active and external
+attachments. The process owns every bank's term roots; the Task owns the
+original continuation, packet and code lease. The doorbell and quiet
+accounting are already production consumers, not new types for this series.
 
 ```rust
 /// The generated frames of one process, in stack order (dreamvm-interp).
@@ -733,56 +784,34 @@ pub(crate) struct NativeStack {
     top: usize,
     records: u32,
     y_words: usize,
-    links: Vec<NativeLink>,      // one per run and per cross-binding call
+    links: Vec<NativeLinkPosition>, // scalar join to Task-owned controls
 }
 
-struct NativeLink { record: u32, binding: LinkBinding }
-
-enum LinkBinding {
-    /// Borrowed by the running slot; valid until this scheduler's next slot end.
-    Unpinned(BindingViewId),
-    /// Owned across slots, as ADR 0050 requires for a parked continuation.
-    Pinned(CodeBindingLease),
-}
+struct NativeLinkPosition { record: u32, control: u32 }
 ```
 
-- `ProcessImpl` gains `native: NativeStack` and `native_top: bool` (the current
-  function is the top record). `ReturnFrame` gains a `NativeRun` kind with no
-  return IP. `Task::pending_native_execution`, `parked_native_callers` and
-  `ReturnFrame::native_caller` are deleted.
-- `ProcessImpl::materialize_native_stack(&mut self)` converts every run, top
-  first, into `ReturnFrame`s and `y_stack` words with exact `return_module`,
-  validating each coordinate against its binding's packet directory
-  (`OwnedIntegerRecursionStatepoints::verify_parent_records`,
-  `integer_recursion_before_instruction.rs:531-560`, generalized to the
-  record schema). It handles the paid-debit state exactly as today's publish
-  (`native_instruction_already_paid`, `selected_native_entry.rs:2209`).
-- `SlotContinuation` (new file `crates/dreamvm-process/src/slot_continuation.rs`):
-
-  ```rust
-  #[doc(hidden)]
-  pub trait SlotContinuation {
-      /// Account a switch and return a fresh budget, or None to yield.
-      fn try_continue(&mut self, spent: u64) -> Option<i32>;
-  }
-  ```
-
-  sched implements it over the `RunLease` run-lane count, the doorbell, local
-  bits, the timer wheel deadline, the installed clock and the extracted switch
-  accounting. The dispatcher receives `&mut dyn SlotContinuation` with the rest
-  of its slot context, and `NativeRunScope` lends it to `BUDGET`.
-- `SchedulerDoorbell` (dreamvm-resources): `ring(bit)`, `take()`,
-  `is_quiet()`. `Channel::new` takes `(Arc<SchedulerDoorbell>, bit)`.
-- Native service: `BindingViewState { Open, Closing, Retired }`, a per-view
-  `Box<[LinkCell]>` in the code context, `LinkTarget` records owned by the
-  view, `pin(BindingViewId) -> Result<CodeBindingLease, Retired>`, and a
-  per-scheduler `slot_generation: AtomicU64` with an idle flag.
+- The process segment stores only term words and scalar positions. Its
+  `NativeRun` markers join exact Task controls; no process type names
+  `CodeBindingLease`. The Task control owns the binding lease, original packet
+  and any future borrowed-view id or pinned linked-call lease. Each marker is
+  retired or materialized with that same control. Deleting
+  `parked_native_callers` requires this complete ownership transfer, not the
+  current-ABI external-call cut.
+- The packet-qualified materializer converts each run, top first, into
+  `ReturnFrame`s and `y_stack` words with exact `return_module`, verifying
+  every coordinate against the Task control's original packet. It handles
+  paid-debit state as today's publication does. The process cannot
+  materialize a cross-binding run from a scalar view id alone.
+- The native service owns per-view `LinkCell` and immutable target storage.
+  The Task control owns unpinned view ids only for a live slot and pins them
+  into exact leases before that slot ends. A per-scheduler barrier must delay
+  view retirement until all borrowers pass and all leases release.
 
 ## 5. Failure modes
 
 | Event | Under S4 |
 | --- | --- |
-| Purge while a process runs old native code on another scheduler | Close moves views to `Closing` and rings `CODE_BARRIER`. The running slot ends within one budget, pins its links, and its scheduler passes the barrier. The purge system task materializes and scans; a hard purge kills the process; its exit drops the leases; the view retires. No text is unmapped while reachable (N4). |
+| Purge while a process runs old native code on another scheduler | Close moves views to `Closing` and rings every home. The running slot ends within one budget, pins its links, and its scheduler passes the barrier. The purge system task materializes and scans; a hard purge kills the process; its exit drops the leases; the view retires. No text is unmapped while reachable (N4). |
 | Purge of code a process only has parked frames in | The segment's links are pinned; the scan materializes and reports them. Soft purge aborts, hard purge kills, as OTP. |
 | Hot code load during a native loop | Epoch bump. The next poll calls `REVALIDATE`, which keeps running if admission still holds; cells miss and rebind to the new export. Local calls stay in the old text. |
 | Trace pattern or session change | Epoch bump plus the trace summary word. `REVALIDATE` refuses; the activation exits Interrupt and materializes; the interpreter runs the trace path. Cells on traced callees bind `CallOut`. |
@@ -800,9 +829,9 @@ enum LinkBinding {
 | Native recursion deeper than the segment capacity | `GROW_STACK` grows the segment and applies the interpreter's stack growth and `max_heap_size` check. A kill happens at the same depth as interpreted recursion. |
 | Machine stack depth from cross-binding calls | Bounded by `LINK_DEPTH_MAX`; deeper calls trampoline through the dispatcher's native loop. |
 | Offline evacuation or owner transfer | Only of a non-leased resident (S1 I2), so every link is pinned; the segment moves with the body as data. |
-| `erlang:hibernate/3` | Drops the segment and its leases with the rest of the stack. |
-| VM halt | Halt bit on every doorbell; slots end; exits drop segments; view teardown follows ADR 0050's order after the barrier. |
-| A producer forgets its doorbell bit | Its drain is skipped in ordinary slots as well: caught by the existing wake and latency tests, and by the per-producer law (8.3). |
+| `erlang:hibernate/3` | Drops the segment and its Task-owned controls with the rest of the stack. |
+| VM halt | Rings every home doorbell; slots end; exits drop segments; view teardown follows ADR 0050's order after the barrier. |
+| A producer forgets to ring | Its drain may be delayed in ordinary slots as well: caught by the existing wake and latency tests, and by the per-producer law (8.3). |
 
 ## 6. Interop
 
@@ -833,14 +862,14 @@ Interop checks for the stage are those listed in the
 - keeps ADRs 0055 and 0056 as rejected records: they are the evidence that a
   shape-specific product keeps the expensive boundary everywhere else;
 - amends ADR 0050: link cells are binding consumers; in-slot activations
-  borrow binding views and parked segments own leases; retirement waits for a
+  borrow binding views and parked Task controls own leases; retirement waits for a
   slot barrier; activation borrows the dispatcher's `RunLease` instead of
   consuming one per entry;
 - clarifies ADR 0048 (a native stack segment is the authority for its extent;
   materialization is a one-way transfer, not a shadow), ADR 0051 (the deleted
-  fast resume is re-expressed through the lease and the doorbell), and
-  ADR 0009 (the entry and helper bridges are one audited module; no new class
-  of unsafe).
+  fast resume is re-expressed through the lease and the doorbell). The proposed
+  helper bridge needs its own ADR 0009 qualification; the current entry
+  transmute and ADR 0054's separate term-callout do not grant it.
 
 Proposed deletions at the full ABI 4.0 series tip (source locations at the
 frozen baseline):
@@ -944,101 +973,56 @@ Evidence, not products; each runs the differential and the laws' semantic half:
 The stage list from the interop analysis, plus the ejected AOT link probe on
 ABI 4.0 and the SDK consumer modes.
 
-## 9. Commit plan and file fence
+## 9. Next implementation boundary and file fence
 
-Ordered. Nothing ships before the series ends, so each commit goes directly to
-its end state with no inactive precursor, shadow or adapter; intermediate
-commits may be red and say so. Commits 3, 4, 6 and 7 run workspace nextest;
-the series ends with one `just preflight`.
+The current ABI has already cut over Direct entry, quiet in-slot refill and
+process-owned typed banks across real budget yields. The next producer and
+consumer boundary is section 2.1.1's retained external caller. It keeps the
+actual integer artifact, invocation, packet and Task lease. It changes the
+status-3 `CallExt` exit in `dreamvm-jit-cranelift`'s
+`native_code_service/execution_word_invocation.rs`; the bank and attachment
+move in `dreamvm-interp/src/selected_native_entry.rs`; normal and tail call,
+return and resident-exception seams in `dreamvm-interp/src/lib.rs`,
+`error.rs` and `resident/exception.rs`; root visitor and count in that same
+`lib.rs`; exact frame observer and old-code scan in
+`dreamvm-sched/src/process_kernel/active_scope/system.rs`,
+`process_kernel/kernel/parked.rs`, `task.rs` and
+`selected_native_execution.rs`. The run-loop's current Direct result and
+retirement arms consume the same attached control. The existing
+`jit_callext_native_a` and `jit_callext_a`/`jit_callext_b` fixtures exercise
+the real external producer; extend them with nested native and interpreted
+returns, tail calls, reload, exception, observer and moving-GC consumers.
 
-1. **test(runtime): count the native boundary.** 8.1 counters with laws at
-   today's bounds, 8.2 fixtures, 8.3 harness. Files: new sched tests, interp and
-   jit test-observability counters, fixture sources and `.beam` files.
-   Parallel with S1 to S3.
-2. **perf(dreamvm-sched, dreamvm-resources): wake the slot head by doorbell.**
-   `SchedulerDoorbell`, `Channel` construction with a bit, the `Notify` and
-   VM-global producers, virtual-clock `advance`, and the slot head running
-   drains by bit. Production-active at once. Files: `dreamvm-resources`
-   `cross_sched.rs`, `dist_inbox.rs`; sched `io.rs`, `environment.rs`,
-   `run_loop/mod.rs` slot head (`run_one_slot` head, about `:5451-5760`);
-   `dreamvm-timer` `lib.rs` (`advance`, `:1332`); fiber and host waker sites.
-   After S2 commit 7 (it edits the trace-retirement check in the same head)
-   and S1 commit 4 (host drive lines; S4 edits only the nomination wake).
-3. **perf(runtime): continue a quiet interpreter yield in its slot.** Extract
-   the switch accounting into one function used by the real epilogue and
-   prologue; `SlotContinuation` in dreamvm-process; the dispatcher's yield
-   test calls it; `native-force-slot-end`. Laws L2 (interpreted), L8, L9;
-   latency laws. Files: process `slot_continuation.rs` (new); sched
-   `run_loop/mod.rs` accounting and yield arm; interp `lib.rs` `run_slot`
-   yield test only. After S2 commits 5 and 7 (`run_slot` and accounting
-   lines).
-4. **refactor(runtime)!: native frames live in a process-owned stack
-   segment.** The cutover for M6 and M7: `NativeStack`, the `NativeRun`
-   marker, materialization and its hooks (introspection, purge scan,
-   exception unwind, debugger, hibernate, exit), the segment in
-   `gc_root_authorities`, ABI 4.0 with in-slot entry, Y frames in the segment
-   and X in the process bank, `BUDGET`, `REVALIDATE`, `GROW_STACK`, exits
-   through `CallOut` (every `call_ext` calls out in this commit), Deopt of the
-   top record only, pinning at slot end. Deletes the first three rows of the
-   section 7 table and `ExecutionWordIntegerAbi20`. Laws L1, L2, L4, L5, L7;
-   `native-force-materialize`, `native-collect-every-helper`. Files:
-   jit-cranelift `**`, native-statepoint `**`, native-code `**`; interp
-   `selected_native_*`, `lib.rs` (`ReturnFrame`, `gc_root_authorities`,
-   return into a marker, native entry sites, exception unwind),
-   `error.rs` (one variant deleted), `resident/introspect.rs`,
-   `intercept/service_intercepts.rs` (`scan_process_code`); sched `task.rs`,
-   `process_kernel/kernel/drive.rs`, `selected_native_execution.rs`,
-   `run_loop/mod.rs` native arms (`:1045`, `:1096-1150`, `:7442-7535`,
-   `:9799-9841`, `:11675-11697`). After S1 commit 7, S2 commit 2, S3 commits 2
-   and 5 (`error.rs`, `task.rs`), and commit 3.
-5. **feat(runtime): reach BIFs, matching and construction through helpers.**
-   Helper table v2 ordinals 4 to 9, `Raise` and `Incident`, opaque words in
-   banks, BIF classes at table build, coverage items 2.6 (1) and (3). Deletes
-   the host emulation row. Laws L3 for BIF calls and matches; parser per-field
-   counters. Files: as commit 4, plus bif-erlang `dispatch.rs` (class at table
-   build), `canonical_bifs.rs` and saved-call dispatch; term and gc only
-   through S2's public segment, append and reservation APIs. After S2 commit 4.
-6. **feat(runtime): link native call sites through epoch-validated cells.**
-   Cells, targets, `LINK_MISS`, `LinkedCall`, `Closing`, the slot barrier,
-   coverage item 2.6 (2). Deletes the per-call facts and per-call probing rows.
-   Laws L3, L6; `native-force-cell-miss`, `native-fact-recheck`; reload,
-   purge, trace and `error_handler` differentials. Files: jit-cranelift
-   `native_code_service.rs`; code-server `activated_module.rs`,
-   `registry_native_binding.rs`; interp `lib.rs` (`resolve_direct_mfa_target`
-   reuse only); sched barrier participation in the slot epilogue. After S2
-   commit 7 (cold-entry observation in `native_code_service.rs`).
-7. **refactor(runtime): delete the shape-specific native products.** The ADR
-   0054 and 0057 rows, residual features and products, helper catalog v1.
-   Regenerate `surface-inventory`; update the feature-skew stage and the
-   ejected AOT link probe. Files: Cargo features in jit-cranelift, interp,
-   sched, facade and CLI; xtask.
-8. **docs: accept ADR 0062.** ADR statuses (0053, 0054, 0057 superseded; 0050,
-   0048, 0051 status lines; decisions README), the
-   [native statepoint design](native/native-statepoint-kernel.md), the
-   [native execution contract](native/native-execution-contract.md), crate
-   scope docs (jit-cranelift, native-statepoint, native-code, interp, sched,
-   process), `docs/crates/dreamvm-sched.md` slot loop section, and a perf run
-   record with the section 10 rows measured.
+That cut deletes whole-parent publication and later parent re-collection at
+the selected external handoff. It retains the current packet verifier and
+parked Task control. It is not accepted until the unchanged native caller can
+survive nested minor and major collections, return with exact X0 and paid
+debit, or materialize before every canonical observer and unwind. Test-only
+counters must distinguish parent publication, parent verification, new bank
+allocation, physical entries and logical turns. Compare output, reductions,
+context switches, stack and heap limits with the interpreter and pinned OTP,
+then measure a matched native external-call workload. No performance claim
+follows merely from removing copies if nested bank admission dominates.
 
-**Fence against S1.** S4 does not edit S1's lease, peer, acquisition, close,
-migration or binding code. It reads the run-lane count through the lease
-(commit 3) after S1 commit 4, and adds the host nomination wake (commit 2)
-after S1 commit 4. Its `lib.rs` edits avoid S1's six call sites.
+Direct machine links and collecting helpers are a later product boundary.
+Only after mixed extents are live may `ExecutionWordNativeAbi40` replace the
+integer product with a complete linked-call producer and consumer: binding
+views, cell targets, closed admission, epoch and trace invalidation, slot
+barrier, Task-owned pinning, packet-sealed site facts, generated calls, callout
+fallback, purge and teardown. The helper bridge must separately prove its
+take-once loan, writable X/Y roots across collection, reload, refusal and
+panic containment before helper-callable operations replace the host loop.
+One persistent ABI schema must describe exactly the features admitted by its
+first real consumer; unused table slots or a parallel product are not a
+prelude. The current `ScalarCalls` projection, per-call source lookup and
+entry-cost derivation are deleted only as their actual call sites are replaced.
+The ABI 4.0 discriminant, helper catalog and ADR 0062 stay proposed until
+their executable, loader and interop evidence closes.
 
-**Fence against S2.** S4 consumes the segment, append, reservation and
-obligations APIs and edits none of their internals. Commit 2 follows S2
-commit 7 in the slot head; commit 3 follows S2 commits 5 and 7; commit 5
-follows S2 commit 4; commit 6 follows S2 commit 7 in `native_code_service.rs`.
-
-**Fence against S3.** S4 does not edit `process_kernel/active_scope/*`,
-`direct_copy.rs`, `dreamvm-alloc`, or the run loop's effect arms
-(`:7440-7530`, `:7793`, `:8616`, `:9041`). Commit 4 follows S3 commits 2
-(`error.rs`) and 5 (`task.rs`). The native send helper is not in S4; when a row
-needs it, it calls S3's `DispatcherEffects`.
-
-**Fence against S5.** S5b's preserving collection walks the segment through
-the root inventory API commit 4 adds; S5 edits no native stack code, and S4
-edits no collection code.
+S4 consumes the existing S1 resident lease and S2 term segment; it does not
+change those owners or S3's effect semantics. S5's collector consumes the
+same root inventory, while this cut changes only which process-owned banks
+that inventory visits. The native send helper is outside this boundary.
 
 ## 10. Expected gain
 

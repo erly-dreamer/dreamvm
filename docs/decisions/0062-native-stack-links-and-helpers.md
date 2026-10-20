@@ -10,8 +10,8 @@ native loops). ADRs 0055 and 0056 remain rejection records.
 Amends: ADR 0050 (link cells as binding consumers, borrowed in-slot bindings,
 slot-barrier retirement, lease borrowing). Clarifies: ADR 0048 (a native stack
 segment is the authority for its extent), ADR 0051 (the deleted fast resume
-re-expressed through the lease) and ADR 0009 (one audited entry and helper
-bridge).
+re-expressed through the lease) and ADR 0009 (separate qualification for any
+new helper bridge).
 
 Relates to: ADR 0033 (fiber thread pin), ADR 0036 (BIF capability axis),
 ADR 0041 (execution words), ADR 0045 (Rust and BEAM share one process),
@@ -20,8 +20,8 @@ ADR 0049 (B5), ADRs 0059 to 0061 (S1 to S3), and the
 
 ## Context
 
-The native boundary is 55 percent of the basket's mean instruction gap
-(2026-10-18 attribution). Four mechanisms carry it:
+The native boundary was 55 percent of the basket's mean instruction gap in the
+2026-10-18 attribution. Four mechanisms carried that historical gap:
 
 - Every native suspension publishes every native parent as an interpreter
   frame and every resume re-collects and re-verifies them, because the
@@ -41,6 +41,14 @@ ADRs 0054 to 0057 tried shape-specific products. 0055 regressed its row, 0056
 was rejected under a since-removed threshold, and 0057 stays default-off. Each
 kept the expensive boundary for every shape it did not name.
 
+The current integer product now runs Direct entry in the dispatcher's slot,
+refills a quiet budget in that slot, and retains one typed bank across real
+yields and moving GC. It still publishes the full bank at an unprojected
+external call, verifies active parents at each machine entry and after host
+projections, and searches source sites and derives entry cost in that host
+loop. The historical yield and slot costs no longer describe the accepted
+current cut; the remaining external boundary must be measured against it.
+
 The historical default avoided these costs with a raw scheduler pointer for
 fast resume, per-scheduler dispatch tables and a rule that native code never
 held frames across a collection. The C1 and C3 cuts deleted those owners, and
@@ -48,6 +56,34 @@ its reductions were not OTP's. Nothing ships until the structural program
 completes, so the replacement is a direct cutover.
 
 ## Decision
+
+### First complete producer and consumer boundary
+
+Before selecting a new artifact ABI, retain the current product's native
+caller across an actual `CallExt` and its ordinary interpreter dispatch. The
+existing `NativeExternalCallerAttachment` moves the sealed typed bank and
+active state into `pending_external` and then the committed return frame. The
+process roots its active, pending and frame-attached banks by each original
+site's live roles. The interpreter receives only the call argument X prefix;
+the caller's Y and parent words remain in the attachment. A nested native
+callee gets a fresh active bank. Normal return puts X0 into the original bank
+and resumes its original Task control without recollecting parents. A tail
+call with native parents leaves a marker for that existing logical return.
+
+The Task's existing move-only continuation remains the sole owner of the
+`CodeBindingLease` and original reconstruction packet. The existing return
+attachment and `parked_native_callers` remain live for this boundary. Frame
+observation and exception unwind materialize crossed native extents through
+that Task control before canonical walkers read them; purge inspects the
+marker owner and the same control. GC visits every retained live bank even
+when the interpreter or another native callee is above it. Capacity is
+preadmitted, dead X and inactive Y are normalized before attachment, catch
+and stack-size accounting include interleaved extents, and refusal before
+dispatch restores the original bank. A post-effect failure cannot resume
+bytecode against stale canonical frames. This current-ABI cut removes full
+parent publication on the external user-module handoff. It grants no link
+target, helper call or new unsafe bridge. The design's section 2.1.1 closes
+its full producer, consumer and differential test boundary.
 
 ### One product
 
@@ -62,9 +98,12 @@ take-once reference to the slot's run scope. The code context carries the
 binding view's link cells and site table. The frame context carries the
 process X bank and the native stack segment.
 
-The loader admits indirect calls only when the callee is loaded from a
-code-context link target or a runtime-context helper slot. Undefined symbols
-and relocations to anything other than local text and material stay refused.
+The later product must prove that indirect call targets come only from a
+code-context link target or runtime-context helper slot. The current loader
+validates relocations, while its completed-CLIF consumer validates a closed
+local import graph; neither presently proves indirect pointer provenance.
+The new producer verifier and independent artifact consumer must close that
+gap before admission. Undefined symbols and foreign relocations stay refused.
 This replaces ADR 0053's "no external imports or helper relocations": text
 still carries no runtime address, so JIT and AOT objects stay VM-neutral.
 
@@ -75,7 +114,8 @@ at the resume of a process whose top frame is native, and on return into a
 native run. The activation borrows the dispatcher's `RunLease`, its S2 storage
 segment and the process for the duration of the call. It does not consume a
 lease per entry. The out-of-slot drive, its continuation and the parked
-external-caller attachments are deleted.
+external-caller attachments are deleted only after the final product consumes
+their return, observer, unwind and cancellation duties.
 
 ### Native frames are a process-owned stack segment
 
@@ -83,9 +123,11 @@ Native frames are records `[header, Y0 .. Yn-1]` in a process-owned
 `NativeStack`, in stack order. The header is an immediate word holding the
 return coordinate and `n`. Every Y slot is initialized at `allocate`. Runs of
 native records are referenced from the interpreter stack by a `NativeRun`
-return frame. A link list names each run's and each cross-binding call's
-binding view: borrowed by id while its slot continues, and owned as a
-`CodeBindingLease` after the slot ends.
+return frame. Scalar positions in the process segment join each run and
+cross-binding call to the Task's move-only control. That control owns borrowed
+binding-view ids while the slot continues and exact `CodeBindingLease`s after
+it ends. The interpreter never owns or duplicates the native service's
+private lease.
 
 The collector walks the segment as roots. Every other frame observer
 materializes the segment into interpreter frames through the verified
@@ -102,9 +144,10 @@ there is no period in which both describe the same extent.
 ### Quiet budget expiry continues in the slot
 
 At budget expiry, the dispatcher and generated code ask the slot whether the
-scheduler has anything else to do. The slot answers from scheduler-local
-pending bits and one per-scheduler doorbell word. Every cross-thread producer
-sets its doorbell bit, and the slot head runs its drains by the same bits.
+scheduler has anything else to do. The slot answers from actual scheduler-local
+pending owners and one per-home `AtomicBool` doorbell. Every cross-thread
+producer rings after publication, and the ordinary slot head takes the bell
+before its ordered drains.
 When nothing is pending, the slot performs the switch accounting a real switch
 performs and refills the budget. That accounting covers reductions, the
 context switch, the slot clock, the one-shots and `long_schedule`, and it is
@@ -137,10 +180,10 @@ the same slot.
 For ADR 0050, cells are binding consumers, and in-slot activations borrow
 binding views without a per-call lease. Retirement follows OTP's code barrier:
 
-1. Close moves each view to `Closing` and rings a barrier bit on every
-   doorbell.
-2. Each scheduler ends its slot within one budget, pins its borrowed links
-   (allowed while `Closing`) and advances its slot generation.
+1. Close moves each view to `Closing` and rings every home doorbell for the
+   barrier.
+2. Each scheduler ends its slot within one budget, pins its Task-owned
+   borrowed links (allowed while `Closing`) and advances its slot generation.
 3. The view retires once every scheduler has passed and its leases are gone.
 
 The purge scan sees pinned links as frames in old code, and a hard purge
@@ -162,10 +205,14 @@ One fixed, append-only helper table serves stateless and env BIFs, GC BIFs,
 read-only term and map access. It also serves the budget, revalidation and
 link-miss operations.
 
-BIF classes are decided at BIF table build. A BIF that may trap or yield,
-needs the process, has a process effect, is a Rustler NIF, or reenters BEAM is
-exit-only. A bounded inline prefix is helper-callable only when it can refuse
-before mutation.
+BIF helper classes require an explicit audited table-build decision. The
+current `BifEntryView` does not carry such a class, and a false
+`bif_may_trap` result does not prove a pure operation. A BIF that may trap or
+yield, needs a process effect, is a Rustler NIF, or reenters BEAM is exit-only.
+A bounded inline prefix is helper-callable only when it can refuse before
+mutation. The current `counters:add/3` projection is a once-only resource
+effect, so it requires a separate prepared-result and no-replay proof or
+remains a callout.
 
 Helpers call the interpreter's implementation of each operation, including its
 reduction charge. They read and construct only through the slot's S2 segment,
@@ -192,13 +239,17 @@ calls stay interpreted until a measured consumer selects them.
 
 ### Unsafe
 
-ADR 0009's audited invocation exception covers one module: the entry
-transmute and the helper bridge that reconstructs the take-once run scope.
-This bridge is ADR 0054's callout pattern generalized. No new class of unsafe
-is introduced. The bridge gets Miri coverage by calling helpers through it with
-a Rust-built frame. Machine execution remains outside Miri, and is qualified
-by the loader's indirect-call rule, the frame-segment property model, forced
-collection at every helper, and the differential.
+The existing audited entry transmute does not itself authorize a helper
+bridge. The proposed bridge would reconstruct a take-once run scope while
+generated code can write the typed bank, then let a helper read or collect.
+Before acceptance its design must prove that all mutable machine bank loans
+end before the helper borrows the heap, every live X/Y word is a writable root,
+and raw input pointers are refreshed after relocation. ADR 0054's separate
+term-callout evidence does not transfer to this bank layout. Any new unsafe
+stays in a specifically audited, feature-gated JIT bridge under ADR 0009 with
+its own Miri, fault, loader and matched-performance evidence. Machine
+execution remains outside Miri and needs the independent indirect-target
+consumer and differential proof.
 
 ### Evidence and acceptance
 
@@ -262,8 +313,8 @@ The design's section 7 lists files and sizes.
 - Frame observers pay O(depth) once per observation instead of every yield
   paying it. A process observed often by `process_info` frame items runs its
   materialized frames interpreted until they return.
-- The doorbell becomes the slot head's work authority. A producer without a
-  bit loses wakes in ordinary slots, so the existing wake tests guard it.
+- The doorbell remains the slot head's external-work indication. A producer
+  that fails to ring can hide its work, so the existing wake tests guard it.
 - Code retirement waits up to one reduction budget per busy scheduler, as
   OTP's code barrier does.
 - S5's preserving collector walks native records through the same root
