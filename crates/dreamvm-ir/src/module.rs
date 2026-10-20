@@ -1168,7 +1168,7 @@ impl DreamModule {
 
     /// Return the index of the `FunctionIr` whose entry label offset matches `ip` exactly.
     ///
-    /// Uses the sorted [`Self::entry_ip_index`] binary search.
+    /// The lookup uses binary search over sorted function entry offsets.
     #[must_use]
     pub fn function_index_at_entry_ip(&self, ip: usize) -> Option<usize> {
         let index = self.entry_ip_index();
