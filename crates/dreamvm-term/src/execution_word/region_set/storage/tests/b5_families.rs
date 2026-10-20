@@ -2628,24 +2628,24 @@ fn measure_collection_lease_census() {
     };
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let value = if binary {
-        fragments.leased_binary_root(
-            BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+    let binary_bytes: Option<Arc<[u8]>> = binary.then(|| Arc::from(vec![0xa5; 65]));
+    let make_value = || match &binary_bytes {
+        Some(bytes) => fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::clone(bytes)),
             ObjectKind::Binary,
             520,
             0,
-        )
-    } else {
-        persistent_small(7)
+        ),
+        None => persistent_small(7),
     };
-    let make_store = |value: &PersistentRoot| {
+    let make_store = || {
         PersistentMapStore::from_hamt_pairs_last_wins(
             domain.vm.clone(),
             (0..entries)
                 .map(|index| {
                     (
                         persistent_small(i64::try_from(index).unwrap()),
-                        value.clone(),
+                        make_value(),
                     )
                 })
                 .collect(),
@@ -2654,7 +2654,7 @@ fn measure_collection_lease_census() {
     };
     let store = if nested {
         let inner = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
-            Arc::new(make_store(&value)),
+            Arc::new(make_store()),
         ));
         // Keep outer construction bounded while the transitive physical
         // census still visits the complete large inner Store once.
@@ -2669,14 +2669,14 @@ fn measure_collection_lease_census() {
             .unwrap(),
         )
     } else {
-        Arc::new(make_store(&value))
+        Arc::new(make_store())
     };
     let version = if versions == 2 {
         Some(Arc::new(
             store
                 .persistent_term_put(
                     persistent_small(i64::try_from(entries).unwrap()),
-                    value.clone(),
+                    make_value(),
                 )
                 .unwrap()
                 .0,
