@@ -410,6 +410,10 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     }
 
     /// Reserve the next bank and original parked-control seats before effects.
+    ///
+    /// # Errors
+    /// Refuses an absent original Dispatcher, stale pending source or storage
+    /// reservation failure before committing the user call.
     #[doc(hidden)]
     pub fn admit_ready_native_external_call(
         &mut self,
@@ -446,6 +450,9 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
 
     /// Commit only after all candidate owners exist. A false result retains
     /// the original unpaid caller source for ordinary dispatch.
+    ///
+    /// # Panics
+    /// Panics if a fully qualified original call fails its observer-free commit.
     #[doc(hidden)]
     pub fn commit_ready_native_external_call(
         &mut self,
@@ -461,6 +468,10 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
 
     /// Move the successful ready transfer's old control to its original Task.
     /// This operation consumes a seat admitted before the call commit.
+    ///
+    /// # Panics
+    /// Panics if the original Task, admitted seat or empty retirement boundary
+    /// disappears between the prepared call and its successful commit.
     #[doc(hidden)]
     pub fn park_ready_native_caller(&mut self, control: NativeExternalCallerControl) {
         let callers = self

@@ -2727,6 +2727,10 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
 
     /// Preadmit the actual next bank, return record and materialization slack.
     /// Capacity growth alone may survive a later qualification refusal.
+    ///
+    /// # Errors
+    /// Refuses a stale pending source, excessive capacity or unavailable storage
+    /// before the original call has an effect.
     #[doc(hidden)]
     pub fn admit_ready_native_external_call(
         &mut self,
@@ -2790,6 +2794,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
 
     /// Requalify after all candidate allocation, then commit the ordinary call
     /// and its exact original entry debit once. Refusal leaves the source unpaid.
+    ///
+    /// # Panics
+    /// Panics if a fully qualified original call fails its observer-free commit.
     #[doc(hidden)]
     pub fn commit_ready_native_external_call(
         &mut self,

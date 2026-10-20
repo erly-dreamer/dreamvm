@@ -7245,11 +7245,15 @@ mod tests {
                     if native && measured_run {
                         let (banks, parents, reserved, _) =
                             scheduler.test_retained_native_integer_banks(&pid).unwrap();
-                        if action == RetainedCallerAction::PendingEpoch {
+                        if matches!(
+                            action,
+                            RetainedCallerAction::PendingEpoch
+                                | RetainedCallerAction::CandidateEpoch
+                        ) {
                             assert_eq!(
                                 (banks, parents, reserved),
                                 (0, 0, 0),
-                                "epoch materialization consumes A and pending B before C's effect"
+                                "epoch materialization and cold B-to-C fallback leave canonical frames"
                             );
                         } else {
                             if head == "hold_chain"
