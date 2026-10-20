@@ -256,6 +256,9 @@ pub struct NativeLocalCallEntryRequest {
 /// generation and installs its actual active state after the callee boundary.
 struct PreparedNativeLocalCallEntry {
     request: NativeLocalCallEntryRequest,
+    commit: NativeLocalCallEntryCommit,
+}
+struct NativeLocalCallEntryCommit {
     source: InstructionSource,
     observed: u64,
     next: core::num::NonZeroU64,
@@ -2762,7 +2765,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         else {
             return Ok(DispatchStep::Continue);
         };
-        Err(self.commit_native_local_call_entry(entry))
+        let PreparedNativeLocalCallEntry { request, commit } = entry;
+        self.commit_native_local_call_entry(&request, commit);
+        Err(InterpError::NativeLocalCallEntryRequested(request))
     }
 
     fn prepare_native_local_call_entry(
@@ -2935,22 +2940,24 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 return_resume: false,
                 slot_steps: 0,
             },
-            source,
-            observed,
-            next,
+            commit: NativeLocalCallEntryCommit {
+                source,
+                observed,
+                next,
+            },
         })
     }
 
     fn commit_native_local_call_entry(
         &mut self,
-        entry: PreparedNativeLocalCallEntry,
-    ) -> InterpError {
-        let PreparedNativeLocalCallEntry {
-            request,
+        request: &NativeLocalCallEntryRequest,
+        commit: NativeLocalCallEntryCommit,
+    ) {
+        let NativeLocalCallEntryCommit {
             source,
             observed,
             next,
-        } = entry;
+        } = commit;
         assert_eq!(
             self.process
                 .native_local_call
@@ -2980,7 +2987,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             paid: None,
             returned_x_clobber: false,
         });
-        InterpError::NativeLocalCallEntryRequested(request)
     }
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
