@@ -11794,3 +11794,38 @@ fn owner_route_is_moving_and_host_relationship_retention() {
     assert!(matches!(op, Some(HostOp::CommitLink { .. })));
     assert!(kernel.take_pending_host_relationship().is_none());
 }
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn empty_fiber_membership_skips_pid_projection_and_populated_checks_provenance() {
+    use dreamvm_term::storage_access_observation::snapshot;
+
+    let mut kernel = claimed_kernel();
+    let pid = kernel.spawn_resident(SpawnOpts::default());
+    let foreign = dreamvm_term::VmIdentityDomain::new()
+        .mint_pid(pid.id(), pid.serial())
+        .unwrap();
+    let before = snapshot().pid_local_parts_calls;
+    for query in [&pid, &foreign] {
+        assert!(!kernel.fibers.contains(query));
+        assert!(!kernel.fibers.has_terminal_entry(query));
+    }
+    assert_eq!(snapshot().pid_local_parts_calls, before);
+    let directory = kernel
+        .state()
+        .pid_directory_handle()
+        .directory_generation(&pid)
+        .unwrap();
+    assert!(
+        kernel
+            .fibers
+            .insert(pid.clone(), directory, stub_native_fiber("membership"))
+            .is_none()
+    );
+    let before = snapshot().pid_local_parts_calls;
+    assert!(kernel.fibers.contains(&pid));
+    assert!(kernel.fibers.has_terminal_entry(&pid));
+    assert!(!kernel.fibers.contains(&foreign));
+    assert!(!kernel.fibers.has_terminal_entry(&foreign));
+    assert_eq!(snapshot().pid_local_parts_calls - before, 4);
+}

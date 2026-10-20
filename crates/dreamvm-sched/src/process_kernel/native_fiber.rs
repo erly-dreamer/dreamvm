@@ -575,6 +575,9 @@ impl NativeFiberRegistry {
 
     /// Whether any fiber phase remains installed for this exact full PID.
     pub(crate) fn has_terminal_entry(&self, pid: &DreamPid) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         self.key(pid).is_some_and(|resident| {
             self.entries
                 .get(&resident)
@@ -673,6 +676,9 @@ impl NativeFiberRegistry {
     }
 
     pub(crate) fn contains(&self, pid: &DreamPid) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         self.key(pid)
             .is_some_and(|key| self.entries.contains_key(&key))
     }

@@ -1171,6 +1171,9 @@ impl HostAttachmentStore {
     }
 
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
         };
@@ -1459,6 +1462,9 @@ impl HostAttachmentStore {
     /// attachment-free resident before lifecycle authority is claimed. Unlike
     /// [`Self::contains`], terminal tombstones deliberately count here.
     pub(crate) fn has_terminal_entry(&self, pid: &Pid) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
         };
@@ -2489,6 +2495,29 @@ mod selected_tests {
         assert!(!store.selected_operation_pending());
         assert_eq!(encodes.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn empty_host_membership_skips_pid_projection_and_populated_checks_provenance() {
+        use dreamvm_term::storage_access_observation::snapshot;
+
+        let Fixture { store, pid, .. } = fixture();
+        let empty = HostAttachmentStore::new(store.identity_domain.clone());
+        let foreign = VmIdentityDomain::new()
+            .mint_pid(pid.id(), pid.serial())
+            .unwrap();
+        let before = snapshot().pid_local_parts_calls;
+        for query in [&pid, &foreign] {
+            assert!(!empty.contains(query));
+            assert!(!empty.has_terminal_entry(query));
+        }
+        assert_eq!(snapshot().pid_local_parts_calls, before);
+        assert!(store.contains(&pid));
+        assert!(store.has_terminal_entry(&pid));
+        assert!(!store.contains(&foreign));
+        assert!(!store.has_terminal_entry(&foreign));
+        assert_eq!(snapshot().pid_local_parts_calls - before, 4);
     }
 
     #[test]
