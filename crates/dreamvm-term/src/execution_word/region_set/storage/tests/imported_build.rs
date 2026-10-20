@@ -2667,6 +2667,11 @@ fn lexical_map_fields_read_flat_and_store_children_without_detaching() {
             )
             .unwrap();
         let mut roots = installed.exported_roots;
+        if hamt {
+            let descriptor = owner.project_hamt_descriptor(root_descriptor_reference(&owner, roots[0])).unwrap();
+            assert!(descriptor.store.is_empty());
+            assert_eq!(descriptor.origins.map.len(), fields.len() + 40);
+        }
         drop(cohort);
         for collect in [false, true] {
             if collect {
@@ -2736,6 +2741,54 @@ fn lexical_map_fields_read_flat_and_store_children_without_detaching() {
                     ));
                 })
                 .unwrap();
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn lexical_map_fields_admit_combined_collision_routes_before_exact_keys() {
+    let domain = Domain::new();
+    let query = Atom::known("wanted");
+    let other = Atom::known("different_collision_key");
+    for base_hit in [false, true] {
+        let pairs = if base_hit {
+            vec![(PersistentRoot::inline(PortableImmediate::atom(query.clone())), persistent_small(11))]
+        } else {
+            Vec::new()
+        };
+        let base = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
+        let hash = base.map_update_hash_for_test(&PersistentRoot::inline(PortableImmediate::atom(query.clone()))).unwrap();
+        // Construct a same-hash collision with the existing overlay fixture.
+        // Its different exact key must not hide a base hit or invent a hit
+        // when the immutable route is empty.
+        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                ResidentMapOriginDescriptor::new([
+                    ExecutionWord::atom(atom_registry::intern_atom(&other).index()).unwrap(),
+                    ExecutionWord::small(99).unwrap(),
+                ]),
+            ))].into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(base, 1, 1, hash)].into_boxed_slice(),
+            descriptor_capacity: 2,
+        }).unwrap();
+        let mut roots = [external_word(2)];
+        for collect in [false, true] {
+            if collect {
+                owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots).unwrap();
+            }
+            let before = owner_projection_state(&owner);
+            owner.with_term_ref(&domain.lease, roots[0], |map| {
+                let candidates = 1 + usize::from(base_hit);
+                assert_eq!(map.with_atom_map_value(&query, candidates - 1, |_| ()),
+                    Err(RegionSetMapLookupRejection::Limit { pair_count: candidates, limit: candidates - 1 }));
+                assert_eq!(map.with_atom_map_value(&query, 2, |value| value.as_small()).unwrap(),
+                    base_hit.then_some(Some(11)));
+                assert!(map.with_binary_map_value(query.as_str().as_bytes(), 2, |_| ()).unwrap().is_none());
+            }).unwrap();
             assert_eq!(owner_projection_state(&owner), before);
         }
         owner.close();
@@ -3007,11 +3060,23 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     assert_eq!(installed_hamt.report.imported_young_binary_words, 0);
     assert_eq!(installed_hamt.report.imported_young_binary_leases, 0);
     let after_hamt = owner_projection_state(&owner);
-    assert_eq!(after_hamt.descriptors.len(), 2);
-    assert!(matches!(
-        after_hamt.descriptors[1],
-        DescriptorProjectionState::HamtMap { .. }
-    ));
+    let descriptor = owner.project_hamt_descriptor(root_descriptor_reference(
+        &owner, installed_hamt.exported_roots[0],
+    )).unwrap();
+    assert!(descriptor.store.is_empty());
+    assert_eq!(descriptor.origins.map.len(), 33);
+    assert_eq!(after_hamt.descriptors.len(), 2 + descriptor.origins.map.len());
+    assert!(matches!(after_hamt.descriptors[0], DescriptorProjectionState::FlatMap { .. }));
+    assert!(matches!(after_hamt.descriptors[1], DescriptorProjectionState::HamtMap { .. }));
+    for (key, origin) in after_hamt.descriptors[2..].iter().enumerate() {
+        let DescriptorProjectionState::MapOrigin { children, .. } = origin else {
+            panic!("each copied HAMT pair owns one qualified resident origin record");
+        };
+        assert_eq!(children.as_ref(), [
+            ExecutionWord::small(key as i64).unwrap(),
+            ExecutionWord::small(key as i64 + 1).unwrap(),
+        ]);
+    }
     for root in installed_hamt
         .rewritten_existing_roots
         .as_ref()
@@ -3025,14 +3090,11 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     let after = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(after.live_registrations, before.live_registrations + 1);
     drop(cohort);
-    // The installed HAMT retains its semantic forest and the forest's
-    // fragment roots until the resident owner releases that descriptor.
+    // The complete map copy owns resident fields. Literal origin receipts
+    // keep qualification identity, not the original Fragment backing.
     assert_eq!(
-        domain
-            .lease
-            .fragment_lifecycle_snapshot_for_test()
-            .live_registrations,
-        before.live_registrations + 1
+        domain.lease.fragment_lifecycle_snapshot_for_test().live_registrations,
+        before.live_registrations
     );
     owner
         .with_term_ref(&domain.lease, installed_hamt.exported_roots[0], |_| ())

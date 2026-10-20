@@ -614,6 +614,9 @@ impl RegionSetMapValueRef<'_> {
 
     /// Look up one exact atom key under a caller-supplied map bound.
     ///
+    /// For HAMTs, `pair_limit` bounds the combined routed collision candidates
+    /// from resident and immutable backing. Flat maps admit their full scan.
+    ///
     /// # Errors
     /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_atom_map_value<R>(
@@ -627,6 +630,9 @@ impl RegionSetMapValueRef<'_> {
 
     /// Look up one exact binary key; atom keys never match binary names.
     ///
+    /// For HAMTs, `pair_limit` bounds the combined routed collision candidates
+    /// from resident and immutable backing. Flat maps admit their full scan.
+    ///
     /// # Errors
     /// Returns a limit refusal before excess candidate work, or a source rejection.
     pub fn with_binary_map_value<R>(
@@ -638,22 +644,13 @@ impl RegionSetMapValueRef<'_> {
         self.with_map_value(pair_limit, LexicalMapKey::Binary(key), read)
     }
 
-    fn with_store_value<R>(
+    fn with_store_route_value<R>(
         &self,
-        store: &PersistentMapStore,
+        route: &PersistentMapUpdateQueryRoute,
         key: LexicalMapKey<'_>,
         limit: usize,
         read: impl for<'child> FnOnce(RegionSetMapValueRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetMapLookupRejection> {
-        let hash = hash_scalar(
-            &FixedMapKeyState,
-            &key.scalar(),
-            &mut SemanticWork::default(),
-        )
-        .map_err(map_live_semantic_rejection)?;
-        let route = store
-            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
-            .map_err(map_live_semantic_rejection)?;
         let count = route.candidate_count();
         if count > limit {
             return Err(RegionSetMapLookupRejection::Limit {
@@ -705,10 +702,14 @@ impl RegionSetMapValueRef<'_> {
         else {
             return Ok(None);
         };
-        // Immutable base Stores follow their original hash route. Resident
-        // origins remain owner-qualified and use their bounded overlay below.
+        // Both immutable base and resident overlay follow the same exact-key
+        // hash route. Admit their combined collision bucket before key reads.
         if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
-            return self.with_store_value(store, key, limit, read);
+            let hash = hash_scalar(&FixedMapKeyState, &key.scalar(), &mut SemanticWork::default())
+                .map_err(map_live_semantic_rejection)?;
+            let route = store.prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+                .map_err(map_live_semantic_rejection)?;
+            return self.with_store_route_value(&route, key, limit, read);
         }
         if let SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Descriptor(reference),
@@ -721,15 +722,23 @@ impl RegionSetMapValueRef<'_> {
                 .owner
                 .project_hamt_descriptor(*reference)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let base = descriptor.store.len();
-            let origins = pair_count - base;
-            if origins > limit {
-                return Err(RegionSetMapLookupRejection::Limit {
-                    pair_count: origins,
-                    limit,
-                });
+            let hash = MapKeyHash64::from_raw(
+                hash_scalar(&FixedMapKeyState, &key.scalar(), &mut SemanticWork::default())
+                    .map_err(map_live_semantic_rejection)?,
+            );
+            let base = descriptor.store.prepare_map_update_query_route(hash)
+                .map_err(map_live_semantic_rejection)?;
+            let overlay = descriptor.origins.map.prepare_query_route(hash)
+                .map_err(|error| map_live_semantic_rejection(map_overlay_query_rejection(error)))?;
+            let count = overlay.candidate_count().checked_add(base.candidate_count())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if count > limit {
+                return Err(RegionSetMapLookupRejection::Limit { pair_count: count, limit });
             }
-            for entry in descriptor.origins.entries() {
+            for index in 0..overlay.candidate_count() {
+                let entry = overlay.candidate(index)
+                    .map_err(|error| map_live_semantic_rejection(map_overlay_query_rejection(error)))?
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let candidate = self
                     .source
                     .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
@@ -746,7 +755,7 @@ impl RegionSetMapValueRef<'_> {
                     })));
                 }
             }
-            return self.with_store_value(&descriptor.store, key, limit - origins, read);
+            return self.with_store_route_value(&base, key, limit - overlay.candidate_count(), read);
         }
         if pair_count > limit {
             return Err(RegionSetMapLookupRejection::Limit { pair_count, limit });
@@ -1183,6 +1192,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     }
 
     /// Lend a map field selected by exact atom identity.
+    ///
+    /// `pair_limit` admits routed HAMT collision candidates across both
+    /// resident and immutable backing, or the complete scan of a Flat map.
     ///
     /// # Errors
     /// Returns a limit refusal before excess candidate work, or a source rejection.

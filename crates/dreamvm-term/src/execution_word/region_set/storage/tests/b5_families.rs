@@ -1973,19 +1973,17 @@ fn persistent_map_pair_import_builds_fragment_and_nested_roles_atomically() {
             assert_eq!(term.tuple_arity().unwrap(), Some(1));
         })
         .unwrap();
-    let DecodedExecutionWord::External(value_reference) = value.decode().unwrap() else {
-        panic!("the nested Store role must install one HAMT descriptor");
+    // Copying chooses the logical small-map family rather than retaining the
+    // source Store identity. Both nested fields are resident exact values.
+    let ResidentDescriptorView::FlatMap(nested) = owner
+        .project_descriptor(root_descriptor_reference(&owner, value)).unwrap()
+    else {
+        panic!("the copied one-pair nested map is resident FlatMap");
     };
-    let value_reference = owner
-        .descriptor_reference(NonZeroU32::new(value_reference.owner_slot()).unwrap())
-        .unwrap();
-    assert!(Arc::ptr_eq(
-        &owner
-            .project_hamt_descriptor(value_reference)
-            .unwrap()
-            .store,
-        &nested_store,
-    ));
+    assert_eq!(nested.pair_count, 1);
+    assert_eq!(nested.children.slots.as_ref(), [
+        ExecutionWord::small(7).unwrap(), ExecutionWord::small(8).unwrap(),
+    ]);
     assert!(fragment_probe.upgrade().is_some());
     owner.close();
     drop(outer_store);
