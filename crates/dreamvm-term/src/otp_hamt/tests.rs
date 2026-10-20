@@ -498,6 +498,33 @@ fn topology_rewrite_memo_preserves_shared_collision_sequence_nodes() {
 }
 
 #[test]
+fn borrowed_candidates_keep_original_edges_for_collision_and_bitmap_routes() {
+    let source = sequential_rows(&[(0x0001, 1), (0x0011, 17), (0x0011, 18)]);
+    let root = source.root.as_ref().unwrap();
+    let owners = Arc::strong_count(root);
+
+    let collision = source.borrowed_candidates(hash(0x0011)).unwrap();
+    assert_eq!(Arc::strong_count(root), owners);
+    assert_eq!(collision.len(), 2);
+    for (index, key) in [17, 18].into_iter().enumerate() {
+        let borrowed = collision.get(index).unwrap();
+        let found = source.get(hash(0x0011), &key, &U64Semantics, &mut ()).unwrap();
+        assert!(core::ptr::eq(borrowed, found.entry.unwrap()));
+        assert_eq!(*borrowed.value(), key + 100);
+    }
+    assert!(collision.get(2).is_none());
+
+    let singleton = source.borrowed_candidates(hash(0x0001)).unwrap();
+    assert_eq!(singleton.len(), 1);
+    assert_eq!(*singleton.get(0).unwrap().key(), 1);
+    assert!(singleton.get(1).is_none());
+    let absent = source.borrowed_candidates(hash(0x0021)).unwrap();
+    assert_eq!(absent.len(), 0);
+    assert!(absent.get(0).is_none());
+    assert_eq!(Arc::strong_count(root), owners);
+}
+
+#[test]
 fn selected_query_retries_path_allocation_without_semantic_replay() {
     let source = sequential_rows(&[(7, 1), (7, 2), (7, 3)]);
     let route = source.prepare_query_route(hash(7)).unwrap();
