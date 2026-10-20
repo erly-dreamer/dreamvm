@@ -4577,6 +4577,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         destination: &FragmentHeapCopyDestination,
         field: PersistentMapPairRoot,
+        origin_source: usize,
         sources: &mut Vec<FragmentHeapCopySource>,
         persistent: Option<&Arc<PersistentTermValueSource>>,
         nested: &mut Vec<(PersistentNestedStoreEdge, PreparedCopiedMapField)>,
@@ -4618,13 +4619,38 @@ impl RegionSetOwner {
                 }) {
                     return Ok(*field);
                 }
-                let field = self.prepare_copied_map_field(
-                    lease,
-                    destination,
-                    PersistentMapPairRoot::NestedMap(edge.clone_for_root()),
-                    sources,
-                    persistent,
-                )?;
+                // Activated nested Stores already name an exact original
+                // map locus. Keep that qualification instead of registering a
+                // temporary wrapper, which would erase the map's origin.
+                let original = &sources[origin_source];
+                let literal_root = match (
+                    original.module_literal_map_lineage(),
+                    original.module_literal_hamt_cohort(),
+                ) {
+                    (Some(lineage), Some(cohort)) => {
+                        lineage.large_postorder().iter().find_map(|state| {
+                            let store = cohort.store(*state)?;
+                            if !core::ptr::eq(store.as_ref(), edge.store()) {
+                                return None;
+                            }
+                            lineage.large_map(*state).map(|(root, _)| root)
+                        })
+                    }
+                    _ => None,
+                };
+                let field = match literal_root {
+                    Some(root) => PreparedCopiedMapField::Source {
+                        source: origin_source,
+                        root,
+                    },
+                    None => self.prepare_copied_map_field(
+                        lease,
+                        destination,
+                        PersistentMapPairRoot::NestedMap(edge.clone_for_root()),
+                        sources,
+                        persistent,
+                    )?,
+                };
                 nested
                     .try_reserve(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -4740,6 +4766,7 @@ impl RegionSetOwner {
                     lease,
                     destination,
                     key,
+                    source,
                     sources,
                     persistent.as_ref(),
                     &mut nested,
@@ -4748,6 +4775,7 @@ impl RegionSetOwner {
                     lease,
                     destination,
                     value,
+                    source,
                     sources,
                     persistent.as_ref(),
                     &mut nested,
