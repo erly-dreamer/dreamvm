@@ -5566,6 +5566,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         *self.resident_yielding_target_slot(target) = word;
     }
 
+    /// Read the actual restored body's OTP encode accounting contract.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_yielding_uses_otp_encode_accounting(&self) -> bool {
+        self.yielding_bif.as_ref().and_then(|holder| holder.continuation.as_ref())
+            .is_some_and(|body| body.uses_otp_encode_accounting())
+    }
+
     /// Charge one completed yielding slice exactly once.
     #[doc(hidden)]
     pub fn charge_resident_yielding_reductions(&mut self, reductions: u32) {

@@ -2938,6 +2938,12 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// cannot cross that owner boundary. Shared concurrent access is not required.
 #[doc(hidden)]
 pub trait YieldingBifContinuation: Send + 'static {
+    /// Whether this consumer owns exact OTP encode work accounting.
+    ///
+    /// Its bounded host retention and owned-output retries carry zero debit.
+    /// The scheduler must not add its generic unchanged-budget anti-spin cost.
+    fn uses_otp_encode_accounting(&self) -> bool { false }
+
     /// Retire inert encode coordinates before the joined heap fence releases.
     ///
     /// Owning output and backing resources stay in this original body until
