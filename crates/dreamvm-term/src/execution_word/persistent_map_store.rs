@@ -9932,47 +9932,21 @@ impl PersistentSemanticWorkspace {
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(), PersistentMapRejection> {
         for root in roots {
-            if let Some(identity) = root.fragment_storage_identity()
+            if let [left, right] = roots
+                && let Some(identity) = left.fragment_storage_identity()
+                && right.fragment_storage_identity() == Some(identity)
                 && !self.fragment_edge_indices.contains_key(&identity)
-                && roots.len() > 1
             {
-                // A backing-identity schedule must include both operands
-                // when they select distinct roots in a shared literal cohort.
-                // Census only this operation's roots, not unrelated literals.
-                let first = root
-                    .resolve_fragment()
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let mut inline = [first; 2];
-                let mut spill = Vec::new();
-                let resolved = if roots.len() <= inline.len() {
-                    &mut inline[..]
-                } else {
-                    Self::reserve_vec(
-                        &mut spill,
-                        roots.len(),
-                        self.allow_growth,
-                        "shared semantic operand roots",
-                        budget,
-                    )?;
-                    spill.resize(roots.len(), first);
-                    &mut spill[..]
+                // Comparisons can select distinct roots in one shared
+                // backing. Prepare both operands before caching by identity;
+                // unrelated module literals remain outside this operation.
+                let resolve = |root: &PersistentRoot| {
+                    root.resolve_fragment()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
                 };
-                let mut count = 0;
-                for sibling in roots {
-                    if sibling.fragment_storage_identity() == Some(identity) {
-                        resolved[count] = sibling
-                            .resolve_fragment()
-                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        count += 1;
-                    }
-                }
-                self.register_fragment_root_with_schedule_roots(
-                    root,
-                    Some(&resolved[..count]),
-                    budget,
-                )?;
+                let resolved = [resolve(left)?, resolve(right)?];
+                self.register_fragment_root_with_schedule_roots(root, Some(&resolved), budget)?;
             } else {
                 self.register_fragment_root(root, budget)?;
             }
