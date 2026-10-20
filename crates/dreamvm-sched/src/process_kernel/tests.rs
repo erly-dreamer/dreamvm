@@ -9824,6 +9824,7 @@ fn deferred_dead_monitor_has_no_down_until_commit() {
     );
 }
 
+#[cfg(any(not(feature = "beam"), feature = "test-observability"))]
 fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<OwnedTerm> {
     let key = LocalPidKey::validated(kernel.state.identity_domain(), pid).unwrap();
     for attempt in 0..64 {
@@ -12190,8 +12191,19 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
                 )
                 .unwrap();
                 assert!(!incident);
-                assert!(scheduler.kernel.test_deliver_owned_message(&actor, command));
-                scheduler.kernel.drain_native_process_signals(&actor);
+                scheduler
+                    .kernel
+                    .publish_selected_mailbox_payload(
+                        &actor,
+                        SelectedMailboxPayload::Owned(command),
+                        dreamvm_process::InboxMessageTokenPurpose::Reset,
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                    .expect("the original actor mailbox accepts its command");
                 // Retain an original DOWN after the already admitted command.
                 // This constructed protocol input exercises the real actor's BIF,
                 // relationship selection, and loaded OTP flush continuation.
