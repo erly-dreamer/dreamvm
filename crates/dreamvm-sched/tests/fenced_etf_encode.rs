@@ -363,7 +363,7 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
                 panic!("updated ETF bytes");
             };
             assert!(
-                matches!(erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == usize::from(width))
+                matches!(&erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == usize::from(width))
             );
         }
     }
@@ -389,7 +389,7 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
             panic!("nested ETF bytes");
         };
         assert!(
-            matches!(erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64)
+            matches!(&erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64)
         );
     }
 }
@@ -418,7 +418,8 @@ fn actual_deterministic_flat_sort_debit_matches_pinned_otp() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let Term::List { elements: rows, .. } = erly_etf::decode_with_prefix(&output.stdout).unwrap()
+    let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List { elements: rows, .. } = &oracle
     else {
         panic!("reduction rows");
     };
@@ -430,7 +431,7 @@ fn actual_deterministic_flat_sort_debit_matches_pinned_otp() {
         }
     }
     for (compound, row) in [false, true].into_iter().zip(rows) {
-        let Term::Tuple(otp) = &row else {
+        let Term::Tuple(otp) = row else {
             panic!("reduction pair");
         };
         let map = Term::Map(

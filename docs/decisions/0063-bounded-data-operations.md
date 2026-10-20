@@ -150,6 +150,16 @@ retain owned output and the settled charge, without re-encoding or billing
 the invocation's whole budget again. The existing resume/result states and
 accounting owner carry this distinction, not a new protocol variant.
 
+Ordinary ETF maps preserve flat key-array order and reverse physical HAMT
+order. Disjoint Store and resident overlay providers merge by original route
+hashes, with exact key comparison only for a collision. Activated Fragment
+HAMTs use the original published Store, not a canonical semantic schedule.
+Only `deterministic` sorts pairs; its non-simple flat-map work is charged by
+the same real-context sort engine. Ordinary HAMT representation depends on
+runtime-local routing bits, so deterministic bytes are the cross-runtime
+representation control. Ordinary proofs cover actual BEAM roundtrip equality,
+wire geometry and the independent original-provider traversal law.
+
 Map sorting preserves pinned OTP's quicksort branch, cutoff and work traps.
 OTP includes allocation/comparator addresses in its pivot seed and adds
 scheduler randomness above 128 entries. Its reduction total is therefore
@@ -164,8 +174,7 @@ without asserting a fixed cross-VM reduction total.
 
 Internal map work counts newly entered actual bitmap containers, excluding
 the logical head already charged by its term visit. Provider heads, resident
-origin-overlay bookkeeping, collisions, checkpoint rejoin lookups and ordinary
-canonical normalization add no OTP debit. DREAM's routing hash explicitly
+origin-overlay bookkeeping, collisions, checkpoint rejoin lookups add no OTP debit. DREAM's routing hash explicitly
 has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
 total is not established. This is a qualified current-physical-work rule,
 not a fabricated OTP topology or a global exact-reduction claim. Stable

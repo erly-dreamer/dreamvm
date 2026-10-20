@@ -687,12 +687,23 @@ plan; ordinary tuple and list depth does not extend the Store route. Only
 entering a nested Store adds another checkpoint. No Fragment word is cast to
 an execution word, and these coordinates retain neither a backing owner nor
 a borrowed source. Each slice reconstructs its reader from the fenced map.
-Canonical and deterministic map order use the actual synchronous relation
-consumer. Where key sorting needs scratch, retain raw pairs off heap under
-the same fence, not a resident map snapshot or heap cons accumulator. Preserve
-the current documented canonical output and every encoding option.
+Ordinary maps emit original flat key arrays forward and physical HAMT routes
+in reverse. A resident hybrid merges its disjoint Store and overlay heads by
+original route hashes, using exact key comparison only for a hash collision.
+Physical Store checkpoints remain distinct from ordinary flat-lineage
+snapshots and rejoin through the same explicit physical view. An activated
+Fragment map borrows its already published Store from the original semantic
+forest; canonical semantic schedules do not become physical traversal order.
+Only `deterministic` sorts retained raw pairs with the synchronous relation
+consumer, under the same fence rather than a resident map snapshot. Flat-map
+sort work is charged when OTP uses its real encoding context; the existing
+simple encoder keeps its one-reduction completion.
+Ordinary HAMT bytes depend on the runtime's private routing hash. Pinned OTP
+specifies no representation guarantee for that mode. Deterministic bytes
+remain exact differential controls, while ordinary tests prove real BEAM
+roundtrip equality, wire geometry and the original physical-provider walk.
 
-Map ordering follows pinned OTP's `utils.c` quicksort branch, cutoff and
+Deterministic sorting follows pinned OTP's `utils.c` quicksort branch, cutoff and
 YCF work rules. Its pivot seed includes the temporary pair allocation and
 comparator addresses. Above 128 entries OTP adds scheduler randomness, so
 same-input reduction totals are runtime dependent, rather than a fixed
@@ -706,8 +717,7 @@ bytes and source-correct selected work and trap rules.
 
 Internal map work counts newly entered actual bitmap containers, excluding
 the logical head already charged by its term visit. Provider heads, resident
-origin-overlay bookkeeping, collisions, checkpoint rejoin lookups and ordinary
-canonical normalization add no OTP debit. DREAM's routing hash explicitly
+origin-overlay bookkeeping, collisions, checkpoint rejoin lookups add no OTP debit. DREAM's routing hash explicitly
 has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
 total is not established. This is a qualified current-physical-work rule,
 not a fabricated OTP topology or a global exact-reduction claim. Stable

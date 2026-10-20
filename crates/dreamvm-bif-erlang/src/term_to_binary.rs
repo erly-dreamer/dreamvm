@@ -413,7 +413,6 @@ enum SelectedEtfEncodeAdvance {
     Advanced,
     Retry,
     Trapped,
-    Retained,
     Complete,
     Badarg,
     Badopt,
@@ -813,7 +812,6 @@ impl SelectedEtfContinuation {
                     Err(
                         SelectedEtfEncodeAdvance::Advanced
                         | SelectedEtfEncodeAdvance::Trapped
-                        | SelectedEtfEncodeAdvance::Retained
                         | SelectedEtfEncodeAdvance::Complete,
                     ) => Err(YieldingResumeFailure::BackendInvariant),
                 },
@@ -925,14 +923,6 @@ impl SelectedEtfContinuation {
                                     &mut units,
                                 ) {
                                     Ok(SelectedEtfEncodeAdvance::Advanced) => {}
-                                    Ok(SelectedEtfEncodeAdvance::Retained) => {
-                                        budget = Some(SelectedEtfEncodeBudget::Active {
-                                            initial,
-                                            remaining: units,
-                                            trap_reductions,
-                                        });
-                                        return Ok(true);
-                                    }
                                     Ok(SelectedEtfEncodeAdvance::Trapped) => {
                                         reductions = trap_reductions;
                                         return Ok(true);

@@ -763,7 +763,7 @@ pub(super) fn external_size(
             false,
             &mut unlimited,
         ) {
-            Ok(SelectedEtfEncodeAdvance::Advanced | SelectedEtfEncodeAdvance::Retained) => {}
+            Ok(SelectedEtfEncodeAdvance::Advanced) => {}
             Ok(SelectedEtfEncodeAdvance::Complete) => {
                 return stream
                     .finish_external_size()
