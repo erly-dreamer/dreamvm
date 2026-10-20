@@ -3836,6 +3836,10 @@ mod prim_buffer_write_tests;
 #[path = "process_kernel/bitstring_window_tests.rs"]
 mod bitstring_window_tests;
 
+#[cfg(all(test, feature = "beam", feature = "test-observability"))]
+#[path = "process_kernel/fenced_encode_tests.rs"]
+mod fenced_encode_tests;
+
 // Component tests share the same existing destination refusal point.
 #[cfg(all(test, feature = "beam"))]
 mod yielding_plan_refusal {

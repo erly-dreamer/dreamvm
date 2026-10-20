@@ -729,7 +729,16 @@ consumers. General completion uses OTP's loop factor
 encoding-work trap consumes the invocation's remaining budget as specified
 in section 3.2.3. Preserve the small-simple debit and already-paid progress
 across retention or output retries. Changing storage does not authorize a
-new debit or fixed slice charge.
+new debit or fixed slice charge. Host retention, including finalizer Copy,
+also preserves the original invocation's unspent cap across compression's
+phase boundary. Pinned `external.c` settles loop/hash whole reductions before
+compression, then separately floors produced output bytes times 4000 divided
+by 262144 on compression completion or fallback. Loop/hash fractions never
+become compression output work. The same receipt retains the remaining cap,
+capped again by current fcalls after control work; a physical scheduler refill
+cannot increase it. Only actual work exhaustion/trapping or terminal completion
+ends that saved allowance. Pending compression exhausts its saved invocation
+cap once, not a fresh quantum obtained merely by copying host buffers.
 
 `term_to_iovec` needs the whole terminal boundary. Its current whole-binary
 optimization keeps one root per scattered source, and `EncodeIovecBuild`

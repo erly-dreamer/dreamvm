@@ -32,6 +32,21 @@ impl ProcessTermScope<'_> {
         self.policy.encode_fence.is_some()
     }
 
+    /// Observe the actual publication for functional fenced-traversal tests.
+    ///
+    /// This weak identity grants no projection or mutation authority.
+    ///
+    /// # Errors
+    /// Rejects a lease that does not qualify this heap's actual owner.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_encode_publication(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<RegionRootScanIdentity, TermDomainClockRejection> {
+        self.region.owner().root_scan_identity(lease)
+    }
+
     /// Arm movement exclusion after useful encode work retains raw frames.
     ///
     /// The caller installs the returned claim in its existing yielding holder

@@ -45,6 +45,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         continuation.as_mut(),
                         &mut destination,
                     )
+                } else if fenced_encode_tests::targets_encode(&destination) {
+                    fenced_encode_tests::resume_observing_encode(
+                        continuation.as_mut(),
+                        &mut destination,
+                    )
                 } else {
                     let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
                     let step = continuation.resume(&mut context);

@@ -69,3 +69,19 @@ fn actual_bigint_sizing_reads_only_its_high_limb() {
         assert_eq!(reads.etf_bigint_limb_reads, 1);
     }
 }
+
+#[test]
+fn actual_map_scalar_sizing_covers_persistent_projection_without_payload_reads() {
+    let term = Term::Map((0..64).map(|key| {
+        let value = if key % 2 == 0 {
+            Term::Binary(vec![0x5a; 1024])
+        } else {
+            Term::BigInt(BigInt { sign: Sign::Positive, digits: vec![0x5a; 1024] })
+        };
+        (Term::Integer(key), value)
+    }).collect());
+    let (size, reads) = run_size(&term);
+    assert_eq!(size, size_result(erly_etf::encode_with_prefix(&term).len()));
+    assert_eq!(reads.etf_binary_chunk_reads, 0);
+    assert_eq!(reads.etf_bigint_limb_reads, 32);
+}
