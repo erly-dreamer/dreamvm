@@ -82,21 +82,11 @@ integrity: _guard-cargo-target
     # everything below it. As a step its failure is recorded and the sweep
     # continues.
     sweep_step "integrity-core" 'just integrity-core'
-    # Expected-red until every corpus suite has a baseline. It runs last
-    # because that is the honest reading order, no longer because ordering is
-    # what keeps it from masking the checks above -- the sweep does that now.
     sweep_step "corpus coverage" 'cargo xtask corpus-coverage --check'
-    # Also expected-red: a re-record stamps `UNCLASSIFIED` on every new
-    # divergence, which is the honest default, and the recorded backlog is not
-    # classified yet. Reads only the committed baselines -- no corpus checkout,
-    # no toolchain, no network -- so it costs seconds whenever somebody wants
-    # the current count.
-    sweep_step "corpus classification" 'cargo xtask check-corpus-classification'
     sweep_report "integrity"
 
 # Every integrity invariant that is expected to PASS today. `gate` runs this
-# rather than `integrity` so the expected-red coverage stages stay out of the
-# integrated-candidate answer.
+# rather than `integrity` so `corpus-coverage` stays in `integrity` / `preflight`.
 integrity-core: _guard-cargo-target
     #!/usr/bin/env bash
     set -uo pipefail
@@ -105,6 +95,7 @@ integrity-core: _guard-cargo-target
     sweep_step "version stamps"        'cargo xtask check-version-stamps'
     sweep_step "ecosystem anchors"     'cargo xtask check-ecosystem-anchors'
     sweep_step "corpus status"         'cargo xtask corpus-status --check'
+    sweep_step "corpus classification" 'cargo xtask check-corpus-classification'
     sweep_step "BIF duplicates"        'cargo xtask check-bif-duplicates'
     sweep_step "shim callers"          'cargo xtask check-shim-callers'
     sweep_step "runtime shims"         'cargo xtask check-runtime-shims'

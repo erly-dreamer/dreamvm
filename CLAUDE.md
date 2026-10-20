@@ -358,7 +358,8 @@ SDK consumers       default, native-only, and feature-unified Rust
 Rustler oracle      stock BEAM NIF differential
 object inspection   private object-loader clippy and test, scheduled sieve
                     stack regression (release)
-integrity           corpus-status, check-ecosystem-anchors,
+integrity           corpus-status, check-corpus-classification,
+                    check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
                     check-runtime-shims, check-facade-aliases,
@@ -387,11 +388,9 @@ The stage compiles that skew directly and runs in `just gate` too. Add a
 composition when a consumer starts requesting a new divergence, not when a new
 same-named feature appears.
 
-`check-corpus-classification` is deliberately outside both `gate` and
-`preflight`: it is expected-red until the recorded corpus divergence backlog is
-classified. It lives in the `integrity` justfile tier alongside
-`corpus-coverage --check`, and `just check-corpus-classification` runs it
-directly.
+`check-corpus-classification` runs in `integrity-core` (and therefore in both
+`just gate` and `just preflight`) so any newly recorded `UNCLASSIFIED` corpus
+divergence or incomplete run must be classified before integration.
 
 The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, Gleam,
 and cargo-nextest installs, Hex and rebar3, all packages pinned by CLI fixture

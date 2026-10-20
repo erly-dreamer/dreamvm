@@ -977,16 +977,15 @@ fn cmd_preflight() -> Result<(), String> {
     // the whole set) and it runs FIRST, because it used to run last -- which
     // made a broken doc link or a stale version stamp a 36-minute discovery
     // instead of a 4-second one.
-    //
-    // `check-corpus-classification` is deliberately absent: it is expected-red
-    // until the recorded divergence backlog is classified, so it lives in the
-    // `integrity` justfile tier with `corpus-coverage --check` rather than in
-    // `integrity-core`, which is what `gate` treats as mandatory. Run
-    // `just check-corpus-classification` to see the current count.
     let integrity: &[(&str, &[&str], Option<&str>)] = &[
         (
             "corpus-status",
             &["xtask", "corpus-status", "--check"],
+            None,
+        ),
+        (
+            "check-corpus-classification",
+            &["xtask", "check-corpus-classification"],
             None,
         ),
         (
