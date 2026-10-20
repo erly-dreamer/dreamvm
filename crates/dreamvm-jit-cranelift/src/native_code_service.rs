@@ -6734,6 +6734,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RetainedCallerAction {
         Return,
+        QuietReturn,
         MajorGc,
         MinorGc,
         Observe,
@@ -7029,7 +7030,10 @@ mod tests {
             let pid = scheduler
                 .try_spawn_activated_boot_driver(Arc::clone(&observer), entry)
                 .unwrap();
-            if !matches!(action, RetainedCallerAction::Repeat(_)) {
+            if !matches!(
+                action,
+                RetainedCallerAction::Repeat(_) | RetainedCallerAction::QuietReturn
+            ) {
                 scheduler
                     .test_with_resident_mut_preserving_membership(&pid, |process| {
                         process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
@@ -7041,10 +7045,9 @@ mod tests {
             if let Some(probe) = &put_probe {
                 probe.reset();
             }
-            if head == "hold_retire" {
+            if head == "hold_retire" || action == RetainedCallerAction::QuietReturn {
                 execution_word_invocation::observation::begin(sources[1], 256);
-            }
-            if recursive {
+            } else if recursive {
                 execution_word_invocation::observation::begin(sources[0], parent_capacity);
             }
             let mut inspected = None;
@@ -7250,7 +7253,7 @@ mod tests {
                 result.max_owned_controls = counts.max_owned_controls;
                 result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
                 result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
-                if head == "hold_retire" {
+                if head == "hold_retire" || action == RetainedCallerAction::QuietReturn {
                     result.nested_execution =
                         Some(execution_word_invocation::observation::snapshot());
                 }
@@ -7515,6 +7518,44 @@ mod tests {
                 assert_eq!(native.observation, control.observation, "{head}");
             }
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_recursive_external_untraced_nested_native_refills() {
+        let native = real_scheduler_retained_external_from(
+            true,
+            "jit_retained_recursive",
+            "hold_native",
+            RetainedCallerAction::QuietReturn,
+        );
+        let control = real_scheduler_retained_external_from(
+            false,
+            "jit_retained_recursive",
+            "hold_native",
+            RetainedCallerAction::QuietReturn,
+        );
+        assert_eq!(native.outcome, control.outcome);
+        assert!(
+            native.retained_calls > 0 && native.retained_parents > 0,
+            "{native:?}"
+        );
+        assert_eq!(native.published_external_parents, 0, "{native:?}");
+        assert_eq!(native.recollected_parents, 0, "{native:?}");
+        let nested = native
+            .nested_execution
+            .expect("actual nested native observation");
+        assert!(nested.calls > 0 && nested.quiet_refills > 0, "{nested:?}");
+        assert!(
+            native.max_owned_controls > 0 && native.max_owned_controls <= 4,
+            "{native:?}"
+        );
+        native.assert_same_semantic_reductions(&control);
     }
 
     #[cfg(all(
