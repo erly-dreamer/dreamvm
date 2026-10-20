@@ -165,9 +165,13 @@ failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,node_start_immediately
 dream_reason = """
 failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_immediately_after_crash_test,172},{heart_SUITE,node_start_immediately_after_crash,164},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Matches the heart lifecycle gaps in `start` and `restart`: the watched node
+fails to start the `heart` port (`{test_case_failed, heart_not_started}`) or
+drops the RPC connection on reboot (`{badmatch, {badrpc, nodedown}}`), whereas
+OTP fails later on `{test_case_failed, node_not_rebooted}`. ADDRESS as part of
+the heart supervisor process lifecycle.
 """
 
 [[suite.divergence]]
@@ -180,9 +184,13 @@ failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,node_start_soon_after_
 dream_reason = """
 failed:{test_case_failed,heart_not_started},[{heart_SUITE,heart_monitor,92},{heart_SUITE,node_start_soon_after_crash_test,211},{heart_SUITE,node_start_soon_after_crash,203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Matches the heart lifecycle gaps in `start` and `restart`: the watched node
+fails to start the `heart` port (`{test_case_failed, heart_not_started}`) or
+drops the RPC connection on reboot (`{badmatch, {badrpc, nodedown}}`), whereas
+OTP fails later on `{test_case_failed, node_not_rebooted}`. ADDRESS as part of
+the heart supervisor process lifecycle.
 """
 
 [[suite.divergence]]
@@ -195,9 +203,13 @@ failed:{test_case_failed,node_not_rebooted},[{heart_SUITE,reboot,150},{test_serv
 dream_reason = """
 failed:{{badmatch,{badrpc,nodedown}},[{heart_SUITE,reboot,1,[{file,"heart_SUITE.erl"},{line,142}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{heart_SUITE,reboot,142},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Matches the heart lifecycle gaps in `start` and `restart`: the watched node
+fails to start the `heart` port (`{test_case_failed, heart_not_started}`) or
+drops the RPC connection on reboot (`{badmatch, {badrpc, nodedown}}`), whereas
+OTP fails later on `{test_case_failed, node_not_rebooted}`. ADDRESS as part of
+the heart supervisor process lifecycle.
 """
 
 [[suite.divergence]]

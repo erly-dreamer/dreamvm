@@ -246,9 +246,11 @@ ok: Timeout = 500 Actual = 501
 dream_reason = """
 failed:{{badmatch,#Ref<>},[{rpc_SUITE,'-call_reqtmo/1-fun-0-',3,[{file,"rpc_SUITE.erl"},{line,118}]},{rpc_SUITE,reqtmo_test,1,[{file,"rpc_SUITE.erl"},{line,146}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc_SUITE,'-call_reqtmo ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`rpc_SUITE:call_reqtmo` gets a bare `#Ref<>` where the case expects the
+request identifier shape `rpc:call/5`'s timeout path returns
+(`rpc_SUITE.erl:118`). ADDRESS in `rpc:call` timeout response shape.
 """
 
 [[suite.divergence]]

@@ -224,9 +224,14 @@ ok
 dream_reason = """
 failed:{{badmatch,{{error,{killed,<pid>}},req2,#{#Ref<> => req1,#Ref<> => req3,#Ref<> => req4}}},[{gen_event_SUITE,send_request_wait_reqid_collection_error,3,[{file,"gen_event_SUITE.erl"},{line,1828}]},{gen_event_SUITE,send_request_wait_reqid_collection,1,[{file,"gen_event_SUITE.erl"},{line,1739}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{fi ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+A `gen_event` request whose server was killed reports a different error term.
+Both cases build a `reqid_collection`, kill the manager, and expect a specific
+shape back from `gen_event:receive_response/3`, `check_response/3` and
+`wait_response/3`; DREAM delivers `{error, {killed, <pid>}}` for the
+outstanding request where the suite's helper expects the response it was written
+for. ADDRESS in `gen_event` reqid_collection error responses.
 """
 
 [[suite.divergence]]

@@ -375,9 +375,11 @@ failed:{{badmatch,{error,{open_error,-10}}},[{seq_trace_SUITE,load_tracer,1,[{fi
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{seq_trace_SUITE,load_tracer,1,[{file,"seq_trace_SUITE.erl"},{line,1480}]},{seq_trace_SUITE,do_port,2,[{file,"seq_trace_SUITE.erl"},{line,893}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+`seq_trace_SUITE:load_tracer/1` attempts to dynamically load a C driver tracer
+using `erl_ddll`. Dynamic `.so` driver loading via `erl_ddll` is an explicit
+OUT-OF-DOMAIN non-goal under ADR 0025 and the safe-Rust posture.
 """
 
 [[suite.divergence]]
@@ -498,7 +500,9 @@ failed:{{badmatch,{error,{open_error,-10}}},[{seq_trace_SUITE,load_tracer,1,[{fi
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{seq_trace_SUITE,load_tracer,1,[{file,"seq_trace_SUITE.erl"},{line,1480}]},{seq_trace_SUITE,tracer_set_get,1,[{file,"seq_trace_SUITE.erl"},{line,163}]},{test_server,ts_tc,3,[{file,"test_server.e ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+`seq_trace_SUITE:load_tracer/1` attempts to dynamically load a C driver tracer
+using `erl_ddll`. Dynamic `.so` driver loading via `erl_ddll` is an explicit
+OUT-OF-DOMAIN non-goal under ADR 0025 and the safe-Rust posture.
 """

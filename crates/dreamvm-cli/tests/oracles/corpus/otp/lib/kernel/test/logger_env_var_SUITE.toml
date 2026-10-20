@@ -257,9 +257,12 @@ failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,lo
 dream_reason = """
 failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters,1,[{file,"logger_env_var_SUITE.erl"},{line,343}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters,343},{test_server,ts_tc,1799},{test_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail, but for different reasons: OTP starts the child node and
+fails later on `{badrpc, nodedown}`, whereas DREAM fails immediately at node
+startup with `{badmatch, error}` on `logger_env_var_SUITE`'s peer/node start
+helper. ADDRESS as part of peer node startup with logger environment variables.
 """
 
 [[suite.divergence]]
@@ -272,9 +275,12 @@ failed:{{badmatch,{ok,{badrpc,nodedown},<pid>,<node>}},[{logger_env_var_SUITE,lo
 dream_reason = """
 failed:{{badmatch,error},[{logger_env_var_SUITE,logger_filters_stop,1,[{file,"logger_env_var_SUITE.erl"},{line,369}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_filters_stop,369},{test_server,ts_tc,179 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail, but for different reasons: OTP starts the child node and
+fails later on `{badrpc, nodedown}`, whereas DREAM fails immediately at node
+startup with `{badmatch, error}` on `logger_env_var_SUITE`'s peer/node start
+helper. ADDRESS as part of peer node startup with logger environment variables.
 """
 
 [[suite.divergence]]
@@ -287,9 +293,12 @@ failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"
 dream_reason = """
 failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail, but for different reasons: OTP starts the child node and
+fails later on `{badrpc, nodedown}`, whereas DREAM fails immediately at node
+startup with `{badmatch, error}` on `logger_env_var_SUITE`'s peer/node start
+helper. ADDRESS as part of peer node startup with logger environment variables.
 """
 
 [[suite.divergence]]
@@ -302,9 +311,12 @@ failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"
 dream_reason = """
 failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail, but for different reasons: OTP starts the child node and
+fails later on `{badrpc, nodedown}`, whereas DREAM fails immediately at node
+startup with `{badmatch, error}` on `logger_env_var_SUITE`'s peer/node start
+helper. ADDRESS as part of peer node startup with logger environment variables.
 """
 
 [[suite.divergence]]
@@ -317,7 +329,10 @@ failed:{{badmatch,{badrpc,nodedown}},[{logger_env_var_SUITE,check_log,3,[{file,"
 dream_reason = """
 failed:{{badmatch,error},[{logger_env_var_SUITE,logger_many_handlers,5,[{file,"logger_env_var_SUITE.erl"},{line,536}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{logger_env_var_SUITE,logger_many_handlers,536},{test_server,ts_tc,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail, but for different reasons: OTP starts the child node and
+fails later on `{badrpc, nodedown}`, whereas DREAM fails immediately at node
+startup with `{badmatch, error}` on `logger_env_var_SUITE`'s peer/node start
+helper. ADDRESS as part of peer node startup with logger environment variables.
 """

@@ -107,9 +107,13 @@ dream = "skipped"
 dream_reason = """
 auto_skipped: init_per_group failed
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """
 
 [[suite.divergence]]
@@ -122,9 +126,13 @@ skipped: SCTP Not Supported
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """
 
 [[suite.divergence]]
@@ -134,9 +142,13 @@ dream = "failed"
 dream_reason = """
 failed:{test_case_failed,no_sctp_example_source_found},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1396},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """
 
 [[suite.divergence]]
@@ -149,9 +161,13 @@ skipped: "SCTP Not Supported"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """
 
 [[suite.divergence]]
@@ -164,9 +180,13 @@ skipped: SCTP Not Supported
 dream_reason = """
 auto_skipped: init_per_group failed
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """
 
 [[suite.divergence]]
@@ -179,7 +199,11 @@ skipped: SCTP Not Supported
 dream_reason = """
 auto_skipped: init_per_group failed
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips the entire suite at `init_per_suite` with `SCTP Not Supported`.
+DREAM's `init_per_suite` passes, but `init_per_group` fails because the external
+SCTP example C source fixture was not located in the test directory
+(`no_sctp_example_source_found`), auto-skipping the cases in that group.
+VERIFY pending host SCTP support and test fixture compilation.
 """

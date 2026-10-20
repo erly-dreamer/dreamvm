@@ -383,9 +383,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -398,9 +412,23 @@ failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,attached_test,674},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -442,9 +470,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,basic,312},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -486,9 +528,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cast,352},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -501,9 +557,23 @@ failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -516,9 +586,23 @@ failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{peer
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,cntrl_channel_handler_crash,702},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -560,9 +644,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,detached,366},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -575,9 +673,23 @@ failed:{{assertEqual,[{module,peer_SUITE},{line,280},{expression,"net_kernel : c
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,dist_up_down,278},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -619,9 +731,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,duplicate_name,525},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -663,9 +789,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,dyn_peer,396},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -736,9 +876,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,io_redirect,496},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -780,9 +934,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer_SUITE,<path>,516},{peer_SUITE,multi_node,516},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -824,9 +992,23 @@ failed: disconnect_timeout,[{peer_SUITE,peer_down_crash_tcp}]
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,peer_down_crash_tcp,206},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -868,9 +1050,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer_SUITE,peer_states,337},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -912,9 +1108,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -927,9 +1137,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_close,439},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -971,9 +1195,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -986,9 +1224,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt,415},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1030,9 +1282,23 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1045,9 +1311,23 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_halt_timeout,421},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1089,9 +1369,23 @@ ok
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1104,9 +1398,23 @@ ok
 dream_reason = """
 failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop,427},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1148,9 +1456,23 @@ ok
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,spawn_request,[undefined,erpc,execute_cast,[init,stop,[]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1163,9 +1485,23 @@ ok
 dream_reason = """
 failed:{failed,{boot_failed,{exit_status,2}}},[{peer,start_it,934},{peer_SUITE,shutdown_test,451},{peer_SUITE,shutdown_stop_timeout,433},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """
 
 [[suite.divergence]]
@@ -1207,7 +1543,21 @@ ok
 dream_reason = """
 failed:{boot_failed,{exit_status,2}},[{peer,start_it,934},{peer_SUITE,stop_peer,407},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+Every peer in this suite fails to boot because DREAM's launcher refuses one
+flag. `peer_SUITE:init_per_suite/1` sets
+`os:putenv("ERL_FLAGS", "+S1 +SDio 1")` for the whole suite, and DREAM answers:
 
+    error: dream: erl: flag '+SDio' not yet supported
+
+so the peer exits before booting. CT records that as
+`{boot_failed,{exit_status,2}}` for the cases that report the child's status
+and as a bare `timeout` for the cases that wait on the alternative connection
+instead. Measured on both engines: `+S1` alone is accepted by both,
+`+SDio 1` is accepted by OTP 29.0.5 and refused here.
+
+ADDRESS. It is a dirty-IO scheduler count, so honouring it (or accepting and
+ignoring it) is a launcher matter rather than a scheduler one, and it is
+currently the whole reason this suite has no measurement of `peer` at all.
 """

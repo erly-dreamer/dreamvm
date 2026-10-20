@@ -51,9 +51,14 @@ budget_secs = 279
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM wedges during node restart in `init_SUITE:restart_with_mode/1`, so the run
+exits after 5 recovered cases. The recorded process snapshot shows `pid=181`
+parked in `status=TrapWaiting module=init_SUITE:restart_with_mode/1 ip=848`,
+waiting on an `init:restart` mode transition that does not complete.
 
+ADDRESS as part of the `init` restart lifecycle and boot-executor trap handling.
 """
 
 [[incomplete.abort]]
@@ -178,9 +183,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -190,9 +196,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -205,9 +212,11 @@ ok
 dream_reason = """
 failed:{test_case_failed,{boot_var,"Should not start without TEST_VAR"}},[{init_SUITE,boot_var,255},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`init_SUITE:boot_var/1` expects node boot to fail without `TEST_VAR`, but DREAM
+started anyway (`{test_case_failed, {boot_var, "Should not start without TEST_VAR"}}`).
+ADDRESS in boot variable enforcement.
 """
 
 [[suite.divergence]]
@@ -217,9 +226,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -229,9 +239,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -241,9 +252,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -253,9 +265,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -265,9 +278,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -277,9 +291,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -289,9 +304,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -301,9 +317,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -313,9 +330,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -325,9 +343,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -337,9 +356,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -352,9 +372,11 @@ ok
 dream_reason = """
 failed:{{badmatch,{badrpc,nodedown}},[{init_SUITE,loop_restart,4,[{file,"init_SUITE.erl"},{line,321}]},{init_SUITE,many_restarts,1,[{file,"init_SUITE.erl"},{line,313}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{init_SUITE,loop_r ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`init_SUITE:loop_restart` fails with `{badmatch, {badrpc, nodedown}}` during
+rapid `init:restart/0` cycles. ADDRESS in restart lifecycle and connection
+recovery.
 """
 
 [[suite.divergence]]
@@ -364,9 +386,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -376,9 +399,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -388,9 +412,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -400,9 +425,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -412,9 +438,10 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """
 
 [[suite.divergence]]
@@ -424,7 +451,8 @@ dream = "absent"
 otp_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Not reached: the run aborted when `init_SUITE:restart_with_mode/1` wedged in
+`TrapWaiting` during node restart before this case was executed.
 """

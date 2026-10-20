@@ -200,9 +200,11 @@ ok
 dream_reason = """
 failed:{thrown,{{timeout_after,4},[{dets_SUITE,<path>,2,[{file,"dets_SUITE.erl"},{line,3515}]},{dets_SUITE,receive_optimisation,1,[{file,"dets_SUITE.erl"},{line,3520}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}},[{dets_SUITE,recei ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`dets_SUITE:receive_optimisation/1` times out after 4 iterations waiting for
+expected optimized messages (`{timeout_after, 4}`). ADDRESS in selective
+receive optimization or timing.
 """
 
 [[suite.divergence]]
@@ -215,7 +217,9 @@ ok
 dream_reason = """
 failed:{function_clause,[{dets_SUITE,check_badarg,[[],dets,select,[select,[]]],[{file,"dets_SUITE.erl"},{line,3902}]},{dets_SUITE,select,1,[{file,"dets_SUITE.erl"},{line,1670}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dets_SUI ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`dets:select(select, [])` returns `[]` where `dets_SUITE:check_badarg` expects
+an exception (`function_clause` in `check_badarg([[], dets, select, [select, []]])`).
+ADDRESS in argument validation for `dets:select`.
 """

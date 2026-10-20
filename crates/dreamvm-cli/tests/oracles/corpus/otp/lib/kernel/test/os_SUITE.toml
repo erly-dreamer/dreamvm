@@ -152,9 +152,10 @@ ok
 dream_reason = """
 failed: timeout,[{erpc,call,305},{os_SUITE,'-error_info/1-fun-2-',447},{error_info_lib,eval_bif_error,96},{os_SUITE,error_info,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`os_SUITE:error_info/1` times out in `erpc:call/4` during
+`error_info_lib:eval_bif_error/2`. ADDRESS in peer RPC and error_info evaluation.
 """
 
 [[suite.divergence]]
@@ -167,7 +168,10 @@ failed:{test_case_failed,{unexpected,"sh: line 1: <path> No such file or directo
 dream_reason = """
 failed:{test_case_failed,{unexpected,"corpus-run.otp-lib-kernel-test-os-SUITE-erl-dream.os_SUITE.logs\\nct_default.css\\nctlog.html\\nindex.html\\njquery-latest.js\\njquery-migrate.js\\njquery.tablesorter.min.js\\nlast_name\\nlast_test.html\\nmisc_io.log.html\\ntotals.info\\n"}},[{os_SUITE,os_cmd_shell_peer,523},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines fail: OTP fails with 'No such file or directory' while DREAM
+executes the command in the run directory and returns log directory contents
+instead of the expected peer command output. ADDRESS in `os:cmd/2` shell peer
+execution.
 """

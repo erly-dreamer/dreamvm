@@ -247,9 +247,11 @@ ok
 dream_reason = """
 failed: timeout,[{io_SUITE,chars_limit}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`io_SUITE:chars_limit/1` exceeds its test timetrap (`timeout, [{io_SUITE, chars_limit}]`)
+evaluating formatted I/O truncation with chars limits. ADDRESS in I/O format
+performance / chars_limit handling.
 """
 
 [[suite.divergence]]

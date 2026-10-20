@@ -945,9 +945,12 @@ skipped: "Could not find release 25"
 dream_reason = """
 skipped: Not supported in old shell
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`remsh` expansion compatibility tests skipped in DREAM because
+`rtnode:get_default_shell/0` fell back to the `old` shell when PTY startup timed
+out, while OTP skipped because release 25 was not installed. Same root cause as
+the new-shell PTY gating in the rest of this suite.
 """
 
 [[suite.divergence]]
@@ -960,9 +963,12 @@ skipped: "25 not available"
 dream_reason = """
 skipped: Not supported in old shell
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+`remsh` expansion compatibility tests skipped in DREAM because
+`rtnode:get_default_shell/0` fell back to the `old` shell when PTY startup timed
+out, while OTP skipped because release 25 was not installed. Same root cause as
+the new-shell PTY gating in the rest of this suite.
 """
 
 [[suite.divergence]]
@@ -1033,9 +1039,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1048,9 +1057,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_clear,620},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1063,9 +1075,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_combining_unicode,979},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1078,9 +1093,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1093,9 +1111,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_delete,755},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1147,9 +1168,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1162,9 +1186,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_above,1372},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1177,9 +1204,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1192,9 +1222,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_expand_location_below,1225},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1207,9 +1240,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_format,527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1552,9 +1588,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1567,9 +1606,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_huge_input,1122},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1621,9 +1663,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_ignore_pager_commands,1501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1636,9 +1681,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1651,9 +1699,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_insert,1011},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1696,9 +1747,12 @@ failed:{{exception,badarg,[{erlang,display_string,[stdin,<<"åäö">>],[{error_i
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_invalid_unicode,1156},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1711,9 +1765,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1726,9 +1783,12 @@ failed:{test_case_failed,{wrong_location,{expected,[{-1,0}]},{got,{-2,3},{{57,21
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_navigation,462},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1741,9 +1801,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_multiline_prompt,577},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1756,9 +1819,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_multiline_prompt_ssh,565},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1771,9 +1837,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1786,9 +1855,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_navigation,422},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1840,9 +1912,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1855,9 +1930,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_receive_standard_out,1144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1870,9 +1948,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1885,9 +1966,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_search,940},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1900,9 +1984,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1915,9 +2002,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_small_window_multiline_navigation,1077},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1930,9 +2020,12 @@ skipped: "Do not support ansi input"
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1945,9 +2038,12 @@ skipped: "Do not support ansi input"
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_support_ansi_input,1191},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -1999,9 +2095,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -2014,9 +2113,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_transpose,896},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -2029,9 +2131,12 @@ failed:{test_case_failed,{wrong_location,{expected,[{0,-18}]},{got,{0,-12},{{59,
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -2044,9 +2149,12 @@ failed:{test_case_failed,{wrong_location,{expected,[{0,-18}]},{got,{0,-12},{{59,
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_update_window,1039},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -2059,9 +2167,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{interactive_shell_SUITE,start_tty,1911},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]
@@ -2074,9 +2185,12 @@ ok
 dream_reason = """
 failed:{test_case_failed,nomatch},[{shell_test_lib,setup_tty,197},{interactive_shell_SUITE,start_tty,1897},{interactive_shell_SUITE,shell_xnfix,639},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Interactive shell PTY/TTY driver fails to match the expected prompt or terminal
+handshake in `interactive_shell_SUITE:start_tty/1` or `shell_test_lib:setup_tty/1`
+(`{test_case_failed, nomatch}`), so the test cannot drive the interactive
+terminal session. ADDRESS in interactive shell PTY/TTY support.
 """
 
 [[suite.divergence]]

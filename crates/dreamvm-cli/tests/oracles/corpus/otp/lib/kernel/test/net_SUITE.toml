@@ -365,9 +365,20 @@ auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
 dream_reason = """
 skipped: esock not supported(nif not loaded)
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case. OTP
+auto-skipped these specific cases because the test host lacked the required
+IPv4-only / IPv6-only network configuration.
 
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`.
 """
 
 [[suite.divergence]]
@@ -380,9 +391,20 @@ auto_skipped:{require_failed,{not_available,test_host_ipv6_only}}
 dream_reason = """
 skipped: esock not supported(nif not loaded)
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case. OTP
+auto-skipped these specific cases because the test host lacked the required
+IPv4-only / IPv6-only network configuration.
 
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`.
 """
 
 [[suite.divergence]]
@@ -395,9 +417,20 @@ auto_skipped:{require_failed,{not_available,test_host_ipv4_only}}
 dream_reason = """
 skipped: esock not supported(nif not loaded)
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case. OTP
+auto-skipped these specific cases because the test host lacked the required
+IPv4-only / IPv6-only network configuration.
 
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`.
 """
 
 [[suite.divergence]]
@@ -410,9 +443,20 @@ auto_skipped:{require_failed,{not_available,test_host_ipv6_only}}
 dream_reason = """
 skipped: esock not supported(nif not loaded)
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The suite's own capability gate declines; the functions under test are fine.
+`net_SUITE:init_per_suite/1` calls `net:info()` and skips the whole suite
+unless it answers `#{load_nif_result := ok}`. DREAM answers
+`#{load_nif_result => {error,{load,not_supported}}}`, so CT records
+`skipped: "esock not supported (nif not loaded)"` against every case. OTP
+auto-skipped these specific cases because the test host lacked the required
+IPv4-only / IPv6-only network configuration.
 
+It is the `net` half of the `socket:info()` defect already fixed for the
+socket suites: that fix made `socket:info()` stop reporting a working backend
+as an unloaded NIF, and `net:info()` still does. ADDRESS in the crate that
+serves `net:info/0`.
 """
 
 [[suite.divergence]]

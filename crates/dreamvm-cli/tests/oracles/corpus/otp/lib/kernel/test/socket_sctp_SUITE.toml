@@ -264,9 +264,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -311,9 +314,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -358,9 +364,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -405,9 +414,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -452,9 +464,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -499,9 +514,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -732,9 +750,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -747,9 +768,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "bindx not supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -762,9 +786,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -777,9 +804,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -792,9 +822,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "Not Supported: sctp option nodelay"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -807,9 +840,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "Not Supported: sctp option nodelay"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -886,9 +922,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -901,9 +940,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -948,9 +990,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "peeloff not supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -963,9 +1008,12 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """
 
 [[suite.divergence]]
@@ -1010,7 +1058,10 @@ skipped: SCTP Not Supported
 dream_reason = """
 skipped: "IPv6 Not Supported"
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+Both engines skip for different reasons: OTP skips because SCTP is not
+supported on this host (`SCTP Not Supported`), while DREAM skips on unsupported
+options or missing IPv6 configuration. Re-evaluate under `VERIFY` once an
+SCTP-capable test environment and driver fix are present.
 """

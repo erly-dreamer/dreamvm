@@ -989,9 +989,11 @@ skipped: "Not supported"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skips because stream SCTP was not supported by its C runtime on this test
+host (`Not supported`), whereas DREAM completed the exchange and returned `ok`.
+Needs re-verification against an OTP build with SCTP kernel support enabled.
 """
 
 [[suite.divergence]]
@@ -1460,9 +1462,12 @@ skipped: eacces
 dream_reason = """
 skipped: "Not Supported: socket option debug"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines skip, but for different reasons: OTP skips because `SO_DEBUG`
+requires root privileges (`eacces`), whereas DREAM skips because socket option
+`debug` is not yet supported in its socket option handler. ADDRESS in
+`socket:setopt/getopt` socket option support.
 """
 
 [[suite.divergence]]
@@ -1537,9 +1542,12 @@ skipped: "not yet implemented"
 dream_reason = """
 skipped: "Not Supported: socket option passcred"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines skip: OTP skips because `SO_PASSCRED` on TCP is not implemented
+in C BEAM's esock (`not yet implemented`), and DREAM skips because socket
+option `passcred` is not yet supported. ADDRESS in `socket:setopt/getopt`
+socket option support.
 """
 
 [[suite.divergence]]
@@ -1645,9 +1653,11 @@ skipped: "Not changeable"
 dream_reason = """
 skipped: "Not Supported: socket option sndlowat"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Both engines skip: OTP skips because `SO_SNDLOWAT` is not changeable on UDP on
+Linux (`Not changeable`), whereas DREAM skips because socket option `sndlowat`
+is not supported. ADDRESS in `socket:setopt/getopt` socket option support.
 """
 
 [[suite.divergence]]

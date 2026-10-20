@@ -126,9 +126,13 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,enoent}},[{shell_docs_SUITE,render_module,2,[{file,<path>},{line,578}]},{shell_docs_SUITE,'-render/1-fun-1-',2,[{file,<path>},{line,129}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Same `data_dir` / `code:which` relative path defect as `render_prop`:
+`shell_docs_SUITE:render_module/2` fails with `{{badmatch, {error, enoent}}, ...}`
+when attempting to read the beam file or docs chunk from a relative path that
+fails to resolve in Common Test's working directory. ADDRESS in code server path
+resolution.
 """
 
 [[suite.divergence]]

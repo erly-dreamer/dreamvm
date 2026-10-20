@@ -177,9 +177,11 @@ skipped: "Socket type not supported"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "VERIFY"
 note = """
-
+OTP skipped because SCTP was not supported by its C runtime on this test host
+(`Socket type not supported`), whereas DREAM ran the test and returned `ok`.
+Needs re-verification against an OTP build with SCTP kernel support enabled.
 """
 
 [[suite.divergence]]
