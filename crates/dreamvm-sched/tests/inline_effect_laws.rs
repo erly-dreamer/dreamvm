@@ -323,16 +323,31 @@ fn distinct_peer_gen_call_alias_replies_publish_in_dispatcher() {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
-            let run = run_probe("gen_calls", &[40]);
-            assert!(
-                run.counts.fitting_alias_sends_published > 0,
-                "real alias replies use the fitting consumer: {:?}",
-                run.counts
-            );
-            assert!(
-                run.counts.stops_of("SelectedSendRequested") < 40,
-                "accepted alias replies avoid owning send settlement: {:?}",
-                run.counts
+            let short = run_probe("gen_calls", &[1]);
+            let long = run_probe("gen_calls", &[40]);
+            for (rounds, run) in [(1, &short), (40, &long)] {
+                // Each round authors one PID request and one alias reply;
+                // the final stop authors one additional PID send. The stop
+                // counter includes both destinations, so use conservation.
+                assert_eq!(
+                    run.counts.stops_of("SelectedSendRequested")
+                        + run.counts.fitting_sends_published,
+                    2 * rounds + 1,
+                    "every authored send has exactly one consumer: {:?}",
+                    run.counts,
+                );
+            }
+            // Cancel the identical first-call activation/frontier setup. Each
+            // additional receive/reply cycle returns through the same quiet
+            // caller frontier and publishes its alias reply in dispatch.
+            assert_eq!(
+                long.counts
+                    .fitting_alias_sends_published
+                    .checked_sub(short.counts.fitting_alias_sends_published),
+                Some(39),
+                "each additional gen-call reply uses the fitting consumer: short {:?}, long {:?}",
+                short.counts,
+                long.counts,
             );
         })
         .unwrap()
@@ -371,9 +386,12 @@ fn fitting_alias_signals_preserve_receiver_priority_and_fifo() {
                 tail: Box::new(erly_etf::Term::Nil),
             };
             let run = run_checked_probe("eep76_priority_msg_test", "across", &[], expected);
-            assert!(
-                run.counts.fitting_alias_sends_published > 0,
-                "the ordered receiver consumes a Dispatcher-published AliasMsg: {:?}",
+            // The first AliasMsg retains receiver Action custody until its
+            // signal fold. Later sends encounter that pending frontier and
+            // keep owning settlement instead of overtaking the alias signal.
+            assert_eq!(
+                run.counts.fitting_alias_sends_published, 1,
+                "only the initially quiet alias frontier fits: {:?}",
                 run.counts
             );
         })
