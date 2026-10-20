@@ -50,8 +50,15 @@ impl ModuleEntrySet {
             .is_some_and(|bucket| bucket.contains(entry))
     }
 
-    fn len(&self) -> usize {
-        self.len
+
+    fn scanned_len(&self, module: Option<&Atom>) -> usize {
+        match module {
+            Some(m) => {
+                let shard = entry_shard(m);
+                self.buckets[shard].as_ref().map_or(0, |b| b.len())
+            }
+            None => self.len,
+        }
     }
 
     fn iter_module<'a>(&'a self, module: Option<&Atom>) -> impl Iterator<Item = &'a ExportEntry> {
@@ -455,7 +462,7 @@ impl ExportLookup for ModuleRegistryExportLookup {
         };
         charge(
             entries
-                .len()
+                .scanned_len(module)
                 .saturating_mul(2usize.saturating_add(core::mem::size_of::<ExportEntry>())),
         );
         let count = entries.iter_module(module).filter(matches).count();

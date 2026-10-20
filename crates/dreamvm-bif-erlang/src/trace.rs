@@ -134,13 +134,11 @@ fn retire_selected_trace_session_locked(
             .expect("selected trace-pattern generation exhausted"),
         Ordering::Release,
     );
-    if registry
-        .patterns
-        .values()
-        .chain(registry.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable))
-    {
+    if ordinary_patterns_active(&registry) {
         decrement_session_counter(&vm.sessions_with_patterns);
+    }
+    if meta_patterns_active(&registry) {
+        decrement_session_counter(&vm.sessions_with_meta_patterns);
     }
     if profile_patterns_have_active(&registry.call_count_patterns) {
         decrement_session_counter(&vm.sessions_with_call_count);
@@ -1384,6 +1382,7 @@ impl PreparedSelectedModuleTracePublication<'_> {
                 .get_mut(&id)
                 .expect("prepared session remains locked");
             let before = ordinary_patterns_active(registry);
+            let meta_before = meta_patterns_active(registry);
             let count_before = profile_patterns_have_active(&registry.call_count_patterns);
             let time_before = profile_patterns_have_installed(&registry.call_time_patterns);
             let memory_before = profile_patterns_have_installed(&registry.call_memory_patterns);
@@ -1444,6 +1443,11 @@ impl PreparedSelectedModuleTracePublication<'_> {
                     before,
                     ordinary_patterns_active(registry),
                     &self.vm.sessions_with_patterns,
+                ),
+                (
+                    meta_before,
+                    meta_patterns_active(registry),
+                    &self.vm.sessions_with_meta_patterns,
                 ),
                 (
                     count_before,
@@ -1804,16 +1808,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
         .checked_add(1)
         .expect("selected trace-pattern generation exhausted");
     let registry = sessions.get_or_default_mut(session_id);
-    let registry_work = registry
-        .patterns
-        .len()
-        .saturating_add(registry.local_patterns.len())
-        .saturating_add(registry.meta_patterns.len())
-        .saturating_add(registry.call_count_patterns.len())
-        .saturating_add(registry.call_time_patterns.len())
-        .saturating_add(registry.call_memory_patterns.len())
-        .saturating_mul(2);
-    charge(registry_work.saturating_add(function_count.saturating_mul(16)));
+    charge(function_count.saturating_mul(2));
     if registry.meta_patterns.try_reserve(function_count).is_err()
         || registry.patterns.try_reserve(function_count + 1).is_err()
         || registry
@@ -1840,11 +1835,8 @@ pub fn publish_selected_call_pattern_options_if_generation(
             storage_refused: true,
         });
     }
-    let was_calls = registry
-        .patterns
-        .values()
-        .chain(registry.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
+    let was_calls = ordinary_patterns_active(registry);
+    let was_meta = meta_patterns_active(registry);
     let was_count = profile_patterns_have_active(&registry.call_count_patterns);
     let was_time = profile_patterns_have_installed(&registry.call_time_patterns);
     let was_memory = profile_patterns_have_installed(&registry.call_memory_patterns);
@@ -2048,14 +2040,20 @@ pub fn publish_selected_call_pattern_options_if_generation(
             registry.call_memory_patterns.insert(count_key, next);
         }
     }
-    let is_calls = registry
-        .patterns
-        .values()
-        .chain(registry.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
+    let is_calls = if ordinary && enabling && function_count > 0 {
+        true
+    } else {
+        ordinary_patterns_active(registry)
+    };
+    let is_meta = if options.meta && enabling && function_count > 0 {
+        true
+    } else {
+        meta_patterns_active(registry)
+    };
     let is_count = profile_patterns_have_active(&registry.call_count_patterns);
     for (before, after, counter) in [
         (was_calls, is_calls, &vm.sessions_with_patterns),
+        (was_meta, is_meta, &vm.sessions_with_meta_patterns),
         (was_count, is_count, &vm.sessions_with_call_count),
         (
             was_time,
@@ -2134,11 +2132,8 @@ pub fn publish_selected_call_pattern_if_generation(
         });
     }
     let registry = sessions.get_or_default_mut(session_id);
-    let was_active = registry
-        .patterns
-        .values()
-        .chain(registry.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
+    let was_active = ordinary_patterns_active(registry);
+    let is_disabling = matches!(publication, SelectedTracePatternPublication::Disable);
     let value = match publication {
         SelectedTracePatternPublication::Enable => MatchSpecValue::Enable,
         SelectedTracePatternPublication::Program(program) => MatchSpecValue::MatchSpec(program),
@@ -2150,21 +2145,17 @@ pub fn publish_selected_call_pattern_if_generation(
         &mut registry.patterns
     };
     surface.insert(key, value);
-    let is_active = registry
-        .patterns
-        .values()
-        .chain(registry.local_patterns.values())
-        .any(|value| !matches!(value, MatchSpecValue::Disable));
+    let is_active = if is_disabling {
+        ordinary_patterns_active(registry)
+    } else {
+        true
+    };
     match (was_active, is_active) {
         (false, true) => {
             vm.sessions_with_patterns.fetch_add(1, Ordering::Relaxed);
         }
         (true, false) => {
-            let _ = vm.sessions_with_patterns.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |value| Some(value.saturating_sub(1)),
-            );
+            decrement_session_counter(&vm.sessions_with_patterns);
         }
         _ => {}
     }
@@ -3677,10 +3668,17 @@ pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, mod
 /// installs a breakpoint. Mirrors the predicate `trace_session_destroy` uses to
 /// retire the `sessions_with_patterns` fast-path counter.
 fn ordinary_patterns_active(reg: &TraceRegistry) -> bool {
-    reg.patterns
+    reg.local_patterns
         .values()
-        .chain(reg.local_patterns.values())
+        .chain(reg.patterns.values())
         .any(|value| !matches!(value, MatchSpecValue::Disable))
+}
+
+/// Whether `reg` holds an active meta call pattern.
+fn meta_patterns_active(reg: &TraceRegistry) -> bool {
+    reg.meta_patterns
+        .values()
+        .any(|value| !matches!(value.match_spec, MatchSpecValue::Disable))
 }
 
 /// Drop `module`'s keys from one ordinary pattern surface, leaving a

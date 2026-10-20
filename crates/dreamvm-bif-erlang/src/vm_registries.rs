@@ -833,6 +833,11 @@ pub struct VmRegistries {
     /// Read by `call_trace_active` with `Ordering::Relaxed` to skip the full
     /// registry scan in the common case where no pattern has been set.
     pub sessions_with_patterns: AtomicU64,
+    /// Number of sessions that currently have at least one active meta trace pattern.
+    ///
+    /// Meta patterns trigger call tracing regardless of whether the calling process
+    /// has `call` or `silent` trace flags.
+    pub sessions_with_meta_patterns: AtomicU64,
     /// Number of sessions with at least one active call-count pattern.
     ///
     /// Read by selected call admission with `Ordering::Relaxed` to skip
@@ -1706,6 +1711,7 @@ impl VmRegistries {
                     dirty_cpu_schedulers: AtomicUsize::new(1),
                     dirty_cpu_schedulers_online: AtomicUsize::new(1),
                     sessions_with_patterns: AtomicU64::new(0),
+                    sessions_with_meta_patterns: AtomicU64::new(0),
                     sessions_with_call_count: AtomicU64::new(0),
                     sessions_with_call_time: AtomicU64::new(0),
                     sessions_with_call_memory: AtomicU64::new(0),

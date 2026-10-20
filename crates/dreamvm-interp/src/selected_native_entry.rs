@@ -2571,21 +2571,16 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
             return Ok(DispatchStep::Continue);
         };
-        let sessions = vm
-            .trace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let call_routes = sessions.sessions.values().any(|registry| {
-            !registry.meta_patterns.is_empty()
-                || registry
-                    .selected_tracees
-                    .get(&self.process.pid)
-                    .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
-        });
-        let profiles = vm
-            .sessions_with_call_count
+        let has_process_call_flag =
+            (self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS) != 0;
+        let has_independent_patterns = vm
+            .sessions_with_meta_patterns
             .load(std::sync::atomic::Ordering::Relaxed)
             != 0
+            || vm
+                .sessions_with_call_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
             || vm
                 .sessions_with_call_time
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -2594,11 +2589,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
-        drop(sessions);
-        if call_routes
-            || profiles
-            || self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
-        {
+        if has_process_call_flag || has_independent_patterns {
             return Ok(DispatchStep::Continue);
         }
         let generation = self

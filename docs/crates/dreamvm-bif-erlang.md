@@ -2716,7 +2716,10 @@ option parsing, How and cpu_timestamp validation still precede publication;
 this clear does not enable a new event producer or a bulk Port domain.
 Per-session membership and typed destinations reside in
 `SessionMap`; module state and code admission retire after the original owner
-loan.
+loan. Relaxed counters on `VmRegistries` (`sessions_with_patterns`,
+`sessions_with_meta_patterns`, and profiling counters) gate interpreter
+dispatch, allowing untraced calls to bypass trace registry reads without lock
+contention.
 
 Session `erts_internal:trace/4` accepts the `processes` and
 `existing_processes` domains reached by `trace:process/4` with `all` and

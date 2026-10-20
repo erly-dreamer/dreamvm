@@ -13412,6 +13412,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return true;
         }
+        let has_process_call_flag =
+            (self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS) != 0;
+        let has_independent_patterns = vm
+            .sessions_with_meta_patterns
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            || vm
+                .sessions_with_call_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            || vm
+                .sessions_with_call_time
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            || vm
+                .sessions_with_call_memory
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
+        if !has_process_call_flag && !has_independent_patterns {
+            return true;
+        }
         // Meta breakpoints need no tracee flags, so inspect the canonical rows.
         let sessions = vm
             .trace
@@ -13433,13 +13454,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             );
             return true;
         }
-        let has_routes = sessions.sessions.values().any(|registry| {
-            !registry.meta_patterns.is_empty()
-                || registry
-                    .selected_tracees
-                    .get(&self.process.pid)
-                    .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
-        });
+        let has_routes = (vm
+            .sessions_with_meta_patterns
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0)
+            || (has_process_call_flag
+                && sessions.sessions.values().any(|registry| {
+                    registry
+                        .selected_tracees
+                        .get(&self.process.pid)
+                        .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
+                }));
         !has_routes
             && vm
                 .sessions_with_call_count
