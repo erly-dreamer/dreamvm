@@ -18,8 +18,8 @@ fn is_integer_cost_is_1() {
 }
 
 #[test]
-fn is_integer_3_cost_is_2() {
-    assert_eq!(find_bif("is_integer", 3).cost_model.constant(), Some(2));
+fn is_integer_3_cost_is_1() {
+    assert_eq!(find_bif("is_integer", 3).cost_model.constant(), Some(1));
 }
 
 #[test]

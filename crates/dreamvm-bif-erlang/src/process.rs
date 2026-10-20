@@ -2086,7 +2086,7 @@ fn selected_relationship<'call>(
     module = "erlang",
     name = "link",
     arity = 1,
-    cost = 2,
+    cost = 1,
     wants_process = true
 )]
 fn bif_link_1_selected<'call>(
@@ -2120,7 +2120,7 @@ fn bif_link_2_selected<'call>(
     module = "erlang",
     name = "unlink",
     arity = 1,
-    cost = 2,
+    cost = 1,
     wants_process = true
 )]
 fn bif_unlink_1_selected<'call>(
@@ -2386,7 +2386,7 @@ fn selected_monitor_target(
     module = "erlang",
     name = "monitor",
     arity = 2,
-    cost = 3,
+    cost = 1,
     wants_process = true
 )]
 fn bif_monitor_2_selected<'call>(
@@ -2413,7 +2413,7 @@ fn bif_monitor_2_selected<'call>(
     module = "erlang",
     name = "monitor",
     arity = 3,
-    cost = 3,
+    cost = 1,
     wants_process = true
 )]
 fn bif_monitor_3_selected<'call>(
@@ -2632,7 +2632,7 @@ fn selected_demonitor<'call>(
     module = "erlang",
     name = "demonitor",
     arity = 1,
-    cost = 2,
+    cost = 1,
     wants_process = true
 )]
 fn bif_demonitor_1_selected<'call>(
@@ -2657,7 +2657,7 @@ fn bif_demonitor_1_selected<'call>(
     module = "erlang",
     name = "demonitor",
     arity = 2,
-    cost = 2,
+    cost = 1,
     wants_process = true
 )]
 fn bif_demonitor_2_selected<'call>(

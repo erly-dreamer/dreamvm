@@ -1738,6 +1738,18 @@ therefore have one compile-time authority. `ProcessBifCtx` needs no policy
 field, and its unconditional cross-crate layout remains unchanged across
 interpreter and scheduler feature combinations.
 
+Canonical dynamic apply and BIF body reduction accounting mirrors OTP:
+`apply/2`, `apply/3`, `call_fun`, and `call_fun2` charge one reduction at the
+call edge, and non-yielding BIF bodies audited across bitwise operations, type
+guards, atomics/counters, and process lifecycle operations are ordinary canonical
+light BIFs with no extra body `BUMP_REDS` in OTP. They configure the standard
+`cost = 1` entry baseline. When reached via an authored direct `call_ext` or
+`call_ext_only` instruction, external call body normalization
+(`owns_call_entry_baseline` / `external_call_body_cost`) normalizes this baseline
+to zero additional body reductions, avoiding double billing the call edge, while
+variable `apply/3` and `call_fun` invocations charge their exact marginal work
+differentially locked in `dream_reduction_model_diff`.
+
 The send family has an explicit split cost matching OTP: the Send instruction
 or direct external call costs one ordinary reduction; recording mode and
 indirect export entry omit that debit. A successful `do_send` also

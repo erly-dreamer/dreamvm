@@ -535,7 +535,16 @@ OTP's `erts/emulator/beam/erl_process_dict.c` owns no such reduction bump.
 The resident commit still charges that exact declaration once, independently
 of instruction entry and allocation or GC work. `put/2` and `erase/1` use
 OTP's heavy-BIF export entry; other dictionary calls retain their original
-light-BIF or inline entry behavior.
+light-BIF or inline entry behavior. The canonical apply and BIF body reduction
+audit qualifies non-yielding BIF bodies across bitwise operations (`band/2`,
+`bor/2`, `bxor/2`, `bnot/1`, `bsl/2`, `bsr/2`), type guards (`is_integer/3`),
+atomics/counters (`erts_internal:atomics_new/2`, `counters:new/2`), and process
+operations (`is_process_alive/1`, `whereis/1`, `group_leader/0,2`, `link/1`,
+`unlink/1`, `monitor/2,3`, `demonitor/1,2`). These are ordinary canonical light
+BIFs with no extra body `BUMP_REDS` in OTP: their `cost = 1` entry baseline is
+normalized to `0` additional body reductions via `owns_call_entry_baseline` and
+`external_call_body_cost`, differentially locked against OTP 29.0.5 under
+`dream_reduction_model_diff`.
 
 The no-probe dynamic-tracing propagation pair is also lexical in the selected
 composition. `erlang:dt_spread_tag/1` accepts `true` or `false` and returns the

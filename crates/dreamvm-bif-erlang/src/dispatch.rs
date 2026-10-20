@@ -1202,22 +1202,25 @@ impl BifTable {
         let entry = self.entry_view(bif)?;
         if entry.module != "erlang"
             || entry.arity != 2
-            || entry.cost_model.constant() != Some(2)
             || entry.resolved_cost_provenance != ResolvedBifCostProvenance::SourceExplicit
         {
             return None;
         }
-        let (operator, callback): (&'static str, dreamvm_bif_traits::BifFn) = match entry.function {
-            "+" => ("+", crate::arith::bif_add_selected_shim),
-            "-" => ("-", crate::arith::bif_sub_selected_shim),
-            "*" => ("*", crate::arith::bif_mul_selected_shim),
-            "div" => ("div", crate::arith::bif_div_selected_shim),
-            "rem" => ("rem", crate::arith::bif_rem_selected_shim),
-            "band" => ("band", crate::bitwise::bif_band_selected_shim),
-            "bor" => ("bor", crate::bitwise::bif_bor_selected_shim),
-            "bxor" => ("bxor", crate::bitwise::bif_bxor_selected_shim),
-            _ => return None,
-        };
+        let (operator, callback, expected_cost): (&'static str, dreamvm_bif_traits::BifFn, u32) =
+            match entry.function {
+                "+" => ("+", crate::arith::bif_add_selected_shim, 2),
+                "-" => ("-", crate::arith::bif_sub_selected_shim, 2),
+                "*" => ("*", crate::arith::bif_mul_selected_shim, 2),
+                "div" => ("div", crate::arith::bif_div_selected_shim, 2),
+                "rem" => ("rem", crate::arith::bif_rem_selected_shim, 2),
+                "band" => ("band", crate::bitwise::bif_band_selected_shim, 1),
+                "bor" => ("bor", crate::bitwise::bif_bor_selected_shim, 1),
+                "bxor" => ("bxor", crate::bitwise::bif_bxor_selected_shim, 1),
+                _ => return None,
+            };
+        if entry.cost_model.constant() != Some(expected_cost) {
+            return None;
+        }
         std::ptr::fn_addr_eq(entry.func, callback).then_some(operator)
     }
 

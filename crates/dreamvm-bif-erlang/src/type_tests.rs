@@ -968,7 +968,7 @@ pub fn bif_is_bitstring_selected<'call>(
 /// directly, so arbitrary-precision integers are never copied into an owned
 /// compatibility representation.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 1)]
 pub fn bif_is_integer_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

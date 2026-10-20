@@ -65,7 +65,7 @@ fn left_shift_width_fits(value: &NumBigInt, amount: u64) -> bool {
 /// `big_band`. The destination owns normalization back to a small integer when
 /// the result permits it.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 1)]
 pub fn bif_band_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -175,7 +175,7 @@ fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> 
 /// OTP's `big_bor`, and OR cannot produce a value wider than its widest valid
 /// operand.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 1)]
 pub fn bif_bor_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -266,7 +266,7 @@ enum SelectedBorOperands {
 /// projected. This preserves OTP's badarith admission order without copying a
 /// valid bignum when the other operand is invalid.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 1)]
 pub fn bif_bxor_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -360,7 +360,7 @@ enum SelectedBxorOperands {
 /// projected. `num_bigint` then applies the same infinite two's-complement law
 /// as OTP's `big_bnot`, and the destination owns canonical result construction.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 1)]
 pub fn bif_bnot_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -451,7 +451,7 @@ enum SelectedBnotOperand {
 /// rules even when DREAM stores the numeric value inline. A nonzero effective
 /// left shift is checked against `BIG_ARITY_MAX` before the result is built.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bsl", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bsl", arity = 2, cost = 1)]
 pub fn bif_bsl_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -650,7 +650,7 @@ enum SelectedShiftPlan {
 /// rules even when DREAM stores the numeric value inline. A nonzero effective
 /// left shift is checked against `BIG_ARITY_MAX` before the result is built.
 
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bsr", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bsr", arity = 2, cost = 1)]
 pub fn bif_bsr_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

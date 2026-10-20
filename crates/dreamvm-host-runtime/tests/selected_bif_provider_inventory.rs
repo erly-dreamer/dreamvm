@@ -497,7 +497,7 @@ fn selected_is_function_arity_is_public_stateless_cost_one_provider() {
 }
 
 #[test]
-fn selected_is_integer_range_is_public_stateless_cost_two_provider() {
+fn selected_is_integer_range_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let is_integer = table
         .lookup("erlang", "is_integer", 3)
@@ -509,7 +509,7 @@ fn selected_is_integer_range_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(is_integer.index()))
         .expect("inspect selected erlang:is_integer/3 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
@@ -562,7 +562,7 @@ fn selected_unary_minus_is_public_stateless_cost_two_provider() {
 }
 
 #[test]
-fn selected_bnot_is_public_stateless_cost_two_provider() {
+fn selected_bnot_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let bnot = table
         .lookup("erlang", "bnot", 1)
@@ -574,12 +574,12 @@ fn selected_bnot_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bnot.index()))
         .expect("inspect selected erlang:bnot/1 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
-fn selected_band_is_public_stateless_cost_two_provider() {
+fn selected_band_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let band = table
         .lookup("erlang", "band", 2)
@@ -591,12 +591,12 @@ fn selected_band_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(band.index()))
         .expect("inspect selected erlang:band/2 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
-fn selected_bor_is_public_stateless_cost_two_provider() {
+fn selected_bor_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let bor = table
         .lookup("erlang", "bor", 2)
@@ -608,12 +608,12 @@ fn selected_bor_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bor.index()))
         .expect("inspect selected erlang:bor/2 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
-fn selected_bsl_is_public_stateless_cost_two_provider() {
+fn selected_bsl_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let bsl = table
         .lookup("erlang", "bsl", 2)
@@ -625,12 +625,12 @@ fn selected_bsl_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bsl.index()))
         .expect("inspect selected erlang:bsl/2 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
-fn selected_bsr_is_public_stateless_cost_two_provider() {
+fn selected_bsr_is_public_stateless_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let bsr = table
         .lookup("erlang", "bsr", 2)
@@ -642,12 +642,12 @@ fn selected_bsr_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bsr.index()))
         .expect("inspect selected erlang:bsr/2 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 
 #[test]
-fn selected_bxor_is_public_stateless_base_cost_two_provider() {
+fn selected_bxor_is_public_stateless_base_cost_one_provider() {
     let table = dreamvm::build_bif_table();
     let bxor = table
         .lookup("erlang", "bxor", 2)
@@ -659,7 +659,7 @@ fn selected_bxor_is_public_stateless_base_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bxor.index()))
         .expect("inspect selected erlang:bxor/2 registration");
-    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, BifVisibility::Public);
 }
 

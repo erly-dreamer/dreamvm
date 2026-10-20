@@ -56,7 +56,7 @@ fn integer(
 
 /// `atomics.erl` encodes options before calling this internal allocator.
 /// OTP's C BIF reads only bit zero and accepts other nonnegative bits.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "atomics_new", arity = 2, cost = 2)]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "atomics_new", arity = 2, cost = 1)]
 pub fn bif_erts_internal_atomics_new_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

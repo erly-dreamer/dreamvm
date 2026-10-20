@@ -659,3 +659,141 @@ fn loaded_literal_move_costs_match_otp() {
 fn loaded_literal_move_saved_costs_match_otp() {
     check_literal_move_costs(true);
 }
+
+const AUDITED_BIF_PROBE: &str = r#"-module(audited_bif_probe).
+-export([main/0, loop_band/3, loop_alive/4, loop_whereis/3, loop_gl/3, loop_mon1/5, loop_mon2/5, loop_link/5]).
+
+measure(F) ->
+    Parent = self(),
+    spawn(fun() ->
+        Pid = self(),
+        {reductions, B} = process_info(Pid, reductions),
+        _ = F(Pid),
+        {reductions, A} = process_info(Pid, reductions),
+        Parent ! (A - B)
+    end),
+    receive D -> D end.
+
+slope(Loop, N) ->
+    measure(fun(Pid) -> Loop(2 * N, Pid) end) - measure(fun(Pid) -> Loop(N, Pid) end).
+
+report(Name, Loop, N) ->
+    io:format("~-10s-> ~p~n", [Name, slope(Loop, N)]).
+
+loop_band(0, _M, _F) -> ok;
+loop_band(I, M, F) ->
+    _ = apply(M, F, [I, 255]),
+    loop_band(I - 1, M, F).
+
+loop_alive(0, _M, _F, _Pid) -> ok;
+loop_alive(I, M, F, Pid) ->
+    _ = apply(M, F, [Pid]),
+    loop_alive(I - 1, M, F, Pid).
+
+loop_whereis(0, _M, _F) -> ok;
+loop_whereis(I, M, F) ->
+    _ = apply(M, F, [init]),
+    loop_whereis(I - 1, M, F).
+
+loop_gl(0, _M, _F) -> ok;
+loop_gl(I, M, F) ->
+    _ = apply(M, F, []),
+    loop_gl(I - 1, M, F).
+
+loop_mon1(0, _M, _Mon, _Demon, _Pid) -> ok;
+loop_mon1(I, M, Mon, Demon, Pid) ->
+    Ref = apply(M, Mon, [process, Pid]),
+    _ = apply(M, Demon, [Ref]),
+    loop_mon1(I - 1, M, Mon, Demon, Pid).
+
+loop_mon2(0, _M, _Mon, _Demon, _Pid) -> ok;
+loop_mon2(I, M, Mon, Demon, Pid) ->
+    Ref = apply(M, Mon, [process, Pid]),
+    _ = apply(M, Demon, [Ref, [info]]),
+    loop_mon2(I - 1, M, Mon, Demon, Pid).
+
+loop_link(0, _M, _Link, _Unlink, _Pid) -> ok;
+loop_link(I, M, Link, Unlink, Pid) ->
+    _ = apply(M, Link, [Pid]),
+    _ = apply(M, Unlink, [Pid]),
+    loop_link(I - 1, M, Link, Unlink, Pid).
+
+main() ->
+    N = 1000,
+    report("band", fun(I, _Pid) -> loop_band(I, erlang, 'band') end, N),
+    report("alive", fun(I, Pid) -> loop_alive(I, erlang, is_process_alive, Pid) end, N),
+    report("whereis", fun(I, _Pid) -> loop_whereis(I, erlang, whereis) end, N),
+    report("grouplead", fun(I, _Pid) -> loop_gl(I, erlang, group_leader) end, N),
+    report("monitor1", fun(I, Pid) -> loop_mon1(I, erlang, monitor, demonitor, Pid) end, N),
+    report("monitor2", fun(I, Pid) -> loop_mon2(I, erlang, monitor, demonitor, Pid) end, N),
+    report("link", fun(I, Pid) -> loop_link(I, erlang, link, unlink, Pid) end, N),
+    halt(0).
+"#;
+
+#[test]
+fn audited_bif_body_costs_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("audited-bif-reductions");
+    let erlc = otp_root.join("bin/erlc");
+    support::erlc(&erlc, &dir, &[("audited_bif_probe", AUDITED_BIF_PROBE)]);
+
+    let mut otp_cmd = Command::new(otp_root.join("bin/erl"));
+    let otp_out = otp_cmd
+        .args(["-noshell", "-pa"])
+        .arg(&*dir)
+        .args(["-eval", "audited_bif_probe:main(), halt(0)."])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("run OTP erl");
+    let oracle = format!(
+        "{}{}",
+        String::from_utf8_lossy(&otp_out.stdout),
+        String::from_utf8_lossy(&otp_out.stderr)
+    );
+    let oracle_rows = support::verdicts(&oracle, "->");
+
+    let mut dream_cmd = Command::new(support::dream_bin());
+    dream_cmd.arg("erl");
+    let dream_out = dream_cmd
+        .args(["-noshell", "-pa"])
+        .arg(&*dir)
+        .args(["-eval", "audited_bif_probe:main(), halt(0)."])
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("run dreamvm erl");
+    let dream = format!(
+        "{}{}",
+        String::from_utf8_lossy(&dream_out.stdout),
+        String::from_utf8_lossy(&dream_out.stderr)
+    );
+    let dream_rows = support::verdicts(&dream, "->");
+
+    let expected = [
+        "band",
+        "alive",
+        "whereis",
+        "grouplead",
+        "monitor1",
+        "monitor2",
+        "link",
+    ];
+    let tolerance = i64::from(N / 50);
+    let mut wrong = Vec::new();
+    for label in expected {
+        let stock = read_slope(&oracle_rows, label);
+        let actual = read_slope(&dream_rows, label);
+        if (actual - stock).abs() > tolerance {
+            wrong.push(format!("{label}: OTP {stock}, DREAM {actual}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "audited BIF body cost differences: {wrong:#?}\nDREAM:\n{dream}\nOTP:\n{oracle}"
+    );
+}
