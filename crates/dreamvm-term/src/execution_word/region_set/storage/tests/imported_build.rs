@@ -3138,7 +3138,9 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
                 let word = qualified.descriptor.child(qualified.offset).unwrap();
                 first_owner
                     .validate_owner_term_word(word)
-                    .unwrap_or_else(|error| panic!("child {index} {role:?} {word:?}: {error:?}"));
+                    .unwrap_or_else(|error| {
+                        panic!("child {index} offset {} {word:?}: {error:?}", role.offset())
+                    });
             }
         }
     }
@@ -6927,48 +6929,47 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
 fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
     for external_first in [false, true] {
         let domain = Domain::new();
-        let fragments = HamtFragmentDomain::new(&domain.vm);
-        let binary = fragments.leased_binary_root(
-            BinaryStorage::ordinary(Arc::from(vec![7; 1024])),
-            ObjectKind::Binary,
-            8192,
-            0,
-        );
-        let distinct = fragments.leased_binary_root(
-            BinaryStorage::ordinary(Arc::from(vec![7; 1024])),
-            ObjectKind::Binary,
-            8192,
-            0,
-        );
+        // Activated roles belong to one admitted original backing. The two
+        // equal binaries have distinct loci; repeated field roles name only
+        // the first locus through the qualified shared-cohort constructor.
+        let image = domain
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&EtfTerm::Binary(vec![7; 1024])),
+                    ModuleLiteralInput::etf(&EtfTerm::Binary(vec![7; 1024])),
+                ],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let (_, shared) = prepare_module_literal_batch(&image, &[0, 1], &domain.lease)
+            .into_module_literal_batch_parts();
+        let source = shared
+            .into_vec()
+            .pop()
+            .unwrap()
+            .into_nonmoving_copy_source();
+        let root = source.resolve_root(0).unwrap();
+        let distinct = source.resolve_root(1).unwrap();
+        let field = |root| {
+            crate::execution_word::persistent_map_store::module_literal_fragment_persistent_root(
+                &source, root,
+            )
+            .unwrap()
+        };
+        let binary = field(root);
         let mut pairs = vec![
-            (persistent_small(0), binary),
-            (persistent_small(1), persistent_small(1)),
-            (persistent_small(2), distinct),
+            (persistent_small(0), field(root)),
+            (persistent_small(1), field(root)),
+            (persistent_small(2), field(distinct)),
         ];
         pairs.extend((3..40).map(|value| (persistent_small(value), persistent_small(value))));
-        let store =
-            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap();
-        let binary = store
-            .materialize_resident_copy_rows()
-            .unwrap()
-            .into_iter()
-            .find_map(|(_, key, value)| match key {
-                PersistentMapPairRoot::Inline(key) if key.as_small() == Some(0) => {
-                    let PersistentMapPairRoot::Fragment(root) = value else {
-                        panic!("binary field must retain its original root")
-                    };
-                    Some(PersistentRoot::from_owned_semantic_fragment(root))
-                }
-                _ => None,
-            })
-            .unwrap();
-        // Join the second field through the production cohort point-update
-        // authority, rather than mislabeling repeated roots as independent.
-        let (store, release) = store
-            .persistent_term_put_cohort(persistent_small(1), binary.clone())
-            .unwrap();
-        drop(release);
-        let edge = PersistentNestedStoreEdge::from_shared(Arc::new(store));
+        let store = crate::execution_word::persistent_map_store::build_module_literal_hamt_store(
+            &source, pairs,
+        )
+        .unwrap();
+        let edge = PersistentNestedStoreEdge::from_shared(store);
         let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
         let map = fragment
             .into_owned_roots()
