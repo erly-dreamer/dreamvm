@@ -368,32 +368,35 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
             );
         }
     }
-    for (function, offset) in [("encode_nested_literal", 8), ("encode_updated_nested_literal", 10)] {
-    for (index, options) in [
-        Term::Nil,
-        Term::List {
-            elements: vec![Term::Atom(erly_symbols::Atom::known("deterministic"))],
-            tail: Box::new(Term::Nil),
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (encoded, _) = run_fixture(function, &[options]);
-        let Term::Tuple(fields) = &encoded else {
-            panic!("nested roundtrip result");
-        };
-        assert_boolean(&fields[1], true);
-        if index == 1 {
-            assert_eq!(fields[0], elements[offset + index]);
+    for (function, offset) in [
+        ("encode_nested_literal", 8),
+        ("encode_updated_nested_literal", 10),
+    ] {
+        for (index, options) in [
+            Term::Nil,
+            Term::List {
+                elements: vec![Term::Atom(erly_symbols::Atom::known("deterministic"))],
+                tail: Box::new(Term::Nil),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (encoded, _) = run_fixture(function, &[options]);
+            let Term::Tuple(fields) = &encoded else {
+                panic!("nested roundtrip result");
+            };
+            assert_boolean(&fields[1], true);
+            if index == 1 {
+                assert_eq!(fields[0], elements[offset + index]);
+            }
+            let Term::Binary(wire) = &fields[0] else {
+                panic!("nested ETF bytes");
+            };
+            assert!(
+                matches!(&erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64)
+            );
         }
-        let Term::Binary(wire) = &fields[0] else {
-            panic!("nested ETF bytes");
-        };
-        assert!(
-            matches!(&erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64)
-        );
-    }
     }
 }
 
