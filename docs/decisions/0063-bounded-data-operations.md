@@ -299,17 +299,25 @@ Minor prepares independent new young storage, the complete writable inventory,
 young-only forwarding and scan state, cold-child rewrites and retirement
 storage before mutation. Commit initializes only the old tail, rewrites young
 cold children and roots, then publishes the new young buffers and geometry
-once. Existing old buffers and cold payloads are neither moved nor read.
+once. Existing old object words and cold payload children are neither moved
+nor read.
 Cold indices and generations remain stable; the young membership index lets
 Minor stop at old references before projecting their records. Dead young
 payloads enter contained retirement and vacant slots advance generation.
 Minor creates no new cold record, so cold-vector growth remains an ordinary
 admission operation after lexical loans end.
 
-The zero-old law includes qualification, admission, accounting, validation and
-retirement preparation, not only evacuation. Those paths consume committed
-geometry and young indices instead of full-directory validation, old
-reachability censuses or whole-source retirement plans. Safe containers retain
+The law forbidding old graph traversal includes qualification, admission,
+accounting, validation and retirement preparation, not only evacuation. Those paths
+consume committed geometry and young indices instead of full-directory
+validation, old reachability censuses or whole-source retirement plans.
+Each reached coordinate still checks exact starts, kind and slot generation
+before stopping at old storage. These shallow metadata reads are bounded by
+the supplied roots and reached young fields; they do not traverse old object
+words or children. Current inert words carry no validity certificate that
+would justify removing the existing exact-locus rejection. Preserve that
+boundary without a second root registry, and count its metadata work
+separately from graph traversal. Safe containers retain
 allocation provenance and deallocation authority. Full and Hibernate preserve
 their complete-root replacement and rollback law through the same safe owner.
 The cut includes every constructor, reader, builder, import, segment,
@@ -365,8 +373,10 @@ The implementation lands with:
 - counter laws on real fixtures: zero yielding slices, root admissions,
   seen-set insertions and reductions per relation; zero collections and
   growths while fenced; zero root-slab entries per encoded or decoded value;
-  zero continuations for in-budget scans; zero old words and old cold slots
-  visited per minor collection; zero heap words copied per literal use;
+  zero continuations for in-budget scans; zero old object words and cold
+  payload children visited per minor collection, with shallow metadata checks
+  bounded by roots and reached young fields; zero heap words copied per
+  literal use;
 - pinned-OTP differentials for `heap_size`, `total_heap_size`,
   `garbage_collection`, `garbage_collection_info`, collection counts,
   reductions and `context_switches` across minor, major, `fullsweep_after`,

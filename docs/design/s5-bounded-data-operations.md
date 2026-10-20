@@ -1009,10 +1009,11 @@ commit (infallible):
 
 - **Provenance.** Direct decoding yields an address candidate. Compare it to
   the independently owned young and old ranges; derive the accessed value
-  from the matched live buffer and checked index. A Minor stops at old-range
-  membership without reading its word or start metadata. Exact-start checks
-  and forwarding apply to young objects. General lexical reads continue to
-  check starts in the actual matched space. No integer reconstructs a pointer.
+  from the matched live buffer and checked index. Every reached coordinate
+  retains exact-start and kind validation; cold coordinates retain their
+  slot generation and kind checks. A Minor stops at a validated old reference
+  without reading its object words or children. Only young objects need
+  forwarding. No integer reconstructs a pointer.
 - **Rollback.** Preparation leaves source buffers, roots, slot generations,
   epochs and geometry unchanged. Prepared buffers and typed values own their
   initialized contents and retire on refusal. No raw uninitialized-storage
@@ -1028,13 +1029,23 @@ commit (infallible):
   current full-directory `LiveB5Source::open`, old reachability census,
   `literal_reachability_marks`, whole-source retirement-plan construction or
   post-copy full retrace. Their Minor consumers use the already committed
-  owner geometry and young index. Diagnostic validation inside Minor is also
-  young-only; the independent full-graph property oracle stays test code.
+  owner geometry and young index. Shallow metadata qualification is bounded
+  by the supplied roots and reached young fields, never old population. The
+  independent full-graph property oracle stays test code.
 - **Publication.** Prepare every clock successor and writable root slot
   before commit. The same owner and complete inventory publish all rewritten
   roots with the new geometry; segment qualification is invalidated normally.
   Old prefixes retain their allocations, addresses and contents. Normal
   allocation failure cannot select a different collection kind.
+
+The work bound is the supplied root inventory plus the live young graph.
+Current `RegionSetRootAdmissionView::admit` and `LiveB5Source::direct_coordinate`
+reject interior, vacant and wrong-kind direct references. An inert
+`ExecutionWord` carries no earlier exact-locus certificate that lets collection
+skip those checks. Retaining their bounded metadata reads preserves this
+boundary without another root registry or producer protocol. Zero old graph
+work does not mean zero old start or slot-metadata reads. Counter laws must
+report that qualification separately from object-word and child traversal.
 
 #### 3.4.3 Cold slots
 
@@ -1463,9 +1474,10 @@ Landed first at today's values, tightened per commit:
   admitted arguments; zero collections, growths and heap imports while fenced;
   one claim per `binary_to_term`; one reservation per split result;
 - prefix: zero continuations and zero slot exits for inputs within the budget;
-- minor: zero old words and zero `Old` cold slots visited; words copied equal
-  to live young words; zero replacement allocations when old capacity
-  suffices;
+- minor: zero old object words or cold payload children visited; shallow
+  start and slot-metadata checks bounded by roots and reached young fields;
+  words copied equal to live young words; zero replacement allocations when
+  old capacity suffices;
 - literal: zero heap words copied per literal operand use; zero literal-area
   words traced; one slot per (process, area).
 
@@ -1535,8 +1547,11 @@ for shared subgraphs) against the pre-collection detachment, the hash of old
 words and old start bytes is unchanged by every minor, and every young
 slot satisfies 3.4.3. Retain a real old-to-old graph while forcing young
 growth, post-peak shrink and repeated Minor with the same nonempty old block.
-Assert unchanged old allocations and zero old word, start and cold-record
-visits across preparation, commit and accounting. Include off-heap unread
+Assert unchanged old allocations and zero old object-word and cold-child
+visits across preparation, commit and accounting. Count shallow start and
+slot-metadata checks separately, bounded by roots and young fields. Reject
+interior, vacant, wrong-kind and stale-generation old roots without mutation.
+Include off-heap unread
 growth, shared roots, both queue-mode transitions and receive after repeated
 collections. A missed old-to-young edge shows as
 a dangling or changed root after a minor. The oracle is test scaffolding and
@@ -1701,8 +1716,9 @@ Major followed by replacement relocation. Neither requires preserving Minor.
 16. **perf(runtime)!: preserve old storage through every admitted Minor.**
     Young-only preparation and commit, exact physical-old bound, unread suffix
     and actual queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
-    8.6. Laws: zero old word, start and cold-record visits, stable old storage
-    through independent young growth. Files: term collector; gc
+    8.6. Laws: zero old object-word and cold-child visits, bounded shallow
+    coordinate checks, stable old storage through independent young growth.
+    Files: term collector; gc
     `heap/collection.rs`; scheduler queue-mode conversion and root-range
     consumers, including native homes; slot traversal scratch. This and the
     safe-owner change form one integrated production candidate.
@@ -1793,9 +1809,10 @@ attribution did not cover.
   does not speed.
 - **Rooting codec frames more cheaply.** The protocol, not the root slab's
   constant, is the cost; OTP's answer is the fence.
-- **A separate old-space allocation.** B5 already lays out the old section;
-  the cost was replacement, not placement. A split would amend ADR 0049's
-  single-allocation law for no measured need.
+- **Retaining coallocation with finite young headroom.** Young growth changes
+  the old section's offset even if the base address stays fixed. Reordering
+  sections only postpones that limit. Neither preserves old addresses for
+  every Minor admitted by OTP's independently sized young and old blocks.
 - **Sliding compaction of the young section in place.** Three passes over the
   young region and a forwarding table, against one Cheney pass and a reusable
   scratch the size of OTP's new young heap.
