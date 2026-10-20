@@ -1,6 +1,9 @@
 use core::convert::Infallible;
 
-use dreamvm_term::{OwnedTerm, OwnedTermCohort, VmIdentityDomain, VmIdentityRuntimeOwner};
+use dreamvm_term::{
+    OwnedTerm, OwnedTermCohort, RegionSetIncomingMessageAllocation, VmIdentityDomain,
+    VmIdentityRuntimeOwner,
+};
 
 use super::*;
 
@@ -270,5 +273,66 @@ fn guarded_batch_survives_admission_and_scratch_rejection_then_moves_once() {
             ]
         }),
         [Some(17), Some(29)]
+    );
+}
+
+#[test]
+fn bare_float_off_heap_incoming_message_reports_fragment_words() {
+    let vm = VmIdentityDomain::new();
+    let runtime = VmIdentityRuntimeOwner::new(vm);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut source_heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let number = builder.float(42.5)?;
+        builder.select_result(number)
+    })
+    .unwrap();
+    let mut float_word = source_heap.with_term_scope(|scope| scope.nil());
+    source_heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut float_word);
+    });
+
+    let owned_float = source_heap
+        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, float_word))
+        .unwrap();
+
+    let mut target_heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut outputs = target_heap.with_term_scope(|scope| [scope.nil()]);
+    let mut batch = Some(vec![owned_float]);
+
+    let commit = target_heap.with_term_scope(|mut scope| {
+        let installer = scope
+            .prepare_guarded_owned_term_import_batch_install(
+                &lease,
+                &mut batch,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!("floats resolve no atoms") },
+                &mut outputs,
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .expect("the installer prepares");
+        installer
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)))
+            .install_import_batch()
+            .unwrap()
+    });
+
+    assert!(commit.report.placed_in_fragment);
+    assert!(commit.fragment_words > 0);
+    assert_eq!(
+        commit.fragment_words,
+        commit.report.imported_allocation_words
     );
 }

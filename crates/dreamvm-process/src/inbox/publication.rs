@@ -3133,6 +3133,9 @@ impl Inbox {
         } else {
             self.entries.push_back(entry);
         }
+        self.queued_on_heap_fragment_words = self
+            .queued_on_heap_fragment_words
+            .saturating_add(fragment_words);
         let final_state = credit.final_state;
         credit.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -4076,11 +4079,18 @@ impl Inbox {
                 {
                     token.admit_seq_trace_destination(service);
                 }
+                let fragment_words = match &entry {
+                    InboxEntry::Message { fragment_words, .. } => *fragment_words,
+                    _ => 0,
+                };
                 if priority {
                     self.priority_messages.push_back(entry);
                 } else {
                     self.entries.push_back(entry);
                 }
+                self.queued_on_heap_fragment_words = self
+                    .queued_on_heap_fragment_words
+                    .saturating_add(fragment_words);
                 let final_state = credit.final_state;
                 credit.reservation.finish();
                 final_state

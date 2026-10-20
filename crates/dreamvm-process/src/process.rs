@@ -5022,7 +5022,18 @@ impl ProcessAdmission {
     }
 
     pub(crate) fn heap_observation(&self) -> ProcessHeapObservation {
-        ProcessHeapObservation::from_heap(&self.heap)
+        let mut obs = ProcessHeapObservation::from_heap(&self.heap);
+        let inbox_mbuf_words = self
+            .process
+            .inbox
+            .effective_mbuf_words(self.process.flags.message_queue_data_off_heap);
+        obs.gc_info.mbuf_size = obs.gc_info.mbuf_size.max(inbox_mbuf_words);
+        obs.total_heap_size = obs
+            .heap_size
+            .saturating_add(obs.gc_info.old_heap_block_size)
+            .saturating_add(obs.gc_info.mbuf_size);
+        obs.heap_bytes = obs.total_heap_size.saturating_mul(8);
+        obs
     }
 }
 
@@ -5557,10 +5568,18 @@ impl Process {
     ) -> SelectedProcessInfoSnapshot {
         let rare = self.rare_opt();
         let status = self.selected_process_info_status(observed_status);
-        let mbuf_words = heap
-            .young_len
-            .saturating_sub(heap.young_contiguous_len)
-            .max(heap.fragment_words);
+        let inbox_mbuf_words = self
+            .inbox
+            .effective_mbuf_words(self.flags.message_queue_data_off_heap);
+        let observed_mbuf_words = heap.young_len.saturating_sub(heap.young_contiguous_len);
+        let mbuf_words = observed_mbuf_words.max(inbox_mbuf_words);
+        let memory_fragment_words = observed_mbuf_words
+            .max(heap.fragment_words)
+            .max(self.inbox.mbuf_words());
+        let total_heap_size = heap
+            .max_heap_young_limit
+            .saturating_add(heap.max_heap_old_limit)
+            .saturating_add(inbox_mbuf_words);
         SelectedProcessInfoSnapshot {
             pid: self.pid.clone(),
             sensitive: self.flags.sensitive,
@@ -5608,15 +5627,12 @@ impl Process {
             status,
             message_queue_len: self.inbox.message_len(),
             heap_size: heap.max_heap_young_limit,
-            total_heap_size: heap
-                .max_heap_young_limit
-                .saturating_add(heap.max_heap_old_limit)
-                .saturating_add(self.inbox.received_fragment_words()),
+            total_heap_size,
             reductions: self.reductions,
             memory_bytes: heap
                 .young_limit
                 .saturating_add(heap.old_limit)
-                .saturating_add(mbuf_words)
+                .saturating_add(memory_fragment_words)
                 .saturating_mul(core::mem::size_of::<usize>())
                 .saturating_add(self.inbox.message_len().saturating_mul(8)),
             minor_gcs: heap.minor_gcs,
@@ -5644,7 +5660,11 @@ impl Process {
             message_queue_data_off_heap: self.flags.message_queue_data_off_heap,
             parent: self.parent.clone(),
             async_dist: self.flags.async_dist,
-            gc_info: GcInfoSnapshot::from_gc(heap),
+            gc_info: {
+                let mut info = GcInfoSnapshot::from_gc(heap);
+                info.mbuf_size = info.mbuf_size.max(mbuf_words);
+                info
+            },
             binary: Vec::new(),
         }
     }

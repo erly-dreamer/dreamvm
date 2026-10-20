@@ -481,7 +481,6 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.policy.region_set_binary_vheap_base();
-        let fragments_before = self.region.owner().young_fragment_word_len();
         let installed = self
             .region
             .owner_mut()
@@ -497,12 +496,11 @@ impl ProcessTermScope<'_> {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
                 self.policy.settle_region_set_install_report(&commit.report);
                 output_slots.copy_from_slice(&commit.exported_roots);
-                let fragment_words =
-                    if self.region.owner().young_fragment_word_len() > fragments_before {
-                        commit.report.imported_allocation_words
-                    } else {
-                        0
-                    };
+                let fragment_words = if commit.report.placed_in_fragment {
+                    commit.report.imported_allocation_words
+                } else {
+                    0
+                };
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
                     fragment_words,
@@ -956,7 +954,6 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             output_slots,
         } = self;
         let base = inner.heap.policy.region_set_binary_vheap_base();
-        let fragments_before = inner.heap.region.owner().young_fragment_word_len();
         let commit = inner
             .heap
             .region
@@ -967,12 +964,11 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
                 prepared,
                 base,
             )?;
-        let fragment_words =
-            if inner.heap.region.owner().young_fragment_word_len() > fragments_before {
-                commit.report.imported_allocation_words
-            } else {
-                0
-            };
+        let fragment_words = if commit.report.placed_in_fragment {
+            commit.report.imported_allocation_words
+        } else {
+            0
+        };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             inner
                 .roots

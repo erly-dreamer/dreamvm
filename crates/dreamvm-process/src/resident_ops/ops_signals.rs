@@ -78,12 +78,16 @@ impl<'a> ResidentOps<'a> {
         &mut self,
         pid: &Pid,
     ) -> Option<(Vec<crate::PendingIntrospect>, GcInfoSnapshot, u64, bool)> {
-        let gc_info = self.process_heap_observation(pid)?.gc_info;
+        let mut gc_info = self.process_heap_observation(pid)?.gc_info;
         self.write_process(pid, |process| {
             let process = process?;
             if process.pending_introspect_is_empty() {
                 return None;
             }
+            let inbox_mbuf_words = process
+                .inbox
+                .effective_mbuf_words(process.flags.message_queue_data_off_heap);
+            gc_info.mbuf_size = gc_info.mbuf_size.max(inbox_mbuf_words);
             let reductions = process.reductions;
             let sensitive = process.flags.sensitive;
             Some((

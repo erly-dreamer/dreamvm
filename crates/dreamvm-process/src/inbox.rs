@@ -1425,6 +1425,8 @@ pub struct Inbox {
     /// collection: OTP's `mbuf_sz`, which `total_heap_size` includes and which
     /// asks for a collection once it exceeds the free heap.
     received_fragment_words: u32,
+    /// Fragment words of on-heap messages currently waiting in the inbox.
+    queued_on_heap_fragment_words: u32,
     /// Selective receive marker table (OTP parity optimization).
     recv_markers: RecvMarkerTable,
 }
@@ -1481,6 +1483,29 @@ impl Inbox {
         self.received_fragment_words as usize
     }
 
+    /// Total fragment words accounting for mbuf_size (OTP parity):
+    /// received fragment words taken since last collection + queued on-heap fragment words.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn mbuf_words(&self) -> usize {
+        (self.received_fragment_words as usize)
+            .saturating_add(self.queued_on_heap_fragment_words as usize)
+    }
+
+    /// Effective fragment words for mbuf_size (OTP parity):
+    /// When `off_heap` is true, only received fragments count toward mbuf_size while queued
+    /// off-heap fragments remain excluded from the process heap.
+    /// When `off_heap` is false, both received fragments and queued on-heap fragments count.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn effective_mbuf_words(&self, off_heap: bool) -> usize {
+        if off_heap {
+            self.received_fragment_words as usize
+        } else {
+            self.mbuf_words()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_received_fragment_words_for_test(&mut self, words: u32) {
         self.received_fragment_words = words;
@@ -1491,6 +1516,7 @@ impl Inbox {
     #[doc(hidden)]
     pub fn collection_completed(&mut self) {
         self.received_fragment_words = 0;
+        self.queued_on_heap_fragment_words = 0;
         for entry in self
             .priority_messages
             .iter_mut()
@@ -1521,6 +1547,7 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
             received_fragment_words: 0,
+            queued_on_heap_fragment_words: 0,
             recv_markers: RecvMarkerTable::default(),
         }
     }
@@ -2233,6 +2260,9 @@ impl Inbox {
             unreachable!("the committed mailbox-await candidate remains a message")
         };
         self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
+        self.queued_on_heap_fragment_words = self
+            .queued_on_heap_fragment_words
+            .saturating_sub(fragment_words);
         token
     }
 
@@ -2446,6 +2476,9 @@ impl Inbox {
             unreachable!("the committed receive candidate remains a message")
         };
         self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
+        self.queued_on_heap_fragment_words = self
+            .queued_on_heap_fragment_words
+            .saturating_sub(fragment_words);
         token.into_seq_trace_token()
     }
 
@@ -2662,6 +2695,7 @@ impl Inbox {
             signal_floor,
             removals,
             received_fragment_words,
+            queued_on_heap_fragment_words,
             recv_markers,
         } = self;
         let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
@@ -2675,6 +2709,7 @@ impl Inbox {
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
         let _: &mut u32 = received_fragment_words;
+        let _: &mut u32 = queued_on_heap_fragment_words;
         let _: &mut RecvMarkerTable = recv_markers;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
@@ -2750,9 +2785,17 @@ impl Inbox {
                 .priority_messages
                 .remove(index)
                 .expect("the matching priority DOWN remains installed");
-            let InboxEntry::Message { token, .. } = removed else {
+            let InboxEntry::Message {
+                token,
+                fragment_words,
+                ..
+            } = removed
+            else {
                 unreachable!("the matching priority DOWN remains a message")
             };
+            self.queued_on_heap_fragment_words = self
+                .queued_on_heap_fragment_words
+                .saturating_sub(fragment_words);
             self.remove_message_counts(1, message_gc_root_count(&token));
             self.bump_receive_generation()
                 .expect("resident inbox receive generation exhausted");
@@ -2870,9 +2913,17 @@ impl Inbox {
             .zip(prepared.priority_remove)
         {
             if remove {
-                let InboxEntry::Message { token, .. } = entry else {
+                let InboxEntry::Message {
+                    token,
+                    fragment_words,
+                    ..
+                } = entry
+                else {
                     unreachable!("the selected priority lane contains only messages")
                 };
+                self.queued_on_heap_fragment_words = self
+                    .queued_on_heap_fragment_words
+                    .saturating_sub(fragment_words);
                 self.remove_message_counts(1, message_gc_root_count(&token));
                 self.adjust_markers_for_priority_removal(prepared.priority_kept.len());
                 removed += 1;
@@ -2887,9 +2938,17 @@ impl Inbox {
             .zip(prepared.ordinary_remove)
         {
             if remove {
-                let InboxEntry::Message { token, .. } = entry else {
+                let InboxEntry::Message {
+                    token,
+                    fragment_words,
+                    ..
+                } = entry
+                else {
                     unreachable!("a selected flush never removes a signal")
                 };
+                self.queued_on_heap_fragment_words = self
+                    .queued_on_heap_fragment_words
+                    .saturating_sub(fragment_words);
                 self.remove_message_counts(1, message_gc_root_count(&token));
                 self.adjust_markers_for_ordinary_removal(prepared.ordinary_kept.len());
                 removed += 1;
@@ -2937,7 +2996,15 @@ impl Inbox {
     fn remove_entry(&mut self, i: usize) -> InboxEntry {
         let entry = self.entries.remove(i).expect("index in-bounds");
 
-        if let InboxEntry::Message { token, .. } = &entry {
+        if let InboxEntry::Message {
+            token,
+            fragment_words,
+            ..
+        } = &entry
+        {
+            self.queued_on_heap_fragment_words = self
+                .queued_on_heap_fragment_words
+                .saturating_sub(*fragment_words);
             self.remove_message_counts(1, message_gc_root_count(token));
         }
         // Bump the receive generation so a live mailbox-await watermark (a

@@ -405,6 +405,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         imported_young_binary_words: success.imported_binary_vheap.young_words,
                         imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                        placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
                 })
@@ -517,6 +518,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: binary_vheap_base.old_binary_words,
                         imported_young_binary_words: 0,
                         imported_young_binary_leases: 0,
+                        placed_in_fragment: false,
                     },
                     retirement_incident: false,
                 })
@@ -578,6 +580,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: binary_vheap_base.old_binary_words,
                         imported_young_binary_words: 0,
                         imported_young_binary_leases: 0,
+                        placed_in_fragment: false,
                     },
                     retirement_incident: false,
                 })
@@ -1446,6 +1449,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: binary_base.old_binary_words,
                         imported_young_binary_words: 0,
                         imported_young_binary_leases: 0,
+                        placed_in_fragment: false,
                     },
                     retirement_incident,
                 }))
@@ -1880,6 +1884,8 @@ impl RegionSetOwner {
                         replacement_old_binary_words: binary_base.old_binary_words,
                         imported_young_binary_words: 0,
                         imported_young_binary_leases: 0,
+                        placed_in_fragment: matches!(tail.placement, HeapObjectPlacement::Fragment)
+                            && imported_allocation_words > 0,
                     },
                     retirement_incident,
                 }))
@@ -2008,6 +2014,7 @@ impl RegionSetOwner {
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
                     imported_young_binary_words: 0,
                     imported_young_binary_leases: 0,
+                    placed_in_fragment: false,
                 },
                 retirement_incident: false,
             });
@@ -2166,6 +2173,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         imported_young_binary_words: success.imported_binary_vheap.young_words,
                         imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                        placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
                 })
@@ -2428,6 +2436,7 @@ impl RegionSetOwner {
                             replacement_old_binary_words: commit.replacement_old_binary_words,
                             imported_young_binary_words: 0,
                             imported_young_binary_leases: 0,
+                            placed_in_fragment: false,
                         },
                         constructed_objects,
                         constructed_words,
@@ -2474,6 +2483,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         imported_young_binary_words: success.imported_binary_vheap.young_words,
                         imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                        placed_in_fragment: success.placed_in_fragment,
                     },
                     constructed_objects,
                     constructed_words,
@@ -3144,14 +3154,27 @@ impl RegionSetOwner {
                         if map.pair_count.checked_mul(2) != Some(child_count) {
                             return Err(FragmentHeapCopyRejection::Capacity);
                         }
+                        let object =
+                            copy_plan.cold_object_index(source.descriptor.cold_len + ordinal);
                         for (index, field) in map.source_children.iter().copied().enumerate() {
-                            map.destination_children.push(fragment_term_word(
-                                fragment,
-                                copy_plan,
-                                field,
-                                source.base,
-                                &source.direct,
-                            )?);
+                            map.destination_children.push(match object {
+                                Some(object) => fragment_message_field_word(
+                                    fragment,
+                                    copy_plan,
+                                    object,
+                                    index,
+                                    field,
+                                    source.base,
+                                    &source.direct,
+                                )?,
+                                None => fragment_term_word(
+                                    fragment,
+                                    copy_plan,
+                                    field,
+                                    source.base,
+                                    &source.direct,
+                                )?,
+                            });
                             copy_faults.check(
                                 FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
                                     map: ordinal + 1,
@@ -3637,6 +3660,7 @@ impl RegionSetOwner {
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
                     imported_young_binary_words: 0,
                     imported_young_binary_leases: 0,
+                    placed_in_fragment: false,
                 },
                 retirement_incident: false,
             });
@@ -3790,6 +3814,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         imported_young_binary_words: success.imported_binary_vheap.young_words,
                         imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                        placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
                 })
@@ -3874,6 +3899,7 @@ impl RegionSetOwner {
                     replacement_old_binary_words: binary_vheap_base.old_binary_words,
                     imported_young_binary_words: 0,
                     imported_young_binary_leases: 0,
+                    placed_in_fragment: false,
                 },
                 retirement_incident: false,
             });

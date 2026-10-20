@@ -489,12 +489,15 @@ geometry remains a separate obligation.
 
 A message's fragment words join `total_heap_size` only once its receiver takes
 the message, in either queue mode (`erts_save_message_in_proc`). The copy that
-delivers a message reports its fragment words when it lands outside the heap;
-the Inbox keeps them beside the queued entry, adds them to a received counter
-when the entry is removed, and clears the counter and every queued entry at a
-completed collection. `total_heap_size` is the visible young block, the old
-block and that counter. A process whose received counter exceeds its free block (young
-limit less contiguous heap and stack) is due a collection at its next
+delivers a message reports its fragment words when it lands outside the heap
+(including bare references, floats, and cold-only terms placed in message
+fragments via `placed_in_fragment`); the Inbox keeps them beside the queued
+entry, adds them to a received counter when the entry is removed, and clears
+the counter and every queued entry at a completed collection. `mbuf_size`
+reflects both received fragments and queued on-heap fragments via
+`Inbox::mbuf_words()`. `total_heap_size` is the visible young block, the old
+block and `mbuf_words`. A process whose received counter exceeds its free block
+(young limit less contiguous heap and stack) is due a collection at its next
 scheduler boundary. `process_info` reports the BEAM-visible young and old
 blocks, which a minor collection sizes from the semantic young usage, attached
 fragments included, as OTP's `minor_collection` does at

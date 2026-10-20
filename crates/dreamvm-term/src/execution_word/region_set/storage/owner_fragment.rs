@@ -678,6 +678,7 @@ impl RegionSetOwner {
                         replacement_old_binary_words: success.replacement_old_binary_words,
                         imported_young_binary_words: success.imported_binary_vheap.young_words,
                         imported_young_binary_leases: success.imported_binary_vheap.young_leases,
+                        placed_in_fragment: success.placed_in_fragment,
                     },
                     exported_roots: success.exported_roots,
                     retirement_incident: success.retirement_incident.is_some(),
@@ -1063,6 +1064,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
+            placed_in_fragment,
         ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| {
@@ -1080,6 +1082,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
+            placed_in_fragment,
         })
     }
 
@@ -1242,6 +1245,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
+            placed_in_fragment,
         ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
@@ -1257,6 +1261,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
+            placed_in_fragment,
         })
     }
 
@@ -1276,6 +1281,7 @@ impl RegionSetOwner {
         usize,
         usize,
         Option<B5RetirementIncident>,
+        bool,
     ) {
         match prepared {
             PreparedFragmentCopy::Replacement(prepared) => {
@@ -1285,6 +1291,9 @@ impl RegionSetOwner {
                     prepared.retirement,
                     "a validated Fragment copy publishes one handle",
                 );
+                let placed_in_fragment =
+                    matches!(prepared.placement, HeapObjectPlacement::Fragment)
+                        && prepared.imported_allocation_words > 0;
                 (
                     prepared.existing_roots,
                     prepared.exported_roots,
@@ -1293,6 +1302,7 @@ impl RegionSetOwner {
                     prepared.replacement_young_binary_words,
                     prepared.replacement_old_binary_words,
                     incident,
+                    placed_in_fragment,
                 )
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
@@ -1301,6 +1311,9 @@ impl RegionSetOwner {
                     ..prepared.tail
                 };
                 self.commit_prepared_term_tail_with_literal_origins(tail, prepared.literal_origins);
+                let placed_in_fragment =
+                    matches!(prepared.tail.placement, HeapObjectPlacement::Fragment)
+                        && prepared.imported_allocation_words > 0;
                 (
                     original_roots,
                     prepared.exported_roots,
@@ -1309,6 +1322,7 @@ impl RegionSetOwner {
                     prepared.binary_vheap_base.young_binary_words,
                     prepared.binary_vheap_base.old_binary_words,
                     None,
+                    placed_in_fragment,
                 )
             }
             PreparedFragmentCopy::EmptyMapAppend(mut prepared) => {
@@ -1336,6 +1350,7 @@ impl RegionSetOwner {
                     prepared.binary_vheap_base.young_binary_words,
                     prepared.binary_vheap_base.old_binary_words,
                     None,
+                    false,
                 )
             }
         }
@@ -1682,6 +1697,7 @@ impl RegionSetOwner {
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement: source.retirement_plan(),
+                placement: new_placement,
             },
         ))
     }
@@ -3414,6 +3430,7 @@ impl RegionSetOwner {
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement: source.retirement_plan(),
+                placement: new_placement,
             }),
             finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,

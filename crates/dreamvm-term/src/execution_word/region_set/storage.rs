@@ -2179,6 +2179,7 @@ struct FragmentHeapCopySuccess {
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
+    placed_in_fragment: bool,
 }
 
 #[cfg_attr(
@@ -2588,6 +2589,8 @@ pub struct RegionSetFragmentInstallReport {
     /// Newly copied tuple/cons, identity and binary semantic words, excluding
     /// reused coordinates and activated module literals.
     pub imported_allocation_words: usize,
+    /// Whether any imported message words were allocated in a message fragment.
+    pub placed_in_fragment: bool,
 }
 
 /// Irreversible successful Fragment root-batch publication.
@@ -6425,6 +6428,7 @@ struct PreparedFragmentHeapCopy {
     replacement_old_binary_words: usize,
     retirement: B5RetirementPlan,
     imported_allocation_words: usize,
+    placement: HeapObjectPlacement,
 }
 
 enum PreparedFragmentCopy {
@@ -6460,6 +6464,7 @@ struct MultiFragmentHeapCopySuccess {
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
+    placed_in_fragment: bool,
 }
 
 struct MultiFragmentHeapCopyFailure {

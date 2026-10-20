@@ -1077,6 +1077,13 @@ cursor array: reservation records queue watermarks, binding associates the marke
 with an internal reference identity, and activation positions the save pointer at
 the recorded watermark to skip pre-existing messages during selective receives.
 
+Message fragment accounting tracks both received fragment words (fragments of
+messages already consumed by receive, awaiting GC absorption) and queued
+on-heap fragment words (fragments of messages currently queued in the inbox).
+`Inbox::mbuf_words()` reports the sum of both, accurately projecting
+`mbuf_size` and `total_heap_size` across introspection, heap observation, and
+GC info snapshots.
+
 `Inbox::visit_roots_mut` is the mutable root seam for inbox storage. It
 exhaustively destructures the inbox and every entry, visiting each resident
 message, live token label, and term-bearing signal as a typed `ExecutionWord`

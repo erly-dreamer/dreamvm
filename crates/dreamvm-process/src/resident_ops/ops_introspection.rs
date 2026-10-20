@@ -177,9 +177,13 @@ impl<'a> ResidentOps<'a> {
     /// Capture the layer-6 fields combined with live interpreter state.
     #[must_use]
     pub fn execution_snapshot(&self, pid: &Pid) -> Option<ResidentExecutionSnapshot> {
-        let gc_info = self.process_heap_observation(pid)?.gc_info;
+        let mut gc_info = self.process_heap_observation(pid)?.gc_info;
         self.read_process(pid, |process| {
             let process = process?;
+            let inbox_mbuf_words = process
+                .inbox
+                .effective_mbuf_words(process.flags.message_queue_data_off_heap);
+            gc_info.mbuf_size = gc_info.mbuf_size.max(inbox_mbuf_words);
             Some(ResidentExecutionSnapshot {
                 reductions: process.reductions,
                 gc_info,

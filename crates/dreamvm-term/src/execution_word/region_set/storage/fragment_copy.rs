@@ -2861,8 +2861,6 @@ impl FragmentCopyPlan {
         // ordinary occurrences, joined to this transaction like tuple fields.
         let flat_map = |object: &PlannedFragmentObject| -> Option<&PreparedFragmentFlatMap> {
             if source.module_literal_hamt_states().is_some()
-                || source.borrowed_literal_source_origin().is_some()
-                || !source.detached_module_literal_origins().is_empty()
                 || object.root.shape() != FragmentObjectShape::FlatMap
             {
                 return None;
@@ -3022,6 +3020,13 @@ impl FragmentCopyPlan {
                 }
             } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
                 binary.message_extent()?
+            } else if let Some(map) = flat_map(object) {
+                FragmentMessageExtent {
+                    objects: 1,
+                    fields: map.source_children.len(),
+                    descriptors: 1,
+                    ..Default::default()
+                }
             } else if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
                 FragmentMessageExtent {
                     objects: 1,

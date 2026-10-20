@@ -114,11 +114,7 @@ fn dream_identity_messages_match_otp_size_and_placement() {
 
 /// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still
 /// differs from C BEAM, with the placement DREAM gives them and why.
-const KNOWN_GAPS: [(usize, (&str, &str), &str); 1] = [
-    // OTP shares its global empty map and never copies it, so the message fits
-    // the receiver heap. DREAM imports the literal and attaches the message.
-    (40, ("233", "236"), "the literal area"),
-];
+const KNOWN_GAPS: [(usize, (&str, &str), &str); 0] = [];
 
 fn rows(term: &str) -> Vec<Vec<String>> {
     term.trim_start_matches('[')
