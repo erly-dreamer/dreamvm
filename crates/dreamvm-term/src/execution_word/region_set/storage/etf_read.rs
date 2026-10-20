@@ -1344,10 +1344,16 @@ impl RegionSetTermReadLoan<'_> {
                             cursor.phase = MapPhase::Complete;
                             return Ok(None);
                         }
-                        let (key, item) = source
-                            .plan
-                            .borrowed_fragment_map_pair(root, resolved, index)
-                            .map_err(term_ref::map_live_semantic_rejection)?;
+                        // An ownerless Fragment may retain only its original
+                        // pair array after a prepared HAMT retires. That array
+                        // is the physical provider; a canonical semantic
+                        // schedule must not manufacture a different walk.
+                        let physical = root.fragment_root()
+                            .and_then(|root| root.module_literal_map_lineage())
+                            .and_then(|lineage| lineage.flat_order(resolved))
+                            .map_or(Some(index), |order| order.get(index).copied())
+                            .ok_or_else(invalid)?;
+                        let (key, item) = map.pair(physical).ok_or_else(invalid)?;
                         let pair = (
                             capture_fragment_field(value, root, key)?,
                             capture_fragment_field(value, root, item)?,

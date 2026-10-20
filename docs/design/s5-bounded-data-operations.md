@@ -693,7 +693,10 @@ original route hashes, using exact key comparison only for a hash collision.
 Physical Store checkpoints remain distinct from ordinary flat-lineage
 snapshots and rejoin through the same explicit physical view. An activated
 Fragment map borrows its already published Store from the original semantic
-forest; canonical semantic schedules do not become physical traversal order.
+forest. If that HAMT has retired and only the immutable Fragment pair array
+remains, the array is the current provider, including its already published
+flat loader order where present. Canonical semantic schedules do not become
+physical traversal order, and the encoder retains no retired HAMT graph.
 Only `deterministic` sorts retained raw pairs with the synchronous relation
 consumer, under the same fence rather than a resident map snapshot. Flat-map
 sort work is charged when OTP uses its real encoding context; the existing

@@ -7184,3 +7184,26 @@ fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
         owner.close();
     }
 }
+
+
+#[test]
+fn etf_raw_ownerless_fragment_map_keeps_original_array_order() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let pairs = (0..64).rev().map(|key| (key, key+1000)).collect::<Vec<_>>();
+    let shared = fragments.sealed_hamt_map(&pairs).0.into_shared().unwrap();
+    let fragment = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();
+    let store = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), vec![(persistent_small(0), fragment)]).unwrap());
+    let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+    owner.with_owner_term_read_loan(|reader| {
+        let outer = reader.etf_encode_source(external_word(1)).unwrap();
+        let (_, nested) = reader.etf_encode_map_next(&outer, &mut RegionSetEtfEncodeMapCursor::default()).unwrap().unwrap();
+        let mut cursor = RegionSetEtfEncodeMapCursor::default();
+        let mut actual = Vec::new();
+        while let Some((key, _)) = reader.etf_encode_map_next(&nested, &mut cursor).unwrap() {
+            actual.push(reader.etf_encode_small(&key).unwrap().unwrap());
+        }
+        assert_eq!(actual, pairs.iter().map(|(key, _)| *key).collect::<Vec<_>>());
+    });
+    owner.close();
+}

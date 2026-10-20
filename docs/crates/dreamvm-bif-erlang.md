@@ -1074,7 +1074,9 @@ The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
 Ordinary map encoding follows flat key-array order or reverse physical HAMT
 traversal. Disjoint resident and retained HAMT providers merge by their
-original routes. The `deterministic` option alone sorts map keys, including
+original routes. A Fragment whose retained storage is a pair array emits
+that original array order, without reconstructing a retired HAMT. The
+`deterministic` option alone sorts map keys, including
 flat maps, and retains the pinned OTP sort work across real yields.
 Ordinary HAMT bytes follow the current runtime's physical key routes and are
 not a cross-runtime representation guarantee. Use `deterministic` when the
