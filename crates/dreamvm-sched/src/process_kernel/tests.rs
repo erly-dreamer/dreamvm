@@ -1141,7 +1141,7 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
             let ack = seat
                 .publish(body, activation)
                 .unwrap_or_else(|_| panic!("actual target body installation"));
-            let address = target.observe(&target_pid).unwrap().unwrap();
+            let address = ack.address();
             target
                 .finish_installed_arrival_claim(address, &mut migration)
                 .unwrap();
@@ -1186,12 +1186,11 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                     .unwrap_or_else(|(error, _, _)| {
                         panic!("original source inverse needs no allocation: {error:?}")
                     });
-                kernel
+                let address = kernel
                     .residents
                     .restore_migration(source, body, &restoration)
                     .unwrap_or_else(|_| panic!("original source slot"));
                 restoration.publish();
-                let address = kernel.residents.observe(&pid).unwrap().unwrap();
                 kernel
                     .residents
                     .finish_installed_arrival_claim(address, &mut migration)

@@ -2674,6 +2674,13 @@ pub(crate) struct ResidentMigrationDestinationAck {
     address: ResidentAddress,
 }
 
+#[cfg(test)]
+impl ResidentMigrationDestinationAck {
+    pub(crate) fn address(&self) -> ResidentAddress {
+        self.address
+    }
+}
+
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedMigrationResidentSeat<'store> {
     seat: PreparedResidentSeat<'store>,
@@ -3985,7 +3992,7 @@ impl ResidentStore {
         body: ResidentBodyOwner,
         restoration: &dreamvm_process::PreparedPidMigrationRestoration<'_>,
     ) -> Result<
-        (),
+        ResidentAddress,
         (
             ResidentSeatError,
             ResidentMigrationSource,
@@ -4018,8 +4025,12 @@ impl ResidentStore {
             Ok(validated) => validated,
             Err(error) => return Err((error, source, body)),
         };
+        let address = ResidentAddress {
+            route: epoch,
+            ..source.address
+        };
         self.reseat_migration_body(source, body, origin, epoch);
-        Ok(())
+        Ok(address)
     }
 
     /// Restore source custody when the directory refused before entering Moving.
@@ -13756,12 +13767,11 @@ mod tests {
         }
         assert!(fixture.store.dequeue().unwrap().is_none());
         let restoration = migration.prepare_source_restoration().unwrap();
-        fixture
+        let restored = fixture
             .store
             .restore_migration(source, body, &restoration)
             .unwrap_or_else(|_| panic!("the original placeholder accepts its body"));
         restoration.publish();
-        let restored = fixture.store.observe(&moving).unwrap().unwrap();
         fixture
             .store
             .finish_installed_arrival_claim(restored, &mut migration)
@@ -13848,7 +13858,7 @@ mod tests {
         let ack = seat
             .publish(body, activation)
             .unwrap_or_else(|_| panic!("the exact target seat publishes the original body"));
-        let address = target.observe(&moving).unwrap().unwrap();
+        let address = ack.address();
         target
             .finish_installed_arrival_claim(address, &mut migration)
             .unwrap();
