@@ -6988,7 +6988,10 @@ mod tests {
             .unwrap();
         let trace_frontier = ready_selector.as_ref().map(|selector| {
             let dreamvm_native_code::NativeSourceLocation::BeamInstruction { offset } =
-                selector.callsite();
+                selector.callsite()
+            else {
+                unreachable!("real BEAM source selector");
+            };
             dreamvm_ir::InstructionSource {
                 function: dreamvm_ir::FunctionSourceIdentity {
                     module: caller.semantic_identity(),
@@ -7520,7 +7523,8 @@ mod tests {
                 result.refused_candidate_retirements = counts.refused_candidate_retirements;
                 result.ready_boundary = ready_probe.as_ref().map(|probe| probe.snapshot());
                 if action == RetainedCallerAction::TraceFrontier {
-                    let sessions = scheduler.vm_registries().trace.read().unwrap();
+                    let vm = scheduler.vm_registries();
+                    let sessions = vm.trace.read().unwrap();
                     result.traced_callee_calls = sessions
                         .get(dreamvm_trace::registry::SESSION_DEFAULT)
                         .and_then(|registry| {
