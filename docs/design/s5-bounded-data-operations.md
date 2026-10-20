@@ -1265,21 +1265,68 @@ insufficient: post-Major literal copies enter Old while older ordinary nodes
 remain Young. Zero-charge rope branches need the same Old stopping rule as
 charged nodes, because one branch can hide arbitrarily many old entries.
 
+The proposed collection trace needs an actual mixed-node workspace.
+Today's `B5Reachability` marks only direct objects and cold slots; the
+`origin_allocations` set visits complete overlay `physical_events`, which
+expose identities/borrowed entries, not age-qualified owning node handles.
+`initialize_relocated_descriptors` then creates a separate topology rewrite
+memo. None supplies the proposed Young-only node discovery or Arc extraction.
+Replace those collector map-walk states with one fallible workspace owned by
+`PreparedB5CollectionTrace` and consumed by `finish_stopped_collection_trace`.
+Its pending work contains execution words or typed mixed-map edges, and it
+retains the direct/young-slot mark and forwarding work for the same trace.
+
+The proposed private kernel API is
+`project_collection_edge(source_loan, edge, mode)`. For Minor it returns
+`Old`, `Literal(anchor)` or a borrowed Young-node view, checking owner, kind
+and Fresh/Survivor/Old metadata before any child/body projection. Old stops
+there; a literal edge keeps its complete cohort through the anchor without
+entering source nodes. Only the Young view exposes indexed children
+through `child(index)` and an opaque `original_handle()` cloned from the
+actual head, bitmap, collision, Entry or rope `Arc`. A collision exposes its
+rope root, and each rope view exposes at most its fixed fanout. No pointer
+identity reconstructs an Arc, `physical_events` walk or whole-Store census
+supplies this interface. Full/release use the same API to expose the source
+bodies their copy purpose permits, including qualified original literal nodes.
+
+One collection-local map memo indexes qualified owner/kind/Arc identity to a
+visit/forwarding row holding that exact original handle, placement, planned
+age and output handle. Minor inserts only reached Young nodes. Reserve the
+row/index/pending capacity fallibly before recording a first visit; reuses
+return its existing row and do not descend again. Every map root and graft
+feeds this same memo. Young Entry fields enqueue their qualified origin-pair
+words into the same word work, with one semantic pair charge. Drain ordinary
+roots first, then extend the same state with unread roots, so shared nodes
+retain ordinary placement. Workspace growth depends on admitted roots and
+discovered Young work, never Old population. It is empty at trace creation
+and is not a retained address registry or a second topology.
+
+`finish_stopped_collection_trace` revalidates the original owner/epoch and
+quiescent-root contract, then uses these rows for node forwarding, age changes
+and promotion selection. Its map-edge work dispatches through the proposed
+projection; word work keeps the same direct/young-slot forwarding state.
+Minor keeps original node Arcs and stable origin slots; Full/release use
+destination handles in the same memo with their
+allowed complete traversal and the source keys of 3.5.1. Do not restart map
+discovery or create a second rewrite memo. Deferred traces retain only owned
+handles and planning state, never borrowed node views; refusal leaves source
+metadata unchanged. Candidate output handles are cleared under contained
+cleanup before returning the source visit rows and deferred trace for retry.
+
 The stable boxed core retains one private chain of promoted-node chunks.
-During fallible preparation, the existing young traversal/mark memo selects
-each newly promoted original owned `Arc` once, including zero-charge rope
-nodes. An initialized allocator-aware member slice and chunk header are
-prepared with the existing safe `BuildVec`/exact-box primitives and
-`allocator_api2::Box::try_new_in`, retaining the process allocation origin.
-The prepared chunk has no previous link.
-Commit prepends it by moving the former head into that link in O(1), before
-any source young topology can retire. Previous chunks are never traversed,
-grown, copied or replaced during Minor. Empty promotion needs no chunk.
-Refusal drops only prepared clones and leaves ages, old custody and geometry
-unchanged. This is retention, not an allocator, lookup index, root inventory
-or second topology; it consumes no packed cold slots. A private cold record
-per node is rejected because the current cold-directory cap includes private
-records and would reduce admitted map limits.
+Fallible preparation takes each row whose planned age becomes Old once,
+including zero-charge rope nodes, and clones its original owning handle into
+an initialized allocator-aware slice. The existing safe BuildVec/exact-box
+primitives and `allocator_api2::Box::try_new_in` prepare the member storage
+and header with the process allocation origin. The new chunk has no previous
+link. Commit prepends it in O(1) and applies the planned node ages before any
+source young topology retires. Previous chunks are never traversed, grown,
+copied or replaced during Minor; empty promotion needs no chunk. Refusal
+retires only prepared candidate outputs/clones through contained cleanup,
+leaving source ages, old custody and geometry unchanged. The memo/workspace
+retires after commit or request abandonment, not as hidden work in a later
+Minor. Custody is neither roots nor a lookup index and consumes no packed
+slots; a private cold record per node would reduce admitted map limits.
 
 This custody closes the case where a fresh head is the sole parent of a
 promoted interior: a later young-head drop cannot become that Old node's last

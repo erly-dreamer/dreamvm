@@ -360,15 +360,28 @@ owner-qualified Fresh/Survivor/Old metadata. Original literal nodes stay
 unstamped. A birth cutoff cannot classify new literal copies into Old after
 Major while older ordinary survivors remain Young.
 
+The proposed `PreparedB5CollectionTrace` owns one fallible mixed word/node
+visit and forwarding workspace. Current direct/cold marks, complete physical
+events and the separate overlay rewrite memo do not provide it. The kernel
+must project each reached edge under the owner loan as Old, a literal anchor
+or a Young-node view before reading children. Only Young views expose bounded
+indexed children and exact original opaque Arc handles, including rope nodes.
+One memo shared by all roots/grafts records each Young identity, placement,
+planned age and forwarding handle; origin-pair words join the same pending
+work. Ordinary roots precede unread roots. Finish/retry revalidates source
+identity and quiescence and consumes this same state without rediscovery.
+No whole-Store census or second address registry supplies these operations.
+
 The stable core owns one retention chain of original promoted-node Arcs.
-Fallible preparation builds a new initialized chunk from the already visited
-young promotions. Commit prepends it in O(1) before young source retirement;
-Minor never scans, grows or copies earlier chunks. Refusal retains the source
-chain and ages. This prevents a dead young head or rope from last-dropping an
-Old interior. It consumes no packed slots, unlike a record per node, and is
-neither roots nor lookup/topology authority. Whole-owner transactions carry
-it on growth/refusal/transfer. Full, release and exit detach it in O(1) and
-drain it iteratively under contained retirement after loans, before release
+Fallible chunk preparation selects newly promoted handles from those memo
+rows. Commit prepends the initialized chunk and applies planned ages before
+young source retirement; Minor never scans, grows or copies earlier chunks.
+Refusal retires only candidates/clones and retains source ages, custody and
+deferred trace. This prevents a dead young head or rope from last-dropping an
+Old interior. Custody consumes no packed slots and is neither roots nor
+lookup/topology authority. Whole-owner transactions carry it on growth,
+refusal and transfer. Full, release and exit detach it in O(1) and drain it
+iteratively under contained retirement after loans, before release
 acknowledgement. Literal anchors keep each referenced area cohort Old with
 its Old node. Young dead-slot reclamation is separate, explicit work; hidden
 all-cold retirement prevalidation is forbidden during Minor.
