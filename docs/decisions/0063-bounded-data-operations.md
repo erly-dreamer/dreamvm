@@ -139,6 +139,17 @@ does the exact heap and holder arm the fence before relinquishing their
 exclusive borrow. Zero-work setup is not a trap. A first-slice completion
 remains unfenced.
 
+A real size/encoding-work trap exhausts that invocation's actual remaining
+`fcalls`, matching OTP's `RETURN_STATE` and `BUMP_ALL_REDS(p)`
+(`external.c:2466-2474`). General completion instead charges actual
+`(initial_reds - reds) / TERM_TO_BINARY_LOOP_FACTOR` work; preserve the
+small-simple fast path's explicit one-reduction debit. Setup transitions and
+host-buffer chunks are not semantic traps. Retention or restoration after a
+paid trap preserves its progress and paid receipt. Output-install retries
+retain owned output and the settled charge, without re-encoding or billing
+the invocation's whole budget again. The existing resume/result states and
+accounting owner carry this distinction, not a new protocol variant.
+
 The heap policy owns exclusion. The existing resident yielding holder keeps
 its claim, including while its body is taken out. Reuse the holder's
 nonwrapping generation and qualify the exact weak heap publication; serial

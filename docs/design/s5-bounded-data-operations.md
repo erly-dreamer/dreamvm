@@ -610,9 +610,19 @@ uses `ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`
 do not seed a continuation with an arbitrary fixed quantum or use the
 process's cumulative reductions as remaining work. A first slice invoked
 directly through `NativeCall` must receive the same original call budget,
-rather than a constant in the seed. Charge completed work once through the
-existing yielding step/accounting path. Small host-buffer chunks may remain
-implementation details inside that budget; they do not each imply a trap.
+rather than a constant in the seed.
+
+Distinguish a real encoding-work trap from completion. OTP's `RETURN_STATE`
+uses `BUMP_ALL_REDS(p)` (`external.c:2466-2474`): when size or encode work
+actually traps, exhaust that invocation's actual remaining `fcalls` once.
+On general size/encode completion, charge its actual
+`(initial_reds - reds) / TERM_TO_BINARY_LOOP_FACTOR` work
+(`external.c:2574`). Keep the small-simple fast path's explicit one-reduction
+debit (`external.c:2524-2535`), rather than applying the general formula to
+it. Settle through the existing yielding step/accounting path, preserving
+the original call debit. Setup transitions and host-buffer chunks are
+implementation progress within this budget, not semantic traps entitled to
+consume a fresh whole budget.
 
 A fenced continuation's frames hold `ExecutionWord`s and integer cursors, no
 `YieldingRootId`. Its seed admits the BIF arguments once into the root slab, as
@@ -630,6 +640,13 @@ word and cursor, end the read loan, then explicitly lift the fence. The
 ordinary result/exception installer may now collect under its complete root
 inventory. Installation refusal retains that output state and the original
 argument roots, never a stale raw-word state or an encoder to replay.
+Retaining or restoring a continuation after a paid work trap preserves its
+existing progress and paid receipt; it cannot bill that invocation's whole
+budget again. Output/install retries retain the current owned output and its
+settled encoding charge. They neither re-encode nor masquerade as another
+encoding-work trap. Use the existing resume and output/result states to
+preserve these receipts, without another protocol variant or accounting
+authority.
 Already accepted GC, purge and literal-copy work stays in its original
 holders, runs before the next ordinary instruction and replies only after its
 real completion. Do not leave a deferred `PendingGc::SystemTask` on the normal
@@ -667,9 +684,12 @@ cursor. `MapDrain` and `MapEmit` with their map snapshots, `ListScan` and its
 deleted for this consumer. List sizing and byte eligibility retain a source
 word, tail cursor and count, then emit from the unmoved list; they need no
 per-head root vector. Other rooted BIFs keep their own current slab/snapshot
-consumers. Reductions use OTP's loop factor (`TERM_TO_BINARY_LOOP_FACTOR =
-32`, `erts/emulator/beam/dist.h:250`) and actual completed size/encode work;
-changing storage does not authorize a new debit or fixed slice charge.
+consumers. General completion uses OTP's loop factor
+(`TERM_TO_BINARY_LOOP_FACTOR = 32`, `erts/emulator/beam/dist.h:250`); a real
+encoding-work trap consumes the invocation's remaining budget as specified
+in section 3.2.3. Preserve the small-simple debit and already-paid progress
+across retention or output retries. Changing storage does not authorize a
+new debit or fixed slice charge.
 
 `term_to_iovec` needs the whole terminal boundary. Its current whole-binary
 optimization keeps one root per scattered source, and `EncodeIovecBuild`
