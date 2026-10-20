@@ -12281,12 +12281,15 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
                 );
                 assert_eq!(
                     scheduler.kernel.with_resident(&actor, |process| {
-                        !process.has_deferred_monitor_down(&reference)
-                            && !process
+                        (
+                            process.has_deferred_monitor_down(&reference),
+                            process
                                 .rare_opt()
-                                .is_some_and(|rare| rare.monitors_out.contains_key(&reference))
+                                .is_some_and(|rare| rare.monitors_out.contains_key(&reference)),
+                        )
                     }),
-                    Some(true)
+                    Some((false, false)),
+                    "the exact original deferred source and origin both retire"
                 );
                 assert!(scheduler.kernel.test_deliver_owned_message(
                     &actor,
