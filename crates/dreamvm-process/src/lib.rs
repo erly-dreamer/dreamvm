@@ -331,7 +331,7 @@ pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
 
 #[doc(hidden)]
-pub use resident_ops::FittingOwnerLocalSend;
+pub use resident_ops::{FittingOwnerLocalSend, FittingOwnerLocalSendTarget};
 #[doc(hidden)]
 pub use resident_ops::ProcessTermContext;
 

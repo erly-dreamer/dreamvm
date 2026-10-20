@@ -37,6 +37,13 @@ struct Run {
 }
 
 fn run_probe(entry: &str, args: &[i64]) -> Run {
+    run_checked_probe(
+        "inline_effect_probes", entry, args,
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+    )
+}
+
+fn run_checked_probe(module_name: &str, entry: &str, args: &[i64], expected: erly_etf::Term) -> Run {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
@@ -45,8 +52,15 @@ fn run_probe(entry: &str, args: &[i64]) -> Run {
     let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
     let scheduler = &mut schedulers[0];
     let table = scheduler.arc_environment().bifs.bif_table.clone();
+    if module_name == "eep76_priority_msg_test" {
+        for dependency in ["otp/erlang", "otp/erts_internal"] {
+            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(dependency)).unwrap();
+            let lowered = lower(&repr, table.as_ref()).unwrap();
+            scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
+        }
+    }
     let repr =
-        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("inline_effect_probes"))
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(module_name))
             .expect("parse the effect probes");
     let module = lower(&repr, table.as_ref()).expect("lower the effect probes");
     let module = scheduler
@@ -75,7 +89,7 @@ fn run_probe(entry: &str, args: &[i64]) -> Run {
         match step {
             RunResult::Exited(exited, _, value) if exited == pid => {
                 let value = dreamvm_etf::owned_to_etf(value).expect("probe result exports");
-                assert_eq!(value, erly_etf::Term::Atom(erly_symbols::Atom::known("ok")));
+                assert_eq!(value, expected);
                 finished = true;
                 break;
             }
@@ -293,4 +307,55 @@ fn a_gen_call_round_trip_settles_each_effect_once() {
             mallocs: 235.0,
         },
     );
+}
+
+#[test]
+fn distinct_peer_gen_call_alias_replies_publish_in_dispatcher() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let run = run_probe("gen_calls", &[40]);
+            assert!(run.counts.fitting_alias_sends_published > 0,
+                "real alias replies use the fitting consumer: {:?}", run.counts);
+            assert!(run.counts.stops_of("SelectedSendRequested") < 40,
+                "accepted alias replies avoid owning send settlement: {:?}", run.counts);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn self_alias_replies_keep_owning_signal_order() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let run = run_probe("alias_replies", &[20]);
+            assert_eq!(run.counts.fitting_alias_sends_published, 0);
+            assert!(run.counts.stops_of("SelectedSendRequested") >= 20,
+                "self aliases retain owning settlement: {:?}", run.counts);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn fitting_alias_signals_preserve_receiver_priority_and_fifo() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let expected = erly_etf::Term::List {
+                elements: ["p1", "p2", "p3", "n1", "n2", "n3"].into_iter()
+                    .map(|name| erly_etf::Term::Atom(erly_symbols::Atom::known(name)))
+                    .collect(),
+                tail: Box::new(erly_etf::Term::Nil),
+            };
+            let run = run_checked_probe("eep76_priority_msg_test", "across", &[], expected);
+            assert!(run.counts.fitting_alias_sends_published > 0,
+                "the ordered receiver consumes a Dispatcher-published AliasMsg: {:?}", run.counts);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -20365,7 +20365,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::SelectedSendRequested { request });
             }
             match &holder.target {
-                SelectedSendTarget::Pid(pid) => (pid, holder.policy.priority),
+                SelectedSendTarget::Pid(pid) => (
+                    dreamvm_process::FittingOwnerLocalSendTarget::Pid(pid),
+                    holder.policy.priority,
+                ),
+                SelectedSendTarget::Alias(alias) => (
+                    dreamvm_process::FittingOwnerLocalSendTarget::Alias(alias),
+                    holder.policy.priority,
+                ),
                 _ => return Err(InterpError::SelectedSendRequested { request }),
             }
         };

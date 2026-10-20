@@ -298,12 +298,22 @@ pub enum FittingOwnerLocalSend {
     PublishedStop,
 }
 
+/// Authored destination lent to the original slot's fitting send consumer.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum FittingOwnerLocalSendTarget<'a> {
+    /// A direct process identity.
+    Pid(&'a Pid),
+    /// An alias whose conversion remains ordered with receiver signals.
+    Alias(&'a DreamRef),
+}
+
 #[doc(hidden)]
 pub type FittingOwnerLocalSendCallback<'call, C> = dyn FnMut(
         &mut C,
         &mut dreamvm_gc::ProcessTermScope<'_>,
         &Pid,
-        &Pid,
+        FittingOwnerLocalSendTarget<'_>,
         ExecutionWord,
         bool,
     ) -> FittingOwnerLocalSend
@@ -372,7 +382,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         &mut self,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,
         sender: &Pid,
-        target: &Pid,
+        target: FittingOwnerLocalSendTarget<'_>,
         message: ExecutionWord,
         priority: bool,
     ) -> FittingOwnerLocalSend {

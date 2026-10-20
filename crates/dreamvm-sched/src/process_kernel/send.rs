@@ -397,7 +397,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     context: &mut ResidentCallbackContext<'_, '_>,
     source: &mut dreamvm_gc::ProcessTermScope<'_>,
     sender: &DreamPid,
-    target: &DreamPid,
+    destination: dreamvm_process::FittingOwnerLocalSendTarget<'_>,
     message: dreamvm_term::ExecutionWord,
     priority: bool,
     hosts: &mut HostAttachmentStore,
@@ -406,8 +406,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     retained: &mut Option<PreparedRunningProcessBifContainment>,
 ) -> dreamvm_process::FittingOwnerLocalSend {
     use dreamvm_process::FittingOwnerLocalSend as Outcome;
-    if sender == target
-        || retained
+    if retained
             .as_ref()
             .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
     {
@@ -426,6 +425,26 @@ pub(crate) fn try_dispatcher_owner_local_send(
     }
     if context.residents.take_self_signal_drain() {
         context.residents.request_self_signal_drain();
+        return Outcome::Miss;
+    }
+    let alias_owner;
+    let (target, alias, priority) = match destination {
+        dreamvm_process::FittingOwnerLocalSendTarget::Pid(pid) => (pid, None, priority),
+        dreamvm_process::FittingOwnerLocalSendTarget::Alias(alias) => {
+            // Channel, dead and external aliases retain their original owning
+            // destination consumer. Local alias identity and priority are
+            // rechecked by the receiver's ordered AliasMsg signal fold.
+            if alias.local_parts(context.state.identity_domain()).is_none() {
+                return Outcome::Miss;
+            }
+            let Some(owner) = context.state.resolve_alias(alias) else {
+                return Outcome::Miss;
+            };
+            alias_owner = owner;
+            (&alias_owner, Some(alias), priority && context.state.is_priority_alias(alias))
+        }
+    };
+    if target == sender {
         return Outcome::Miss;
     }
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
@@ -454,25 +473,118 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let containment = retained
         .as_mut()
         .expect("the dispatcher prepared containment");
-    match commit_owner_local_send_copy(
-        context,
-        containment,
-        source,
-        route,
-        priority,
-        message,
-        sender,
-        vm,
-        target,
-        action,
-    ) {
+    let outcome = if let Some(alias) = alias {
+        commit_owner_local_alias_copy(
+            context, containment, source, route, alias, priority, message,
+            sender, target, action,
+        )
+    } else {
+        commit_owner_local_send_copy(
+            context, containment, source, route, priority, message,
+            sender, vm, target, action,
+        )
+    };
+    match outcome {
         Ok(_) => Outcome::Miss,
         Err(()) if containment.terminal.holder_drop_panic.is_none() => {
             #[cfg(feature = "test-observability")]
-            crate::effect_counters::record_fitting_send_publication();
+            {
+                crate::effect_counters::record_fitting_send_publication();
+                if alias.is_some() {
+                    crate::effect_counters::record_fitting_alias_publication();
+                }
+            }
             Outcome::Published
         }
         Err(()) => Outcome::PublishedStop,
+    }
+}
+
+// Publish the original AliasMsg through the same guarded peer transaction
+// for Dispatcher admission and owning settlement. Alias conversion remains
+// with the receiver's signal Action.
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_owner_local_alias_copy(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    containment: &mut PreparedRunningProcessBifContainment,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    route: dreamvm_process::PreparedResidentDeliveryRoute,
+    alias: &DreamRef,
+    priority: bool,
+    message: dreamvm_term::ExecutionWord,
+    sender: &DreamPid,
+    target_pid: DreamPid,
+    action: PreparedPendingResident,
+) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+    let lease = context.state.term_domain_lease();
+    let mut published = false;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = context.residents.with_stopped_send_peer_terms(
+            &target_pid,
+            action,
+            |peer, mut target, stopped_stack_words, ready| {
+                let Some(stack_words) = stopped_stack_words else {
+                    return (false, false);
+                };
+                let incoming = target.incoming_message_allocation(
+                    !peer.flags.message_queue_data_off_heap,
+                    stack_words,
+                );
+                if !ready {
+                    return (false, false);
+                }
+                let accepted = peer
+                    .with_empty_owner_local_arrival_frontier(|peer| {
+                        let prepared = peer
+                            .inbox
+                            .prepare_owner_local_alias_signal(
+                                alias.clone(),
+                                dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                                priority,
+                            )
+                            .ok()?;
+                        target
+                            .with_prepared_resident_message_copy(
+                                source,
+                                lease,
+                                &[message],
+                                incoming,
+                                |copy| {
+                                    let copy = copy?;
+                                    let built = copy.commit().ok()?;
+                                    published = true;
+                                    if prepared.publish(built).is_err() {
+                                        unreachable!(
+                                            "one qualified alias copy fills its original signal"
+                                        );
+                                    }
+                                    Some(true)
+                                },
+                            )
+                            .ok()
+                            .flatten()
+                    })
+                    .unwrap_or(false);
+                // The same Action still owns alias conversion and its wake.
+                (accepted, false)
+            },
+        );
+        if published {
+            context.residents.commit_pending(action);
+        }
+        drop(result);
+    }));
+    match outcome {
+        Ok(()) if published => Err(()),
+        Ok(()) => Ok(route),
+        Err(incident) => {
+            if published {
+                context.residents.commit_pending(action);
+            }
+            containment.terminal.holder_drop_panic = Some(incident);
+            Err(())
+        }
     }
 }
 

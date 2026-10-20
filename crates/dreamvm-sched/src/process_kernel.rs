@@ -278,7 +278,7 @@ pub(crate) use root_authority::{
 };
 #[cfg(feature = "beam")]
 pub(crate) use send::{
-    PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_send_copy,
+    PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy, commit_owner_local_send_copy,
     prepare_selected_send_destination_in, prepare_send_postpublication_containment,
     retire_selected_device_apply_attempt, rust_host_selected_send_fatal_exit,
     selected_send_noconnect_short_circuit, try_dispatcher_owner_local_send,
@@ -2213,76 +2213,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if target_pid == self.process().pid {
             return Ok(route);
         }
-        let lease = self.context.state.term_domain_lease();
         let sender = self.process().pid.clone();
-        let mut published = false;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = self.context.residents.with_stopped_send_peer_terms(
-                &target_pid,
-                action,
-                |peer, mut target, stopped_stack_words, ready| {
-                    let Some(stack_words) = stopped_stack_words else {
-                        return (false, false);
-                    };
-                    let incoming = target.incoming_message_allocation(
-                        !peer.flags.message_queue_data_off_heap,
-                        stack_words,
-                    );
-                    if !ready {
-                        return (false, false);
-                    }
-                    let accepted = peer
-                        .with_empty_owner_local_arrival_frontier(|peer| {
-                            let prepared = peer
-                                .inbox
-                                .prepare_owner_local_alias_signal(
-                                    alias.clone(),
-                                    dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
-                                    priority,
-                                )
-                                .ok()?;
-                            target
-                                .with_prepared_resident_message_copy(
-                                    source,
-                                    lease,
-                                    &[message],
-                                    incoming,
-                                    |copy| {
-                                        let copy = copy?;
-                                        let built = copy.commit().ok()?;
-                                        published = true;
-                                        if prepared.publish(built).is_err() {
-                                            unreachable!(
-                                                "one qualified alias copy fills its original signal"
-                                            );
-                                        }
-                                        Some(true)
-                                    },
-                                )
-                                .ok()
-                                .flatten()
-                        })
-                        .unwrap_or(false);
-                    // The same Action still owns alias conversion and its wake.
-                    (accepted, false)
-                },
-            );
-            if published {
-                self.context.residents.commit_pending(action);
-            }
-            drop(result);
-        }));
-        match outcome {
-            Ok(()) if published => Err(()),
-            Ok(()) => Ok(route),
-            Err(incident) => {
-                if published {
-                    self.context.residents.commit_pending(action);
-                }
-                containment.terminal.holder_drop_panic = Some(incident);
-                Err(())
-            }
-        }
+        commit_owner_local_alias_copy(
+            &mut self.context,
+            containment,
+            source,
+            route,
+            alias,
+            priority,
+            message,
+            &sender,
+            target_pid,
+            action,
+        )
     }
 
     fn advance_running_send_filter(

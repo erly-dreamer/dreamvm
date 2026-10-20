@@ -8,7 +8,7 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn try_fitting_owner_local_send(
         &mut self,
-        target: &Pid,
+        target: FittingOwnerLocalSendTarget<'_>,
         message: ExecutionWord,
         priority: bool,
     ) -> FittingOwnerLocalSend {

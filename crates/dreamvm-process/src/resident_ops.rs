@@ -94,7 +94,7 @@ use backend::ResidentSemanticBackend;
 pub use backend::ResidentSemanticCallbacks;
 use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
-    CurrentResident, FittingOwnerLocalSend, ResidentCallbackBackend, ResidentCallbacks,
+    CurrentResident, FittingOwnerLocalSend, FittingOwnerLocalSendTarget, ResidentCallbackBackend, ResidentCallbacks,
 };
 mod custody;
 mod ops_relationships;
@@ -180,7 +180,7 @@ trait ResidentBackend: ResidentSemanticBackend {
         &mut self,
         _source: &mut dreamvm_gc::ProcessTermScope<'_>,
         _sender: &Pid,
-        _target: &Pid,
+        _target: FittingOwnerLocalSendTarget<'_>,
         _message: ExecutionWord,
         _priority: bool,
     ) -> FittingOwnerLocalSend {

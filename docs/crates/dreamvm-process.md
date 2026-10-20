@@ -3000,6 +3000,11 @@ borrowed current heap to that consumer. A miss publishes nothing; it supplies
 no retained receipt or separate source, route, or heap authority. Standalone
 backends retain the owning send boundary. The callback receives the original
 payload and effective priority separately from the interpreter completion word.
+Its borrowed destination distinguishes PID and alias identity without owning
+another route. Only a distinct-peer same-owner alias enters the existing
+AliasMsg transaction; dead, channel, external and self aliases retain their
+original owning consumer. Receiver signal order still decides alias conversion,
+drop and final priority.
 
 ## Borrowed tokenless receive removal
 

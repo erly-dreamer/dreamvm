@@ -261,6 +261,8 @@ pub mod effect_counters {
         pub fitting_send_containment_preparations: u64,
         /// Fitting Dispatcher sends that publish without a caught incident.
         pub fitting_sends_published: u64,
+        /// Alias publications through the fitting Dispatcher consumer.
+        pub fitting_alias_sends_published: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -299,6 +301,10 @@ pub mod effect_counters {
 
     pub(crate) fn record_fitting_send_containment_preparation() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_send_containment_preparations += 1);
+    }
+
+    pub(crate) fn record_fitting_alias_publication() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_alias_sends_published += 1);
     }
 
     pub(crate) fn record_fitting_send_publication() {
