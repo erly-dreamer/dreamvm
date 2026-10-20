@@ -12,7 +12,7 @@ use dreamvm_term::storage_access_observation::{self, StorageAccessCounts};
 use erly_etf::{BigInt, Sign, Term};
 use std::sync::Arc;
 
-fn run_size(term: &Term) -> (Term, StorageAccessCounts) {
+fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts) {
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
@@ -26,8 +26,8 @@ fn run_size(term: &Term) -> (Term, StorageAccessCounts) {
         .unwrap();
     let entry = scheduler
         .prepare_selected_direct_entry(
-            scheduler.atom_table().intern("size").unwrap(),
-            std::slice::from_ref(term),
+            scheduler.atom_table().intern(function).unwrap(),
+            arguments,
         )
         .unwrap();
     let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
@@ -40,14 +40,38 @@ fn run_size(term: &Term) -> (Term, StorageAccessCounts) {
                 let reads = storage_access_observation::snapshot();
                 return (dreamvm_etf::owned_to_etf(value).unwrap(), reads);
             }
-            RunResult::Exception(exited, error) if exited == pid => panic!("sizing: {error:?}"),
+            RunResult::Exception(exited, error) if exited == pid => panic!("{function}: {error:?}"),
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("sizing stopped VM")
+                panic!("{function} stopped VM")
             }
             _ => {}
         }
     }
-    panic!("sizing exceeded its bounded scheduler drive")
+    panic!("{function} exceeded its bounded scheduler drive")
+}
+
+fn run_size(term: &Term) -> (Term, StorageAccessCounts) {
+    run_fixture("size", std::slice::from_ref(term))
+}
+
+fn assert_boolean(term: &Term, expected: bool) {
+    let Term::Atom(atom) = term else { panic!("expected boolean, got {term:?}"); };
+    assert_eq!(atom.as_str(), if expected { "true" } else { "false" });
+}
+
+fn assert_iovec_wire(iovec: &Term, original: &Term) {
+    let Term::List { elements, tail } = iovec else {
+        panic!("expected iovec list, got {iovec:?}");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil);
+    let mut bytes = Vec::new();
+    for element in elements {
+        let Term::Binary(part) = element else {
+            panic!("iovec leaf must be a binary, got {element:?}");
+        };
+        bytes.extend_from_slice(part);
+    }
+    assert_eq!(bytes, erly_etf::encode_with_prefix(original));
 }
 
 fn size_result(width: usize) -> Term {
@@ -100,4 +124,67 @@ fn actual_map_scalar_sizing_covers_persistent_projection_without_payload_reads()
     assert_eq!(size, size_result(erly_etf::encode_with_prefix(&term).len()));
     assert_eq!(reads.etf_binary_chunk_reads, 0);
     assert_eq!(reads.etf_bigint_limb_reads, 32);
+}
+
+#[test]
+fn actual_iovec_scatter_reads_no_payload_and_preserves_original_leaf_across_gc() {
+    for width in [1024, 1_048_576] {
+        let original = Term::Binary(vec![0x5a; width]);
+        let (result, reads) = run_fixture("iovec_identity", std::slice::from_ref(&original));
+        let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+        assert_eq!(fields.len(), 3);
+        assert_boolean(&fields[0], true);
+        assert_boolean(&fields[1], true);
+        assert_iovec_wire(&fields[2], &original);
+        assert_eq!(reads.etf_binary_chunk_reads, 0);
+    }
+}
+
+#[test]
+fn actual_iovec_subbinary_reuses_its_original_descriptor_before_and_after_gc() {
+    let bytes: Vec<u8> = (0..8192).map(|index| index as u8).collect();
+    let expected = Term::Binary(bytes[1..bytes.len() - 1].to_vec());
+    let (result, reads) = run_fixture("iovec_subbinary_identity", &[Term::Binary(bytes)]);
+    let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+    assert_eq!(fields.len(), 3);
+    assert_boolean(&fields[0], true);
+    assert_boolean(&fields[1], true);
+    assert_iovec_wire(&fields[2], &expected);
+    assert_eq!(reads.etf_binary_chunk_reads, 0);
+}
+
+#[test]
+fn actual_iovec_partial_and_unaligned_sources_preserve_wire_geometry() {
+    let bytes = vec![0x5a; 8192];
+    let mut partial = bytes.clone();
+    *partial.last_mut().unwrap() &= 0xf8;
+    let partial = Term::BitBinary(erly_etf::BitBinary::new(partial, 5).unwrap());
+    let (result, reads) = run_fixture("iovec_partial_identity", &[Term::Binary(bytes.clone())]);
+    let Term::Tuple(fields) = result else { panic!("expected identity result"); };
+    assert_eq!(fields.len(), 3);
+    assert_boolean(&fields[0], false);
+    assert_boolean(&fields[1], false);
+    assert_iovec_wire(&fields[2], &partial);
+    assert!(reads.etf_binary_chunk_reads > 0, "partial fallback reads actual payload");
+    let unaligned: Vec<u8> = bytes.windows(2).map(|pair| (pair[0] << 3) | (pair[1] >> 5)).collect();
+    let (result, reads) = run_fixture("iovec_unaligned", &[Term::Binary(bytes)]);
+    assert_iovec_wire(&result, &Term::Binary(unaligned));
+    assert!(reads.etf_binary_chunk_reads > 0, "unaligned fallback reads actual payload");
+}
+
+#[test]
+fn actual_iovec_nested_map_preserves_original_value_and_output_leaf_across_gc() {
+    let term = Term::Map((0..64).map(|key| {
+        let value = if key == 42 { Term::Binary(vec![0x5a; 8192]) }
+            else { Term::SmallInteger(key) };
+        (Term::SmallInteger(key), value)
+    }).collect());
+    let (result, reads) = run_fixture("iovec_map_identity", &[term.clone(), Term::SmallInteger(42)]);
+    let Term::Tuple(fields) = result else { panic!("expected map identity result"); };
+    assert_eq!(fields.len(), 4);
+    assert_boolean(&fields[0], true);
+    assert_boolean(&fields[1], true);
+    assert_boolean(&fields[2], true);
+    assert_iovec_wire(&fields[3], &term);
+    assert_eq!(reads.etf_binary_chunk_reads, 0);
 }

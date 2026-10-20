@@ -3130,6 +3130,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if owned.is_empty() {
             return self.install_term_plan(plan, local_roots, target);
         }
+        #[cfg(test)]
+        if yielding_plan_refusal::refuse_one_plan() {
+            return Err(Failure::RootInventory);
+        }
         let target = self
             .task
             .interp
