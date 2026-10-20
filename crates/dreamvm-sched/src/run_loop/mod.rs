@@ -8521,14 +8521,15 @@ impl Scheduler {
                         {
                             operand_materialization_elapsed += native_elapsed;
                             let (outcome, retirement) = result.into_parts();
+                            let retained_control = matches!(
+                                &outcome,
+                                crate::SelectedNativeOutcome::Yield(_)
+                                    | crate::SelectedNativeOutcome::ParkExternal(_)
+                            );
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
-                                retirement.is_some()
-                                    || matches!(
-                                        step,
-                                        crate::process_kernel::NativeStepOutcome::Yield
-                                    ),
-                                "term-context continuation either retains a yield or retires"
+                                retirement.is_some() || retained_control,
+                                "scoped native control moves to Task or retires"
                             );
                             native_settlement = Some(step);
                             if retirement.is_some()
