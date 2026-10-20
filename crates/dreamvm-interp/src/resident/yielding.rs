@@ -925,12 +925,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         source: dreamvm_error::YieldingRootId,
-        visit: &mut dyn FnMut(
-            &dreamvm_term::RegionSetTermReadLoan<'_>,
-            dreamvm_term::ExecutionWord,
-            u32,
-            &mut dreamvm_error::YieldingEtfOutputRootAdmission<'_>,
-        ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
+        visit: &mut dreamvm_error::YieldingEtfEncodeReader<'_>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         self.validate_resident_encode_fence(scope, lease)?;
         let word = self

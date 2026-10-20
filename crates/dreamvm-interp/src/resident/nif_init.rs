@@ -392,15 +392,14 @@ impl ResidentTraceRetirement {
 
     fn retire(self) -> std::thread::Result<()> {
         let mut first = self.incident;
-        if let Some(body) = self.yielding_continuation {
-            if let Err(incident) =
+        if let Some(body) = self.yielding_continuation
+            && let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(body)))
-            {
-                if first.is_none() {
-                    first = Some(incident);
-                } else {
-                    contain_inline_owned_drop(incident);
-                }
+        {
+            if first.is_none() {
+                first = Some(incident);
+            } else {
+                contain_inline_owned_drop(incident);
             }
         }
 
