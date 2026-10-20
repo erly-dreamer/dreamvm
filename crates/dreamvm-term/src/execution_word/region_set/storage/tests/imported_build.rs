@@ -3084,7 +3084,6 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         .unwrap();
     let first_state = owner_projection_state(&first_owner);
     let DescriptorProjectionState::HamtMap {
-        store_address: first_store,
         observation: first_observation,
         ..
     } = &first_state.descriptors[0]
@@ -3106,15 +3105,80 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         .unwrap();
     let second_state = owner_projection_state(&second_owner);
     let DescriptorProjectionState::HamtMap {
-        store_address: second_store,
         observation: second_observation,
         ..
     } = &second_state.descriptors[0]
     else {
         panic!("the second literal must install as HAMT");
     };
-    assert_eq!(*first_store, *second_store);
+    // Each process owns its resident-origin overlay. The empty Store is
+    // implementation metadata; exact literal identity belongs to its roots.
     assert_eq!(*first_observation, *second_observation);
+    let mut roots = vec![first_commit.exported_roots[0]];
+    let mut children = [ExecutionWord::nil(); 2];
+    first_owner
+        .with_owner_term_ref(roots[0], |map| {
+            assert_eq!(
+                map.visit_map_entries(|key, value| {
+                    if let Some(index @ (0 | 1)) = key.as_small() {
+                        children[index as usize] = value.word;
+                    }
+                    true
+                })
+                .unwrap(),
+                Some(33)
+            );
+        })
+        .unwrap();
+    roots.extend(children);
+    for kind in [
+        None,
+        Some(RegionSetCollectionKind::Minor),
+        Some(RegionSetCollectionKind::Full),
+    ] {
+        if let Some(kind) = kind {
+            first_owner
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+        }
+        let repeated = first_owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        roots = repeated.rewritten_existing_roots.into_vec();
+        assert_eq!(repeated.exported_roots.as_ref(), &[roots[0]]);
+        first_owner
+            .with_owner_term_ref(roots[0], |map| {
+                assert_eq!(
+                    map.visit_map_entries(|key, value| {
+                        match key.as_small() {
+                            Some(0) => {
+                                assert_eq!(value.word, roots[1]);
+                                assert!(value.is_map().unwrap());
+                            }
+                            Some(1) => {
+                                assert_eq!(value.word, roots[2]);
+                                assert_eq!(
+                                    value
+                                        .with_tuple_element(0, |field| field.as_small())
+                                        .unwrap(),
+                                    Some(Some(73))
+                                );
+                            }
+                            _ => {}
+                        }
+                        true
+                    })
+                    .unwrap(),
+                    Some(33)
+                );
+            })
+            .unwrap();
+    }
     second_owner
         .with_term_ref(&domain.lease, second_commit.exported_roots[0], |_| ())
         .unwrap();
