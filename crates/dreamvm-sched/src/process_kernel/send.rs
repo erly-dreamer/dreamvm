@@ -406,7 +406,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
     retained: &mut Option<PreparedRunningProcessBifContainment>,
 ) -> dreamvm_process::FittingOwnerLocalSend {
     use dreamvm_process::FittingOwnerLocalSend as Outcome;
-    if sender == target || retained.is_some() {
+    if sender == target
+        || retained
+            .as_ref()
+            .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
+    {
         return Outcome::Miss;
     }
     let ResidentAccess::Current(resident) = &context.residents else {
@@ -430,14 +434,27 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
         return Outcome::Miss;
     };
-    let Ok(mut containment) =
-        prepare_send_postpublication_containment(context, sender, hosts, fibers)
-    else {
-        return Outcome::Miss;
-    };
+    // This Dispatcher retains the exact current body and lease. Its resident
+    // callbacks cannot install host/fiber or startup attachments; native entry
+    // and owning process-BIF settlement return to the slot driver first. A
+    // successful distinct-peer send changes no current terminal attachment or
+    // owner-exit membership. Reuse its prepared terminal only until dispatch
+    // returns, where the slot driver retires clean preparation before settling
+    // any outcome that can change those authorities.
+    if retained.is_none() {
+        let Ok(containment) =
+            prepare_send_postpublication_containment(context, sender, hosts, fibers)
+        else {
+            return Outcome::Miss;
+        };
+        *retained = Some(containment);
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_send_containment_preparation();
+    }
+    let containment = retained.as_mut().expect("the dispatcher prepared containment");
     match commit_owner_local_send_copy(
         context,
-        &mut containment,
+        containment,
         source,
         route,
         priority,
@@ -448,11 +465,12 @@ pub(crate) fn try_dispatcher_owner_local_send(
         action,
     ) {
         Ok(_) => Outcome::Miss,
-        Err(()) if containment.terminal.holder_drop_panic.is_none() => Outcome::Published,
-        Err(()) => {
-            *retained = Some(containment);
-            Outcome::PublishedStop
+        Err(()) if containment.terminal.holder_drop_panic.is_none() => {
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_fitting_send_publication();
+            Outcome::Published
         }
+        Err(()) => Outcome::PublishedStop,
     }
 }
 

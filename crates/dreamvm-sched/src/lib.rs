@@ -257,6 +257,10 @@ pub mod effect_counters {
         /// Dispatcher entries. A slot is entered once and re-entered once per
         /// settlement or same-slot resumption.
         pub dispatcher_runs: u64,
+        /// Fresh terminal cleanup preparations for fitting Dispatcher sends.
+        pub fitting_send_containment_preparations: u64,
+        /// Fitting Dispatcher sends that publish without a caught incident.
+        pub fitting_sends_published: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -291,6 +295,14 @@ pub mod effect_counters {
     #[must_use]
     pub fn take() -> EffectCounts {
         COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
+    }
+
+    pub(crate) fn record_fitting_send_containment_preparation() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_send_containment_preparations += 1);
+    }
+
+    pub(crate) fn record_fitting_send_publication() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_sends_published += 1);
     }
 
     pub(crate) fn record_dispatcher_run() {

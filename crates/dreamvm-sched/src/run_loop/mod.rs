@@ -8292,7 +8292,13 @@ impl Scheduler {
                             }
                         };
 
-                        if let Some(containment) = fitting_send_containment.take() {
+                        // Clean preparation is reusable only within the completed
+                        // Dispatcher loan. Incidents retain the original terminal
+                        // consumer; ordinary return simply retires its empty owner.
+                        if let Some(containment) = fitting_send_containment
+                            .take()
+                            .filter(|containment| containment.terminal.holder_drop_panic.is_some())
+                        {
                             let _ = active_kernel.finish_selected_beam_send_postpublication(
                                 task,
                                 &mut heap_scope,

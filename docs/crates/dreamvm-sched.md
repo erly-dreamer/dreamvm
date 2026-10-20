@@ -7236,7 +7236,13 @@ offline execution gate.
 ## Dispatcher OwnerLocal send custody
 
 The slot callback borrows its original resident context, heap lender, host and
-fiber cleanup authorities. The same canonical OwnerLocal graph-copy transaction
+fiber cleanup authorities. A Dispatcher lazily prepares one terminal cleanup
+cohort for its first eligible fitting send and reuses it for subsequent sends.
+Successful distinct-peer transactions preserve the current resident and its
+attachments. Clean preparation retires when the Dispatcher returns, before
+owning settlement can change those authorities. A caught incident stops reuse
+and retains the original postpublication terminal consumer.
+The same canonical OwnerLocal graph-copy transaction
 serves both Dispatcher fitting sends and owning settlement. It preadmits the
 Action and containment, then reserves the final Inbox and trace publication only
 for an eligible empty arrival-owner frontier. Older accepted work falls through
