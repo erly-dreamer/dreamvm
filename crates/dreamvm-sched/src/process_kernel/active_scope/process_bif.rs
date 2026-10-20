@@ -3632,9 +3632,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                     if flush {
                         self.process_mut()
-                            .inbox
-                            .remove_delivered_monitor_down(&reference);
-                        self.process_mut().inbox.flush_down_signal(&reference);
+                            .flush_selected_materialized_monitor_messages(&reference);
                     }
                     *clock_retirement = Some(locator);
                 }

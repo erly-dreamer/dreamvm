@@ -4436,17 +4436,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let word = task
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &atom)?;
-                let flush = if options.flush {
-                    Some(
-                        self.prepare_running_deferred_monitor_flush(
-                            task,
-                            std::slice::from_ref(&reference),
-                        )
-                        .map_err(|()| ResidentStatelessBifFailure::TerminalInstall)?,
-                    )
-                } else {
-                    None
-                };
                 let mut containment =
                     self.prepare_running_process_bif_postpublication_containment()?;
                 let prepared = match port_table.prepare_port_data_owned(&port, source) {
@@ -4816,6 +4805,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let word = task
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let flush = if options.flush {
+                    Some(
+                        self.prepare_running_deferred_monitor_flush(
+                            task,
+                            std::slice::from_ref(&reference),
+                        )
+                        .map_err(|()| ResidentStatelessBifFailure::TerminalInstall)?,
+                    )
+                } else {
+                    None
+                };
                 let mut containment =
                     self.prepare_running_process_bif_postpublication_containment()?;
                 let request = pending_request.take();

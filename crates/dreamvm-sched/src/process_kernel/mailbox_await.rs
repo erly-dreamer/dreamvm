@@ -543,11 +543,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         self.process_mut()
-            .inbox
-            .remove_delivered_monitor_down(&completion.monitor_ref);
-        self.process_mut()
-            .inbox
-            .flush_down_signal(&completion.monitor_ref);
+            .flush_selected_materialized_monitor_messages(&completion.monitor_ref);
         self.process_mut().trap_wants_mailbox = false;
         let _ = task.interp.abort_parked_direct_process_bif_trap();
     }
@@ -664,9 +660,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         self.process_mut()
-            .inbox
-            .remove_delivered_monitor_down(&cleanup.monitor);
-        self.process_mut().inbox.flush_down_signal(&cleanup.monitor);
+            .flush_selected_materialized_monitor_messages(&cleanup.monitor);
         incident
     }
 

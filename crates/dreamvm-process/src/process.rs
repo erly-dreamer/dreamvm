@@ -10488,6 +10488,14 @@ impl Process {
         })
     }
 
+    /// Flush already materialized or queued resident monitor notifications.
+    /// Converted source owners must first leave through their prepared terminal.
+    #[doc(hidden)]
+    pub fn flush_selected_materialized_monitor_messages(&mut self, monitor_ref: &DreamRef) {
+        self.inbox.remove_delivered_monitor_down(monitor_ref);
+        self.inbox.flush_down_signal(monitor_ref);
+    }
+
     /// Commit one preadmitted monitor withdrawal and message flush.
     /// The original source carrier is seated outside the heap loan already.
     #[doc(hidden)]
@@ -10499,8 +10507,7 @@ impl Process {
     ) -> bool {
         self.commit_deferred_monitor_flush(prepared, retirement);
         let active = self.commit_selected_process_demonitor_origin(monitor_ref);
-        self.inbox.remove_delivered_monitor_down(monitor_ref);
-        self.inbox.flush_down_signal(monitor_ref);
+        self.flush_selected_materialized_monitor_messages(monitor_ref);
         active
     }
 

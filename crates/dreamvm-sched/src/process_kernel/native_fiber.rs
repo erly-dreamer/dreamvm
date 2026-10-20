@@ -3766,9 +3766,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // carrier. Published words and resident signals retain their original
         // allocation-free flush authority.
         self.process_mut()
-            .inbox
-            .remove_delivered_monitor_down(reply_ref);
-        self.process_mut().inbox.flush_down_signal(reply_ref);
+            .flush_selected_materialized_monitor_messages(reply_ref);
         incident
     }
 
