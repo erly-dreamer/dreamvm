@@ -423,6 +423,34 @@ pub(crate) struct OtpHamtQueryRoute<K, V> {
     report: OtpHamtPointReport,
 }
 
+/// Candidate leaf borrowed under a caller's immutable map loan.
+///
+/// The route is probed once. Selecting candidates neither clones root edges
+/// nor walks the hash route again.
+pub(crate) struct OtpHamtBorrowedCandidates<'a, K, V> {
+    leaf: PointQueryLeaf<'a, K, V>,
+}
+
+impl<'a, K, V> OtpHamtBorrowedCandidates<'a, K, V> {
+    pub(crate) fn len(&self) -> usize {
+        match self.leaf {
+            PointQueryLeaf::Empty => 0,
+            PointQueryLeaf::Entry(_) => 1,
+            PointQueryLeaf::Collision(collision) => collision.entries.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&'a Entry<K, V>> {
+        match self.leaf {
+            PointQueryLeaf::Empty => None,
+            PointQueryLeaf::Entry(entry) => (index == 0).then_some(entry.as_ref()),
+            PointQueryLeaf::Collision(collision) => {
+                collision.entries.get(index).map(Arc::as_ref)
+            }
+        }
+    }
+}
+
 /// One borrowed candidate from an immutable query route.
 pub(crate) struct OtpHamtQueryCandidate<'route, K, V> {
     entry: &'route Entry<K, V>,
@@ -1534,6 +1562,15 @@ impl<K, V> OtpHamtMap<K, V> {
             candidate_count: probe.candidate_count(),
             report: probe.report,
         })
+    }
+
+    /// Borrow the candidate leaf for a synchronous semantic lookup.
+    pub(crate) fn borrowed_candidates(
+        &self,
+        hash: MapKeyHash64,
+    ) -> Result<OtpHamtBorrowedCandidates<'_, K, V>, OtpHamtError<core::convert::Infallible>> {
+        let probe = probe_point_query_route(self, hash)?;
+        Ok(OtpHamtBorrowedCandidates { leaf: probe.leaf })
     }
 
     pub(crate) fn build_preplanned<B>(

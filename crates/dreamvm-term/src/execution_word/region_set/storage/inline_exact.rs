@@ -280,12 +280,11 @@ impl RegionSetTermRef<'_> {
         let overlay = descriptor
             .origins
             .map
-            .prepare_query_route(hash)
+            .borrowed_candidates(hash)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-        for index in 0..overlay.candidate_count() {
+        for index in 0..overlay.len() {
             let candidate = overlay
-                .candidate(index)
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             let stored =
                 socket.origin_value(descriptor, *candidate.key(), ResidentMapOriginRole::Key)?;
@@ -318,9 +317,12 @@ impl RegionSetTermRef<'_> {
                 }
             }
         }
-        let base = descriptor.store.prepare_map_update_query_route(hash)?;
-        for index in 0..base.candidate_count() {
-            let stored = socket.persistent_value(base.candidate_key(index)?)?;
+        let base = descriptor.store.borrowed_candidates(hash)?;
+        for index in 0..base.len() {
+            let candidate = base
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let stored = socket.persistent_value(candidate.key())?;
             match semantic_values_equal_bounded(
                 socket,
                 stored,

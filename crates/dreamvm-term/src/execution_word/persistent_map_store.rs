@@ -17467,6 +17467,18 @@ impl PersistentMapStore {
         }
     }
 
+    pub(super) fn borrowed_candidates(
+        &self,
+        hash: MapKeyHash64,
+    ) -> Result<
+        crate::otp_hamt::OtpHamtBorrowedCandidates<'_, PersistentRoot, PersistentRoot>,
+        PersistentMapRejection,
+    > {
+        self.map
+            .borrowed_candidates(hash)
+            .map_err(map_infallible_otp_hamt_error)
+    }
+
     pub(super) fn prepare_map_update_query_route(
         &self,
         hash: MapKeyHash64,
