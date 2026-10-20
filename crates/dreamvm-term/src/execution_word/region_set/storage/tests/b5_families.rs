@@ -2615,6 +2615,7 @@ fn measure_collection_lease_census() {
     };
     let entries = parameter("DREAMVM_COLLECTION_ENTRIES", 1024);
     let descriptors = parameter("DREAMVM_COLLECTION_DESCRIPTORS", 1);
+    #[cfg(not(feature = "collection-lease-observation"))]
     let repetitions = parameter("DREAMVM_COLLECTION_REPS", 100);
     let binary = parameter("DREAMVM_COLLECTION_BINARY", 0) != 0;
     let nested = parameter("DREAMVM_COLLECTION_NESTED", 0) != 0;
@@ -2706,23 +2707,137 @@ fn measure_collection_lease_census() {
                 .unwrap(),
         );
     }
-    let started = std::time::Instant::now();
-    let mut digest = 0usize;
-    for _ in 0..repetitions {
-        let prepared = owner
-            .prepare_stopped_collection(
-                Some(&domain.lease),
-                &roots,
-                mode,
-                None,
-                &RelocationFaultSelector::default(),
-            )
-            .unwrap();
-        digest = digest.wrapping_add(std::hint::black_box(prepared.report.reachable_descriptors));
-        std::hint::black_box(prepared);
+    #[cfg(feature = "collection-lease-observation")]
+    {
+        // Allocation evidence uses a separate executable composition and never
+        // changes the already-frozen ordinary timing products.
+        collection_lease_resources::measure(&owner, &roots, mode);
+        eprintln!(
+            "collection_lease_resources entries={entries} descriptors={descriptors} binary={binary} nested={nested} versions={versions} mode={mode:?}"
+        );
     }
-    eprintln!(
-        "collection_lease_census entries={entries} descriptors={descriptors} binary={binary} nested={nested} versions={versions} mode={mode:?} repetitions={repetitions} elapsed_ns={} digest={digest}",
-        started.elapsed().as_nanos()
-    );
+    #[cfg(not(feature = "collection-lease-observation"))]
+    {
+        let started = std::time::Instant::now();
+        let mut digest = 0usize;
+        for _ in 0..repetitions {
+            let prepared = owner
+                .prepare_stopped_collection(
+                    Some(&domain.lease),
+                    &roots,
+                    mode,
+                    None,
+                    &RelocationFaultSelector::default(),
+                )
+                .unwrap();
+            digest =
+                digest.wrapping_add(std::hint::black_box(prepared.report.reachable_descriptors));
+            std::hint::black_box(prepared);
+        }
+        eprintln!(
+            "collection_lease_census entries={entries} descriptors={descriptors} binary={binary} nested={nested} versions={versions} mode={mode:?} repetitions={repetitions} elapsed_ns={} digest={digest}",
+            started.elapsed().as_nanos()
+        );
+    }
+}
+
+#[cfg(feature = "collection-lease-observation")]
+mod collection_lease_resources {
+    use super::*;
+    use crate::collection_allocation_observation::{
+        CollectionAllocationPhase, CollectionAllocationSnapshot, CollectionScope,
+        observe_collection_allocations,
+    };
+    use dreamvm_alloc::{AllocationCategory, AllocationSnapshot, VmAccounting};
+    use std::cell::RefCell;
+
+    #[global_allocator]
+    static ALLOCATOR: dreamvm_alloc::Allocator<std::alloc::System> =
+        dreamvm_alloc::Allocator::system();
+
+    // Fixed phase storage, following the existing collection observer. The
+    // callback only reads the original accounting authority and stores scalars.
+    thread_local! {
+        static PHASE: RefCell<Option<(VmAccounting, Option<(CollectionAllocationSnapshot, AllocationSnapshot)>)>> =
+            const { RefCell::new(None) };
+    }
+
+    fn record(phase: CollectionAllocationSnapshot) {
+        if phase.phase != CollectionAllocationPhase::Prepared {
+            return;
+        }
+        PHASE.with(|state| {
+            let mut state = state.borrow_mut();
+            let (accounting, prepared) = state.as_mut().expect("isolated resource scope");
+            *prepared = Some((phase, accounting.snapshot().unwrap()));
+        });
+    }
+
+    pub(super) fn measure(owner: &RegionSetOwner, roots: &[ExecutionWord], mode: B5CollectionMode) {
+        let prepare = || {
+            owner
+                .prepare_stopped_collection(
+                    None,
+                    roots,
+                    mode,
+                    None,
+                    &RelocationFaultSelector::default(),
+                )
+                .unwrap()
+        };
+
+        // Before global observation, OriginAllocator uses Global too. This
+        // separate pass therefore counts every preparation allocation and
+        // reallocation through the existing thread-local allocation counter.
+        // After observation direct OriginAllocator traffic bypasses that
+        // counter, so do not mislabel the resource pass count as complete.
+        let allocations_before = dreamvm_alloc::thread_allocations();
+        let prepared = prepare();
+        let allocations = dreamvm_alloc::thread_allocations() - allocations_before;
+        drop(prepared);
+
+        let observation = ALLOCATOR.observe_global().unwrap();
+        let accounting = VmAccounting::try_new().unwrap();
+        // This isolated synchronous preparation is the entire measured VM
+        // allocation scope. Source/shared backing is constructed beforehand.
+        accounting.certify_complete_contexts(observation);
+        let context = accounting.context(AllocationCategory::Processes);
+        PHASE.with(|state| *state.borrow_mut() = Some((accounting.clone(), None)));
+        let observer = observe_collection_allocations(record).unwrap();
+        let kind = match mode {
+            B5CollectionMode::Minor => RegionSetCollectionKind::Minor,
+            _ => RegionSetCollectionKind::Full,
+        };
+        let before = accounting.snapshot().unwrap();
+        let prepared = {
+            let _collection = CollectionScope::enter(kind);
+            context.with_scope(prepare)
+        };
+        let returned = accounting.snapshot().unwrap();
+        let (phase, during) = PHASE.with(|state| state.borrow_mut().take().unwrap().1.unwrap());
+        drop(observer);
+        assert_eq!(
+            returned.system, 0,
+            "receipt scratch expires before preparation returns"
+        );
+        drop(prepared);
+        let dropped = accounting.snapshot().unwrap();
+        assert_eq!(before.total, 0);
+        assert_eq!(
+            dropped.total, 0,
+            "all preparation-born output and scratch retire"
+        );
+        // All non-receipt requests use Processes. The actual candidate backing
+        // request is reported by the existing source/candidate observer.
+        let prepared_non_candidate = during.processes.checked_sub(phase.candidate_bytes).unwrap();
+        eprintln!(
+            "collection_lease_resources allocation_and_reallocation_calls={allocations} prepared_current_requested_bytes={} prepared_candidate_backing_requested_bytes={} prepared_non_candidate_requested_bytes={prepared_non_candidate} prepared_receipt_table_requested_bytes={} returned_current_requested_bytes={} after_drop_current_requested_bytes={} observed_phase_max_requested_bytes={} true_peak_requested_bytes=unavailable allocator_metadata_bytes=unavailable rss_bytes=unavailable",
+            during.total,
+            phase.candidate_bytes,
+            during.system,
+            returned.total,
+            dropped.total,
+            during.total.max(returned.total)
+        );
+    }
 }

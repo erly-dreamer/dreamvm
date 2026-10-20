@@ -6431,9 +6431,14 @@ impl B5CollectionLeaseTotals {
             .observation;
         #[cfg(feature = "collection-lease-census")]
         {
-            self.successful
-                .try_reserve(1)
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            #[cfg(all(test, feature = "collection-lease-observation"))]
+            let reserve = dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Other,
+                || self.successful.try_reserve(1),
+            );
+            #[cfg(not(all(test, feature = "collection-lease-observation")))]
+            let reserve = self.successful.try_reserve(1);
+            reserve.map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
             self.successful.insert(identity, observation);
         }
         Ok(observation)
