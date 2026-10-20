@@ -5554,6 +5554,24 @@ impl Process {
         )
     }
 
+    /// Whether garbage collection is desired (OTP `ERTS_IS_GC_DESIRED_INTERNAL`).
+    ///
+    /// Evaluates `received_fragment_words > free_young || binary_vheap_full || gc_request.is_some()`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_gc_desired(
+        &self,
+        observation: &dreamvm_gc::ProcessHeapObservation,
+        stack_words: usize,
+    ) -> bool {
+        let young_occupancy = observation.young_contiguous_len.saturating_add(stack_words);
+        let free_young = observation.young_limit.saturating_sub(young_occupancy);
+        let received_fragment_words = self.inbox.received_fragment_words() as usize;
+        let binary_vheap_full = observation.bin_vheap > observation.bin_vheap_size;
+        let force_gc = self.flags.gc_request.is_some();
+        received_fragment_words > free_young || binary_vheap_full || force_gc
+    }
+
     /// Capture scalar state and only the requested owned collections.
     ///
     /// This immutable observation uses the same request-position lifecycle and

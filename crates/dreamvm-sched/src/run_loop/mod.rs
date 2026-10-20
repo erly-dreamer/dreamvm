@@ -3424,6 +3424,13 @@ fn settle_running_non_send_materialization<'scope>(
             match active_kernel.settle_running_resident_receive_removal(task, heap_scope, pending) {
                 RunningResidentMaterialization::Installed => {
                     let _ = active_kernel.complete_receive_removal_service();
+                    let observation = heap_scope.observation();
+                    if active_kernel.process().is_gc_desired(
+                        &observation,
+                        task.interp.stack_words,
+                    ) {
+                        task.interp.bump_leave_reductions(5);
+                    }
                     PendingResidentMaterializationAttempt::Installed
                 }
                 RunningResidentMaterialization::Retry(pending) => {
@@ -9327,7 +9334,16 @@ impl Scheduler {
                                     &mut heap_scope,
                                     pending,
                                 ) {
-                                    RunningResidentMaterialization::Installed => continue,
+                                    RunningResidentMaterialization::Installed => {
+                                        let observation = heap_scope.observation();
+                                        if active_kernel.process().is_gc_desired(
+                                            &observation,
+                                            task.interp.stack_words,
+                                        ) {
+                                            task.interp.bump_leave_reductions(5);
+                                        }
+                                        continue;
+                                    }
                                     RunningResidentMaterialization::Retry(pending) => {
                                         let attempt = active_kernel
                                             .receive_removal_service_attempt()
@@ -9558,7 +9574,24 @@ impl Scheduler {
                             effect,
                             slot.code_service,
                         ) {
-                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => {
+                                let observation = heap_scope.observation();
+                                if active_kernel.process().is_gc_desired(
+                                    &observation,
+                                    task.interp.stack_words,
+                                ) {
+                                    break (
+                                        Err(InterpError::Yielded {
+                                            resume_ip: task.interp.ip,
+                                        }),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                continue;
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::SchedulerOnline {
                                 pending, prepared,
                             }) => {
@@ -11171,7 +11204,8 @@ impl Scheduler {
                                 }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                                     active_kernel.process_mut().take_gc_request();
-                                    active_kernel.process_mut().inbox.collection_completed();
+                                    let off_heap = active_kernel.process().flags.message_queue_data_off_heap;
+                                    active_kernel.process_mut().inbox.collection_completed(off_heap);
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")

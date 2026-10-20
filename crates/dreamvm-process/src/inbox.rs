@@ -1511,19 +1511,23 @@ impl Inbox {
         self.received_fragment_words = words;
     }
 
-    /// A collection absorbed every fragment into the heap: nothing taken
-    /// earlier, and nothing still queued, counts as an attached fragment now.
+    /// A collection absorbed every attached received fragment: nothing taken
+    /// earlier counts as an attached fragment now.
+    /// When `off_heap` is false, queued fragments are also absorbed. When `off_heap`
+    /// is true, queued off-heap fragments remain preserved outside the heap.
     #[doc(hidden)]
-    pub fn collection_completed(&mut self) {
+    pub fn collection_completed(&mut self, off_heap: bool) {
         self.received_fragment_words = 0;
         self.queued_on_heap_fragment_words = 0;
-        for entry in self
-            .priority_messages
-            .iter_mut()
-            .chain(self.entries.iter_mut())
-        {
-            if let InboxEntry::Message { fragment_words, .. } = entry {
-                *fragment_words = 0;
+        if !off_heap {
+            for entry in self
+                .priority_messages
+                .iter_mut()
+                .chain(self.entries.iter_mut())
+            {
+                if let InboxEntry::Message { fragment_words, .. } = entry {
+                    *fragment_words = 0;
+                }
             }
         }
     }

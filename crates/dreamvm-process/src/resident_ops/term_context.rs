@@ -421,7 +421,9 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow().committed_allocation_words()
     }
 
-    pub(super) fn observation(&self) -> ProcessHeapObservation {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn observation(&self) -> ProcessHeapObservation {
         self.heap.borrow().observation()
     }
 

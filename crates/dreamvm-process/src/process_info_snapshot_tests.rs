@@ -249,3 +249,40 @@ fn snapshot_total_heap_size_counts_the_received_fragments_in_both_queue_modes() 
         );
     }
 }
+
+#[test]
+fn is_gc_desired_evaluates_exact_otp_conditions() {
+    let domain = VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let mut admission =
+        Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease).unwrap();
+    let mut heap = admission.heap.observation();
+    heap.young_limit = 300;
+    heap.young_contiguous_len = 100;
+    heap.bin_vheap = 100;
+    heap.bin_vheap_size = 200;
+
+    let process = admission.process_mut();
+    // free_young = young_limit (300) - (young_contiguous (100) + stack (50)) = 150
+    let stack_words = 50;
+
+    // 1. received_fragment_words (100) <= free_young (150) -> false
+    process.inbox.set_received_fragment_words_for_test(100);
+    assert!(!process.is_gc_desired(&heap, stack_words));
+
+    // 2. received_fragment_words (160) > free_young (150) -> true
+    process.inbox.set_received_fragment_words_for_test(160);
+    assert!(process.is_gc_desired(&heap, stack_words));
+    process.inbox.set_received_fragment_words_for_test(100);
+
+    // 3. binary_vheap_full -> true
+    heap.bin_vheap = 250;
+    assert!(process.is_gc_desired(&heap, stack_words));
+    heap.bin_vheap = 100;
+
+    // 4. gc_request.is_some() -> true
+    process.flags.gc_request = Some(crate::GcRequest::Major);
+    assert!(process.is_gc_desired(&heap, stack_words));
+}

@@ -8088,6 +8088,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .saturating_add(i64::from(before) - i64::from(self.fcalls));
     }
 
+    /// Align remaining slot reductions with OTP's `ERTS_VBUMP_LEAVE_REDS_INTERNAL`.
+    ///
+    /// Leaves at most `leave_reds` reductions remaining in the current slot,
+    /// absorbing the difference into virtual reduction adjustment so public
+    /// reductions are unaffected.
+    #[doc(hidden)]
+    pub fn bump_leave_reductions(&mut self, leave_reds: i32) {
+        if self.fcalls > leave_reds {
+            let before = self.fcalls;
+            self.fcalls = leave_reds;
+            self.virtual_reduction_adjustment = self
+                .virtual_reduction_adjustment
+                .saturating_add(i64::from(before) - i64::from(self.fcalls));
+        }
+    }
+
     /// Charge a selected stateless BIF's pre-evaluated raw cost.
     #[doc(hidden)]
     pub fn charge_resident_stateless_bif_cost(&mut self, raw: u32) {
@@ -18661,6 +18677,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(InlineStatelessBifSettlement::Declined)
     }
 
+    fn check_post_bif_gc_yield(&mut self) -> bool {
+        if let Some(ctx) = self.proc_ctx.as_deref_mut()
+            && let Some(term_ctx) = ctx.term_context
+        {
+            let observation = term_ctx.observation();
+            ctx.resident_ops.is_gc_desired(
+                &self.process.pid,
+                &observation,
+                self.process.stack_words,
+            )
+        } else {
+            false
+        }
+    }
+
     fn finish_resident_stateless_bif_replay(&mut self) -> Result<DispatchStep, InterpError> {
         self.finish_resident_stateless_bif_replay_with_lender(None)
     }
@@ -18773,12 +18804,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ResidentStatelessBifSite::CallExt => {
                             debug_assert!(!holder.tail);
                             self.process.ip += 1;
+                            if self.check_post_bif_gc_yield() {
+                                return Ok(DispatchStep::Yield {
+                                    resume_ip: self.process.ip,
+                                });
+                            }
                             Ok(DispatchStep::Continue)
                         }
                         ResidentStatelessBifSite::CallExtOnly
                         | ResidentStatelessBifSite::NifStartBifIntercept => {
                             debug_assert!(holder.tail);
-                            self.tail_return_step()
+                            let step = self.tail_return_step()?;
+                            if self.check_post_bif_gc_yield() {
+                                return Ok(DispatchStep::Yield {
+                                    resume_ip: self.process.ip,
+                                });
+                            }
+                            Ok(step)
                         }
                         ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
                             debug_assert!(!holder.tail);
@@ -19150,12 +19192,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Mirrors `finish_intercept_value` minus the `x_regs[0]` write (callers
     /// store the result themselves).
     fn advance_after_intercept(&mut self, is_tail: bool) -> Result<DispatchStep, InterpError> {
-        if is_tail {
-            self.tail_return_step()
+        let step = if is_tail {
+            self.tail_return_step()?
         } else {
             self.process.ip += 1;
-            Ok(DispatchStep::Continue)
+            DispatchStep::Continue
+        };
+        if self.check_post_bif_gc_yield() {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
         }
+        Ok(step)
     }
 
     /// A BIF / process-BIF returned `Trap(future)`: non-tail resumes at `ip + 1`;
@@ -20689,6 +20737,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .try_remove_tokenless_current_receive(&self.process.pid, &holder.candidate);
             if removed {
                 self.process.finish_resident_receive_removal(request);
+                if let Some(term_ctx) = ctx.term_context {
+                    let observation = term_ctx.observation();
+                    if ctx.resident_ops.is_gc_desired(
+                        &self.process.pid,
+                        &observation,
+                        self.process.stack_words,
+                    ) {
+                        self.process.bump_leave_reductions(5);
+                    }
+                }
                 return Ok(DispatchStep::Continue);
             }
         }

@@ -228,4 +228,19 @@ impl<'a> ResidentOps<'a> {
         self.backend
             .set_default_max_heap(size, kill, error_logger, include_shared_binaries)
     }
+
+    /// Whether garbage collection is desired (OTP `ERTS_IS_GC_DESIRED_INTERNAL`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_gc_desired(
+        &self,
+        pid: &Pid,
+        observation: &dreamvm_gc::ProcessHeapObservation,
+        stack_words: usize,
+    ) -> bool {
+        self.read_process(pid, |process| {
+            process.map_or(false, |p| p.is_gc_desired(observation, stack_words))
+        })
+        .unwrap_or(false)
+    }
 }

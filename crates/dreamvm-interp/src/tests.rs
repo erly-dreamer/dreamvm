@@ -5892,6 +5892,34 @@ fn virtual_send_debits_preserve_ordinary_work_at_every_slot_floor() {
     }
 }
 
+#[test]
+fn bump_leave_reductions_clamps_budget_and_preserves_ordinary_work() {
+    let mut process = make_process();
+    process.fcalls = 1000;
+    let ordinary = process.current_slot_reductions();
+    process.bump_leave_reductions(5);
+    assert_eq!(process.fcalls, 5);
+    assert_eq!(process.virtual_reduction_adjustment, 995);
+    assert_eq!(process.current_slot_reductions(), ordinary);
+
+    // If already <= leave_reds, does not modify fcalls or adjustment
+    process.bump_leave_reductions(5);
+    assert_eq!(process.fcalls, 5);
+    assert_eq!(process.virtual_reduction_adjustment, 995);
+
+    // Clamping to 0
+    process.bump_leave_reductions(0);
+    assert_eq!(process.fcalls, 0);
+    assert_eq!(process.virtual_reduction_adjustment, 1000);
+    assert_eq!(process.current_slot_reductions(), ordinary);
+
+    // Resetting slot reductions clears virtual adjustment
+    process.reset_slot_reductions();
+    assert_eq!(process.fcalls, LatencyPolicy::SLOT_BUDGET);
+    assert_eq!(process.virtual_reduction_adjustment, 0);
+    assert_eq!(process.current_slot_reductions(), 0);
+}
+
 // -----------------------------------------------------------------------
 // dispatch_loop -> ProcessBifTable fallback: erlang:self/0
 //
