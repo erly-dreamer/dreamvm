@@ -18548,6 +18548,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let call = retained.as_ref()?;
+        let is_non_tail_call_ext = call.site() == ResidentStatelessBifSite::CallExt;
         let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
@@ -18676,7 +18677,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         match outcome {
             dreamvm_process::FittingOwnerLocalEffectResult::Miss => None,
             dreamvm_process::FittingOwnerLocalEffectResult::Published => {
-                Some(DispatchStep::Continue)
+                if is_non_tail_call_ext && self.check_post_bif_gc_yield() {
+                    Some(DispatchStep::Yield {
+                        resume_ip: self.process.ip,
+                    })
+                } else {
+                    Some(DispatchStep::Continue)
+                }
             }
             dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop => {
                 Some(DispatchStep::Yield {

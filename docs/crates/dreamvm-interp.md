@@ -15,6 +15,12 @@ native-entry sites. Y slots and independent operation holders keep their
 original root roles. This prevents the synchronous OTP GC wrapper's discarded
 option record from surviving the collection merely through stale X storage.
 
+Fitting selected monitor and demonitor external calls apply the same
+post-return collection predicate as owning process-BIF settlement. A successful
+non-tail call publishes its result and advances once before yielding for
+existing collection pressure. Post-publication containment keeps its original
+terminal precedence.
+
 An unsent busy-port send retains the same selected send holder and original
 argument roots. Its non-reusable attempt generation and instruction position
 qualify the drain-only resume. Successful resumption retires that attempt and
