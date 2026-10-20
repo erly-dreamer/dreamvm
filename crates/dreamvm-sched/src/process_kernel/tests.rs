@@ -1951,7 +1951,12 @@ fn selected_active_halt_scope_panic_closes_before_resuming_original_incident() {
 #[test]
 fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
     let mut kernel = claimed_kernel();
-    let pid = kernel.spawn_resident(SpawnOpts::default());
+    let pid = kernel.spawn_resident(SpawnOpts {
+        pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+            .with_pending_messages(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
+        ..SpawnOpts::default()
+    });
+    assert_eq!(kernel.pending_work_limited_pids(), vec![pid.clone()]);
     let directory = kernel.state().pid_directory_handle();
     let generation = directory.directory_generation(&pid).unwrap();
     let callbacks = Arc::new(AtomicUsize::new(0));
@@ -2018,6 +2023,10 @@ fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
     assert!(
         !kernel.resident_pids().contains(&pid),
         "a qualified retained closing seat is absent from live idle enumeration"
+    );
+    assert!(
+        kernel.pending_work_limited_pids().is_empty(),
+        "a retained close is absent from pending-work limit enforcement"
     );
     kernel.residents.visit_any_process(&pid, &mut |process| {
         assert!(

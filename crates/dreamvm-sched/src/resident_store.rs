@@ -5710,13 +5710,32 @@ impl ResidentStore {
         self.limited_residents
             .iter()
             .copied()
-            .map(|slot| {
-                let address = self.current_address(slot)?;
-                self.arena[address.slot.index()]
-                    .body
-                    .as_ref()
-                    .map(|body| body.process.pid.clone())
-                    .ok_or(ResidentSeatError::StaleDirectory)
+            .filter_map(|slot_id| {
+                let observe = || -> Result<Option<Pid>, ResidentSeatError> {
+                    let slot = self
+                        .arena
+                        .get(slot_id.index())
+                        .ok_or(ResidentSeatError::StaleDirectory)?;
+                    if self.index.get(&slot.key) != Some(&slot_id) {
+                        return Err(ResidentSeatError::StaleDirectory);
+                    }
+                    let Some(address) = self.writable_address_by_resident_key(slot.key)? else {
+                        return Ok(None);
+                    };
+                    if address.slot != slot_id {
+                        return Err(ResidentSeatError::StaleDirectory);
+                    }
+                    let body = self.arena[slot_id.index()]
+                        .body
+                        .as_ref()
+                        .ok_or(ResidentSeatError::StaleDirectory)?;
+                    Ok(Some(body.process.pid.clone()))
+                };
+                match observe() {
+                    Ok(Some(pid)) => Some(Ok(pid)),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                }
             })
             .collect()
     }
