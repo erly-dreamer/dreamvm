@@ -271,11 +271,33 @@ mod hamt {
         overlay: &[OverlayEntry],
         probes: &[Shape],
     ) -> (RegionSetOwner, ExecutionWord, Vec<ExecutionWord>) {
+        fixture_with_numeric_values(domain, base, overlay, probes, false)
+    }
+
+    fn fixture_with_numeric_values(
+        domain: &Domain,
+        base: &[(Shape, i64)],
+        overlay: &[OverlayEntry],
+        probes: &[Shape],
+        float_values: bool,
+    ) -> (RegionSetOwner, ExecutionWord, Vec<ExecutionWord>) {
         let store = Arc::new(
             PersistentMapStore::from_hamt_pairs_last_wins(
                 domain.vm.clone(),
                 base.iter()
-                    .map(|(key, value)| (persistent_root(domain, key), persistent_small(*value)))
+                    .map(|(key, value)| {
+                        (
+                            persistent_root(domain, key),
+                            if float_values {
+                                persistent_root(
+                                    domain,
+                                    &super::super::inline_exact::float(*value as f64),
+                                )
+                            } else {
+                                persistent_small(*value)
+                            },
+                        )
+                    })
                     .collect(),
             )
             .unwrap(),
@@ -331,7 +353,10 @@ mod hamt {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 hamt_descriptors: vec![descriptor].into_boxed_slice(),
-                descriptor_capacity: overlay.len() + 1 + 64,
+                descriptor_capacity: overlay.len()
+                    + 1
+                    + 64
+                    + if float_values { overlay.len() } else { 0 },
             },
         )
         .unwrap();
@@ -339,6 +364,14 @@ mod hamt {
             .iter()
             .map(|entry| entry.key.clone())
             .collect::<Vec<_>>();
+        if float_values {
+            shapes.extend(
+                overlay
+                    .iter()
+                    .map(|entry| super::super::inline_exact::float(entry.value as f64)),
+            );
+        }
+        let probe_start = shapes.len();
         shapes.extend(probes.iter().cloned());
         let words = install(domain, &mut owner, &shapes);
         for (index, entry) in overlay.iter().enumerate() {
@@ -350,12 +383,16 @@ mod hamt {
                 .overwrite_descriptor_child_for_test(
                     slot,
                     1,
-                    ExecutionWord::small(entry.value).unwrap(),
+                    if float_values {
+                        words[overlay.len() + index]
+                    } else {
+                        ExecutionWord::small(entry.value).unwrap()
+                    },
                 )
                 .unwrap();
         }
         let map = external_word(u32::try_from(overlay.len() + 1).unwrap());
-        (owner, map, words[overlay.len()..].to_vec())
+        (owner, map, words[probe_start..].to_vec())
     }
 
     fn hash_of(domain: &Domain, key: &Shape) -> u64 {
@@ -445,6 +482,105 @@ mod hamt {
         changed.last_mut().unwrap().value = -1;
         let (unequal, unequal_word, _) = fixture(&domain, &[], &changed, &[]);
         assert!(!exact_pair(&left, left_word, &unequal, unequal_word));
+        left.close();
+        right.close();
+        unequal.close();
+    }
+
+    fn equivalent_pair(
+        left: &RegionSetOwner,
+        left_word: ExecutionWord,
+        right: &RegionSetOwner,
+        right_word: ExecutionWord,
+    ) -> bool {
+        left.with_owner_term_ref(left_word, |left| {
+            right
+                .with_owner_term_ref(right_word, |right| left.equivalent_equal(&right))
+                .unwrap()
+                .unwrap()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn synchronous_equivalent_reconciles_hybrid_partitions_and_mixed_maps() {
+        let domain = Domain::new();
+        for width in [8, 40] {
+            let pairs = (0..width)
+                .map(|index| {
+                    (
+                        Shape::Map(vec![(Shape::Small(index), Shape::Small(index + 1))]),
+                        index,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let overlay = |start: usize| {
+                pairs[start..]
+                    .iter()
+                    .map(|(key, value)| OverlayEntry {
+                        hash: hash_of(&domain, key),
+                        key: key.clone(),
+                        value: *value,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let flat = Shape::Map(
+                pairs
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Shape::Small(*value)))
+                    .collect(),
+            );
+            let left_split = if width > 32 { 32 } else { 4 };
+            let (left, left_word, probes) =
+                fixture(&domain, &pairs[..left_split], &overlay(left_split), &[flat]);
+            let (right, right_word, _) =
+                fixture_with_numeric_values(&domain, &pairs[..2], &overlay(2), &[], true);
+            assert!(equivalent_pair(&left, left_word, &right, right_word));
+            assert!(equivalent_pair(&right, right_word, &left, left_word));
+            assert!(equivalent_pair(&left, probes[0], &right, right_word));
+            assert!(equivalent_pair(&right, right_word, &left, probes[0]));
+            assert!(!exact_pair(&left, left_word, &right, right_word));
+            let mut changed = overlay(2);
+            changed.last_mut().unwrap().value = -1;
+            let (unequal, unequal_word, _) =
+                fixture_with_numeric_values(&domain, &pairs[..2], &changed, &[], true);
+            assert!(!equivalent_pair(&left, left_word, &unequal, unequal_word));
+            left.close();
+            right.close();
+            unequal.close();
+        }
+    }
+
+    #[test]
+    fn synchronous_equivalent_retries_exact_collision_keys_then_restores_value_mode() {
+        let domain = Domain::new();
+        let entries = |reversed: bool| {
+            (0..4)
+                .map(|ordinal| {
+                    let key = if reversed { 3 - ordinal } else { ordinal };
+                    OverlayEntry {
+                        hash: 7,
+                        key: match key {
+                            2 => super::super::inline_exact::float(1.0),
+                            3 => Shape::Small(2),
+                            _ => Shape::Small(key),
+                        },
+                        value: key + 100,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let (left, left_word, _) = fixture(&domain, &[], &entries(false), &[]);
+        let (right, right_word, _) =
+            fixture_with_numeric_values(&domain, &[], &entries(true), &[], true);
+        assert!(equivalent_pair(&left, left_word, &right, right_word));
+        assert!(equivalent_pair(&right, right_word, &left, left_word));
+        assert!(!exact_pair(&left, left_word, &right, right_word));
+        let mut changed = entries(true);
+        changed.last_mut().unwrap().value = -1;
+        let (unequal, unequal_word, _) =
+            fixture_with_numeric_values(&domain, &[], &changed, &[], true);
+        assert!(!equivalent_pair(&left, left_word, &unequal, unequal_word));
         left.close();
         right.close();
         unequal.close();
