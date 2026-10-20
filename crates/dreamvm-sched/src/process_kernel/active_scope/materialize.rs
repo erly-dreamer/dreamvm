@@ -2142,6 +2142,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Fatal(Failure),
         }
 
+        if heap_scope.is_encode_fenced() {
+            return RunningWritableConstructionPhaseOne::Retry;
+        }
         let prepared = {
             let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
             task.interp
@@ -2265,6 +2268,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         dreamvm_term::RegionSetWritableAppendRejection::Build(
                             dreamvm_term::RegionSetTermBuildRejection::Allocation,
                         ) => InstallFailure::Retry(Failure::Allocation),
+                        dreamvm_term::RegionSetWritableAppendRejection::EncodeFenced => {
+                            InstallFailure::Retry(Failure::EncodeFenced)
+                        }
                         dreamvm_term::RegionSetWritableAppendRejection::SystemLimit => {
                             InstallFailure::AppendSystemLimit
                         }
@@ -2329,6 +2335,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Err(AppendPreparationFailure::Inventory(_)) => {
                                         return Err(InstallFailure::Fatal(Failure::RootInventory));
                                     }
+                                    Err(AppendPreparationFailure::EncodeFenced) => {
+                                        return Err(InstallFailure::Retry(Failure::EncodeFenced));
+                                    }
                                     Err(AppendPreparationFailure::RootScratchAllocationFailure) => {
                                         return Err(InstallFailure::Retry(Failure::Allocation));
                                     }
@@ -2346,14 +2355,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     Err(failure) => {
                                         phase_one.placeholder = Some(failure.tail);
                                         return Err(match failure.rejection {
-                                    dreamvm_term::RegionSetWritableAppendRejection::Build(
-                                        dreamvm_term::RegionSetTermBuildRejection::Allocation,
-                                    ) => InstallFailure::Retry(Failure::Allocation),
-                                    dreamvm_term::RegionSetWritableAppendRejection::SystemLimit => {
-                                        InstallFailure::AppendSystemLimit
-                                    }
-                                    _ => InstallFailure::Fatal(Failure::HeapInstall),
-                                });
+                                            dreamvm_term::RegionSetWritableAppendRejection::Build(
+                                                dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                                            ) => InstallFailure::Retry(Failure::Allocation),
+                                            dreamvm_term::RegionSetWritableAppendRejection::EncodeFenced => {
+                                                InstallFailure::Retry(Failure::EncodeFenced)
+                                            }
+                                            dreamvm_term::RegionSetWritableAppendRejection::SystemLimit => {
+                                                InstallFailure::AppendSystemLimit
+                                            }
+                                            _ => InstallFailure::Fatal(Failure::HeapInstall),
+                                        });
                                     }
                                 };
                                 drop(retained_zero_roots);
@@ -2620,7 +2632,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => RunningWritableConstructionPhaseOne::Fatal(failure),
                 }
             }
-            Err(InstallFailure::Retry(Failure::Allocation)) => {
+            Err(InstallFailure::Retry(Failure::Allocation | Failure::EncodeFenced)) => {
                 match task
                     .interp
                     .restore_writable_construction_phase_one(request, phase_one)
