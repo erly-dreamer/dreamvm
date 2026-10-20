@@ -1046,6 +1046,9 @@ loses nested Fragment-map qualification.
   their precise mathematical values. Maps compare every key before values.
   Canonical indexed sources compare directly; Store and Hybrid coordinates
   are collected once and merge-sorted using the same iterative order stack.
+  Wide resident Flat maps borrow their physical child words once and sort
+  only the atom run; other key families retain canonical order. Their local
+  scratch is fallible, without repeated per-field projection or sorting.
   Nested map-key comparisons cannot reenter the Rust comparator recursively.
   Native-record headers and fields retain definition order. Local scratch
   refusal returns the typed allocation rejection before publication. Generic

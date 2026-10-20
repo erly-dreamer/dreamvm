@@ -49,6 +49,7 @@ impl Hash for ExactObject<'_> {
 #[derive(Clone, Copy)]
 enum ExactNode<'a> {
     Root,
+    // An actual child word copied under the enclosing resident source loan.
     ResidentWord(ExecutionWord),
     Field(ExactObject<'a>, usize),
     Persistent(&'a PersistentRoot, &'a PersistentSemanticPlan),
@@ -154,7 +155,7 @@ impl<'a> ExactSource<'a> {
     fn resident_flat_map(
         &self,
         object: ExactObject<'a>,
-    ) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
+    ) -> Result<Option<&ResidentFlatMapDescriptor>, PersistentMapRejection> {
         let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Descriptor(reference),
         ))) = object
@@ -167,15 +168,15 @@ impl<'a> ExactSource<'a> {
         let Self::Resident(source) = self else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let ResidentDescriptorView::FlatMap(flat) = source
+        match source
             .live
             .owner
             .project_descriptor_in_source(reference, Some(&source.live.source))
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-        else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        Ok(Some(flat))
+        {
+            ResidentDescriptorView::FlatMap(map) => Ok(Some(map)),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
     }
 
     fn same_source(&self, other: &Self) -> bool {

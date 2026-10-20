@@ -184,7 +184,7 @@ fn borrowed_order_compares_all_map_keys_before_any_values() {
         Less,
         Less,
     );
-    // Sorting Store keys must suspend on this same stack for nested map keys.
+    // Compound map keys retain the same iterative stack.
     let nested = |offset| {
         Map((0..40)
             .rev()
@@ -464,4 +464,232 @@ fn borrowed_order_joins_resident_fragment_and_activated_store_sources() {
             },
         );
     }
+}
+
+fn stage_native_atom_map<'build>(
+    builder: &mut TermBuilder<'build>,
+    names: &[Atom],
+    first: i64,
+    last: i64,
+    loose: bool,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut pairs = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let value = if index == 0 {
+            first
+        } else if index + 1 == names.len() {
+            last
+        } else {
+            0
+        };
+        let value = if loose {
+            builder.float(value as f64)?
+        } else {
+            builder.small(value)?
+        };
+        pairs.push((name.clone(), value));
+    }
+    builder.ordered_atom_map(&pairs)
+}
+
+#[test]
+fn borrowed_order_wide_native_flat_and_store_maps_keep_name_order() {
+    use TermOrdering::*;
+    for width in [33, 256] {
+        let domain = Domain::new();
+        let names = (0..width)
+            .map(|index| {
+                Atom::from_utf8(format!("wide_order_{width}_{index:03}").as_bytes()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        for name in names.iter().rev() {
+            atom_registry::intern_atom(name);
+        }
+        let first = atom_registry::intern_atom(&names[0]);
+        let last = atom_registry::intern_atom(&names[width - 1]);
+        assert!(first.index() > last.index());
+        assert!(first.atom().as_str() < last.atom().as_str());
+        let literal = |first, last| {
+            EtfTerm::Map(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, key)| {
+                        (
+                            EtfTerm::Atom(key.clone()),
+                            EtfTerm::Float(
+                                erly_etf::EtfFloat::try_from(if index == 0 {
+                                    first
+                                } else if index + 1 == width {
+                                    last
+                                } else {
+                                    0.0
+                                })
+                                .unwrap(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let store = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal(1.0, 100.0))],
+                crate::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(1).unwrap(),
+                ),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let store = store.select_role(&store.roles()[0]).unwrap();
+        with_pair_in(
+            &domain,
+            |builder| {
+                let left = stage_native_atom_map(builder, &names, 1, 100, false)?;
+                let right = stage_native_atom_map(builder, &names, 1, 100, true)?;
+                builder.tuple(&[left, right])
+            },
+            |left, right| {
+                let source = left.semantic_source().unwrap();
+                let SemanticValue::Object(LiveSemanticObject::Resident(
+                    LiveResidentSemanticObject::Descriptor(reference),
+                )) = source.root_value().unwrap()
+                else {
+                    panic!("native map remains a resident descriptor");
+                };
+                assert_eq!(reference.kind, DescriptorRecordKind::ResidentFlatMap);
+                assert_eq!(left.total_cmp(&right), Ok(Less));
+                assert_eq!(left.arithmetic_cmp(&right), Ok(Equal));
+                assert_eq!(right.arithmetic_cmp(&left), Ok(Equal));
+                store
+                    .with_term_ref(|store| {
+                        let SemanticValue::Object(object) = store.root_value().unwrap() else {
+                            panic!("activated map");
+                        };
+                        assert!(
+                            store.borrowed_exact_map_store(object).unwrap().is_some(),
+                            "the mixed operand is an actual Store"
+                        );
+                        assert_eq!(left.total_cmp_activated(&store), Ok(Less));
+                        assert_eq!(left.arithmetic_cmp_activated(&store), Ok(Equal));
+                    })
+                    .unwrap();
+                {
+                    let _fault = super::super::exact_equality::refuse_stack_reservations();
+                    assert_eq!(
+                        left.arithmetic_cmp(&right),
+                        Err(RegionSetTermProjectionRejection::Allocation)
+                    );
+                }
+                assert_eq!(left.arithmetic_cmp(&right), Ok(Equal));
+            },
+        );
+        with_pair_in(
+            &domain,
+            |builder| {
+                let left = stage_native_atom_map(builder, &names, 1, 100, false)?;
+                let right = stage_native_atom_map(builder, &names, 2, -100, false)?;
+                builder.tuple(&[left, right])
+            },
+            |left, right| {
+                // Atom-index order would inspect the opposing last value first.
+                assert_eq!(left.arithmetic_cmp(&right), Ok(Less));
+                assert_eq!(right.arithmetic_cmp(&left), Ok(Greater));
+            },
+        );
+        let mut different_keys = names.clone();
+        different_keys[width - 1] =
+            Atom::from_utf8(format!("wide_order_{width}_{width:03}").as_bytes()).unwrap();
+        with_pair_in(
+            &domain,
+            |builder| {
+                let left = stage_native_atom_map(builder, &names, 99, 0, false)?;
+                let right = stage_native_atom_map(builder, &different_keys, -99, 0, false)?;
+                builder.tuple(&[left, right])
+            },
+            |left, right| {
+                assert_eq!(
+                    left.arithmetic_cmp(&right),
+                    Ok(Less),
+                    "all keys precede the opposing first value"
+                );
+                assert_eq!(right.arithmetic_cmp(&left), Ok(Greater));
+            },
+        );
+        with_pair_in(
+            &domain,
+            |builder| {
+                let left = stage_native_atom_map(builder, &names, 1, 100, false)?;
+                let right = stage_native_atom_map(builder, &names, 1, 100, true)?;
+                let high = builder.small(99)?;
+                let low = builder.small(-99)?;
+                let budget = || {
+                    CanonicalMapBuildBudget::new(
+                        1,
+                        8,
+                        100_000_000,
+                        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                    )
+                };
+                let left = builder.canonical_map(&[(left, high)], budget())?;
+                let right = builder.canonical_map(&[(right, low)], budget())?;
+                builder.tuple(&[left, right])
+            },
+            |left, right| {
+                // A wide map used as a key retains total mode for all its values.
+                assert_eq!(left.arithmetic_cmp(&right), Ok(Less));
+                assert_eq!(right.arithmetic_cmp(&left), Ok(Greater));
+            },
+        );
+    }
+}
+
+#[test]
+fn borrowed_order_partial_atom_run_preserves_other_canonical_families() {
+    let names = (0..40)
+        .map(|index| Atom::from_utf8(format!("partial_order_{index:03}").as_bytes()).unwrap())
+        .collect::<Vec<_>>();
+    for name in names.iter().rev() {
+        atom_registry::intern_atom(name);
+    }
+    with_pair(
+        |builder| {
+            let mut sides = Vec::new();
+            for right in [false, true] {
+                let prefix = builder.small(-1)?;
+                let suffix = builder.tuple(&[])?;
+                let zero = builder.small(0)?;
+                let mut pairs = vec![(prefix, zero)];
+                for (index, name) in names.iter().enumerate() {
+                    let key = builder.atom(name.clone())?;
+                    let value = if index == 0 {
+                        if right { 2 } else { 1 }
+                    } else if index == 39 {
+                        if right { -100 } else { 100 }
+                    } else {
+                        0
+                    };
+                    pairs.push((key, builder.small(value)?));
+                }
+                pairs.push((suffix, zero));
+                sides.push(builder.canonical_map(
+                    &pairs,
+                    CanonicalMapBuildBudget::new(
+                        42,
+                        42 * 42,
+                        100_000_000,
+                        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                    ),
+                )?);
+            }
+            builder.tuple(&sides)
+        },
+        |left, right| {
+            assert_eq!(left.total_cmp(&right), Ok(TermOrdering::Less));
+            assert_eq!(right.total_cmp(&left), Ok(TermOrdering::Greater));
+            assert_eq!(left.arithmetic_cmp(&right), Ok(TermOrdering::Less));
+        },
+    );
 }

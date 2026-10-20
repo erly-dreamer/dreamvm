@@ -82,7 +82,9 @@ mode through their entire graph. Maps compare size, then all keys in exact
 order, then values at the least differing key. Canonical indexed pairs
 compare directly. Store and Hybrid maps collect borrowed coordinates once
 and merge-sort them, with nested key comparisons on the same explicit stack.
-No child root, source owner, or publication plan is cloned.
+Wide resident Flat maps borrow physical child words once and normalize only
+the atom run with that stack; other key families already have canonical
+order. No child root, source owner, or publication plan is cloned.
 
 OTP 29.0.5 `erl_utils.h` selects `erts_cmp(..., 0, 0)` for arithmetic
 order and `erts_cmp(..., 1, 0)` for `CMP_TERM`. `utils.c` switches map keys

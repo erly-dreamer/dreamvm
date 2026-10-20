@@ -64,27 +64,93 @@ struct Entry<'a> {
     value: Operand<'a>,
 }
 
+/// Wide native Flat maps are valid. Their physical order differs from
+/// semantic order only within the atom run; repeatedly projecting a canonical
+/// ordinal would rebuild that run's sort for every key and value.
+fn wide_flat<'a>(
+    source: &'a ExactSource<'a>,
+    object: ExactObject<'a>,
+) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
+    // The existing field projection uses inline atom scratch through 32.
+    // This selects a read strategy, never an admission or relation work cap.
+    Ok(source
+        .resident_flat_map(object)?
+        .filter(|map| map.pair_count > 32))
+}
+
+struct MapInput<'a> {
+    entries: Vec<Entry<'a>>,
+    sort: Option<core::ops::Range<usize>>,
+}
+
 fn map_entries<'a>(
     map: ExactMap<'a>,
     side: Side,
-) -> Result<Vec<Entry<'a>>, PersistentMapRejection> {
+    flat: Option<&'a ResidentFlatMapDescriptor>,
+) -> Result<MapInput<'a>, PersistentMapRejection> {
     let mut entries = Vec::new();
-    for (key, value, _) in map.entries() {
-        push(
-            &mut entries,
-            Entry {
-                key: Operand { side, node: key },
-                value: Operand { side, node: value },
-            },
-        )?;
-    }
-    Ok(entries)
+    let sort = if let Some(flat) = flat {
+        if flat.children.slots.len()
+            != flat
+                .pair_count
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let mut atom_start = None;
+        let mut atom_end = 0;
+        for (index, pair) in flat.children.slots.chunks_exact(2).enumerate() {
+            if matches!(
+                pair[0]
+                    .decode()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                DecodedExecutionWord::Atom(_)
+            ) {
+                atom_start.get_or_insert(index);
+                atom_end = index + 1;
+            }
+            push(
+                &mut entries,
+                Entry {
+                    key: Operand {
+                        side,
+                        node: ExactNode::ResidentWord(pair[0]),
+                    },
+                    value: Operand {
+                        side,
+                        node: ExactNode::ResidentWord(pair[1]),
+                    },
+                },
+            )?;
+        }
+        if entries.len() != flat.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        atom_start
+            .filter(|start| atom_end - start > 1)
+            .map(|start| start..atom_end)
+    } else {
+        for (key, value, _) in map.entries() {
+            push(
+                &mut entries,
+                Entry {
+                    key: Operand { side, node: key },
+                    value: Operand { side, node: value },
+                },
+            )?;
+        }
+        (!matches!(map, ExactMap::Indexed(..))).then_some(0..entries.len())
+    };
+    Ok(MapInput { entries, sort })
 }
 
 /// One bottom-up merge pass. A pending key comparison returns to the caller's
 /// ordinary order stack; no Rust comparator recursively enters term order.
 #[derive(Default)]
 struct Sort {
+    start: usize,
+    limit: usize,
     width: usize,
     block: usize,
     middle: usize,
@@ -96,10 +162,18 @@ struct Sort {
 }
 
 impl Sort {
-    fn new() -> Self {
+    fn new(range: core::ops::Range<usize>) -> Self {
         Self {
+            start: range.start,
+            limit: range.end,
             width: 1,
-            ..Self::default()
+            block: range.start,
+            middle: range.start,
+            end: range.start,
+            left: range.start,
+            right: range.start,
+            output: range.start,
+            waiting: false,
         }
     }
 
@@ -123,9 +197,10 @@ impl Sort {
             self.output += 1;
             self.waiting = false;
         }
-        let len = entries.len();
+        let len = self.limit;
+        let range_len = len - self.start;
         loop {
-            if self.width >= len {
+            if self.width >= range_len {
                 return None;
             }
             if self.output == self.end {
@@ -133,8 +208,8 @@ impl Sort {
                 if self.block == len {
                     core::mem::swap(entries, scratch);
                     self.width = self.width.saturating_mul(2);
-                    self.block = 0;
-                    if self.width >= len {
+                    self.block = self.start;
+                    if self.width >= range_len {
                         return None;
                     }
                 }
@@ -181,7 +256,7 @@ struct MapFrame<'a> {
     phase: MapPhase,
     waiting: bool,
     mode: OrderMode,
-    right_sorted: bool,
+    right_sort: Option<core::ops::Range<usize>>,
 }
 
 enum MapStep<'a> {
@@ -191,39 +266,41 @@ enum MapStep<'a> {
 
 impl<'a> MapFrame<'a> {
     fn new(
-        left: ExactMap<'a>,
-        left_side: Side,
-        right: ExactMap<'a>,
-        right_side: Side,
+        left: MapInput<'a>,
+        right: MapInput<'a>,
         mode: OrderMode,
     ) -> Result<Self, PersistentMapRejection> {
-        let left_sorted = matches!(left, ExactMap::Indexed(..));
-        let right_sorted = matches!(right, ExactMap::Indexed(..));
-        let left = map_entries(left, left_side)?;
-        let right = map_entries(right, right_side)?;
-        if left.is_empty() || left.len() != right.len() {
+        if left.entries.is_empty() || left.entries.len() != right.entries.len() {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
+        let (phase, sort, right_sort) = if let Some(range) = left.sort {
+            (MapPhase::SortLeft, Sort::new(range), right.sort)
+        } else if let Some(range) = right.sort {
+            (MapPhase::SortRight, Sort::new(range), None)
+        } else {
+            (MapPhase::Keys(0), Sort::default(), None)
+        };
         let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(left.len())
-            .map_err(|_| PersistentMapRejection::Storage {
+        scratch.try_reserve_exact(left.entries.len()).map_err(|_| {
+            PersistentMapRejection::Storage {
                 stage: "borrowed map order scratch",
-            })?;
-        scratch.resize(left.len(), left[0]);
+            }
+        })?;
+        // Preserve coordinates outside a partial atom-run sort across swaps.
+        scratch.extend_from_slice(if matches!(phase, MapPhase::SortRight) {
+            &right.entries
+        } else {
+            &left.entries
+        });
         Ok(Self {
-            left,
-            right,
+            left: left.entries,
+            right: right.entries,
             scratch,
-            sort: Sort::new(),
-            phase: if left_sorted {
-                MapPhase::SortRight
-            } else {
-                MapPhase::SortLeft
-            },
+            sort,
+            phase,
             waiting: false,
             mode,
-            right_sorted,
+            right_sort,
         })
     }
 
@@ -234,16 +311,18 @@ impl<'a> MapFrame<'a> {
                     if let Some(pair) = self.sort.resume(&mut self.left, &mut self.scratch, order) {
                         return MapStep::Compare(pair);
                     }
-                    self.sort = Sort::new();
-                    self.phase = MapPhase::SortRight;
+                    self.phase = if let Some(range) = self.right_sort.take() {
+                        self.sort = Sort::new(range);
+                        self.scratch.copy_from_slice(&self.right);
+                        MapPhase::SortRight
+                    } else {
+                        MapPhase::Keys(0)
+                    };
                 }
                 MapPhase::SortRight => {
-                    if !self.right_sorted {
-                        if let Some(pair) =
-                            self.sort.resume(&mut self.right, &mut self.scratch, order)
-                        {
-                            return MapStep::Compare(pair);
-                        }
+                    if let Some(pair) = self.sort.resume(&mut self.right, &mut self.scratch, order)
+                    {
+                        return MapStep::Compare(pair);
                     }
                     self.phase = MapPhase::Keys(0);
                 }
@@ -369,6 +448,8 @@ fn order<'a>(
                                 if pair_count != 0 {
                                     let a_map = a_source.map(a, pair_count)?;
                                     let b_map = b_source.map(b, pair_count)?;
+                                    let a_flat = wide_flat(a_source, a)?;
+                                    let b_flat = wide_flat(b_source, b)?;
                                     // Indexed means semantic order, not raw pair order:
                                     // resident Flat fields use flat_map_field_word;
                                     // Fragment fields use the actual root's canonical
@@ -376,7 +457,9 @@ fn order<'a>(
                                     if matches!(
                                         (a_map, b_map),
                                         (ExactMap::Indexed(..), ExactMap::Indexed(..))
-                                    ) {
+                                    ) && a_flat.is_none()
+                                        && b_flat.is_none()
+                                    {
                                         push(
                                             &mut stack,
                                             Frame::Fields {
@@ -392,10 +475,8 @@ fn order<'a>(
                                         push(
                                             &mut stack,
                                             Frame::Map(MapFrame::new(
-                                                a_map,
-                                                pair.left.side,
-                                                b_map,
-                                                pair.right.side,
+                                                map_entries(a_map, pair.left.side, a_flat)?,
+                                                map_entries(b_map, pair.right.side, b_flat)?,
                                                 pair.mode,
                                             )?),
                                         )?;

@@ -289,7 +289,11 @@ with pending pairs. All keys compare before any values, and a compound map
 key remains exact throughout its graph. Canonical indexed pairs use their
 existing semantic field schedules. Unordered Store and Hybrid maps gather
 borrowed coordinates once and merge-sort with comparisons on that same
-stack, including nested map keys. This adds no persistent sorted-map owner.
+stack, including nested map keys. Wide resident Flat maps borrow physical
+child words under the same source loan and normalize only the atom run once;
+other key families retain their canonical order. This avoids repeated
+canonical-field projection and keeps local scratch fallible. It adds no
+persistent sorted-map owner.
 
 OTP 29.0.5 `erl_utils.h` defines arithmetic and exact `erts_cmp` modes;
 `utils.c` restores the caller's mode after map keys. Native-record
