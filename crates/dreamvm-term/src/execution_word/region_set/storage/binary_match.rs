@@ -446,13 +446,16 @@ impl ResidentBinaryMatchSource<'_> {
             } else {
                 i128::from(magnitude)
             };
-            if (i128::from(crate::execution_word::SMALL_MIN)
+            let result = if (i128::from(crate::execution_word::SMALL_MIN)
                 ..=i128::from(crate::execution_word::SMALL_MAX))
                 .contains(&value)
             {
-                self.bit_position += bit_len;
-                return Some(PreparedResidentBinaryMatchValue::Small(value as i64));
-            }
+                PreparedResidentBinaryMatchValue::Small(value as i64)
+            } else {
+                PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(value))
+            };
+            self.bit_position += bit_len;
+            return Some(result);
         }
         // Only unsigned big-endian fields guaranteed to fit the canonical
         // small range use this scalar path. All other shapes retain the

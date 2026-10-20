@@ -535,6 +535,447 @@ fn match_integer_value(value: PreparedResidentBinaryMatchValue) -> NumBigInt {
     }
 }
 
+fn leased_binary_match_source(
+    bytes: Arc<[u8]>,
+    backing_bit_start: u64,
+    bit_len: u64,
+) -> PreparedResidentBinaryMatchSource {
+    let descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
+        BinaryLeaseGeneration::Young,
+        BinaryStorage::ordinary(bytes),
+    )
+    .unwrap_or_else(|_| panic!("test binary lease admission must succeed"));
+    PreparedResidentBinaryMatchSource {
+        root_alias_eligible: false,
+        original_context_cursor: None,
+        backing: PreparedResidentBinaryMatchBacking::Leased {
+            descriptor: BinaryMatchLease::Owned(descriptor),
+            bit_start: backing_bit_start,
+        },
+        bit_len,
+        bit_position: 0,
+        bit_end: bit_len,
+    }
+}
+
+fn write_match_bits(bytes: &mut [u8], start: u64, width: u64, value: u128) {
+    for offset in 0..width {
+        let bit = ((value >> (width - offset - 1)) & 1) as u8;
+        let target = start + offset;
+        if bit != 0 {
+            bytes[usize::try_from(target / 8).unwrap()] |= 1 << (7 - target % 8);
+        }
+    }
+}
+
+fn reader_resolved_little(flags: ResidentBinaryMatchFlags) -> bool {
+    if flags.native {
+        cfg!(target_endian = "little")
+    } else {
+        flags.little
+    }
+}
+
+fn write_match_integer(
+    bytes: &mut [u8],
+    start: u64,
+    width: u64,
+    raw: u64,
+    flags: ResidentBinaryMatchFlags,
+) {
+    let mask = if width >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << width) - 1
+    };
+    let mut value = raw & mask;
+    if reader_resolved_little(flags) && width >= 8 {
+        let mut offset = 0;
+        let mut remaining = width;
+        while remaining >= 8 {
+            write_match_bits(bytes, start + offset, 8, u128::from(value & 0xff));
+            value >>= 8;
+            offset += 8;
+            remaining -= 8;
+        }
+        if remaining != 0 {
+            write_match_bits(
+                bytes,
+                start + offset,
+                remaining,
+                u128::from(value & ((1_u64 << remaining) - 1)),
+            );
+        }
+    } else {
+        write_match_bits(bytes, start, width, u128::from(value));
+    }
+}
+
+#[test]
+fn fixed_width_binary_match_handles_leased_unaligned_windows_and_signed_extrema() {
+    let mut bytes = vec![0; 80];
+    let flags = ResidentBinaryMatchFlags {
+        signed: true,
+        little: true,
+        ..Default::default()
+    };
+    // The lease begins at an unaligned bit and the selected field begins at
+    // another source-relative unaligned offset.
+    write_match_integer(&mut bytes, 3 + 2, 13, (-1234_i64) as u64, flags);
+    let bytes: Arc<[u8]> = bytes.into();
+    let mut source = leased_binary_match_source(bytes.clone(), 3, 20);
+    assert!(source.set_bit_position(2));
+    assert_eq!(
+        match_integer_value(source.get_integer(13, flags).unwrap()),
+        NumBigInt::from(-1234)
+    );
+    assert_eq!(source.bit_position(), 15);
+
+    let mut truncated = leased_binary_match_source(bytes, 3, 14);
+    assert!(truncated.set_bit_position(2));
+    assert!(truncated.get_integer(13, flags).is_none());
+    assert_eq!(truncated.bit_position(), 2);
+
+    for (payload, expected) in [
+        (vec![0x80, 0, 0, 0, 0, 0, 0, 0], i64::MIN),
+        (vec![0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], i64::MAX),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        let value = source
+            .get_integer(
+                64,
+                ResidentBinaryMatchFlags {
+                    signed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        assert!(matches!(value, PreparedResidentBinaryMatchValue::Integer(_)));
+        assert_eq!(match_integer_value(value), NumBigInt::from(expected));
+        assert_eq!(source.bit_position(), 67);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BinaryReaderKind {
+    Integer,
+    Float,
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+#[derive(Clone, Copy)]
+struct BinaryReaderWorkload<'a> {
+    name: &'a str,
+    kind: BinaryReaderKind,
+    bit_len: u64,
+    flags: ResidentBinaryMatchFlags,
+    skip: bool,
+    backing_bit_start: u64,
+}
+
+impl<'a> BinaryReaderWorkload<'a> {
+    fn named(name: &'a str) -> Option<Self> {
+        let (kind, bit_len, flags, skip) = match name {
+            "signed32" => (
+                BinaryReaderKind::Integer,
+                32,
+                ResidentBinaryMatchFlags {
+                    signed: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            "little13" => (
+                BinaryReaderKind::Integer,
+                13,
+                ResidentBinaryMatchFlags {
+                    signed: true,
+                    little: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            "signed64" => (
+                BinaryReaderKind::Integer,
+                64,
+                ResidentBinaryMatchFlags {
+                    signed: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            "float16" => (BinaryReaderKind::Float, 16, ResidentBinaryMatchFlags::default(), false),
+            "float32" => (BinaryReaderKind::Float, 32, ResidentBinaryMatchFlags::default(), false),
+            "float64" => (BinaryReaderKind::Float, 64, ResidentBinaryMatchFlags::default(), false),
+            "utf8_get" => (BinaryReaderKind::Utf8, 32, ResidentBinaryMatchFlags::default(), false),
+            "utf8_skip" => (BinaryReaderKind::Utf8, 32, ResidentBinaryMatchFlags::default(), true),
+            "utf16_get" => (BinaryReaderKind::Utf16, 32, ResidentBinaryMatchFlags::default(), false),
+            "utf16_skip" => (
+                BinaryReaderKind::Utf16,
+                32,
+                ResidentBinaryMatchFlags {
+                    little: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            "utf32_get" => (BinaryReaderKind::Utf32, 32, ResidentBinaryMatchFlags::default(), false),
+            "utf32_skip" => (
+                BinaryReaderKind::Utf32,
+                32,
+                ResidentBinaryMatchFlags {
+                    little: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            "aligned_unsigned" => (BinaryReaderKind::Integer, 32, ResidentBinaryMatchFlags::default(), false),
+            "wide80" => (BinaryReaderKind::Integer, 80, ResidentBinaryMatchFlags::default(), false),
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            kind,
+            bit_len,
+            flags,
+            skip,
+            backing_bit_start: if name == "aligned_unsigned" { 0 } else { 3 },
+        })
+    }
+
+    fn raw_value(self, slot: usize) -> u64 {
+        match self.name {
+            "signed32" => (i64::try_from(slot).unwrap() - 100_000) as u64,
+            "little13" => (i64::try_from(slot).unwrap() * 31 % 8_191 - 4_096) as u64,
+            "signed64" if slot.is_multiple_of(2) => i64::MIN.wrapping_add(slot as i64) as u64,
+            "signed64" => i64::MAX.wrapping_sub(slot as i64) as u64,
+            "float16" => 0x3c00,
+            "float32" => 0x3f00_0000 + u64::try_from(slot).unwrap(),
+            "float64" => 0x3fe0_0000_0000_0000 + u64::try_from(slot).unwrap(),
+            "utf8_get" | "utf8_skip" | "utf16_get" | "utf16_skip" | "utf32_get"
+            | "utf32_skip" => 0x1f600 + u64::try_from(slot % 64).unwrap(),
+            "aligned_unsigned" => 0x0100_0000 + u64::try_from(slot).unwrap(),
+            "wide80" => 0x0123_4567_89ab_c000 + u64::try_from(slot).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn write_reader_scalar(
+    bytes: &mut [u8],
+    start: u64,
+    workload: BinaryReaderWorkload<'_>,
+    raw: u64,
+) {
+    match workload.kind {
+        BinaryReaderKind::Integer | BinaryReaderKind::Float => {
+            write_match_integer(bytes, start, workload.bit_len, raw, workload.flags);
+        }
+        BinaryReaderKind::Utf8 => {
+            let scalar = char::from_u32(raw as u32).expect("test scalar must be valid");
+            let mut encoded = [0; 4];
+            let encoded = scalar.encode_utf8(&mut encoded).as_bytes();
+            assert_eq!(encoded.len(), 4);
+            for (index, byte) in encoded.iter().copied().enumerate() {
+                write_match_bits(bytes, start + u64::try_from(index * 8).unwrap(), 8, u128::from(byte));
+            }
+        }
+        BinaryReaderKind::Utf16 => {
+            let scalar = char::from_u32(raw as u32).expect("test scalar must be valid");
+            let mut units = [0_u16; 2];
+            let units = scalar.encode_utf16(&mut units);
+            assert_eq!(units.len(), 2);
+            let mut offset = start;
+            for unit in units.iter().copied() {
+                let unit_bytes = if reader_resolved_little(workload.flags) {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                for byte in unit_bytes {
+                    write_match_bits(bytes, offset, 8, u128::from(byte));
+                    offset += 8;
+                }
+            }
+        }
+        BinaryReaderKind::Utf32 => {
+            let scalar = raw as u32;
+            let encoded = if reader_resolved_little(workload.flags) {
+                scalar.to_le_bytes()
+            } else {
+                scalar.to_be_bytes()
+            };
+            for byte in encoded {
+                write_match_bits(bytes, start, 8, u128::from(byte));
+                start += 8;
+            }
+        }
+    }
+}
+
+fn reader_expected_integer(workload: BinaryReaderWorkload<'_>, raw: u64) -> i64 {
+    if !workload.flags.signed {
+        return raw as i64;
+    }
+    let mask = if workload.bit_len == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << workload.bit_len) - 1
+    };
+    let value = raw & mask;
+    if workload.bit_len == 64 {
+        value as i64
+    } else {
+        let sign = 1_u64 << (workload.bit_len - 1);
+        ((value ^ sign) as i64) - sign as i64
+    }
+}
+
+fn reader_expected_float(workload: BinaryReaderWorkload<'_>, raw: u64) -> f64 {
+    match workload.bit_len {
+        16 => {
+            assert_eq!(raw, 0x3c00);
+            1.0
+        }
+        32 => f32::from_bits(raw as u32) as f64,
+        64 => f64::from_bits(raw),
+        _ => unreachable!(),
+    }
+}
+
+fn reader_checksum_entry(value: u64, cursor: u64, slot: usize) -> u64 {
+    value
+        .rotate_left(19)
+        .wrapping_add(cursor.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(u64::try_from(slot).unwrap())
+}
+
+fn reader_result_integer(value: PreparedResidentBinaryMatchValue) -> i64 {
+    match value {
+        PreparedResidentBinaryMatchValue::Small(value) => value,
+        PreparedResidentBinaryMatchValue::Integer(value) => {
+            num_traits::ToPrimitive::to_i64(&value).expect("workload integer fits i64")
+        }
+        _ => panic!("expected an integer reader result"),
+    }
+}
+
+fn reader_result_float(value: PreparedResidentBinaryMatchValue) -> f64 {
+    match value {
+        PreparedResidentBinaryMatchValue::Float(value) => value,
+        _ => panic!("expected a float reader result"),
+    }
+}
+
+#[test]
+#[ignore = "matched binary-reader workload for external fixed-counter runs"]
+fn measure_resident_binary_reader() {
+    const FIELD_COUNT: usize = 256;
+    let case = std::env::var("DREAMVM_BINARY_READER_CASE").unwrap_or_else(|_| "signed32".into());
+    let workload = BinaryReaderWorkload::named(&case).expect("unknown binary reader case");
+    let repetitions = std::env::var("DREAMVM_BINARY_READER_REPS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(131_072);
+    assert!(repetitions >= FIELD_COUNT);
+
+    let values: Vec<_> = (0..FIELD_COUNT)
+        .map(|slot| workload.raw_value(slot))
+        .collect();
+    let total_bits = workload.bit_len * u64::try_from(FIELD_COUNT).unwrap();
+    let physical_bits = workload.backing_bit_start + total_bits;
+    let byte_len = usize::try_from(physical_bits.div_ceil(8)).unwrap().max(80);
+    let mut backing = vec![0; byte_len];
+    for (slot, raw) in values.iter().copied().enumerate() {
+        let start = workload.backing_bit_start + u64::try_from(slot).unwrap() * workload.bit_len;
+        write_reader_scalar(&mut backing, start, workload, raw);
+    }
+    let backing: Arc<[u8]> = backing.into();
+
+    let mut source = leased_binary_match_source(
+        backing,
+        workload.backing_bit_start,
+        total_bits,
+    );
+    let mut digest = 0_u64;
+    for iteration in 0..repetitions {
+        let slot = iteration % FIELD_COUNT;
+        let start = u64::try_from(slot).unwrap() * workload.bit_len;
+        assert!(source.set_bit_position(start));
+        let result = match workload.kind {
+            BinaryReaderKind::Integer => {
+                if workload.skip {
+                    unreachable!();
+                }
+                let value = std::hint::black_box(
+                    source
+                        .get_integer(workload.bit_len, workload.flags)
+                        .expect("validated integer field remains readable"),
+                );
+                reader_result_integer(value) as u64
+            }
+            BinaryReaderKind::Float => {
+                let value = std::hint::black_box(
+                    source
+                        .get_float(workload.bit_len, workload.flags)
+                        .expect("validated float field remains readable"),
+                );
+                reader_result_float(value).to_bits()
+            }
+            BinaryReaderKind::Utf8 if workload.skip => u64::from(source.skip_utf8()),
+            BinaryReaderKind::Utf8 => reader_result_integer(
+                std::hint::black_box(source.get_utf8().expect("validated UTF-8 remains readable")),
+            ) as u64,
+            BinaryReaderKind::Utf16 if workload.skip => {
+                u64::from(source.skip_utf16(workload.flags))
+            }
+            BinaryReaderKind::Utf16 => reader_result_integer(std::hint::black_box(
+                source
+                    .get_utf16(workload.flags)
+                    .expect("validated UTF-16 remains readable"),
+            )) as u64,
+            BinaryReaderKind::Utf32 if workload.skip => {
+                u64::from(source.skip_utf32(workload.flags))
+            }
+            BinaryReaderKind::Utf32 => reader_result_integer(std::hint::black_box(
+                source
+                    .get_utf32(workload.flags)
+                    .expect("validated UTF-32 remains readable"),
+            )) as u64,
+        };
+        digest = digest.wrapping_add(reader_checksum_entry(
+            result,
+            source.bit_position(),
+            slot,
+        ));
+    }
+
+    let mut expected_digest = 0_u64;
+    for (slot, raw) in values.iter().copied().enumerate() {
+        let occurrences = repetitions / FIELD_COUNT
+            + usize::from(slot < repetitions % FIELD_COUNT);
+        let cursor = u64::try_from(slot).unwrap() * workload.bit_len + workload.bit_len;
+        let expected = if workload.skip {
+            1
+        } else {
+            match workload.kind {
+                BinaryReaderKind::Integer => reader_expected_integer(workload, raw) as u64,
+                BinaryReaderKind::Float => reader_expected_float(workload, raw).to_bits(),
+                BinaryReaderKind::Utf8 | BinaryReaderKind::Utf16 | BinaryReaderKind::Utf32 => raw,
+            }
+        };
+        expected_digest = expected_digest.wrapping_add(
+            reader_checksum_entry(expected, cursor, slot)
+                .wrapping_mul(u64::try_from(occurrences).unwrap()),
+        );
+    }
+    assert_eq!(digest, expected_digest);
+    println!("work_digest={}:{}:{digest:016x}", workload.name, repetitions);
+}
+
 #[test]
 fn fixed_width_binary_match_reads_preserve_sign_endian_and_cursor_bounds() {
     for (payload, flags, expected) in [
