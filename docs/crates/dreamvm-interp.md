@@ -2997,7 +2997,7 @@ the scheduler. Collection may then rewrite the roots and refresh the retained
 workspace. Semantic transactions that can move storage retain their
 complete-root inventory.
 
-Direct selected resident-operand equality and ordering keep one scoped
+Direct selected resident-operand ordering keeps one scoped
 RegionSet semantic-pair loan across bounded advances and synchronous
 descendant-root fulfillment. Before each advance or fulfillment, the
 interpreter rebuilds the current root view from the holder. Term requalifies the
@@ -3016,7 +3016,7 @@ instruction barriers retain their original resume precedence. Shape and budget
 misses keep the existing bounded hash continuation, and this projection neither
 admits roots nor consumes or resets the shared graph-read lease flag.
 
-A successful lexical equality, ordering, or hash terminal releases its completed
+A successful lexical ordering or hash terminal releases its completed
 read allowance only after charging exact work and ending the scoped term loan.
 The resident holder and workspace must be fully clear, with no instruction
 barrier and positive remaining reductions. Pending work, capacity or child-root
@@ -3032,8 +3032,8 @@ semantic holder and task-owned workspace barrier before the caught execution
 frontier runs. Failed unwind preparation retains that authority; deliberate
 resident transaction failure retires it with the other private requests.
 
-Hot comparisons publish their loop-local instruction position and charged
-reductions before either semantic Service or child-root admission leaves the
+Rooted ordering comparisons publish their loop-local instruction position and
+charged reductions before either semantic Service or child-root admission leaves the
 dispatcher. Successful child-root admission therefore resumes the exact
 instruction that owns the retained comparison, not an earlier canonical IP.
 
