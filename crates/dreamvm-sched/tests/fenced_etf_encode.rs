@@ -40,8 +40,11 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
             RunResult::Exception(exited, error) if exited == pid => {
                 if let dreamvm_sched::InterpError::OwnedUncaughtException(exception) = error {
                     let (class, flags, reason, stack) = exception.into_parts();
-                    panic!("{function}: {class:?} {flags:?}, reason={:?}, stack={:?}",
-                        dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stack));
+                    panic!(
+                        "{function}: {class:?} {flags:?}, reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stack)
+                    );
                 }
                 panic!("{function}: {error:?}");
             }
