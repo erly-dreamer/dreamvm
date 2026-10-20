@@ -19,6 +19,14 @@ pub struct DeferredMessagePublicationReservation {
     priority: bool,
 }
 
+/// Short publication receipt for an owned arrival deferred at its original slot.
+pub(crate) struct DeferredArrivalPublication {
+    reservation: InboxPublicationReservation,
+    final_state: InboxPublicationSnapshot,
+    marker: Box<Signal>,
+    priority: bool,
+}
+
 /// Allocation-complete conversion of one selected signal-fold placeholder.
 #[doc(hidden)]
 #[must_use = "a signal-fold reservation must publish or cancel"]
@@ -2502,6 +2510,92 @@ impl Inbox {
         self.entries.try_reserve(1).map_err(|_| ())
     }
 
+    pub(crate) fn prepare_deferred_owned_arrival(
+        &mut self,
+        id: u64,
+        priority: bool,
+    ) -> Result<DeferredArrivalPublication, ()> {
+        let count = self.signal_count.checked_add(1).ok_or(())?;
+        let counts = self.message_counts.checked_add(1, 0).ok_or(())?;
+        let deficit = self.deferred_message_count.checked_add(1).ok_or(())?;
+        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        self.entries.try_reserve(1).map_err(|_| ())?;
+        let marker = Box::new(Signal::DeferredMessage {
+            id,
+            publication: None,
+        });
+        let snapshot = self.publication_snapshot();
+        let mut final_state = snapshot.after_signal(count).ok_or(())?;
+        final_state.message_counts = counts.0;
+        final_state.deferred_message_count = deficit;
+        Ok(DeferredArrivalPublication {
+            reservation: reservation.seal(snapshot),
+            final_state,
+            marker,
+            priority,
+        })
+    }
+
+    pub(crate) fn publish_deferred_owned_arrival(
+        &mut self,
+        mut publication: DeferredArrivalPublication,
+        mut purpose: ResidentStagedSeqTrace,
+    ) {
+        publication
+            .reservation
+            .validate(self, publication.final_state, Some(publication.final_state))
+            .expect("the owned arrival retains its original destination reservation");
+        if let (Some(service), ResidentStagedSeqTrace::Live(metadata)) =
+            (&self.seq_trace_generation, &mut purpose)
+        {
+            metadata.admit_destination(service);
+        }
+        let Signal::DeferredMessage {
+            publication: metadata,
+            ..
+        } = publication.marker.as_mut()
+        else {
+            unreachable!()
+        };
+        *metadata = Some(DeferredSignalMessage {
+            priority: publication.priority,
+            token: DeferredSignalToken::Owned {
+                purpose,
+                monitor_down: None,
+            },
+            epoch: publication.reservation.epoch,
+        });
+        self.entries
+            .push_back(InboxEntry::Signal(publication.marker));
+        self.message_counts.0 = publication.final_state.message_counts;
+        self.deferred_message_count = publication.final_state.deferred_message_count;
+        self.signal_count = publication.final_state.signal_count;
+        publication.reservation.finish();
+    }
+
+    pub(crate) fn admit_deferred_signal_trace(&self, recipe: &mut ResidentSignalPublicationRecipe) {
+        if let Some(service) = &self.seq_trace_generation {
+            recipe.admit_trace_destination(service);
+        }
+    }
+
+    pub(crate) fn prepare_arrival_signal_fold_marker(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<Box<Signal>, ()> {
+        self.try_reserve_deferred_message_signal()?;
+        Ok(Box::new(Signal::ResidentSignalFold { generation }))
+    }
+
+    pub(crate) fn publish_arrival_signal_fold_marker(&mut self, marker: Box<Signal>) {
+        assert!(matches!(marker.as_ref(), Signal::ResidentSignalFold { .. }));
+        self.entries.push_back(InboxEntry::Signal(marker));
+        self.signal_count = self
+            .signal_count
+            .checked_add(1)
+            .expect("the arrival marker reserved its original signal credit");
+    }
+
     /// Read the next deferred-message placeholder without removing it.
     #[doc(hidden)]
     pub fn next_deferred_message_signal(&self) -> Option<(usize, u64)> {
@@ -2550,9 +2644,8 @@ impl Inbox {
         }
         let converted = publication.is_some();
         let priority = publication.is_some_and(|message| message.priority);
-        let root_count = publication.map_or(message_count, |message| {
-            message_gc_root_count(&message.token)
-        });
+        let root_count =
+            publication.map_or(message_count, |message| message.token.final_root_count());
         let after_counts = self
             .message_counts
             .checked_add(if converted { 0 } else { message_count }, root_count)
@@ -2650,7 +2743,26 @@ impl Inbox {
         &mut self,
         reservation: DeferredMessagePublicationReservation,
         messages: &[ExecutionWord],
-    ) {
+    ) -> Option<SelectedInboxMessageBookmark> {
+        self.publish_deferred_message_outputs(reservation, messages, None)
+    }
+
+    #[doc(hidden)]
+    pub fn publish_deferred_signal_message(
+        &mut self,
+        reservation: DeferredMessagePublicationReservation,
+        message: ExecutionWord,
+        label: Option<ExecutionWord>,
+    ) -> Option<SelectedInboxMessageBookmark> {
+        self.publish_deferred_message_outputs(reservation, &[message], label)
+    }
+
+    fn publish_deferred_message_outputs(
+        &mut self,
+        reservation: DeferredMessagePublicationReservation,
+        messages: &[ExecutionWord],
+        label: Option<ExecutionWord>,
+    ) -> Option<SelectedInboxMessageBookmark> {
         assert_eq!(messages.len(), reservation.message_count);
         reservation
             .reservation
@@ -2679,8 +2791,12 @@ impl Inbox {
         let publication = publication.take();
         let (token, epoch) = publication
             .map_or((ResidentInboxMsgToken::Undefined, None), |message| {
-                (message.token, Some(message.epoch))
+                (message.token.finish(label), Some(message.epoch))
             });
+        let bookmark = epoch.map(|epoch| SelectedInboxMessageBookmark {
+            priority: reservation.priority,
+            epoch,
+        });
         let entry = InboxEntry::Message {
             term: messages[0],
             token,
@@ -2729,6 +2845,7 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
+        bookmark
     }
 
     /// Reserve the exact message conversion of one resident signal marker.
@@ -2761,6 +2878,7 @@ impl Inbox {
             }
             None => None,
         };
+        self.deferred_message_count.checked_add(1).ok_or(())?;
         let after_counts = self.message_counts.checked_add(1, root_count).ok_or(())?;
         let signal_count = self.signal_count.checked_sub(1).ok_or(())?;
         let reservation = self.publication_identity.reserve().map_err(|_| ())?;
@@ -2841,7 +2959,7 @@ impl Inbox {
         &mut self,
         reservation: ResidentSignalFoldPublicationReservation,
         id: u64,
-        token: ResidentInboxMsgToken,
+        token: DeferredSignalToken,
     ) {
         reservation
             .reservation
@@ -2854,9 +2972,24 @@ impl Inbox {
                     .map(|_| reservation.final_state),
             )
             .expect("a deferred signal retains its original publication reservation");
-        let token = match reservation.monitor_down {
-            Some(down) => ResidentInboxMsgToken::MonitorDown(down.install_token(token)),
-            None => token,
+        let token = match token {
+            DeferredSignalToken::Resident(token) => {
+                DeferredSignalToken::Resident(match reservation.monitor_down {
+                    Some(down) => ResidentInboxMsgToken::MonitorDown(down.install_token(token)),
+                    None => token,
+                })
+            }
+            DeferredSignalToken::Owned {
+                purpose,
+                monitor_down: None,
+            } => DeferredSignalToken::Owned {
+                purpose,
+                monitor_down: reservation.monitor_down,
+            },
+            DeferredSignalToken::Owned {
+                monitor_down: Some(_),
+                ..
+            } => unreachable!("the publication owns the original DOWN seat"),
         };
         let Some(InboxEntry::Signal(signal)) = self.entries.get_mut(reservation.index) else {
             unreachable!("the converted signal retains its original slot")

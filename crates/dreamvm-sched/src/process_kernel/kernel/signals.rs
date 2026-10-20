@@ -968,11 +968,12 @@ impl ProcessKernel {
                         .with_active_beam(|scope| {
                             let (task, mut heap_scope, store_roots, mut resident) =
                                 scope.into_parts();
-                            let Some((index, id)) =
-                                resident.process().inbox.next_deferred_message_signal()
-                            else {
+                            let candidate = resident.process().inbox.next_deferred_message_signal();
+                            if candidate.is_none()
+                                && !resident.process().has_pending_owned_system_task_ids()
+                            {
                                 return DeferredMessageSliceOutcome::Absent;
-                            };
+                            }
                             let (x_extent, y_extent) =
                                 task.interp.suspended_execution_root_extents();
                             let plan = RootCountPlan::running(
@@ -1001,17 +1002,16 @@ impl ProcessKernel {
                                 &mut heap_scope,
                                 term_lease,
                                 &atom_table,
-                                index,
-                                id,
+                                candidate,
                             )
                         })
                         .expect("the classified BEAM owner retains its exact task"),
                     ResidentExecutionKind::Taskless => lease
                         .with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
-                            let Some((index, id)) = process.inbox.next_deferred_message_signal()
-                            else {
+                            let candidate = process.inbox.next_deferred_message_signal();
+                            if candidate.is_none() && !process.has_pending_owned_system_task_ids() {
                                 return DeferredMessageSliceOutcome::Absent;
-                            };
+                            }
                             let plan = RootCountPlan::taskless(process);
                             let authorities = TasklessResidentRootAuthorities {
                                 state: state.gc_root_authorities(),
@@ -1026,8 +1026,7 @@ impl ProcessKernel {
                                 &mut heap_scope,
                                 term_lease,
                                 &atom_table,
-                                index,
-                                id,
+                                candidate,
                             )
                         })
                         .unwrap_or(DeferredMessageSliceOutcome::Retry),
@@ -1056,9 +1055,10 @@ impl ProcessKernel {
                 let term_lease = state.term_domain_lease();
                 let outcome = lease
                     .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
-                        let Some((index, id)) = process.inbox.next_deferred_message_signal() else {
+                        let candidate = process.inbox.next_deferred_message_signal();
+                        if candidate.is_none() && !process.has_pending_owned_system_task_ids() {
                             return DeferredMessageSliceOutcome::Absent;
-                        };
+                        }
                         let plan = RootCountPlan::rust_host(process);
                         let authorities = RustHostResidentRootAuthorities {
                             state: state.gc_root_authorities(),
@@ -1069,8 +1069,7 @@ impl ProcessKernel {
                             &mut heap_scope,
                             term_lease,
                             &atom_table,
-                            index,
-                            id,
+                            candidate,
                         )
                     })
                     .unwrap_or(DeferredMessageSliceOutcome::Retry);
@@ -1087,7 +1086,15 @@ impl ProcessKernel {
                 retired,
             } => {
                 if let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired)))
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match retired {
+                        Some(crate::root_inventory::DeferredSliceRetirement::Message(entry)) => {
+                            drop(entry)
+                        }
+                        Some(crate::root_inventory::DeferredSliceRetirement::SystemTaskId(
+                            source,
+                        )) => drop(source),
+                        None => {}
+                    }))
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                     retirement_incident = true;
@@ -1592,11 +1599,11 @@ impl ProcessKernel {
             })
             .expect("original suspension resident")
             .expect("original suspension fold");
-        let Signal::ProcessSuspensionRequest {
+        let dreamvm_process::ResidentSignalFoldSource::Resident(Signal::ProcessSuspensionRequest {
             mut reply,
             mut tag_reply,
             ..
-        } = signal
+        }) = signal
         else {
             unreachable!("original suspension source")
         };
@@ -1913,10 +1920,15 @@ impl ProcessKernel {
         pid: &DreamPid,
         resident_pid: &DreamPid,
     ) -> SelectedSignalFoldService {
+        let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
+            return SelectedSignalFoldService::Retry;
+        };
         // A front direct kill needs no term fold. Earlier installed markers
         // remain ahead of it in the original arrival queue.
         if self
-            .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+            .with_resident(pid, |process| {
+                process.inbox.front_has_high_priority_signal(encode_fenced)
+            })
             .unwrap_or(false)
         {
             return SelectedSignalFoldService::Absent;
@@ -1946,10 +1958,9 @@ impl ProcessKernel {
             return SelectedSignalFoldService::Retry;
         }
         let admission = self
-            .with_resident_mut(
-                pid,
-                dreamvm_process::Process::admit_next_resident_signal_fold,
-            )
+            .with_resident_mut(pid, |process| {
+                process.admit_next_resident_signal_fold(encode_fenced)
+            })
             .unwrap_or(ResidentSignalFoldAdmission::NotFront);
         let request = match admission {
             ResidentSignalFoldAdmission::NotFront => return SelectedSignalFoldService::Absent,
@@ -2181,7 +2192,12 @@ impl ProcessKernel {
                     let discarded = self.with_resident_mut(pid, |process| {
                         process.take_discarded_resident_signal_fold(request)
                     });
-                    if !matches!(discarded, Some(Ok(Signal::Exit { .. }))) {
+                    if !matches!(
+                        discarded,
+                        Some(Ok(dreamvm_process::ResidentSignalFoldSource::Resident(
+                            Signal::Exit { .. }
+                        ) | dreamvm_process::ResidentSignalFoldSource::Staged(_)))
+                    ) {
                         return SelectedSignalFoldService::Retry;
                     }
                     if link_exit {
@@ -2206,8 +2222,28 @@ impl ProcessKernel {
                             rare.priority_links.remove(&from);
                         });
                     }
-                    let Some(Signal::Exit { reason, .. }) = source else {
-                        return SelectedSignalFoldService::Retry;
+                    let reason = match source {
+                        Some(dreamvm_process::ResidentSignalFoldSource::Resident(
+                            Signal::Exit { reason, .. },
+                        )) => reason,
+                        Some(dreamvm_process::ResidentSignalFoldSource::Staged(recipe)) => {
+                            if reason == ResidentSignalFoldReason::Abnormal {
+                                let Ok(reason) = recipe.into_abnormal_exit_reason() else {
+                                    unreachable!("the selected owned exit retains its exact reason")
+                                };
+                                self.exit_process_owned(resident_pid, Some(reason));
+                                return SelectedSignalFoldService::Exited;
+                            }
+                            drop(recipe);
+                            match reason {
+                                ResidentSignalFoldReason::Normal => ExitReason::Normal,
+                                ResidentSignalFoldReason::SystemLimit => ExitReason::SystemLimit,
+                                ResidentSignalFoldReason::Kill => ExitReason::Kill,
+                                ResidentSignalFoldReason::Killed => ExitReason::Killed,
+                                ResidentSignalFoldReason::Abnormal => unreachable!(),
+                            }
+                        }
+                        _ => return SelectedSignalFoldService::Retry,
                     };
                     let reason = if link_exit && matches!(reason, ExitReason::Kill) {
                         ExitReason::LinkedKill
@@ -2263,10 +2299,20 @@ impl ProcessKernel {
                             process.take_discarded_resident_signal_fold(request)
                         })
                         .and_then(Result::ok);
-                    let Some(Signal::PortExit { reason, .. }) = source else {
-                        return SelectedSignalFoldService::Retry;
-                    };
-                    self.exit_process_from_port_signal(resident_pid, reason);
+                    match source {
+                        Some(dreamvm_process::ResidentSignalFoldSource::Resident(
+                            Signal::PortExit { reason, .. },
+                        )) => self.exit_process_from_port_signal(resident_pid, reason),
+                        Some(dreamvm_process::ResidentSignalFoldSource::Staged(recipe)) => {
+                            let Ok(reason) = recipe.into_abnormal_exit_reason() else {
+                                unreachable!(
+                                    "the selected abnormal port exit retains its exact reason"
+                                )
+                            };
+                            self.exit_process_owned(resident_pid, Some(reason));
+                        }
+                        _ => return SelectedSignalFoldService::Retry,
+                    }
                     SelectedSignalFoldService::Exited
                 }
             }
@@ -2288,12 +2334,19 @@ impl ProcessKernel {
                 let priority = priority && self.state().is_priority_alias(&alias);
                 #[cfg(feature = "beam")]
                 let receive_vm = self.vm_registries.clone();
-                #[cfg(not(feature = "beam"))]
-                let _ = from;
+                let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
+                    return SelectedSignalFoldService::Retry;
+                };
                 let outcome = match self.with_resident_mut(pid, |process| {
                     #[cfg(feature = "beam")]
                     let routes =
                         prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)?;
+                    if encode_fenced || process.resident_signal_fold_has_owned_source(request) {
+                        #[cfg(not(feature = "beam"))]
+                        let routes = Vec::new();
+                        process.defer_alias_signal_fold_message(request, priority, from, routes)?;
+                        return Ok::<(), ()>(());
+                    }
                     let bookmark = process.publish_resident_alias_signal_fold(request, priority)?;
                     #[cfg(feature = "beam")]
                     if !routes.is_empty() {
@@ -2424,6 +2477,9 @@ impl ProcessKernel {
         #[cfg(feature = "beam")]
         let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
         loop {
+            let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
+                break;
+            };
             #[cfg(feature = "beam")]
             if self
                 .with_beam_task(pid, |task| {
@@ -2431,7 +2487,9 @@ impl ProcessKernel {
                 })
                 .unwrap_or(false)
                 && !self
-                    .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+                    .with_resident(pid, |process| {
+                        process.inbox.front_has_high_priority_signal(encode_fenced)
+                    })
                     .unwrap_or(false)
             {
                 // Every ordinary front consumer can change the physical
@@ -2577,7 +2635,7 @@ impl ProcessKernel {
                 )
             ) && self
                 .with_resident(pid, |process| {
-                    process.next_signal_is_selected_introspect_request()
+                    process.next_signal_is_selected_introspect_request(encode_fenced)
                 })
                 .unwrap_or(false)
             {
@@ -2585,7 +2643,11 @@ impl ProcessKernel {
                     break;
                 }
                 match self.with_resident_owner(|owner| {
-                    ResidentCallbackContext::admit_next_selected_introspect(owner, pid)
+                    ResidentCallbackContext::admit_next_selected_introspect_with_fence(
+                        owner,
+                        pid,
+                        encode_fenced,
+                    )
                 }) {
                     dreamvm_process::SelectedSignalAdmission::Accepted => {
                         progressed = true;
@@ -2601,7 +2663,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             if self
                 .with_resident(pid, |process| {
-                    process.next_signal_is_selected_internal_system_task()
+                    process.next_signal_is_selected_internal_system_task(encode_fenced)
                 })
                 .unwrap_or(false)
             {
@@ -2630,7 +2692,10 @@ impl ProcessKernel {
                             &ResidentCallbackContext::CALLBACKS,
                             Some(CurrentResident::new(&resident_pid, &key)),
                             |residents| {
-                                residents.admit_next_selected_internal_system_task(&resident_pid)
+                                residents.admit_next_selected_internal_system_task(
+                                    &resident_pid,
+                                    encode_fenced,
+                                )
                             },
                         )
                     });
@@ -2654,7 +2719,7 @@ impl ProcessKernel {
                         if process.try_reserve_selected_internal_system_task().is_err() {
                             return false;
                         }
-                        process.commit_next_selected_internal_system_task()
+                        process.commit_next_selected_internal_system_task(encode_fenced)
                     })
                     .unwrap_or(false);
                 if !accepted {
@@ -2688,7 +2753,7 @@ impl ProcessKernel {
 
             if let Some(has_registered_name) = self
                 .with_resident(pid, |process| {
-                    process.next_signal_selected_monitor_has_registered_name()
+                    process.next_signal_selected_monitor_has_registered_name(encode_fenced)
                 })
                 .flatten()
                 && self
@@ -2716,7 +2781,9 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             if self
                 .with_resident(pid, |process| {
-                    process.inbox.next_signal_is_selected_trace_change()
+                    process
+                        .inbox
+                        .next_signal_is_selected_trace_change(encode_fenced)
                 })
                 .unwrap_or(false)
                 && self
@@ -2735,7 +2802,9 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             if let Some((snapshot, admission, mut retained_probe)) = self
                 .with_resident_mut(pid, |process| {
-                    process.inbox.take_next_selected_trace_change_probe()
+                    process
+                        .inbox
+                        .take_next_selected_trace_change_probe(encode_fenced)
                 })
                 .flatten()
             {
@@ -2748,9 +2817,10 @@ impl ProcessKernel {
                     // The same Home head therefore owns probe, callback and
                     // final mutation, not merely a pre-callback observation.
                     self.with_resident_mut(pid, |process| {
-                        process
-                            .inbox
-                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                        process.inbox.restore_next_selected_trace_change_probe(
+                            encode_fenced,
+                            retained_probe.take(),
+                        );
                     })
                     .expect("same actor retains the original front request");
                     match self.transfer_selected_port_trace_change_home(
@@ -2832,9 +2902,10 @@ impl ProcessKernel {
                 };
                 if !port_subject {
                     self.with_resident_mut(pid, |process| {
-                        process
-                            .inbox
-                            .restore_next_selected_trace_change_probe(retained_probe.take());
+                        process.inbox.restore_next_selected_trace_change_probe(
+                            encode_fenced,
+                            retained_probe.take(),
+                        );
                     })
                     .expect("the target service retains its resident owner");
                 }
@@ -2861,7 +2932,7 @@ impl ProcessKernel {
                 }
 
                 let signal = self
-                    .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                    .with_resident_mut(pid, |process| process.next_signal(encode_fenced))
                     .flatten()
                     .expect("the target transaction retains its exact front request");
                 let Signal::SelectedTraceChange { request: transfer } = signal else {
@@ -2917,7 +2988,9 @@ impl ProcessKernel {
             }
 
             let link_snapshot = match self.with_resident(pid, |process| {
-                process.inbox.next_signal_selected_link_source()
+                process
+                    .inbox
+                    .next_signal_selected_link_source(encode_fenced)
             }) {
                 Some(Ok(snapshot)) => snapshot,
                 Some(Err(_)) => break,
@@ -2945,7 +3018,9 @@ impl ProcessKernel {
 
             let unlink_snapshot = self
                 .with_resident(pid, |process| {
-                    process.inbox.next_signal_selected_unlink_source()
+                    process
+                        .inbox
+                        .next_signal_selected_unlink_source(encode_fenced)
                 })
                 .flatten();
             let prepared_unlink_ack = if let Some((from, id)) = unlink_snapshot.as_ref() {
@@ -3077,7 +3152,8 @@ impl ProcessKernel {
                 break;
             }
             let prepared_save_calls = match self.with_resident_mut(pid, |process| {
-                let Some(Some(depth)) = process.inbox.next_signal_process_flag_depth() else {
+                let Some(Some(depth)) = process.inbox.next_signal_process_flag_depth(encode_fenced)
+                else {
                     return Ok(None);
                 };
                 if matches!(
@@ -3092,7 +3168,7 @@ impl ProcessKernel {
                 Some(Err(())) | None => break,
             };
             let signal = self
-                .with_resident_mut(pid, dreamvm_process::Process::next_signal)
+                .with_resident_mut(pid, |process| process.next_signal(encode_fenced))
                 .flatten();
             let Some(signal) = signal else { break };
             progressed = true;

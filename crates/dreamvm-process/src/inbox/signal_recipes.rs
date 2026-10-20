@@ -550,6 +550,209 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
+    /// Recover the exact detached reason at the selected fatal signal terminal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "mismatch preserves the original recipe"
+    )]
+    pub fn into_abnormal_exit_reason(self) -> Result<OwnedTerm, Self> {
+        if !matches!(
+            &self.kind,
+            ResidentSignalRecipeKind::Exit {
+                reason: ResidentSignalExitKind::Abnormal,
+                ..
+            } | ResidentSignalRecipeKind::PortExit {
+                reason: ResidentSignalExitKind::Abnormal,
+                ..
+            }
+        ) {
+            return Err(self);
+        }
+        match self.roots {
+            Some(ResidentSignalOwnedRoots::Cohort(cohort)) => Ok(cohort
+                .into_terms()
+                .next()
+                .expect("an abnormal exit owns its reason")),
+            Some(ResidentSignalOwnedRoots::Batch(roles)) => Ok(roles
+                .into_iter()
+                .next()
+                .expect("an abnormal exit owns its reason")),
+            Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label: _ }) => Ok(reason),
+            None => unreachable!("an admitted abnormal exit owns its reason"),
+        }
+    }
+
+    pub(crate) fn system_task_kind(&self) -> Option<bool> {
+        match &self.kind {
+            ResidentSignalRecipeKind::SystemTask {
+                kind: StagedSystemTaskKind::GarbageCollect { .. },
+                ..
+            } => Some(true),
+            ResidentSignalRecipeKind::SystemTask { .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_system_task_parts(self) -> (dreamvm_term::Pid, OwnedTerm, SystemTaskKind) {
+        let ResidentSignalRecipeKind::SystemTask { requester, kind } = self.kind else {
+            unreachable!()
+        };
+        let Some(ResidentSignalOwnedRoots::Cohort(cohort)) = self.roots else {
+            unreachable!("an admitted system task retains its exact ID cohort")
+        };
+        let mut roles = cohort.into_terms();
+        let id = roles
+            .next()
+            .expect("the system request retains its original ID");
+        assert!(
+            roles.next().is_none(),
+            "one system request owns exactly one ID"
+        );
+        let kind = match kind {
+            StagedSystemTaskKind::GarbageCollect { mode } => {
+                SystemTaskKind::GarbageCollect { mode }
+            }
+            StagedSystemTaskKind::CheckProcessCode { module } => {
+                SystemTaskKind::CheckProcessCode { module }
+            }
+        };
+        (requester, id, kind)
+    }
+
+    pub(crate) fn admit_trace_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
+        match &mut self.kind {
+            ResidentSignalRecipeKind::Exit {
+                trace: Some(metadata),
+                ..
+            }
+            | ResidentSignalRecipeKind::AliasMessage {
+                token: ResidentStagedSeqTrace::Live(metadata),
+                ..
+            } => metadata.admit_destination(service),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn normalize_fold_roles(&mut self) -> Result<(), ()> {
+        if matches!(
+            self.roots,
+            Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { .. })
+        ) {
+            let mut roles = Vec::new();
+            roles.try_reserve_exact(2).map_err(|_| ())?;
+            let Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label }) =
+                self.roots.take()
+            else {
+                unreachable!()
+            };
+            roles.push(reason);
+            roles.push(label);
+            self.roots = Some(ResidentSignalOwnedRoots::Batch(roles));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_deferred_message_parts(self) -> (Vec<OwnedTerm>, ResidentStagedSeqTrace) {
+        let roles = match self.roots {
+            None => Vec::new(),
+            Some(ResidentSignalOwnedRoots::Cohort(cohort)) => cohort.into_exact_terms(),
+            Some(ResidentSignalOwnedRoots::Batch(roles)) => roles,
+            Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { .. }) => {
+                unreachable!("fold roles normalize before source transit")
+            }
+        };
+        let token = match self.kind {
+            ResidentSignalRecipeKind::Exit { trace, .. } => {
+                trace.map_or(ResidentStagedSeqTrace::Reset, ResidentStagedSeqTrace::Live)
+            }
+            ResidentSignalRecipeKind::PortExit { .. } => ResidentStagedSeqTrace::Reset,
+            ResidentSignalRecipeKind::Down { .. }
+            | ResidentSignalRecipeKind::TimeOffsetChange { .. } => ResidentStagedSeqTrace::Preserve,
+            ResidentSignalRecipeKind::AliasMessage { token, .. } => token,
+            ResidentSignalRecipeKind::SystemTask { .. } => {
+                unreachable!("system tasks retain their original pending request holder")
+            }
+        };
+        (roles, token)
+    }
+
+    pub(crate) fn deferred_message_root_count(&self) -> usize {
+        match &self.kind {
+            ResidentSignalRecipeKind::Exit { trace, .. } => 1 + usize::from(trace.is_some()),
+            ResidentSignalRecipeKind::AliasMessage { token, .. } => {
+                1 + usize::from(matches!(token, ResidentStagedSeqTrace::Live(_)))
+            }
+            ResidentSignalRecipeKind::PortExit { .. }
+            | ResidentSignalRecipeKind::Down { .. }
+            | ResidentSignalRecipeKind::TimeOffsetChange { .. } => 1,
+            ResidentSignalRecipeKind::SystemTask { .. } => 0,
+        }
+    }
+
+    pub(crate) fn fold_snapshot(&self) -> Option<crate::ResidentSignalFoldSnapshot> {
+        use crate::{ResidentSignalFoldReason as Reason, ResidentSignalFoldSnapshot as Snapshot};
+        let reason = |reason: ResidentSignalExitKind| match reason {
+            ResidentSignalExitKind::Normal => Reason::Normal,
+            ResidentSignalExitKind::SystemLimit => Reason::SystemLimit,
+            ResidentSignalExitKind::Kill => Reason::Kill,
+            ResidentSignalExitKind::Killed => Reason::Killed,
+            ResidentSignalExitKind::Abnormal => Reason::Abnormal,
+        };
+        Some(match &self.kind {
+            ResidentSignalRecipeKind::Exit {
+                from,
+                origin,
+                reason: exit_reason,
+                link_exit,
+                normal_kills,
+                trace,
+                priority,
+            } => Snapshot::Exit {
+                from: from.clone(),
+                origin: origin.clone(),
+                reason: reason(*exit_reason),
+                link_exit: *link_exit,
+                normal_kills: *normal_kills,
+                has_trace_token: trace.is_some(),
+                alias_priority: *priority,
+            },
+            ResidentSignalRecipeKind::PortExit {
+                from,
+                reason: exit_reason,
+            } => Snapshot::PortExit {
+                from: from.clone(),
+                reason: reason(*exit_reason),
+            },
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                object,
+                tagged,
+            } => Snapshot::Down {
+                ref_id: ref_id.clone(),
+                object: object.clone(),
+                tagged: *tagged,
+            },
+            ResidentSignalRecipeKind::TimeOffsetChange { ref_id, tagged } => {
+                Snapshot::TimeOffsetChange {
+                    ref_id: ref_id.clone(),
+                    tagged: *tagged,
+                }
+            }
+            ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                from,
+                priority,
+                ..
+            } => Snapshot::AliasMessage {
+                alias: alias.clone(),
+                from: from.clone(),
+                priority: *priority,
+            },
+            ResidentSignalRecipeKind::SystemTask { .. } => return None,
+        })
+    }
+
     /// Exact persistent origin qualification before destination installation.
     #[doc(hidden)]
     pub fn time_offset_reference(&self) -> Option<&Ref> {

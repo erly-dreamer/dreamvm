@@ -441,6 +441,23 @@ impl ProcessKernel {
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
                                     );
+                                let front = if heap_scope.is_encode_fenced() {
+                                    let front = match resident.process_mut().admit_fenced_staged_signal_fold(front) {
+                                        Ok(()) => break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident },
+                                        Err(front) => front,
+                                    };
+                                    let front = match resident.process_mut().admit_fenced_staged_system_task(front) {
+                                        Ok(obsolete_failure) => break ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure },
+                                        Err(front) => front,
+                                    };
+                                    match resident.process_mut().admit_fenced_staged_message(front, routes) {
+                                        Ok(()) => continue,
+                                        Err(front) => {
+                                            resident.process_mut().restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+                                            break ResidentStagedDrainTransaction::Parked;
+                                        }
+                                    }
+                                } else { front };
                                 let preparation = resident
                                     .process_mut()
                                     .prepare_running_resident_inbox(heap_scope.nil(), front);
@@ -1202,6 +1219,12 @@ impl ProcessKernel {
             };
 
             return match transaction {
+                ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure } => {
+                    if let Err(incident) = retire_obsolete_system_task_failure(obsolete_failure) {
+                        std::panic::resume_unwind(incident);
+                    }
+                    continue;
+                }
                 ResidentStagedDrainTransaction::Discarded { source } => {
                     if let Some(incident) = retire_selected_send_values(source) {
                         std::panic::resume_unwind(incident);

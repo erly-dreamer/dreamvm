@@ -617,12 +617,12 @@ fn arrival_ingress_rootless_publication_preserves_relationship_and_liveness_orde
         }
     }
 
-    let Some(Signal::Link { from, .. }) = inbox.next_signal() else {
+    let Some(Signal::Link { from, .. }) = inbox.next_signal(false) else {
         panic!("the relationship signal retains the first FIFO position")
     };
     assert_eq!(from, linked);
     assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
-    let Some(Signal::ProcessLivenessReply { mut fence }) = inbox.next_signal() else {
+    let Some(Signal::ProcessLivenessReply { mut fence }) = inbox.next_signal(false) else {
         panic!("the liveness barrier retains the second FIFO position")
     };
     fence.mark_alive();
@@ -961,11 +961,11 @@ fn selected_exit_system_task_census_and_commit_preserve_exact_fifo() {
     assert!(prepared.iter().all(|task| task.requester == requester));
     inbox.commit_selected_exit_system_tasks(&prepared);
 
-    let Some(Signal::Link { from, .. }) = inbox.next_signal() else {
+    let Some(Signal::Link { from, .. }) = inbox.next_signal(false) else {
         panic!("system-task cleanup preserves unrelated signal order")
     };
     assert_eq!(from, linked);
-    assert!(inbox.next_signal().is_none());
+    assert!(inbox.next_signal(false).is_none());
 }
 
 #[test]
@@ -1106,7 +1106,7 @@ fn selected_system_limit_exit_stays_scalar_until_exact_atom_materialization() {
         from: observed,
         reason,
         ..
-    }) = inbox.next_signal()
+    }) = inbox.next_signal(false)
     else {
         panic!("the exact exit signal is published")
     };
@@ -1721,7 +1721,7 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     publish_reserved_message(&mut inbox, 5, true);
     reconcile(&inbox);
 
-    let (index, signal) = inbox.take_next_queued_signal().expect("first signal");
+    let (index, signal) = inbox.take_next_queued_signal(false).expect("first signal");
     assert_eq!(index, 1);
     assert!(matches!(
         signal,
@@ -1738,7 +1738,7 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     assert_eq!(inbox.signal_floor, 0, "removal shifts the original floor");
     reconcile(&inbox);
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::DeferredMessage {
             id: 1,
             publication: None
@@ -1760,7 +1760,7 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     );
     reconcile(&inbox);
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::DeferredMessage {
             id: 2,
             publication: None
@@ -1774,14 +1774,14 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     });
     reconcile(&inbox);
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::DeferredMessage {
             id: 3,
             publication: None
         })
     ));
     reconcile(&inbox);
-    assert!(inbox.next_signal().is_none());
+    assert!(inbox.next_signal(false).is_none());
     reconcile(&inbox);
     assert_eq!(
         inbox.message_len(),
@@ -1817,7 +1817,7 @@ fn signal_iterator_keeps_root_census_and_kill_order_after_a_cold_prefix() {
         });
         // The sole rooted signal may be withdrawn while only ordinary
         // messages remain. Its root returns with the same restored source.
-        let (index, signal) = inbox.take_next_queued_signal().unwrap();
+        let (index, signal) = inbox.take_next_queued_signal(false).unwrap();
         assert_eq!(inbox.signal_len(), 0);
         assert_eq!(inbox.signal_iter().count(), 0);
         inbox.resident_signal_root_counts(|role| roles.push(role));
@@ -1862,7 +1862,7 @@ fn signal_iterator_keeps_root_census_and_kill_order_after_a_cold_prefix() {
             .retain();
         assert_eq!(visited, [request_id]);
 
-        let (index, signal) = inbox.take_next_queued_signal().unwrap();
+        let (index, signal) = inbox.take_next_queued_signal(false).unwrap();
         assert_eq!(index, prefix as usize);
         assert!(inbox.signal_floor > 0 || prefix == 0);
         assert!(!inbox.has_system_task_signal());
@@ -1873,12 +1873,12 @@ fn signal_iterator_keeps_root_census_and_kill_order_after_a_cold_prefix() {
         if prefix != 0 {
             assert!(matches!(inbox.remove_entry(0), InboxEntry::Message { .. }));
         }
-        let (index, signal) = inbox.take_next_queued_signal().unwrap();
+        let (index, signal) = inbox.take_next_queued_signal(false).unwrap();
         assert!(matches!(signal, Signal::SystemTask { .. }));
         inbox.discard_signal_slot(index);
         assert!(inbox.has_high_priority_signal());
         assert!(matches!(
-            inbox.next_signal(),
+            inbox.next_signal(false),
             Some(Signal::Exit {
                 reason: ExitReason::Kill,
                 ..
@@ -1918,7 +1918,7 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
                 publication: None,
             });
             assert!(matches!(
-                inbox.next_signal(),
+                inbox.next_signal(false),
                 Some(Signal::DeferredMessage {
                     id: 71,
                     publication: None
@@ -1929,7 +1929,7 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
             let generation = core::num::NonZeroU64::new(71).unwrap();
             let wrong = core::num::NonZeroU64::new(72).unwrap();
             let source = inbox
-                .install_resident_signal_fold_placeholder(generation)
+                .install_resident_signal_fold_placeholder(false, generation)
                 .expect("the real exit becomes the exact marker");
             let before = inbox.publication_snapshot();
             assert!(
@@ -1958,7 +1958,7 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
                 if matches!(signal.as_ref(), Signal::Exit { from: actual, reason: ExitReason::Normal, .. } if actual == &from)));
 
             let source = inbox
-                .install_resident_signal_fold_placeholder(wrong)
+                .install_resident_signal_fold_placeholder(false, wrong)
                 .unwrap();
             assert!(matches!(
                 source,
@@ -2003,7 +2003,7 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
             inbox.push_signal(exit());
             let discarded = core::num::NonZeroU64::new(73).unwrap();
             let source = inbox
-                .install_resident_signal_fold_placeholder(discarded)
+                .install_resident_signal_fold_placeholder(false, discarded)
                 .unwrap();
             assert!(matches!(
                 source,
@@ -2032,14 +2032,14 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
                 "the late kill cannot overtake the marker"
             );
             assert_eq!(
-                inbox.next_resident_signal_fold_placeholder(),
+                inbox.next_resident_signal_fold_placeholder(false),
                 Some(discarded)
             );
             inbox
                 .restore_resident_signal_fold_placeholder(discarded, source)
                 .expect("the same source restores after a below-floor removal");
             let restored = inbox
-                .install_resident_signal_fold_placeholder(discarded)
+                .install_resident_signal_fold_placeholder(false, discarded)
                 .unwrap();
             assert!(matches!(
                 restored,
@@ -2051,7 +2051,7 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
             assert!(inbox.discard_resident_signal_fold_placeholder(discarded));
             assert_eq!(inbox.signal_count, 1);
             assert!(matches!(
-                inbox.next_signal(),
+                inbox.next_signal(false),
                 Some(Signal::Exit {
                     reason: ExitReason::Kill,
                     ..
@@ -2092,7 +2092,7 @@ fn signal_fold_reservation_discard_and_restore_preserve_nonzero_signal_floor() {
         publication: None,
     });
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::DeferredMessage {
             id: 88,
             publication: None
@@ -2106,7 +2106,7 @@ fn signal_fold_reservation_discard_and_restore_preserve_nonzero_signal_floor() {
     inbox.push_signal(exit());
     let generation = core::num::NonZeroU64::new(88).unwrap();
     let source = inbox
-        .install_resident_signal_fold_placeholder(generation)
+        .install_resident_signal_fold_placeholder(false, generation)
         .expect("the real exit becomes the exact marker");
     assert_eq!(
         inbox.signal_floor, 5,
@@ -2138,7 +2138,7 @@ fn signal_fold_reservation_discard_and_restore_preserve_nonzero_signal_floor() {
     );
 
     let _source = inbox
-        .install_resident_signal_fold_placeholder(generation)
+        .install_resident_signal_fold_placeholder(false, generation)
         .expect("reinstalling placeholder succeeds");
     assert_eq!(inbox.signal_floor, 5);
     assert!(inbox.discard_resident_signal_fold_placeholder(generation));
@@ -2203,7 +2203,7 @@ fn selected_signal_fold_refusal_keeps_the_marker_and_counters_unchanged() {
     assert_eq!(after.signal_floor, before.signal_floor);
     assert_eq!(after.removals, before.removals);
     assert_eq!(
-        inbox.next_resident_signal_fold_placeholder(),
+        inbox.next_resident_signal_fold_placeholder(false),
         Some(generation)
     );
 }
@@ -2282,17 +2282,17 @@ fn hard_load_reply_preserves_fatal_and_unrelated_fifo_and_receive_cursor() {
     assert!(poll_liveness(&mut other_wait).is_pending());
     assert!(inbox.take_hard_load_liveness_reply(&wait).is_none());
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::Exit {
             reason: ExitReason::Kill,
             ..
         })
     ));
     assert!(
-        matches!(inbox.next_signal(), Some(Signal::Link { from: actual, .. }) if actual == from)
+        matches!(inbox.next_signal(false), Some(Signal::Link { from: actual, .. }) if actual == from)
     );
     assert!(matches!(
-        inbox.next_signal(),
+        inbox.next_signal(false),
         Some(Signal::ProcessLivenessReply { .. })
     ));
 }
@@ -2803,7 +2803,7 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
         publish_reserved_message(&mut inbox, 20, priority);
         inbox.push_signal(Signal::link(from));
         let (index, signal) = inbox
-            .take_next_queued_signal()
+            .take_next_queued_signal(false)
             .expect("later control passes converted data");
         assert!(matches!(signal, Signal::Link { .. }));
         inbox.discard_signal_slot(index);

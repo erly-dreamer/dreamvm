@@ -977,6 +977,84 @@ impl GcRequest {
     }
 }
 
+/// Original request identity, detached while an encode fence forbids import.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PendingSystemTaskRequestId {
+    Resident(ResidentSignalRoot),
+    Owned(OwnedTerm),
+}
+
+impl From<ResidentSignalRoot> for PendingSystemTaskRequestId {
+    fn from(root: ResidentSignalRoot) -> Self {
+        Self::Resident(root)
+    }
+}
+
+impl PendingSystemTaskRequestId {
+    #[doc(hidden)]
+    pub fn resident_word(&self) -> Option<ExecutionWord> {
+        match self {
+            Self::Resident(root) => Some(root.word()),
+            Self::Owned(_) => None,
+        }
+    }
+
+    fn resident_word_mut(&mut self) -> Option<&mut ExecutionWord> {
+        match self {
+            Self::Resident(root) => Some(root.word_mut()),
+            Self::Owned(_) => None,
+        }
+    }
+
+    pub(crate) fn word(&self) -> ExecutionWord {
+        self.resident_word()
+            .expect("selected replies materialize original owned IDs before completion")
+    }
+}
+
+/// Prepublication refusal while original pending request owners stay installed.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PendingSystemTaskPreparationRejection {
+    OwnedRequestId,
+    Allocation(std::collections::TryReserveError),
+}
+
+impl From<std::collections::TryReserveError> for PendingSystemTaskPreparationRejection {
+    fn from(error: std::collections::TryReserveError) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+/// Exact withdrawn pending request. Its vacant vector seat remains reserved
+/// until the same request returns on refusal or materialization completion.
+#[doc(hidden)]
+pub enum PendingSystemTaskIdMaterialization {
+    GarbageCollect {
+        index: usize,
+        request: PendingSystemGc,
+    },
+    CodeCheck {
+        index: usize,
+        request: PendingSystemCodeCheck,
+    },
+}
+
+impl PendingSystemTaskIdMaterialization {
+    #[doc(hidden)]
+    pub fn owned_id(&self) -> &OwnedTerm {
+        let id = match self {
+            Self::GarbageCollect { request, .. } => &request.request_id,
+            Self::CodeCheck { request, .. } => &request.request_id,
+        };
+        let PendingSystemTaskRequestId::Owned(id) = id else {
+            unreachable!("only detached request IDs withdraw")
+        };
+        id
+    }
+}
+
 /// Reply metadata held between a system-GC signal drain and the scheduler's
 /// actual collection boundary.
 #[derive(Debug)]
@@ -985,7 +1063,7 @@ pub struct PendingSystemGc {
     pub requester: Pid,
 
     /// Resident request identifier retained through collection completion.
-    pub request_id: ResidentSignalRoot,
+    pub request_id: PendingSystemTaskRequestId,
 
     /// Collection kind required before this reply can complete.
     pub mode: GcRequest,
@@ -1008,7 +1086,7 @@ impl PendingSystemGc {
             deferred_collection,
         } = self;
         let _: &Pid = requester;
-        let _: &ResidentSignalRoot = request_id;
+        let _: &PendingSystemTaskRequestId = request_id;
         let _: &GcRequest = mode;
         let _: &bool = deferred_collection;
     }
@@ -1021,7 +1099,7 @@ pub struct PendingSystemCodeCheck {
     pub requester: Pid,
 
     /// Resident request identifier retained through code-state inspection.
-    pub request_id: ResidentSignalRoot,
+    pub request_id: PendingSystemTaskRequestId,
     /// Module whose old generation is being checked.
     pub module: AtomIndex,
 }
@@ -1201,7 +1279,7 @@ impl PendingSystemCodeCheck {
         } = self;
         let _: &Pid = requester;
 
-        let _: &ResidentSignalRoot = request_id;
+        let _: &PendingSystemTaskRequestId = request_id;
         let _: &AtomIndex = module;
     }
 }
@@ -3807,6 +3885,13 @@ pub enum ResidentSignalFoldSnapshot {
 
 impl ResidentSignalFoldSnapshot {
     fn prepare_message_plan(self) -> Result<ResidentSignalFoldMessagePlan, ()> {
+        self.prepare_message_plan_with_label(false)
+    }
+
+    fn prepare_message_plan_with_label(
+        self,
+        output_label: bool,
+    ) -> Result<ResidentSignalFoldMessagePlan, ()> {
         let snapshot = self;
         let (root_count, plan) = match snapshot {
             ResidentSignalFoldSnapshot::Down {
@@ -3905,7 +3990,16 @@ impl ResidentSignalFoldSnapshot {
                         )?,
                     };
                     let message = builder.tuple(&[tag, from, reason])?;
-                    let output = builder.tuple(&[message])?;
+                    let output = if output_label {
+                        let label = builder.existing(
+                            roots
+                                .get(root_count - 1)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        builder.tuple(&[message, label])?
+                    } else {
+                        builder.tuple(&[message])?
+                    };
                     builder.select_result(output)
                 })
                 .map_err(|_| ())?;
@@ -3942,28 +4036,120 @@ impl ResidentSignalFoldSnapshot {
                 .map_err(|_| ())?;
                 (root_count, plan)
             }
-            // Alias payloads already belong to this resident. Their ordered
-            // receiver terminal transfers the original roots without a build.
             ResidentSignalFoldSnapshot::AliasMessage { .. } => return Err(()),
         };
         Ok(ResidentSignalFoldMessagePlan { plan, root_count })
     }
 }
 
+enum DeferredSignalMessageRoots {
+    Resident(Vec<ExecutionWord>),
+    Owned {
+        roles: Vec<OwnedTerm>,
+        has_trace_label: bool,
+    },
+}
+
+struct DeferredReceiveTracePurpose {
+    from: dreamvm_resources::SelectedMessageFrom,
+    routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+}
+
+/// One original deferred builder and its frozen ordered event purpose.
+#[doc(hidden)]
+pub struct DeferredMessageEntry {
+    builder: Box<dyn DeferredMessageBuilder>,
+    receive_trace: Option<DeferredReceiveTracePurpose>,
+}
+
+impl DeferredMessageEntry {
+    fn new(builder: Box<dyn DeferredMessageBuilder>) -> Self {
+        Self {
+            builder,
+            receive_trace: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn owned_inputs(&self) -> Option<&[OwnedTerm]> {
+        self.builder.owned_inputs()
+    }
+
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.builder.prepare_selected()
+    }
+
+    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        self.builder.selected_partial_root_mut()
+    }
+
+    fn commit_selected_yield(&mut self) {
+        self.builder.commit_selected_yield();
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        self.builder.execution_word_roots_mut()
+    }
+
+    #[doc(hidden)]
+    pub fn term_root_count(&self) -> usize {
+        self.builder.term_root_count()
+    }
+}
+
+enum DeferredMessageRecipe {
+    Signal(ResidentSignalFoldSnapshot),
+    Message,
+}
+
 struct DeferredSignalMessageBuilder {
-    snapshot: ResidentSignalFoldSnapshot,
-    roots: Vec<ExecutionWord>,
+    recipe: DeferredMessageRecipe,
+    roots: DeferredSignalMessageRoots,
 }
 
 impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
     fn prepare_selected(
         &self,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let prepared = self
-            .snapshot
-            .clone()
-            .prepare_message_plan()
-            .map_err(|()| RegionSetTermBuildRejection::Allocation)?;
+        let output_label = matches!(
+            &self.roots,
+            DeferredSignalMessageRoots::Owned {
+                has_trace_label: true,
+                ..
+            }
+        );
+        let prepared = match &self.recipe {
+            DeferredMessageRecipe::Message
+            | DeferredMessageRecipe::Signal(ResidentSignalFoldSnapshot::AliasMessage { .. }) => {
+                let root_count = 1 + usize::from(output_label);
+                PreparedTermBuildPlan::build(root_count, |builder, roots| {
+                    let payload = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let output = if output_label {
+                        let label = builder.existing(
+                            roots
+                                .get(1)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        builder.tuple(&[payload, label])?
+                    } else {
+                        builder.tuple(&[payload])?
+                    };
+                    builder.select_result(output)
+                })
+                .map(|plan| ResidentSignalFoldMessagePlan { plan, root_count })
+                .map_err(|_| ())
+            }
+            DeferredMessageRecipe::Signal(snapshot) => snapshot
+                .clone()
+                .prepare_message_plan_with_label(output_label),
+        }
+        .map_err(|()| RegionSetTermBuildRejection::Allocation)?;
         let (plan, count) = prepared.into_parts();
         let mut local = Vec::new();
         local
@@ -3974,16 +4160,38 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
             plan,
             local.into_boxed_slice(),
             0,
-            dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count: 1 },
+            match &self.roots {
+                DeferredSignalMessageRoots::Resident(_) => {
+                    dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count: 1 }
+                }
+                DeferredSignalMessageRoots::Owned {
+                    has_trace_label, ..
+                } => dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
+                    has_trace_label: *has_trace_label,
+                },
+            },
         ))
     }
 
+    fn owned_inputs(&self) -> Option<&[OwnedTerm]> {
+        match &self.roots {
+            DeferredSignalMessageRoots::Resident(_) => None,
+            DeferredSignalMessageRoots::Owned { roles, .. } => Some(roles),
+        }
+    }
+
     fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
-        Box::new(self.roots.iter_mut())
+        match &mut self.roots {
+            DeferredSignalMessageRoots::Resident(roots) => Box::new(roots.iter_mut()),
+            DeferredSignalMessageRoots::Owned { .. } => Box::new(core::iter::empty()),
+        }
     }
 
     fn term_root_count(&self) -> usize {
-        self.roots.len()
+        match &self.roots {
+            DeferredSignalMessageRoots::Resident(roots) => roots.len(),
+            DeferredSignalMessageRoots::Owned { .. } => 0,
+        }
     }
 }
 
@@ -4202,9 +4410,16 @@ impl ResidentSignalFoldMessagePlan {
 
 /// Original signal retained while its exact inbox slot contains a rootless
 /// generation marker.
+/// Original selected signal owner returned only after its inbox marker retires.
+#[doc(hidden)]
+pub enum ResidentSignalFoldSource {
+    Resident(Signal),
+    Staged(ResidentSignalPublicationRecipe),
+}
+
 struct ResidentSignalFoldHolder {
     request: ResidentSignalFoldRequest,
-    signal: Signal,
+    signal: ResidentSignalFoldSource,
     timer_pauses: Option<Vec<crate::table::PreparedResidentTimerPause>>,
 }
 
@@ -4220,7 +4435,10 @@ impl ResidentSignalFoldHolder {
         let _: fn(&crate::table::PreparedResidentTimerPause) =
             crate::table::PreparedResidentTimerPause::assert_detached_root_contract;
         let mut count = 0usize;
-        self.signal.execution_root_count(|_| {
+        let ResidentSignalFoldSource::Resident(signal) = &self.signal else {
+            return 0;
+        };
+        signal.execution_root_count(|_| {
             count = count
                 .checked_add(1)
                 .expect("signal-fold root count overflowed");
@@ -4229,7 +4447,9 @@ impl ResidentSignalFoldHolder {
     }
 
     fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ExecutionWord)) {
-        self.signal.visit_execution_roots_mut(|_, slot| visit(slot));
+        if let ResidentSignalFoldSource::Resident(signal) = &mut self.signal {
+            signal.visit_execution_roots_mut(|_, slot| visit(slot));
+        }
     }
 }
 
@@ -4335,7 +4555,7 @@ pub struct ProcessRareState {
     /// arrival-ordered `Signal::DeferredMessage` placeholder. Original builders
     /// move with the whole process; their inert words stay in the complete
     /// inventory and grant no independent heap or execution authority.
-    pub deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
+    pub deferred_message_builders: HashMap<u64, DeferredMessageEntry>,
     /// Next process-local deferred-message id.
     pub next_deferred_message_id: u64,
     /// The nodes this process watches with `erlang:monitor_node/{2,3}`, as an
@@ -4692,7 +4912,7 @@ impl ProcessRareState {
 
         let _: fn(&SelectedMailboxAwaitState) = SelectedMailboxAwaitState::assert_gc_field_contract;
         let _: &Option<PendingMessageTracker> = native_pending_messages;
-        let _: &HashMap<u64, Box<dyn DeferredMessageBuilder>> = deferred_message_builders;
+        let _: &HashMap<u64, DeferredMessageEntry> = deferred_message_builders;
         let _: &u64 = next_deferred_message_id;
         // Interned node names only; no term roots.
         let _: &Vec<erly_symbols::Atom> = node_monitors;
@@ -6243,17 +6463,26 @@ impl Process {
         {
             return crate::ResidentStagedFrontPreparation::Discard(front);
         }
+        if self.try_attach_staged_down_tag(&mut front).is_err() {
+            return crate::ResidentStagedFrontPreparation::Retry(front);
+        }
+        self.inbox
+            .prepare_selected_guarded_staged_publication(placeholder, front)
+    }
+
+    fn try_attach_staged_down_tag(
+        &self,
+        front: &mut crate::GuardedResidentStagedFront<'_>,
+    ) -> Result<(), ()> {
         if let Some(reference) = front.untagged_down_ref()
             && let Some(tag) = self
                 .rare_opt()
                 .and_then(|rare| rare.selected_monitor_tags.get(reference))
                 .cloned()
-            && front.try_attach_down_tag(tag).is_err()
         {
-            return crate::ResidentStagedFrontPreparation::Retry(front);
+            front.try_attach_down_tag(tag)?;
         }
-        self.inbox
-            .prepare_selected_guarded_staged_publication(placeholder, front)
+        Ok(())
     }
 
     /// Reserve the exact inner-mailbox slot and counters for one unpublished
@@ -6367,11 +6596,17 @@ impl Process {
             counts.set(ProcessExecutionRootKind::IoOption, rare.io_opts.len());
             counts.set(
                 ProcessExecutionRootKind::PendingSystemGcRequestId,
-                rare.pending_system_gc.len(),
+                rare.pending_system_gc
+                    .iter()
+                    .filter(|request| request.request_id.resident_word().is_some())
+                    .count(),
             );
             counts.set(
                 ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
-                rare.pending_system_code_checks.len(),
+                rare.pending_system_code_checks
+                    .iter()
+                    .filter(|request| request.request_id.resident_word().is_some())
+                    .count(),
             );
             counts.set(
                 ProcessExecutionRootKind::ResidentIntrospectSource,
@@ -7055,20 +7290,29 @@ impl Process {
     /// Move the next term-bearing ordinary signal into the process-owned fold
     /// holder while leaving a rootless marker at its exact arrival position.
     #[doc(hidden)]
-    pub fn admit_next_resident_signal_fold(&mut self) -> ResidentSignalFoldAdmission {
+    pub fn admit_next_resident_signal_fold(
+        &mut self,
+        encode_fenced: bool,
+    ) -> ResidentSignalFoldAdmission {
         if let Some(request) = self
             .rare_opt()
             .and_then(|rare| rare.resident_signal_fold.as_ref())
             .map(|holder| holder.request)
         {
-            return if self.inbox.next_resident_signal_fold_placeholder() == Some(request.generation)
+            return if self
+                .inbox
+                .next_resident_signal_fold_placeholder(encode_fenced)
+                == Some(request.generation)
             {
                 ResidentSignalFoldAdmission::Accepted(request)
             } else {
                 ResidentSignalFoldAdmission::Retry
             };
         }
-        if !self.inbox.next_signal_is_resident_fold_candidate() {
+        if !self
+            .inbox
+            .next_signal_is_resident_fold_candidate(encode_fenced)
+        {
             return ResidentSignalFoldAdmission::NotFront;
         }
         if self.rare.is_none() {
@@ -7088,7 +7332,7 @@ impl Process {
             .expect("one incremented signal-fold generation is nonzero");
         let Some(signal) = self
             .inbox
-            .install_resident_signal_fold_placeholder(generation)
+            .install_resident_signal_fold_placeholder(encode_fenced, generation)
         else {
             return ResidentSignalFoldAdmission::NotFront;
         };
@@ -7096,10 +7340,185 @@ impl Process {
         rare.resident_signal_fold_generation = next_generation;
         rare.resident_signal_fold = Some(ResidentSignalFoldHolder {
             request,
-            signal,
+            signal: ResidentSignalFoldSource::Resident(signal),
             timer_pauses: None,
         });
         ResidentSignalFoldAdmission::Accepted(request)
+    }
+
+    /// Save an accepted GC/CPC request without importing its original ID.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal keeps the original guarded request and reply"
+    )]
+    pub fn admit_fenced_staged_system_task<'drain>(
+        &mut self,
+        mut front: crate::GuardedResidentStagedFront<'drain>,
+    ) -> Result<
+        Option<crate::PreparedResidentSignalDelivery>,
+        crate::GuardedResidentStagedFront<'drain>,
+    > {
+        let Some(is_gc) = front.owned_system_task_kind() else {
+            return Err(front);
+        };
+        if self.rare.is_none() {
+            let Ok(rare) = ProcessRareStateBox::try_new(self.identity_domain.clone()) else {
+                return Err(front);
+            };
+            self.rare = Some(rare);
+        }
+        let rare = self.rare_mut();
+        let reserved = if is_gc {
+            rare.pending_system_gc.try_reserve(1)
+        } else {
+            rare.pending_system_code_checks.try_reserve(1)
+        };
+        if reserved.is_err() {
+            return Err(front);
+        }
+        let (recipe, failure) = front.take_owned_system_task();
+        let (requester, id, kind) = recipe.into_system_task_parts();
+        self.accept_selected_system_task_id(
+            requester,
+            PendingSystemTaskRequestId::Owned(id),
+            kind,
+            false,
+        );
+        self.restore_arrival_owner_claim(front.commit_and_take_owner_claim());
+        Ok(failure)
+    }
+
+    /// Accept one detached message without installing into the fenced heap.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the exact guarded source"
+    )]
+    pub fn admit_fenced_staged_message<'drain>(
+        &mut self,
+        mut front: crate::GuardedResidentStagedFront<'drain>,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+    ) -> Result<(), crate::GuardedResidentStagedFront<'drain>> {
+        let Some((priority, has_trace_label)) = front.owned_message_purpose() else {
+            return Err(front);
+        };
+        if self.rare.is_none() {
+            let Ok(rare) = ProcessRareStateBox::try_new(self.identity_domain.clone()) else {
+                return Err(front);
+            };
+            self.rare = Some(rare);
+        }
+        let rare = self.rare_mut();
+        if rare.deferred_message_builders.try_reserve(1).is_err() {
+            return Err(front);
+        }
+        let id = rare.next_deferred_message_id;
+        let Some(next) = id.checked_add(1) else {
+            return Err(front);
+        };
+        let mut builder = Box::new(DeferredSignalMessageBuilder {
+            recipe: DeferredMessageRecipe::Message,
+            roots: DeferredSignalMessageRoots::Owned {
+                roles: Vec::new(),
+                has_trace_label,
+            },
+        });
+        let Ok(publication) = self.inbox.prepare_deferred_owned_arrival(id, priority) else {
+            return Err(front);
+        };
+        let (roles, purpose, from) = front.take_owned_message().into_deferred_message_parts();
+        let DeferredSignalMessageRoots::Owned {
+            roles: destination, ..
+        } = &mut builder.roots
+        else {
+            unreachable!()
+        };
+        *destination = roles;
+        let trace = (!routes.is_empty()).then_some(DeferredReceiveTracePurpose { from, routes });
+        let rare = self.rare_mut();
+        rare.next_deferred_message_id = next;
+        assert!(
+            rare.deferred_message_builders
+                .insert(
+                    id,
+                    DeferredMessageEntry {
+                        builder,
+                        receive_trace: trace
+                    }
+                )
+                .is_none()
+        );
+        self.inbox
+            .publish_deferred_owned_arrival(publication, purpose);
+        front.commit();
+        Ok(())
+    }
+
+    /// Accept one owned signal at its original arrival position without
+    /// lending the fenced heap. Every fallible seat precedes source transit.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal restores the original guarded arrival"
+    )]
+    pub fn admit_fenced_staged_signal_fold<'drain>(
+        &mut self,
+        mut front: crate::GuardedResidentStagedFront<'drain>,
+    ) -> Result<(), crate::GuardedResidentStagedFront<'drain>> {
+        if !front.is_signal_fold_recipe()
+            || self
+                .rare_opt()
+                .is_some_and(|rare| rare.resident_signal_fold.is_some())
+        {
+            return Err(front);
+        }
+        if self.try_attach_staged_down_tag(&mut front).is_err() {
+            return Err(front);
+        }
+        if self.rare.is_none() {
+            let Ok(rare) = ProcessRareStateBox::try_new(self.identity_domain.clone()) else {
+                return Err(front);
+            };
+            self.rare = Some(rare);
+        }
+        let Some(generation) = self
+            .rare_opt()
+            .expect("the fold owns cold state")
+            .resident_signal_fold_generation
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+        else {
+            return Err(front);
+        };
+        let Ok(marker) = self.inbox.prepare_arrival_signal_fold_marker(generation) else {
+            return Err(front);
+        };
+        let mut recipe = front.take_signal_fold_recipe();
+        self.inbox.admit_deferred_signal_trace(&mut recipe);
+        let rare = self.rare_mut();
+        rare.resident_signal_fold_generation = generation.get();
+        rare.resident_signal_fold = Some(ResidentSignalFoldHolder {
+            request: ResidentSignalFoldRequest { generation },
+            signal: ResidentSignalFoldSource::Staged(recipe),
+            timer_pauses: None,
+        });
+        self.inbox.publish_arrival_signal_fold_marker(marker);
+        self.restore_arrival_owner_claim(front.commit_and_take_owner_claim());
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn resident_signal_fold_has_owned_source(
+        &self,
+        request: ResidentSignalFoldRequest,
+    ) -> bool {
+        self.rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .is_some_and(|holder| {
+                holder.request == request
+                    && matches!(holder.signal, ResidentSignalFoldSource::Staged(_))
+            })
     }
 
     /// Return the exact installed selected signal-fold generation.
@@ -7127,7 +7546,10 @@ impl Process {
             .and_then(|rare| rare.resident_signal_fold.as_ref())
             .filter(|holder| holder.request == request)
             .ok_or(())?;
-        Ok(use_signal(&holder.signal))
+        let ResidentSignalFoldSource::Resident(signal) = &holder.signal else {
+            return Err(());
+        };
+        Ok(use_signal(signal))
     }
 
     /// Project the identity-only decision data of one retained signal.
@@ -7140,6 +7562,16 @@ impl Process {
         &self,
         request: ResidentSignalFoldRequest,
     ) -> Result<ResidentSignalFoldSnapshot, ()> {
+        if let Some(ResidentSignalFoldHolder {
+            signal: ResidentSignalFoldSource::Staged(recipe),
+            ..
+        }) = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .filter(|holder| holder.request == request)
+        {
+            return recipe.fold_snapshot().ok_or(());
+        }
         self.with_resident_signal_fold(request, |signal| match signal {
             Signal::Exit {
                 from,
@@ -7231,12 +7663,25 @@ impl Process {
         {
             return false;
         }
+        if matches!(
+            rare.resident_signal_fold
+                .as_ref()
+                .map(|holder| &holder.signal),
+            Some(ResidentSignalFoldSource::Staged(_))
+        ) {
+            // Its arrival owner has committed. Retain the exact original
+            // recipe and marker for retry, rather than fabricate a Signal.
+            return true;
+        }
         let holder = rare
             .resident_signal_fold
             .take()
             .expect("one validated signal-fold holder remains installed");
+        let ResidentSignalFoldSource::Resident(signal) = holder.signal else {
+            unreachable!()
+        };
         self.inbox
-            .restore_resident_signal_fold_placeholder(request.generation, holder.signal)
+            .restore_resident_signal_fold_placeholder(request.generation, signal)
             .unwrap_or_else(|_| panic!("one signal-fold cancellation retains its placeholder"));
         true
     }
@@ -7258,17 +7703,20 @@ impl Process {
             .and_then(|rare| rare.resident_signal_fold.as_ref())
             .filter(|holder| holder.request == request)
             .map(|holder| match &holder.signal {
-                Signal::Exit { trace_token, .. } => 1 + usize::from(trace_token.is_some()),
-                Signal::AliasMsg { token, .. } => match token {
-                    ResidentInboxMsgToken::Token(_) => 2,
-                    ResidentInboxMsgToken::Undefined
-                    | ResidentInboxMsgToken::Nil
-                    | ResidentInboxMsgToken::MonitorDown(_) => 1,
+                ResidentSignalFoldSource::Staged(recipe) => recipe.deferred_message_root_count(),
+                ResidentSignalFoldSource::Resident(signal) => match signal {
+                    Signal::Exit { trace_token, .. } => 1 + usize::from(trace_token.is_some()),
+                    Signal::AliasMsg { token, .. } => match token {
+                        ResidentInboxMsgToken::Token(_) => 2,
+                        ResidentInboxMsgToken::Undefined
+                        | ResidentInboxMsgToken::Nil
+                        | ResidentInboxMsgToken::MonitorDown(_) => 1,
+                    },
+                    Signal::Down { .. }
+                    | Signal::TimeOffsetChange { .. }
+                    | Signal::PortExit { .. } => 1,
+                    _ => 0,
                 },
-                Signal::Down { .. } | Signal::TimeOffsetChange { .. } | Signal::PortExit { .. } => {
-                    1
-                }
-                _ => 0,
             })
             .ok_or(())?;
         self.inbox.reserve_resident_signal_fold_publication(
@@ -7336,7 +7784,10 @@ impl Process {
             .resident_signal_fold
             .take()
             .expect("one validated signal-fold terminal retains its source");
-        let token = self.take_converted_signal_token(holder.signal);
+        let ResidentSignalFoldSource::Resident(signal) = holder.signal else {
+            unreachable!("owned signal publication uses its deferred builder")
+        };
+        let token = self.take_converted_signal_token(signal);
         self.inbox
             .publish_resident_signal_fold(reservation, message, token);
     }
@@ -7370,6 +7821,31 @@ impl Process {
         priority: bool,
         monitor_ref: Option<DreamRef>,
     ) -> Result<(), ()> {
+        self.defer_signal_fold_message_with_trace(request, priority, monitor_ref, None)
+    }
+
+    #[doc(hidden)]
+    pub fn defer_alias_signal_fold_message(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+    ) -> Result<(), ()> {
+        let trace = (!routes.is_empty()).then_some(DeferredReceiveTracePurpose { from, routes });
+        self.defer_signal_fold_message_with_trace(request, priority, None, trace)
+    }
+
+    fn defer_signal_fold_message_with_trace(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+        trace: Option<DeferredReceiveTracePurpose>,
+    ) -> Result<(), ()> {
+        if self.resident_signal_fold_has_owned_source(request) {
+            return self.defer_owned_signal_fold_message(request, priority, monitor_ref, trace);
+        }
         let mut snapshot = self.resident_signal_fold_snapshot(request)?;
         if let ResidentSignalFoldSnapshot::Exit {
             has_trace_token, ..
@@ -7396,7 +7872,10 @@ impl Process {
             });
         })?;
         let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
-            Box::new(DeferredSignalMessageBuilder { snapshot, roots });
+            Box::new(DeferredSignalMessageBuilder {
+                recipe: DeferredMessageRecipe::Signal(snapshot),
+                roots: DeferredSignalMessageRoots::Resident(roots),
+            });
         let rare = self.rare_mut();
         rare.deferred_message_builders
             .try_reserve(1)
@@ -7410,12 +7889,108 @@ impl Process {
             .resident_signal_fold
             .take()
             .expect("the reserved fold retains its source");
-        let token = self.take_converted_signal_token(holder.signal);
+        let ResidentSignalFoldSource::Resident(signal) = holder.signal else {
+            unreachable!("owned signal publication uses its deferred builder")
+        };
+        let token = self.take_converted_signal_token(signal);
         let rare = self.rare_mut();
         rare.next_deferred_message_id = next;
-        assert!(rare.deferred_message_builders.insert(id, builder).is_none());
-        self.inbox
-            .defer_resident_signal_fold(publication, id, token);
+        assert!(
+            rare.deferred_message_builders
+                .insert(
+                    id,
+                    DeferredMessageEntry {
+                        builder,
+                        receive_trace: trace
+                    }
+                )
+                .is_none()
+        );
+        self.inbox.defer_resident_signal_fold(
+            publication,
+            id,
+            crate::inbox::DeferredSignalToken::Resident(token),
+        );
+        Ok(())
+    }
+
+    fn defer_owned_signal_fold_message(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+        trace: Option<DeferredReceiveTracePurpose>,
+    ) -> Result<(), ()> {
+        let snapshot = self.resident_signal_fold_snapshot(request)?;
+        let rare = self.rare_mut();
+        let holder = rare
+            .resident_signal_fold
+            .as_mut()
+            .filter(|holder| holder.request == request)
+            .ok_or(())?;
+        let ResidentSignalFoldSource::Staged(recipe) = &mut holder.signal else {
+            return Err(());
+        };
+        recipe.normalize_fold_roles()?;
+        let has_trace_label = recipe.deferred_message_root_count() == 2;
+        // Allocate the sole builder before withdrawing any source or relationship.
+        let mut builder = Box::new(DeferredSignalMessageBuilder {
+            recipe: DeferredMessageRecipe::Signal(snapshot),
+            roots: DeferredSignalMessageRoots::Owned {
+                roles: Vec::new(),
+                has_trace_label,
+            },
+        });
+        rare.deferred_message_builders
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        let id = rare.next_deferred_message_id;
+        let next = id.checked_add(1).ok_or(())?;
+        let publication =
+            self.reserve_resident_signal_fold_publication(request, priority, monitor_ref)?;
+        let holder = self
+            .rare_mut()
+            .resident_signal_fold
+            .take()
+            .expect("the owned fold retains its original source");
+        let ResidentSignalFoldSource::Staged(recipe) = holder.signal else {
+            unreachable!()
+        };
+        let (roles, purpose) = recipe.into_deferred_message_parts();
+        let DeferredSignalMessageRoots::Owned {
+            roles: builder_roles,
+            ..
+        } = &mut builder.roots
+        else {
+            unreachable!()
+        };
+        *builder_roles = roles;
+        if let DeferredMessageRecipe::Signal(ResidentSignalFoldSnapshot::Down { ref_id, .. }) =
+            &builder.recipe
+        {
+            self.rare_mut().selected_monitor_tags.remove(ref_id);
+        }
+        let rare = self.rare_mut();
+        rare.next_deferred_message_id = next;
+        assert!(
+            rare.deferred_message_builders
+                .insert(
+                    id,
+                    DeferredMessageEntry {
+                        builder,
+                        receive_trace: trace
+                    }
+                )
+                .is_none()
+        );
+        self.inbox.defer_resident_signal_fold(
+            publication,
+            id,
+            crate::inbox::DeferredSignalToken::Owned {
+                purpose,
+                monitor_down: None,
+            },
+        );
         Ok(())
     }
 
@@ -7428,7 +8003,7 @@ impl Process {
     pub fn take_discarded_resident_signal_fold(
         &mut self,
         request: ResidentSignalFoldRequest,
-    ) -> Result<Signal, ()> {
+    ) -> Result<ResidentSignalFoldSource, ()> {
         let rare = self.rare.as_deref_mut().ok_or(())?;
         if rare
             .resident_signal_fold
@@ -7446,7 +8021,7 @@ impl Process {
         Ok(rare
             .resident_signal_fold
             .take()
-            .expect("one discarded signal fold retains its source")
+            .expect("one discarded signal fold retains its original source")
             .signal)
     }
 
@@ -7606,18 +8181,19 @@ impl Process {
                 visited.increment(ProcessExecutionRootKind::ResidentMailboxAwaitMessage);
             }
             for request in &mut rare.pending_system_gc {
-                visit(
-                    ProcessExecutionRootKind::PendingSystemGcRequestId,
-                    request.request_id.word_mut(),
-                );
-                visited.increment(ProcessExecutionRootKind::PendingSystemGcRequestId);
+                if let Some(slot) = request.request_id.resident_word_mut() {
+                    visit(ProcessExecutionRootKind::PendingSystemGcRequestId, slot);
+                    visited.increment(ProcessExecutionRootKind::PendingSystemGcRequestId);
+                }
             }
             for request in &mut rare.pending_system_code_checks {
-                visit(
-                    ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
-                    request.request_id.word_mut(),
-                );
-                visited.increment(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId);
+                if let Some(slot) = request.request_id.resident_word_mut() {
+                    visit(
+                        ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
+                        slot,
+                    );
+                    visited.increment(ProcessExecutionRootKind::PendingSystemCodeCheckRequestId);
+                }
             }
         }
         if let Some(slot) = pending_owner_exit_reason
@@ -9054,7 +9630,9 @@ impl Process {
             return Err(builder);
         };
         rare.next_deferred_message_id = next_id;
-        let replaced = rare.deferred_message_builders.insert(id, builder);
+        let replaced = rare
+            .deferred_message_builders
+            .insert(id, DeferredMessageEntry::new(builder));
         assert!(replaced.is_none(), "live deferred-message ids never repeat");
         self.push_signal(Signal::DeferredMessage {
             id,
@@ -9090,10 +9668,7 @@ impl Process {
     /// Withdraw only a source-free owned-input builder for one lexical build.
     /// Its original object returns on refusal or leaves through postlease retirement.
     #[doc(hidden)]
-    pub fn take_owned_deferred_message_builder(
-        &mut self,
-        id: u64,
-    ) -> Option<Box<dyn DeferredMessageBuilder>> {
+    pub fn take_owned_deferred_message_builder(&mut self, id: u64) -> Option<DeferredMessageEntry> {
         let builders = &mut self.rare.as_deref_mut()?.deferred_message_builders;
         let builder = builders.get(&id)?;
         if builder.owned_inputs().is_none() || builder.term_root_count() != 0 {
@@ -9107,7 +9682,7 @@ impl Process {
     pub fn restore_owned_deferred_message_builder(
         &mut self,
         id: u64,
-        builder: Box<dyn DeferredMessageBuilder>,
+        builder: DeferredMessageEntry,
     ) {
         assert!(
             self.rare_mut()
@@ -9144,7 +9719,7 @@ impl Process {
         &mut self,
         id: u64,
         reductions: u32,
-    ) -> Box<dyn DeferredMessageBuilder> {
+    ) -> DeferredMessageEntry {
         let removed = self
             .rare_opt_mut()
             .and_then(|rare| rare.deferred_message_builders.remove(&id));
@@ -9154,6 +9729,25 @@ impl Process {
         );
         self.reductions = self.reductions.saturating_add(u64::from(reductions));
         removed.expect("a completed deferred builder retains its original source")
+    }
+
+    /// Hand the already frozen ordered event to the original trace holder
+    /// only after its exact deferred message acquires a final bookmark.
+    #[doc(hidden)]
+    pub fn complete_deferred_message_trace(
+        &mut self,
+        entry: &mut DeferredMessageEntry,
+        bookmark: Option<SelectedInboxMessageBookmark>,
+    ) {
+        if let Some(trace) = entry.receive_trace.take() {
+            self.install_selected_receive_trace_holder(SelectedPendingReceiveTrace {
+                bookmark: bookmark.expect("a frozen signal event retains its original publication"),
+                from: trace.from,
+                routes: trace.routes,
+                message_source: None,
+                batch_prepared: false,
+            });
+        }
     }
 
     /// Whether this process owns unfinished mailbox construction.
@@ -9258,23 +9852,28 @@ impl Process {
     /// Whether the next drainable ordinary signal is process introspection.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_is_selected_introspect_request(&self) -> bool {
-        self.inbox.next_signal_is_selected_introspect_request()
+    pub fn next_signal_is_selected_introspect_request(&self, encode_fenced: bool) -> bool {
+        self.inbox
+            .next_signal_is_selected_introspect_request(encode_fenced)
     }
 
     /// Whether the next drainable signal is an internal canonical system task.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
-        self.inbox.next_signal_is_selected_internal_system_task()
+    pub fn next_signal_is_selected_internal_system_task(&self, encode_fenced: bool) -> bool {
+        self.inbox
+            .next_signal_is_selected_internal_system_task(encode_fenced)
     }
 
     /// Describe the target storage needed by the next selected monitor signal.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
+    pub fn next_signal_selected_monitor_has_registered_name(
+        &self,
+        encode_fenced: bool,
+    ) -> Option<bool> {
         self.inbox
-            .next_signal_selected_monitor_has_registered_name()
+            .next_signal_selected_monitor_has_registered_name(encode_fenced)
     }
 
     /// Read the exact selected link and in-flight unlink state without
@@ -9855,8 +10454,11 @@ impl Process {
 
     /// Move the preclassified internal task into its pre-reserved holder.
     #[doc(hidden)]
-    pub fn commit_next_selected_internal_system_task(&mut self) -> bool {
-        let Some(mut request) = self.inbox.take_next_selected_internal_system_task() else {
+    pub fn commit_next_selected_internal_system_task(&mut self, encode_fenced: bool) -> bool {
+        let Some(mut request) = self
+            .inbox
+            .take_next_selected_internal_system_task(encode_fenced)
+        else {
             return false;
         };
         request.set_public_predecessors(
@@ -9896,7 +10498,7 @@ impl Process {
 
     /// Move the preclassified request into its pre-reserved pending slot.
     #[doc(hidden)]
-    pub fn commit_next_selected_introspect_request(&mut self) -> bool {
+    pub fn commit_next_selected_introspect_request(&mut self, encode_fenced: bool) -> bool {
         let observed_status = self
             .rare_opt_mut()
             .and_then(|rare| rare.selected_introspect_admission_status.take())
@@ -9913,7 +10515,10 @@ impl Process {
                     self.status.clone()
                 }
             });
-        let Some(mut request) = self.inbox.take_next_selected_introspect_request() else {
+        let Some(mut request) = self
+            .inbox
+            .take_next_selected_introspect_request(encode_fenced)
+        else {
             return false;
         };
         request.observed_status.get_or_insert(observed_status);
@@ -9942,6 +10547,84 @@ impl Process {
         self.flags.gc_request.take()
     }
 
+    #[doc(hidden)]
+    pub fn has_pending_owned_system_task_ids(&self) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.pending_system_gc
+                .iter()
+                .any(|request| matches!(request.request_id, PendingSystemTaskRequestId::Owned(_)))
+                || rare.pending_system_code_checks.iter().any(|request| {
+                    matches!(request.request_id, PendingSystemTaskRequestId::Owned(_))
+                })
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn take_pending_owned_system_task_id(
+        &mut self,
+    ) -> Option<PendingSystemTaskIdMaterialization> {
+        let rare = self.rare_opt_mut()?;
+        if let Some(index) = rare
+            .pending_system_gc
+            .iter()
+            .position(|request| matches!(request.request_id, PendingSystemTaskRequestId::Owned(_)))
+        {
+            return Some(PendingSystemTaskIdMaterialization::GarbageCollect {
+                index,
+                request: rare.pending_system_gc.remove(index),
+            });
+        }
+        let index = rare.pending_system_code_checks.iter().position(|request| {
+            matches!(request.request_id, PendingSystemTaskRequestId::Owned(_))
+        })?;
+        Some(PendingSystemTaskIdMaterialization::CodeCheck {
+            index,
+            request: rare.pending_system_code_checks.remove(index),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn restore_pending_owned_system_task_id(
+        &mut self,
+        materialization: PendingSystemTaskIdMaterialization,
+    ) {
+        let rare = self.rare_mut();
+        match materialization {
+            PendingSystemTaskIdMaterialization::GarbageCollect { index, request } => {
+                rare.pending_system_gc.insert(index, request)
+            }
+            PendingSystemTaskIdMaterialization::CodeCheck { index, request } => {
+                rare.pending_system_code_checks.insert(index, request)
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn complete_pending_owned_system_task_id(
+        &mut self,
+        mut materialization: PendingSystemTaskIdMaterialization,
+        built: dreamvm_gc::ProcessBuiltTerm,
+        mut word: ExecutionWord,
+    ) -> OwnedTerm {
+        let id = match &mut materialization {
+            PendingSystemTaskIdMaterialization::GarbageCollect { request, .. } => {
+                &mut request.request_id
+            }
+            PendingSystemTaskIdMaterialization::CodeCheck { request, .. } => {
+                &mut request.request_id
+            }
+        };
+        built.publish_into(&mut word);
+        let PendingSystemTaskRequestId::Owned(original) = core::mem::replace(
+            id,
+            PendingSystemTaskRequestId::Resident(ResidentSignalRoot::unpublished(word)),
+        ) else {
+            unreachable!()
+        };
+        self.restore_pending_owned_system_task_id(materialization);
+        original
+    }
+
     /// Queue the reply that becomes successful only after a real collection.
     pub fn push_pending_system_gc(&mut self, request: PendingSystemGc) {
         self.rare_mut().pending_system_gc.push(request);
@@ -9960,6 +10643,16 @@ impl Process {
         &mut self,
         requester: Pid,
         request_id: crate::signal_queue::ResidentSignalRoot,
+        kind: SystemTaskKind,
+        defer_collection: bool,
+    ) {
+        self.accept_selected_system_task_id(requester, request_id.into(), kind, defer_collection);
+    }
+
+    fn accept_selected_system_task_id(
+        &mut self,
+        requester: Pid,
+        request_id: PendingSystemTaskRequestId,
         kind: SystemTaskKind,
         defer_collection: bool,
     ) {
@@ -10029,7 +10722,10 @@ impl Process {
     #[doc(hidden)]
     pub fn prepare_selected_pending_system_gc(
         &self,
-    ) -> Result<Vec<SelectedPendingSystemTask>, std::collections::TryReserveError> {
+    ) -> Result<Vec<SelectedPendingSystemTask>, PendingSystemTaskPreparationRejection> {
+        if self.has_pending_owned_system_task_ids() {
+            return Err(PendingSystemTaskPreparationRejection::OwnedRequestId);
+        }
         let pending = self
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_gc.as_slice());
@@ -10303,7 +10999,10 @@ impl Process {
     #[doc(hidden)]
     pub fn prepare_selected_pending_system_code_checks(
         &self,
-    ) -> Result<Vec<SelectedPendingSystemTask>, std::collections::TryReserveError> {
+    ) -> Result<Vec<SelectedPendingSystemTask>, PendingSystemTaskPreparationRejection> {
+        if self.has_pending_owned_system_task_ids() {
+            return Err(PendingSystemTaskPreparationRejection::OwnedRequestId);
+        }
         let pending = self
             .rare_opt()
             .map_or(&[][..], |rare| rare.pending_system_code_checks.as_slice());
@@ -11052,8 +11751,8 @@ impl Process {
     /// OTP: corresponds to the middle-queue drain in
     /// `erts_proc_sig_receive_helper` / `handle_msg_trapping` path
     /// inside `erl_proc_sig_queue.c`.
-    pub fn next_signal(&mut self) -> Option<Signal> {
-        self.inbox.next_signal()
+    pub fn next_signal(&mut self, encode_fenced: bool) -> Option<Signal> {
+        self.inbox.next_signal(encode_fenced)
     }
 
     /// Generate the next unlink-operation identifier for async `unlink`.
@@ -11276,15 +11975,15 @@ impl Process {
 
     /// Pop the next high-priority signal (a direct kill) for the receive-time
     /// drain. See [`Inbox::pop_high_prio_signal`].
-    pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
-        self.inbox.pop_high_prio_signal()
+    pub fn pop_high_prio_signal(&mut self, encode_fenced: bool) -> Option<Signal> {
+        self.inbox.pop_high_prio_signal(encode_fenced)
     }
 
     /// Take the first arrival-ordered signal entry (with its slot index) for the
     /// receive-time drain to fold in place. See
     /// [`Inbox::take_next_queued_signal`].
-    pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
-        self.inbox.take_next_queued_signal()
+    pub fn take_next_queued_signal(&mut self, encode_fenced: bool) -> Option<(usize, Signal)> {
+        self.inbox.take_next_queued_signal(encode_fenced)
     }
 
     /// Settle a non-converting drained signal's vacated slot. See
@@ -11413,7 +12112,7 @@ struct ProcessRareOwnerFlight {
     selected_message_trace_roots:
         Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksFlight>,
     native_pending_messages: Option<PendingMessageTracker>,
-    deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
+    deferred_message_builders: HashMap<u64, DeferredMessageEntry>,
     next_deferred_message_id: u64,
     node_monitors: Vec<erly_symbols::Atom>,
     links: PidRegistrySet,
@@ -12602,7 +13301,7 @@ mod migration_tests {
             priority: false,
         });
         let ResidentSignalFoldAdmission::Accepted(request) =
-            process.admit_next_resident_signal_fold()
+            process.admit_next_resident_signal_fold(false)
         else {
             panic!("the front abnormal exit is admitted into the owner fold")
         };
@@ -12623,7 +13322,7 @@ mod migration_tests {
             priority: false,
         });
         assert_eq!(
-            process.admit_next_resident_signal_fold(),
+            process.admit_next_resident_signal_fold(false),
             ResidentSignalFoldAdmission::Accepted(request),
             "earlier original marker remains the admitted fold before kill"
         );
@@ -12631,7 +13330,7 @@ mod migration_tests {
             process.has_pending_fatal_exit(),
             "pending kill vetoes execution"
         );
-        assert!(process.pop_high_prio_signal().is_none());
+        assert!(process.pop_high_prio_signal(false).is_none());
         assert_eq!(
             process
                 .execution_root_counts()
@@ -12648,14 +13347,14 @@ mod migration_tests {
             "cancellation restores the reason to its original arrival slot"
         );
         assert!(matches!(
-            process.next_signal(),
+            process.next_signal(false),
             Some(Signal::Exit {
                 reason: ExitReason::Abnormal(_),
                 ..
             })
         ));
         assert!(matches!(
-            process.pop_high_prio_signal(),
+            process.pop_high_prio_signal(false),
             Some(Signal::Exit {
                 reason: ExitReason::Kill,
                 link_exit: false,
@@ -12683,7 +13382,7 @@ mod migration_tests {
         });
         process.push_signal(Signal::link(from.clone()));
         let ResidentSignalFoldAdmission::Accepted(request) =
-            process.admit_next_resident_signal_fold()
+            process.admit_next_resident_signal_fold(false)
         else {
             panic!("the front abnormal exit is admitted into the owner fold")
         };
@@ -12699,7 +13398,7 @@ mod migration_tests {
         assert_eq!(counts.get(ProcessExecutionRootKind::ResidentSignalFold), 0);
         assert_eq!(counts.get(ProcessExecutionRootKind::InboxMessage), 1);
         assert!(
-            matches!(process.next_signal(), Some(Signal::Link { from: peer, .. }) if peer == from)
+            matches!(process.next_signal(false), Some(Signal::Link { from: peer, .. }) if peer == from)
         );
     }
 
@@ -12731,7 +13430,7 @@ mod migration_tests {
             qualified,
         );
         let ResidentSignalFoldAdmission::Accepted(request) =
-            admission.process.admit_next_resident_signal_fold()
+            admission.process.admit_next_resident_signal_fold(false)
         else {
             panic!("the qualified external exit enters the owner fold")
         };
@@ -12766,7 +13465,7 @@ mod migration_tests {
             unqualified,
         );
         let ResidentSignalFoldAdmission::Accepted(request) =
-            admission.process.admit_next_resident_signal_fold()
+            admission.process.admit_next_resident_signal_fold(false)
         else {
             panic!("the unqualified external-shaped exit enters the owner fold")
         };
@@ -12940,7 +13639,7 @@ mod migration_tests {
         );
         assert!(process.rare_opt().is_none());
         assert_eq!(
-            process.next_signal_selected_monitor_has_registered_name(),
+            process.next_signal_selected_monitor_has_registered_name(false),
             Some(false),
             "reservation refusal must preserve the exact queued signal"
         );
@@ -12953,7 +13652,7 @@ mod migration_tests {
             by,
             registered_name,
         } = process
-            .next_signal()
+            .next_signal(false)
             .expect("the exact signal remains installed")
         else {
             unreachable!("the immutable probe retains the exact signal variant")
@@ -13023,7 +13722,7 @@ mod migration_tests {
         });
 
         assert_eq!(
-            process.next_signal_selected_monitor_has_registered_name(),
+            process.next_signal_selected_monitor_has_registered_name(false),
             Some(true)
         );
         process
@@ -13034,7 +13733,7 @@ mod migration_tests {
             by,
             registered_name,
         } = process
-            .next_signal()
+            .next_signal(false)
             .expect("the exact monitor signal is next")
         else {
             unreachable!("the immutable probe retains the exact signal variant")
@@ -13070,16 +13769,16 @@ mod migration_tests {
         });
 
         assert_eq!(
-            process.next_signal_selected_monitor_has_registered_name(),
+            process.next_signal_selected_monitor_has_registered_name(false),
             None,
             "a later monitor cannot be preflighted across an older signal"
         );
         assert!(matches!(
-            process.next_signal(),
+            process.next_signal(false),
             Some(Signal::Demonitor { .. })
         ));
         assert_eq!(
-            process.next_signal_selected_monitor_has_registered_name(),
+            process.next_signal_selected_monitor_has_registered_name(false),
             Some(false)
         );
     }
@@ -13331,13 +14030,14 @@ mod migration_tests {
             requester: requester.clone(),
             request_id: ResidentSignalRoot::unpublished(
                 dreamvm_term::execution_word_proof().small(id).unwrap(),
-            ),
+            )
+            .into(),
             module: module.clone(),
         };
         process.push_pending_system_code_check(public_request(41));
         process.push_signal(Signal::PersistentTermRelease { source });
         process.try_reserve_selected_internal_system_task().unwrap();
-        assert!(process.commit_next_selected_internal_system_task());
+        assert!(process.commit_next_selected_internal_system_task(false));
         assert!(!process.has_pending_signals());
         process.push_pending_system_code_check(public_request(42));
 
@@ -13382,13 +14082,13 @@ mod migration_tests {
         let process = fixture.0.process_mut();
         process.push_pending_system_gc(PendingSystemGc {
             requester: gc_requester.clone(),
-            request_id: ResidentSignalRoot::unpublished(gc_id),
+            request_id: ResidentSignalRoot::unpublished(gc_id).into(),
             mode: GcRequest::Minor,
             deferred_collection: false,
         });
         process.push_pending_system_code_check(PendingSystemCodeCheck {
             requester: code_requester.clone(),
-            request_id: ResidentSignalRoot::unpublished(code_id),
+            request_id: ResidentSignalRoot::unpublished(code_id).into(),
             module: AtomIndex::pack(erly_symbols::Atom::known("fixture"), 0, 0),
         });
 

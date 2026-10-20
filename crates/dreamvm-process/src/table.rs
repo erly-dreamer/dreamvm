@@ -15613,7 +15613,7 @@ impl ProcessTable {
         let Some(process) = self.get(pid) else {
             return Admission::Exiting;
         };
-        if !process.next_signal_is_selected_introspect_request() {
+        if !process.next_signal_is_selected_introspect_request(false) {
             return Admission::NotFront;
         }
         if matches!(
@@ -15637,7 +15637,7 @@ impl ProcessTable {
             return Admission::Retry;
         }
         assert!(
-            process.commit_next_selected_introspect_request(),
+            process.commit_next_selected_introspect_request(false),
             "the preclassified request remains installed through preparation"
         );
         self.pending_work
@@ -17118,7 +17118,7 @@ mod selected_tests {
             .get_mut(&requester)
             .expect("the requester remains resident")
             .inbox
-            .next_signal()
+            .next_signal(false)
         else {
             panic!("the requester observes the exact nested failure reply")
         };

@@ -181,8 +181,94 @@ pub enum InboxEntry {
 #[doc(hidden)]
 pub struct DeferredSignalMessage {
     pub(crate) priority: bool,
-    pub(crate) token: ResidentInboxMsgToken,
+    pub(crate) token: DeferredSignalToken,
     pub(crate) epoch: NonZeroU64,
+}
+
+#[derive(Debug)]
+pub(crate) enum DeferredSignalToken {
+    Resident(ResidentInboxMsgToken),
+    Owned {
+        purpose: ResidentStagedSeqTrace,
+        monitor_down: Option<ResidentMonitorDownMessageBox>,
+    },
+}
+
+impl DeferredSignalToken {
+    pub(crate) fn live_label(&self) -> Option<ExecutionWord> {
+        match self {
+            Self::Resident(token) => token.live_label(),
+            Self::Owned { .. } => None,
+        }
+    }
+
+    pub(crate) fn live_label_mut(&mut self) -> Option<&mut ExecutionWord> {
+        match self {
+            Self::Resident(token) => token.live_label_mut(),
+            Self::Owned { .. } => None,
+        }
+    }
+
+    fn final_root_count(&self) -> usize {
+        match self {
+            Self::Resident(token) => message_gc_root_count(token),
+            Self::Owned { purpose, .. } => {
+                1 + usize::from(matches!(purpose, ResidentStagedSeqTrace::Live(_)))
+            }
+        }
+    }
+
+    fn reset_seq_trace(&mut self) {
+        match self {
+            Self::Resident(token) => {
+                token.reset_seq_trace();
+            }
+            Self::Owned { purpose, .. } => *purpose = ResidentStagedSeqTrace::Reset,
+        }
+    }
+
+    fn reset_stale_seq_trace(&mut self) {
+        match self {
+            Self::Resident(token) => {
+                token.reset_stale_seq_trace();
+            }
+            Self::Owned { purpose, .. } => {
+                if matches!(purpose, ResidentStagedSeqTrace::Live(metadata) if !metadata.is_current())
+                {
+                    *purpose = ResidentStagedSeqTrace::Reset;
+                }
+            }
+        }
+    }
+
+    fn finish(self, label: Option<ExecutionWord>) -> ResidentInboxMsgToken {
+        match self {
+            Self::Resident(token) => {
+                assert!(label.is_none());
+                token
+            }
+            Self::Owned {
+                purpose,
+                monitor_down,
+            } => {
+                let token = match purpose {
+                    ResidentStagedSeqTrace::Preserve => ResidentInboxMsgToken::Undefined,
+                    ResidentStagedSeqTrace::Reset => ResidentInboxMsgToken::Nil,
+                    ResidentStagedSeqTrace::Live(metadata) => {
+                        ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+                            label: label
+                                .expect("the original owned label joins its message terminal"),
+                            metadata,
+                        })
+                    }
+                };
+                match monitor_down {
+                    Some(down) => ResidentInboxMsgToken::MonitorDown(down.install_token(token)),
+                    None => token,
+                }
+            }
+        }
+    }
 }
 
 /// Exact identity of one selected message after mailbox publication.
@@ -1183,6 +1269,19 @@ impl ResidentStagedMessage {
             priority,
             from,
         })
+    }
+
+    pub(crate) fn into_deferred_message_parts(
+        self,
+    ) -> (
+        Vec<OwnedTerm>,
+        ResidentStagedSeqTrace,
+        dreamvm_resources::SelectedMessageFrom,
+    ) {
+        let ResidentStagedMessageSource::Owned(roles) = self.source else {
+            unreachable!("an owned deferred arrival retains its detached original input")
+        };
+        (roles, self.token, self.from)
     }
 
     /// Borrow OTP's exact message origin while this source remains staged.
@@ -3100,13 +3199,13 @@ impl Inbox {
     ///
     /// Removing the signal from its arrival slot preserves the relative order
     /// of the surrounding messages and remaining signals.
-    pub fn next_signal(&mut self) -> Option<Signal> {
+    pub fn next_signal(&mut self, encode_fenced: bool) -> Option<Signal> {
         if self.signal_count == 0 {
             return None;
         }
         self.debug_assert_signal_floor();
         let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if !matches!(signal.as_ref(), Signal::DeferredMessage { publication: Some(_), .. })))?;
+            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
         // Everything before `i` is messages; the removal shifts nothing below
         // it, so `i` is the new floor (remove_entry's `i < floor` adjust does
         // not fire -- floor <= i).
@@ -3125,9 +3224,9 @@ impl Inbox {
     /// Consume kill only when it is the next signal. Earlier relationship
     /// effects retain their arrival order. The ordinary removal adjusts the
     /// receive position; kill never converts to a mailbox message.
-    pub fn pop_high_prio_signal(&mut self) -> Option<Signal> {
-        if self.has_high_priority_signal() {
-            self.next_signal()
+    pub fn pop_high_prio_signal(&mut self, encode_fenced: bool) -> Option<Signal> {
+        if self.front_has_high_priority_signal(encode_fenced) {
+            self.next_signal(encode_fenced)
         } else {
             None
         }
@@ -3136,7 +3235,13 @@ impl Inbox {
     /// Whether the next queued signal is a direct kill.
     #[doc(hidden)]
     pub fn has_high_priority_signal(&self) -> bool {
-        self.signal_iter().next().is_some_and(is_high_priority)
+        self.front_has_high_priority_signal(false)
+    }
+
+    #[doc(hidden)]
+    pub fn front_has_high_priority_signal(&self, encode_fenced: bool) -> bool {
+        self.first_signal_from_floor(encode_fenced)
+            .is_some_and(is_high_priority)
     }
 
     /// Whether a direct kill is queued anywhere in the original signal order.
@@ -3173,14 +3278,14 @@ impl Inbox {
     /// Never in practice: `i` is produced by scanning `self.entries` for a
     /// `Signal` entry immediately above, so the `remove` at `i` is always
     /// in-bounds and always yields `InboxEntry::Signal`.
-    pub fn take_next_queued_signal(&mut self) -> Option<(usize, Signal)> {
+    pub fn take_next_queued_signal(&mut self, encode_fenced: bool) -> Option<(usize, Signal)> {
         if self.signal_count == 0 {
             // No signal can be found in the arrival queue.
             return None;
         }
         self.debug_assert_signal_floor();
         let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if !matches!(signal.as_ref(), Signal::DeferredMessage { publication: Some(_), .. })))?;
+            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
         // `i` becomes the new floor: the prefix stays signal-free after the
         // plain remove (which shifts only entries AFTER `i`). The in-place
         // conversion that usually follows advances it one further past the
@@ -3197,20 +3302,12 @@ impl Inbox {
     }
 
     /// The first signal at or after `signal_floor`, ignoring the priority lane.
-    fn first_signal_from_floor(&self) -> Option<&Signal> {
+    fn first_signal_from_floor(&self, encode_fenced: bool) -> Option<&Signal> {
         self.entries
             .iter()
             .skip(self.signal_floor)
             .find_map(|entry| match entry {
-                InboxEntry::Signal(signal)
-                    if !matches!(
-                        signal.as_ref(),
-                        Signal::DeferredMessage {
-                            publication: Some(_),
-                            ..
-                        }
-                    ) =>
-                {
+                InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => {
                     Some(&**signal)
                 }
                 InboxEntry::Signal(_) => None,
@@ -3220,30 +3317,22 @@ impl Inbox {
 
     /// The next drainable ordinary signal. A direct kill ahead of it, or an
     /// empty signal queue, yields `None`.
-    fn front_signal(&self) -> Option<&Signal> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
+    fn front_signal(&self, encode_fenced: bool) -> Option<&Signal> {
+        if self.front_has_high_priority_signal(encode_fenced) || self.signal_count == 0 {
             return None;
         }
-        self.first_signal_from_floor()
+        self.first_signal_from_floor(encode_fenced)
     }
 
-    fn front_signal_mut(&mut self) -> Option<&mut Signal> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
+    fn front_signal_mut(&mut self, encode_fenced: bool) -> Option<&mut Signal> {
+        if self.front_has_high_priority_signal(encode_fenced) || self.signal_count == 0 {
             return None;
         }
         self.entries
             .iter_mut()
             .skip(self.signal_floor)
             .find_map(|entry| match entry {
-                InboxEntry::Signal(signal)
-                    if !matches!(
-                        signal.as_ref(),
-                        Signal::DeferredMessage {
-                            publication: Some(_),
-                            ..
-                        }
-                    ) =>
-                {
+                InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => {
                     Some(signal.as_mut())
                 }
                 InboxEntry::Signal(_) => None,
@@ -3254,7 +3343,7 @@ impl Inbox {
     /// Accepted data builders do not block later control signals or codec work.
     #[doc(hidden)]
     pub fn has_pending_control_signals(&self) -> bool {
-        self.has_high_priority_signal() || self.first_signal_from_floor().is_some()
+        self.first_signal_from_floor(true).is_some()
     }
 
     /// Whether the next drainable ordinary signal is an introspection request.
@@ -3266,14 +3355,17 @@ impl Inbox {
     /// [`Self::take_next_selected_introspect_request`].
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_is_selected_introspect_request(&self) -> bool {
-        matches!(self.front_signal(), Some(Signal::IntrospectRequest { .. }))
+    pub fn next_signal_is_selected_introspect_request(&self, encode_fenced: bool) -> bool {
+        matches!(
+            self.front_signal(encode_fenced),
+            Some(Signal::IntrospectRequest { .. })
+        )
     }
 
     /// Inspect only the original front signal before reserving its mutation.
     #[doc(hidden)]
-    pub fn next_signal_process_flag_depth(&self) -> Option<Option<usize>> {
-        match self.first_signal_from_floor()? {
+    pub fn next_signal_process_flag_depth(&self, encode_fenced: bool) -> Option<Option<usize>> {
+        match self.first_signal_from_floor(encode_fenced)? {
             Signal::ProcessFlagRequest { save_calls, .. } => Some(*save_calls),
             _ => None,
         }
@@ -3282,15 +3374,18 @@ impl Inbox {
     /// Whether the next serviceable signal requires the actor's MAIN boundary.
     /// The request and its immutable source remain at the original arrival seat.
     #[doc(hidden)]
-    pub fn next_signal_is_selected_trace_change(&self) -> bool {
+    pub fn next_signal_is_selected_trace_change(&self, encode_fenced: bool) -> bool {
         matches!(
-            self.front_signal(),
+            self.front_signal(encode_fenced),
             Some(Signal::SelectedTraceChange { .. })
         )
     }
 
-    fn next_selected_trace_change_mut(&mut self) -> Option<&mut crate::SelectedTraceChangeRequest> {
-        match self.front_signal_mut()? {
+    fn next_selected_trace_change_mut(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Option<&mut crate::SelectedTraceChangeRequest> {
+        match self.front_signal_mut(encode_fenced)? {
             Signal::SelectedTraceChange { request } => Some(request),
             _ => None,
         }
@@ -3303,13 +3398,16 @@ impl Inbox {
     /// # Panics
     /// Panics if the qualified front arrival is no longer a signal.
     #[doc(hidden)]
-    pub fn take_selected_trace_change_home_source(&mut self) -> Option<(usize, Box<Signal>)> {
-        if !self.next_signal_is_selected_trace_change() {
+    pub fn take_selected_trace_change_home_source(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Option<(usize, Box<Signal>)> {
+        if !self.next_signal_is_selected_trace_change(encode_fenced) {
             return None;
         }
         let index = (self.signal_floor..self.entries.len())
-            .find(|&index| matches!(self.entries[index], InboxEntry::Signal(_)))?;
-        self.signal_floor = index;
+            .find(|&index| matches!(&self.entries[index], InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced)))?;
+        self.signal_floor = self.signal_floor.min(index);
         let InboxEntry::Signal(source) = self.entries.remove(index).expect("exact front arrival")
         else {
             unreachable!("qualified trace request is the original signal");
@@ -3352,12 +3450,13 @@ impl Inbox {
     )]
     pub fn take_next_selected_trace_change_probe(
         &mut self,
+        encode_fenced: bool,
     ) -> Option<(
         dreamvm_error::YieldingTrace4Request,
         Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>,
         Option<Box<crate::SelectedTraceChangeProbe>>,
     )> {
-        let request = self.next_selected_trace_change_mut()?;
+        let request = self.next_selected_trace_change_mut(encode_fenced)?;
         Some((
             request.request.clone(),
             request.admission.clone(),
@@ -3374,10 +3473,11 @@ impl Inbox {
     #[doc(hidden)]
     pub fn restore_next_selected_trace_change_probe(
         &mut self,
+        encode_fenced: bool,
         probe: Option<Box<crate::SelectedTraceChangeProbe>>,
     ) {
         let request = self
-            .next_selected_trace_change_mut()
+            .next_selected_trace_change_mut(encode_fenced)
             .expect("the target service retains its exact trace-change front");
         assert!(request.probe.is_none(), "one request owns one probe");
         request.probe = probe;
@@ -3389,12 +3489,15 @@ impl Inbox {
     /// The vacated signal slot is settled before the move-only request leaves
     /// the inbox, preserving the receive save pointer and message cutoff.
     #[doc(hidden)]
-    pub fn take_next_selected_introspect_request(&mut self) -> Option<crate::PendingIntrospect> {
-        if !self.next_signal_is_selected_introspect_request() {
+    pub fn take_next_selected_introspect_request(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Option<crate::PendingIntrospect> {
+        if !self.next_signal_is_selected_introspect_request(encode_fenced) {
             return None;
         }
         let (index, signal) = self
-            .take_next_queued_signal()
+            .take_next_queued_signal(encode_fenced)
             .expect("the immutable request probe retains its exact signal slot");
         let Signal::IntrospectRequest {
             items,
@@ -3415,9 +3518,9 @@ impl Inbox {
     /// Whether the next drainable signal is one internal selected system task.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_is_selected_internal_system_task(&self) -> bool {
+    pub fn next_signal_is_selected_internal_system_task(&self, encode_fenced: bool) -> bool {
         matches!(
-            self.front_signal(),
+            self.front_signal(encode_fenced),
             Some(Signal::InternalSystemTask { .. } | Signal::PersistentTermRelease { .. })
         )
     }
@@ -3429,8 +3532,11 @@ impl Inbox {
     /// therefore makes this probe return `None`.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_selected_monitor_has_registered_name(&self) -> Option<bool> {
-        match self.front_signal()? {
+    pub fn next_signal_selected_monitor_has_registered_name(
+        &self,
+        encode_fenced: bool,
+    ) -> Option<bool> {
+        match self.front_signal(encode_fenced)? {
             Signal::Monitor {
                 registered_name, ..
             } => Some(registered_name.is_some()),
@@ -3442,6 +3548,7 @@ impl Inbox {
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(
         &self,
+        encode_fenced: bool,
     ) -> Result<
         Option<(
             dreamvm_term::Pid,
@@ -3449,7 +3556,7 @@ impl Inbox {
         )>,
         dreamvm_trace::registry::SelectedTraceePublicationRejection,
     > {
-        match self.front_signal() {
+        match self.front_signal(encode_fenced) {
             Some(Signal::Link {
                 from,
                 trace_inheritance,
@@ -3467,8 +3574,11 @@ impl Inbox {
     /// Snapshot an unlink's exact acknowledgement identity before mutation.
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_selected_unlink_source(&self) -> Option<(dreamvm_term::Pid, u64)> {
-        match self.front_signal()? {
+    pub fn next_signal_selected_unlink_source(
+        &self,
+        encode_fenced: bool,
+    ) -> Option<(dreamvm_term::Pid, u64)> {
+        match self.front_signal(encode_fenced)? {
             Signal::Unlink { from, id } => Some((from.clone(), *id)),
             _ => None,
         }
@@ -3479,9 +3589,9 @@ impl Inbox {
     /// The signal stays in place. A direct kill remains ahead of this lane and
     /// therefore prevents admission until the owner has applied it.
     #[must_use]
-    pub(crate) fn next_signal_is_resident_fold_candidate(&self) -> bool {
+    pub(crate) fn next_signal_is_resident_fold_candidate(&self, encode_fenced: bool) -> bool {
         matches!(
-            self.front_signal(),
+            self.front_signal(encode_fenced),
             Some(
                 Signal::Exit { .. }
                     | Signal::PortExit { .. }
@@ -3494,8 +3604,11 @@ impl Inbox {
     }
 
     /// Return the generation of the next ordinary signal-fold placeholder.
-    pub(crate) fn next_resident_signal_fold_placeholder(&self) -> Option<core::num::NonZeroU64> {
-        match self.front_signal()? {
+    pub(crate) fn next_resident_signal_fold_placeholder(
+        &self,
+        encode_fenced: bool,
+    ) -> Option<core::num::NonZeroU64> {
+        match self.front_signal(encode_fenced)? {
             Signal::ResidentSignalFold { generation } => Some(*generation),
             _ => None,
         }
@@ -3508,13 +3621,14 @@ impl Inbox {
     /// physical positions unchanged.
     pub(crate) fn install_resident_signal_fold_placeholder(
         &mut self,
+        encode_fenced: bool,
         generation: core::num::NonZeroU64,
     ) -> Option<Signal> {
-        if !self.next_signal_is_resident_fold_candidate() {
+        if !self.next_signal_is_resident_fold_candidate(encode_fenced) {
             return None;
         }
         let signal = self
-            .front_signal_mut()
+            .front_signal_mut(encode_fenced)
             .expect("the immutable fold probe retains the first ordinary signal");
         Some(std::mem::replace(
             signal,
@@ -3563,12 +3677,13 @@ impl Inbox {
     #[doc(hidden)]
     pub fn take_next_selected_internal_system_task(
         &mut self,
+        encode_fenced: bool,
     ) -> Option<crate::PendingInternalSystemTask> {
-        if !self.next_signal_is_selected_internal_system_task() {
+        if !self.next_signal_is_selected_internal_system_task(encode_fenced) {
             return None;
         }
         let (index, signal) = self
-            .take_next_queued_signal()
+            .take_next_queued_signal(encode_fenced)
             .expect("the internal system-task probe retains its exact signal slot");
         let task = match signal {
             Signal::InternalSystemTask { kind, reply } => {
@@ -3900,6 +4015,11 @@ impl Default for Inbox {
 /// Prepared caller replies a queued request hands to owner exit; zero for every
 /// signal that carries none. The reply census, the reply order and the commit
 /// all read this, so they cannot disagree about which requests are retired.
+fn is_selected_signal_front(signal: &Signal, encode_fenced: bool) -> bool {
+    !matches!(signal, Signal::DeferredMessage { publication, .. }
+        if publication.is_some() || encode_fenced)
+}
+
 fn liveness_reply_slots(signal: &Signal) -> usize {
     match signal {
         Signal::GroupLeaderRequest { .. }

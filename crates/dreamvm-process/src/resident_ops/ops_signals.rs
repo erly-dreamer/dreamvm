@@ -30,11 +30,11 @@ impl<'a> ResidentOps<'a> {
     pub fn take_next_signal(&mut self, pid: &Pid) -> Option<(Option<usize>, Signal)> {
         self.write_process(pid, |process| {
             let process = process?;
-            if let Some(signal) = process.pop_high_prio_signal() {
+            if let Some(signal) = process.pop_high_prio_signal(false) {
                 Some((None, signal))
             } else {
                 process
-                    .take_next_queued_signal()
+                    .take_next_queued_signal(false)
                     .map(|(index, signal)| (Some(index), signal))
             }
         })
@@ -118,13 +118,14 @@ impl<'a> ResidentOps<'a> {
     pub fn admit_next_selected_internal_system_task(
         &mut self,
         pid: &Pid,
+        encode_fenced: bool,
     ) -> SelectedSignalAdmission {
         use SelectedSignalAdmission as Admission;
         let classification = self.read_process(pid, |process| {
             let Some(process) = process else {
                 return Admission::Exiting;
             };
-            if !process.next_signal_is_selected_internal_system_task() {
+            if !process.next_signal_is_selected_internal_system_task(encode_fenced) {
                 return Admission::NotFront;
             }
             if matches!(
@@ -145,7 +146,7 @@ impl<'a> ResidentOps<'a> {
                 return Some(false);
             }
             assert!(
-                process.commit_next_selected_internal_system_task(),
+                process.commit_next_selected_internal_system_task(encode_fenced),
                 "the boxed internal system task remains installed through reservation"
             );
             Some(true)
@@ -396,7 +397,7 @@ impl<'a> ResidentOps<'a> {
                     process.request_gc(mode);
                     process.push_pending_system_gc(crate::PendingSystemGc {
                         requester,
-                        request_id,
+                        request_id: request_id.into(),
                         mode,
                         deferred_collection: false,
                     });
@@ -404,7 +405,7 @@ impl<'a> ResidentOps<'a> {
                 crate::SystemTaskKind::CheckProcessCode { module } => {
                     process.push_pending_system_code_check(crate::PendingSystemCodeCheck {
                         requester,
-                        request_id,
+                        request_id: request_id.into(),
                         module,
                     });
                 }

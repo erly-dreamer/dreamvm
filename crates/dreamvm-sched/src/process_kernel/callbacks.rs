@@ -1070,13 +1070,21 @@ impl ResidentCallbackContext<'_, '_> {
         context: &mut Self,
         pid: &DreamPid,
     ) -> dreamvm_process::SelectedSignalAdmission {
+        Self::admit_next_selected_introspect_with_fence(context, pid, false)
+    }
+
+    pub(crate) fn admit_next_selected_introspect_with_fence(
+        context: &mut Self,
+        pid: &DreamPid,
+        encode_fenced: bool,
+    ) -> dreamvm_process::SelectedSignalAdmission {
         use dreamvm_process::SelectedSignalAdmission as Admission;
 
         let classification = context.read_process(pid, |process| {
             let Some(process) = process else {
                 return Admission::Exiting;
             };
-            if !process.next_signal_is_selected_introspect_request() {
+            if !process.next_signal_is_selected_introspect_request(encode_fenced) {
                 return Admission::NotFront;
             }
             if matches!(
@@ -1119,7 +1127,7 @@ impl ResidentCallbackContext<'_, '_> {
                 return Some(false);
             }
             assert!(
-                process.commit_next_selected_introspect_request(),
+                process.commit_next_selected_introspect_request(encode_fenced),
                 "the boxed request remains installed through both reservations"
             );
             Some(true)

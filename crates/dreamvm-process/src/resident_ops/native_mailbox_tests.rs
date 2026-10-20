@@ -1778,7 +1778,7 @@ fn selected_native_receive_restarts_after_signal_removal_without_consuming_sourc
     let peer = table.identity_domain().mint_pid(79, 0).unwrap();
     process.push_signal(Signal::link(peer));
     assert!(matches!(
-        process.inbox.next_signal(),
+        process.inbox.next_signal(false),
         Some(Signal::Link { .. })
     ));
     let before = process.inbox.native_receive_snapshot_for_test();
@@ -1861,7 +1861,7 @@ fn selected_native_ref_detach_restarts_after_settled_prefix_signal() {
         ),
         Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
     ));
-    let (index, signal) = process.inbox.take_next_queued_signal().unwrap();
+    let (index, signal) = process.inbox.take_next_queued_signal(false).unwrap();
     assert!(matches!(signal, Signal::Link { .. }));
     process.inbox.discard_signal_slot(index);
     let before = process.inbox.native_receive_snapshot_for_test();

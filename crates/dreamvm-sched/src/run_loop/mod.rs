@@ -6915,6 +6915,15 @@ impl Scheduler {
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
+                    if !heap_scope.is_encode_fenced()
+                        && active_kernel.process().has_pending_owned_system_task_ids()
+                    {
+                        let process = active_kernel.process_mut();
+                        process.status = ProcessStatus::Waiting;
+                        process.synchronous_port_call = true;
+                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
                     let completed_gc_waiting = {
                         let process = active_kernel.process();
                         process.has_pending_system_gc() && process.flags.gc_request.is_none()
@@ -7860,6 +7869,7 @@ impl Scheduler {
                                 active_kernel.process().has_pending_control_signals()
                             } else {
                                 active_kernel.process().has_pending_signals()
+                                    || active_kernel.process().has_pending_owned_system_task_ids()
                             })
                         {
                             // A yielding waiter may depend on an arrival-ordered
@@ -7897,6 +7907,19 @@ impl Scheduler {
                             match yielding_slice {
                                 Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
                                     let elapsed = resume_start.map(|start| start.elapsed());
+                                    if task.interp.fcalls == fcalls_before_slice
+                                        && task
+                                            .interp
+                                            .resident_yielding_uses_otp_encode_accounting()
+                                    {
+                                        // Host/output retention is not another codec
+                                        // work slice. Preserve its original allowance
+                                        // and let other owners and controls run.
+                                        if let Some(elapsed) = elapsed {
+                                            operand_materialization_elapsed += elapsed;
+                                        }
+                                        finish_slot!(RunResult::Yielded(erl_pid));
+                                    }
                                     // A slice may report no work (a hash that
                                     // decides before its first event). One such
                                     // slice is free, as in OTP; every further
@@ -11161,6 +11184,7 @@ impl Scheduler {
                     // OTP fullsweep_after selects the kind of a requested GC;
                     // it does not request collection on an allocation-free slot.
                     let will_gc = !heap_scope.is_encode_fenced()
+                        && !active_kernel.process().has_pending_owned_system_task_ids()
                         && should_collect_at_boundary(
                             predicted_heap_full,
                             allocation_pressure || gc_snapshot.cold_allocation_pressure,

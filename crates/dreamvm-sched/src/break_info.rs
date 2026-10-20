@@ -751,7 +751,7 @@ mod tests {
 
         // The queued signal is an untrappable Kill from the break menu.
         let sig = sched
-            .test_with_resident_mut_preserving_membership(&victim, |process| process.next_signal())
+            .test_with_resident_mut_preserving_membership(&victim, |process| process.next_signal(false))
             .flatten()
             .expect("a kill Exit signal must be queued");
         assert!(

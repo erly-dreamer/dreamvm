@@ -161,6 +161,9 @@ pub(crate) enum ResidentStagedDrainTransaction {
         retirement_incident: bool,
     },
     Parked,
+    OwnedSystemTaskAccepted {
+        obsolete_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
     NativeSystemTaskRejected {
         retired: dreamvm_process::RetiredSelectedSystemTaskRequest,
     },
@@ -621,6 +624,10 @@ pub(crate) fn publish_same_owner_message_front(
         // claim. Dropping this now-disarmed drain does not seal admission.
         return false;
     };
+    if heap.is_encode_fenced() {
+        process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+        return false;
+    }
     if !front.is_same_owner_arrival(locator) {
         process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
         return false;

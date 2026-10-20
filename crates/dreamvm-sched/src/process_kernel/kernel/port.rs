@@ -3973,7 +3973,7 @@ impl ProcessKernel {
         let domain = self.state.identity_domain().clone();
         let (index, source) = self
             .with_resident_mut(actor, |process| {
-                process.inbox.take_selected_trace_change_home_source()
+                process.inbox.take_selected_trace_change_home_source(false)
             })
             .flatten()
             .expect("the same actor retains its original front trace request");

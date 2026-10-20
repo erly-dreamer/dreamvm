@@ -89,7 +89,8 @@ pub(crate) fn finish_selected_staged_action_lease(
     }
     match transaction {
         ResidentStagedDrainTransaction::Parked
-        | ResidentStagedDrainTransaction::Discarded { .. } => lease.restore_origin(),
+        | ResidentStagedDrainTransaction::Discarded { .. }
+        | ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { .. } => lease.restore_origin(),
         ResidentStagedDrainTransaction::Fatal(_)
         | ResidentStagedDrainTransaction::NativeSystemTaskRejected { .. }
         | ResidentStagedDrainTransaction::NativeIntrospectRejected { .. } => lease.restore_origin(),

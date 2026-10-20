@@ -2361,6 +2361,12 @@ pub(crate) struct RunningRootInventory<'roots> {
     plan: RootCountPlan,
 }
 
+/// Original owning input retired only after the resident and heap restore.
+pub(crate) enum DeferredSliceRetirement {
+    Message(dreamvm_process::DeferredMessageEntry),
+    SystemTaskId(dreamvm_term::OwnedTerm),
+}
+
 /// Result of one bounded owner-scoped deferred-message service pass.
 pub(crate) enum DeferredMessageSliceOutcome {
     Absent,
@@ -2370,7 +2376,7 @@ pub(crate) enum DeferredMessageSliceOutcome {
     },
     Installed {
         retirement_incident: bool,
-        retired: Option<Box<dyn dreamvm_error::DeferredMessageBuilder>>,
+        retired: Option<DeferredSliceRetirement>,
     },
 }
 
@@ -2574,18 +2580,90 @@ fn build_owned_deferred_message_slice<'roots>(
     Ok((built, incident))
 }
 
+fn drive_pending_system_task_id_slice(
+    scope: RootScope<'_>,
+    root_plan: RootCountPlan,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> DeferredMessageSliceOutcome {
+    let RootScope {
+        process,
+        execution,
+        table,
+    } = scope;
+    let ProcessRootScope { process } = process;
+    let Some(request) = process.take_pending_owned_system_task_id() else {
+        return DeferredMessageSliceOutcome::Absent;
+    };
+    let plan = match dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+        let id = builder.existing(
+            roots
+                .get(0)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        builder.select_result(id)
+    }) {
+        Ok(plan) => plan,
+        Err(_) => {
+            process.restore_pending_owned_system_task_id(request);
+            return DeferredMessageSliceOutcome::Retry;
+        }
+    };
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scope = RootScope {
+            process: ProcessRootScope {
+                process: &mut *process,
+            },
+            execution,
+            table,
+        };
+        build_owned_deferred_message_slice(
+            heap_scope,
+            term_lease,
+            atom_table,
+            plan,
+            core::slice::from_ref(request.owned_id()),
+            |admission| RootInventory::admit(scope, root_plan, admission),
+        )
+    }));
+    let (built, retirement_incident) = match built {
+        Ok(Ok(built)) => built,
+        Ok(Err(())) => {
+            process.restore_pending_owned_system_task_id(request);
+            return DeferredMessageSliceOutcome::Retry;
+        }
+        Err(incident) => {
+            process.restore_pending_owned_system_task_id(request);
+            std::panic::resume_unwind(incident);
+        }
+    };
+    let original = process.complete_pending_owned_system_task_id(request, built, heap_scope.nil());
+    DeferredMessageSliceOutcome::Installed {
+        retirement_incident,
+        retired: Some(DeferredSliceRetirement::SystemTaskId(original)),
+    }
+}
+
 fn drive_deferred_message_slice(
     scope: RootScope<'_>,
     root_plan: RootCountPlan,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,
     atom_table: &dreamvm_atom_table::AtomTable,
-    index: usize,
-    id: u64,
+    candidate: Option<(usize, u64)>,
 ) -> DeferredMessageSliceOutcome {
     if heap_scope.is_encode_fenced() {
         return DeferredMessageSliceOutcome::Absent;
     }
+    if scope.process.process.has_pending_owned_system_task_ids() {
+        return drive_pending_system_task_id_slice(
+            scope, root_plan, heap_scope, term_lease, atom_table,
+        );
+    }
+    let Some((index, id)) = candidate else {
+        return DeferredMessageSliceOutcome::Absent;
+    };
     let RootScope {
         process,
         execution,
@@ -2729,21 +2807,31 @@ fn drive_deferred_message_slice(
             {
                 panic!("a deferred-message plan selected its exact tuple arity");
             }
-            process.inbox.publish_deferred_messages(
-                publication
-                    .take()
-                    .expect("a complete deferred slice reserved publication"),
-                &messages[..message_count],
-            );
-            let retired = if let Some(builder) = owned_builder.take() {
+            let publication = publication
+                .take()
+                .expect("a complete deferred slice reserved publication");
+            let bookmark = match disposition {
+                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
+                    has_trace_label,
+                } => process.inbox.publish_deferred_signal_message(
+                    publication,
+                    messages[0],
+                    has_trace_label.then_some(messages[1]),
+                ),
+                _ => process
+                    .inbox
+                    .publish_deferred_messages(publication, &messages[..message_count]),
+            };
+            let mut retired = if let Some(builder) = owned_builder.take() {
                 process.reductions = process.reductions.saturating_add(u64::from(reductions));
                 builder
             } else {
                 process.finish_selected_deferred_message_builder(id, reductions)
             };
+            process.complete_deferred_message_trace(&mut retired, bookmark);
             DeferredMessageSliceOutcome::Installed {
                 retirement_incident,
-                retired: Some(retired),
+                retired: Some(DeferredSliceRetirement::Message(retired)),
             }
         }
     }
@@ -2773,7 +2861,7 @@ fn drive_resident_signal_fold_slice<'roots>(
     if process.resident_signal_fold_request() != Some(request) {
         return ResidentSignalFoldSliceOutcome::Absent;
     }
-    if heap_scope.is_encode_fenced() {
+    if heap_scope.is_encode_fenced() || process.resident_signal_fold_has_owned_source(request) {
         return match process.defer_resident_signal_fold_message(request, priority, monitor_ref) {
             Ok(()) => ResidentSignalFoldSliceOutcome::Installed {
                 retirement_incident: false,
@@ -2858,11 +2946,10 @@ impl<'roots> RustHostRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         atom_table: &dreamvm_atom_table::AtomTable,
-        index: usize,
-        id: u64,
+        candidate: Option<(usize, u64)>,
     ) -> DeferredMessageSliceOutcome {
         drive_deferred_message_slice(
-            self.scope, self.plan, heap_scope, term_lease, atom_table, index, id,
+            self.scope, self.plan, heap_scope, term_lease, atom_table, candidate,
         )
     }
 
@@ -3459,11 +3546,10 @@ impl<'roots> RunningRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         atom_table: &dreamvm_atom_table::AtomTable,
-        index: usize,
-        id: u64,
+        candidate: Option<(usize, u64)>,
     ) -> DeferredMessageSliceOutcome {
         drive_deferred_message_slice(
-            self.scope, self.plan, heap_scope, term_lease, atom_table, index, id,
+            self.scope, self.plan, heap_scope, term_lease, atom_table, candidate,
         )
     }
 

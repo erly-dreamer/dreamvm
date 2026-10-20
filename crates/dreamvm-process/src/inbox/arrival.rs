@@ -2046,6 +2046,75 @@ impl GuardedResidentStagedFront<'_> {
         matches!(self.entry.as_ref(), Some(StagedEntry::Signal(_)))
     }
 
+    pub(crate) fn owned_system_task_kind(&self) -> Option<bool> {
+        let signal = match self.entry.as_ref()? {
+            StagedEntry::Signal(signal) | StagedEntry::ResidentSystemTaskRequest { signal, .. } => {
+                signal
+            }
+            _ => return None,
+        };
+        let StagedSignalKind::Resident(recipe) = &signal.0 else {
+            return None;
+        };
+        recipe.system_task_kind()
+    }
+
+    pub(crate) fn take_owned_system_task(
+        &mut self,
+    ) -> (
+        ResidentSignalPublicationRecipe,
+        Option<crate::PreparedResidentSignalDelivery>,
+    ) {
+        let (signal, failure) = match self
+            .entry
+            .take()
+            .expect("the original system request remains guarded")
+        {
+            StagedEntry::Signal(signal) => (signal, None),
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                (signal, failure.map(|failure| *failure))
+            }
+            _ => unreachable!(),
+        };
+        let ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal() else {
+            unreachable!()
+        };
+        (recipe, failure)
+    }
+
+    pub(crate) fn owned_message_purpose(&self) -> Option<(bool, bool)> {
+        let Some(StagedEntry::ResidentMessage(message)) = self.entry.as_ref() else {
+            return None;
+        };
+        matches!(message.source, ResidentStagedMessageSource::Owned(_)).then_some((
+            message.priority,
+            matches!(message.token, ResidentStagedSeqTrace::Live(_)),
+        ))
+    }
+
+    pub(crate) fn take_owned_message(&mut self) -> ResidentStagedMessage {
+        let Some(StagedEntry::ResidentMessage(message)) = self.entry.take() else {
+            unreachable!("the prevalidated owned arrival retains its original message")
+        };
+        message
+    }
+
+    pub(crate) fn is_signal_fold_recipe(&self) -> bool {
+        matches!(self.entry.as_ref(), Some(StagedEntry::Signal(signal))
+            if matches!(&signal.0, StagedSignalKind::Resident(recipe)
+                if recipe.fold_snapshot().is_some()))
+    }
+
+    pub(crate) fn take_signal_fold_recipe(&mut self) -> ResidentSignalPublicationRecipe {
+        let Some(StagedEntry::Signal(signal)) = self.entry.take() else {
+            unreachable!("the prevalidated fold front retains its original signal")
+        };
+        let ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal() else {
+            unreachable!("the prevalidated fold front retains its original recipe")
+        };
+        recipe
+    }
+
     /// Whether this exact FIFO front is one selected introspection request.
     ///
     /// The owner samples this scalar classification before destination
@@ -2265,7 +2334,7 @@ impl GuardedResidentStagedFront<'_> {
         owner.notify_quiesced();
     }
 
-    pub(super) fn commit(mut self) {
+    pub(crate) fn commit(mut self) {
         self.commit_state();
     }
 
