@@ -252,6 +252,14 @@ pub struct NativeLocalCallEntryRequest {
     return_resume: bool,
     slot_steps: u32,
 }
+/// Transient original entry preparation; commit alone advances the process
+/// generation and installs its actual active state after the callee boundary.
+struct PreparedNativeLocalCallEntry {
+    request: NativeLocalCallEntryRequest,
+    source: InstructionSource,
+    observed: u64,
+    next: core::num::NonZeroU64,
+}
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeLocalCallEntryRequest")
@@ -2743,38 +2751,47 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         target_ip: usize,
         kind: NativeLocalCallKind,
     ) -> Result<DispatchStep, InterpError> {
-        // The export/local-call selection has already used its original route
-        // and installed this frame. Schedule at entry before its body or native
-        // nomination, without replaying the completed caller instruction.
+        // The original call has already committed its callee and frame.
         if self.process.release_saved_call_refresh() {
             return Err(InterpError::Yielded {
                 resume_ip: target_ip,
             });
         }
-        if self
-            .cur_module
-            .activated_module()
-            .is_coverage_instrumented()
-        {
-            return Ok(DispatchStep::Continue);
-        }
-        let Some(ctx) = self.proc_ctx.as_deref() else {
+        let Some(entry) =
+            self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)
+        else {
             return Ok(DispatchStep::Continue);
         };
+        Err(self.commit_native_local_call_entry(entry))
+    }
+
+    fn prepare_native_local_call_entry(
+        &self,
+        target: &ExecutionModuleOwner,
+        arity: u32,
+        target_ip: usize,
+        kind: NativeLocalCallKind,
+    ) -> Option<PreparedNativeLocalCallEntry> {
+        let owner = target.dispatch_borrow();
+        if target.activated_module().is_coverage_instrumented() {
+            return None;
+        }
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return None;
+        };
         let Some(probe) = ctx.native_local_entry_probe else {
-            return Ok(DispatchStep::Continue);
+            return None;
         };
         #[cfg(feature = "prepared-effect-loop-jit")]
         let prepared_effect_ready = {
-            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
-            else {
-                return Ok(DispatchStep::Continue);
+            let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
+                return None;
             };
-            let Some(function) = self.cur_module.function_at_ip(target_ip) else {
-                return Ok(DispatchStep::Continue);
+            let Some(function) = owner.function_at_ip(target_ip) else {
+                return None;
             };
             if function.arity != arity {
-                return Ok(DispatchStep::Continue);
+                return None;
             }
             probe.should_nominate_prepared_effect_loop(callable, target_ip, arity, self.bif_table)
         };
@@ -2785,15 +2802,14 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let term_ready = if prepared_effect_ready {
             false
         } else {
-            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
-            else {
-                return Ok(DispatchStep::Continue);
+            let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
+                return None;
             };
-            let Some(function) = self.cur_module.function_at_ip(target_ip) else {
-                return Ok(DispatchStep::Continue);
+            let Some(function) = owner.function_at_ip(target_ip) else {
+                return None;
             };
             if function.arity != arity {
-                return Ok(DispatchStep::Continue);
+                return None;
             }
             // A cold request never grants entry into the general term product.
             probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table)
@@ -2801,42 +2817,40 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
         let context_ready = prepared_effect_ready || term_ready;
-        if !context_ready && self.cur_module.jit_skip_get(target_ip) {
-            return Ok(DispatchStep::Continue);
+        if !context_ready && owner.jit_skip_get(target_ip) {
+            return None;
         }
         let mut needs_word_transport = false;
         if !context_ready {
             // With term control absent this retains the original integer fast
             // refusal before callable lookup or any readiness observation.
             if !(1..=2).contains(&arity) {
-                return Ok(DispatchStep::Continue);
+                return None;
             }
             if ctx.term_context.is_none() {
-                return Ok(DispatchStep::Continue);
+                return None;
             }
             let proof = dreamvm_term::execution_word_proof();
             for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
-                    return Ok(DispatchStep::Continue);
+                    return None;
                 };
                 // This is only inert-word eligibility. The original heap loan
                 // qualifies carried terms before generated execution or publication.
                 match proof.classify_public(word) {
                     Ok(dreamvm_term::DecodedExecutionWord::Small(_)) => {}
                     Ok(_) => needs_word_transport = true,
-                    Err(_) => return Ok(DispatchStep::Continue),
+                    Err(_) => return None,
                 }
             }
         } else if ctx.term_context.is_none() {
-            return Ok(DispatchStep::Continue);
+            return None;
         }
-        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
-        else {
-            return Ok(DispatchStep::Continue);
+        let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
+            return None;
         };
-        let owner = self.cur_module.owner().dispatch_borrow();
         let Some(function) = owner.function_at_ip(target_ip) else {
-            return Ok(DispatchStep::Continue);
+            return None;
         };
         if function.arity != arity
             || (!context_ready
@@ -2848,7 +2862,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                     needs_word_transport,
                 ))
         {
-            return Ok(DispatchStep::Continue);
+            return None;
         }
         let entry_mode = if prepared_effect_ready {
             #[cfg(feature = "prepared-effect-loop-jit")]
@@ -2868,7 +2882,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         // either appears under this read guard or invalidates the observed epoch.
         let observed = self.process.code_load_epoch().load();
         let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
-            return Ok(DispatchStep::Continue);
+            return None;
         };
         let has_process_call_flag =
             (self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS) != 0;
@@ -2889,7 +2903,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
         if has_process_call_flag || has_independent_patterns {
-            return Ok(DispatchStep::Continue);
+            return None;
         }
         let generation = self
             .process
@@ -2901,9 +2915,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new)
         else {
-            return Ok(DispatchStep::Continue);
+            return None;
         };
-        self.process.native_local_call.next = Some(next);
         let source = InstructionSource {
             function: FunctionSourceIdentity {
                 module: owner.module().semantic_identity(),
@@ -2911,14 +2924,50 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             },
             offset: InstructionOffset::new(target_ip),
         };
+        Some(PreparedNativeLocalCallEntry {
+            request: NativeLocalCallEntryRequest {
+                owner,
+                generation,
+                entry_ip: target_ip,
+                arity,
+                kind,
+                entry_mode,
+                return_resume: false,
+                slot_steps: 0,
+            },
+            source,
+            observed,
+            next,
+        })
+    }
+
+    fn commit_native_local_call_entry(
+        &mut self,
+        entry: PreparedNativeLocalCallEntry,
+    ) -> InterpError {
+        let PreparedNativeLocalCallEntry {
+            request,
+            source,
+            observed,
+            next,
+        } = entry;
+        assert_eq!(
+            self.process
+                .native_local_call
+                .next
+                .unwrap_or(core::num::NonZeroU64::MIN),
+            request.generation,
+            "native preparation commits its original invocation generation"
+        );
+        self.process.native_local_call.next = Some(next);
         self.process.gates.note_native_state();
         self.process.native_local_call.active = Some(NativeLocalCallState {
-            owner: owner.shared_dispatch_borrow(),
-            generation,
-            entry_ip: target_ip,
-            arity,
-            kind,
-            entry_mode,
+            owner: request.owner.shared_dispatch_borrow(),
+            generation: request.generation,
+            entry_ip: request.entry_ip,
+            arity: request.arity,
+            kind: request.kind,
+            entry_mode: request.entry_mode,
             base_y: self.process.y_top,
             base_words: self.process.stack_words,
             base_calls: self.process.call_stack.len(),
@@ -2931,18 +2980,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             paid: None,
             returned_x_clobber: false,
         });
-        Err(InterpError::NativeLocalCallEntryRequested(
-            NativeLocalCallEntryRequest {
-                owner,
-                generation,
-                entry_ip: target_ip,
-                arity,
-                kind,
-                entry_mode,
-                return_resume: false,
-                slot_steps: 0,
-            },
-        ))
+        InterpError::NativeLocalCallEntryRequested(request)
     }
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
