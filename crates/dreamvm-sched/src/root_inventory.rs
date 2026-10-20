@@ -103,6 +103,9 @@ macro_rules! define_root_categories {
 define_root_categories! {
     XRegister => (MutableSlots, "x_register"),
     YStack => (MutableSlots, "y_stack"),
+    NativeIntegerX => (MutableSlots, "native_integer_x"),
+    NativeIntegerY => (MutableSlots, "native_integer_y"),
+    NativeIntegerParent => (MutableSlots, "native_integer_parent"),
     ProcessDictionaryKey => (MutableSlots, "process_dictionary_key"),
     ProcessDictionaryValue => (MutableSlots, "process_dictionary_value"),
     CaughtStacktrace => (MutableSlots, "caught_stacktrace"),
@@ -1769,6 +1772,18 @@ impl RootCountPlan {
                 RootCategory::XRegister,
             ),
             (InterpreterExecutionRootRole::YStack, RootCategory::YStack),
+            (
+                InterpreterExecutionRootRole::NativeIntegerX,
+                RootCategory::NativeIntegerX,
+            ),
+            (
+                InterpreterExecutionRootRole::NativeIntegerY,
+                RootCategory::NativeIntegerY,
+            ),
+            (
+                InterpreterExecutionRootRole::NativeIntegerParent,
+                RootCategory::NativeIntegerParent,
+            ),
             (
                 InterpreterExecutionRootRole::ProcessDictionaryKey,
                 RootCategory::ProcessDictionaryKey,
@@ -6151,6 +6166,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             let category = match role {
                 InterpreterExecutionRootRole::XRegister => RootCategory::XRegister,
                 InterpreterExecutionRootRole::YStack => RootCategory::YStack,
+                InterpreterExecutionRootRole::NativeIntegerX => RootCategory::NativeIntegerX,
+                InterpreterExecutionRootRole::NativeIntegerY => RootCategory::NativeIntegerY,
+                InterpreterExecutionRootRole::NativeIntegerParent => RootCategory::NativeIntegerParent,
                 InterpreterExecutionRootRole::ProcessDictionaryKey => {
                     RootCategory::ProcessDictionaryKey
                 }
@@ -6216,7 +6234,11 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             };
             if !matches!(
                 role,
-                InterpreterExecutionRootRole::XRegister | InterpreterExecutionRootRole::YStack
+                InterpreterExecutionRootRole::XRegister
+                    | InterpreterExecutionRootRole::YStack
+                    | InterpreterExecutionRootRole::NativeIntegerX
+                    | InterpreterExecutionRootRole::NativeIntegerY
+                    | InterpreterExecutionRootRole::NativeIntegerParent
             ) || admit_execution_slot::<HEAP_BEARING_ONLY>(slot)
             {
                 sink.root(category, slot);

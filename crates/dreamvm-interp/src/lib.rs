@@ -376,7 +376,8 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 #[doc(hidden)]
 pub use selected_native_entry::with_native_scoped_caller_admission_refusal;
 pub use selected_native_entry::{
-    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerFrame, NativeIntegerParent,
+    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume,
+    NativeIntegerFrame, NativeIntegerParent,
     NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
     NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
@@ -2602,6 +2603,12 @@ pub enum InterpreterExecutionRootRole {
     XRegister,
     /// Live Y-stack slot.
     YStack,
+    /// Sealed native current X slot retained across a real yield.
+    NativeIntegerX,
+    /// Sealed native current Y slot retained across a real yield.
+    NativeIntegerY,
+    /// Sealed native parent Y0 retained across a real yield.
+    NativeIntegerParent,
     /// Process-dictionary key.
     ProcessDictionaryKey,
     /// Process-dictionary value.
@@ -3984,9 +3991,12 @@ impl ResidentSelectValResultPartition<'_> {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::XRegister,
         Self::YStack,
+        Self::NativeIntegerX,
+        Self::NativeIntegerY,
+        Self::NativeIntegerParent,
         Self::ProcessDictionaryKey,
         Self::ProcessDictionaryValue,
         Self::CaughtStacktrace,
@@ -6994,6 +7004,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for slot in &mut self.y_stack[..y_extent] {
             visit(InterpreterExecutionRootRole::YStack, slot);
         }
+        if let Some((bank, parents)) = self.native_local_call.frozen_bank_mut() {
+            for (index, slot) in bank.x.iter_mut().enumerate() {
+                if bank.live_x & (1 << index) != 0 {
+                    visit(InterpreterExecutionRootRole::NativeIntegerX, slot);
+                }
+            }
+            for (index, slot) in bank.y.iter_mut().enumerate() {
+                if bank.live_y & (1 << index) != 0 {
+                    visit(InterpreterExecutionRootRole::NativeIntegerY, slot);
+                }
+            }
+            for parent in &mut bank.parents[..parents] {
+                visit(InterpreterExecutionRootRole::NativeIntegerParent, &mut parent.y0);
+            }
+        }
         for (key, value) in &mut self.pdict {
             visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
             visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
@@ -7569,6 +7594,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             count_registers(&self.x_regs[..x_extent]);
         counts[InterpreterExecutionRootRole::YStack as usize] =
             count_registers(&self.y_stack[..y_extent]);
+        if let Some((bank, parents)) = self.native_local_call.frozen_bank() {
+            counts[InterpreterExecutionRootRole::NativeIntegerX as usize] =
+                bank.live_x.count_ones() as usize;
+            counts[InterpreterExecutionRootRole::NativeIntegerY as usize] =
+                bank.live_y.count_ones() as usize;
+            counts[InterpreterExecutionRootRole::NativeIntegerParent as usize] = parents;
+        }
         counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
         counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
 

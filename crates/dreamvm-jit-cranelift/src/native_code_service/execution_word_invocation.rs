@@ -2,7 +2,7 @@
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
 use dreamvm_interp::{
-    CostModel, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
+    CostModel, NativeIntegerFrame, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_ir::{Instruction, Register};
@@ -13,7 +13,7 @@ use dreamvm_sched::{
     SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
     SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
-use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
+use dreamvm_term::{DecodedExecutionWord, ExecutionWord, execution_word_proof};
 
 #[cfg(feature = "prepared-effect-loop-jit")]
 mod prepared_effect_loop;
@@ -751,11 +751,11 @@ impl SelectedNativeContinuation for Continuation {
                                 private_resume = true;
                                 continue;
                             }
-                            break publish_quiet_frame(binding, scratch, &mut loan, quiet)
+                            break freeze_quiet_frame(binding, &mut loan, quiet)
                                 .or(Ok(NativeExit::PrivateInvariant));
                         }
                         Ok(NativeExit::PrivateDeopt(quiet)) => {
-                            break publish_quiet_frame(binding, scratch, &mut loan, quiet)
+                            break publish_quiet_frame(binding, &mut loan, quiet)
                                 .or(Ok(NativeExit::PrivateInvariant));
                         }
                         Ok(NativeExit::Declined) | Err(()) if private_resume => {
@@ -828,10 +828,7 @@ fn finish_invocation(
 }
 
 struct Scratch {
-    x: [u64; INTEGER_RUNNING_X_WORDS],
-    y: [u64; INTEGER_CURRENT_Y_WORDS],
-    parents: Vec<u64>,
-    typed_parents: Vec<NativeIntegerParent>,
+    capacity: usize,
     metadata: [u64; 4],
 }
 impl Scratch {
@@ -855,21 +852,13 @@ impl Scratch {
                 .metadata
                 .source_identity,
         ));
-        let mut parents = Vec::new();
-        parents.try_reserve_exact(capacity.checked_mul(2)?).ok()?;
-        parents.resize(capacity * 2, 0);
-        let mut typed_parents = Vec::new();
-        typed_parents.try_reserve_exact(capacity).ok()?;
         Some(Self {
-            x: [0; INTEGER_RUNNING_X_WORDS],
-            y: [0; INTEGER_CURRENT_Y_WORDS],
-            parents,
-            typed_parents,
+            capacity,
             metadata: [0; 4],
         })
     }
 }
-fn encode(slot: NativeIntegerSlot) -> Result<u64, ()> {
+fn encode(slot: NativeIntegerSlot) -> Result<ExecutionWord, ()> {
     let proof = execution_word_proof();
     let word = match slot {
         NativeIntegerSlot::Small(value) => proof.small(value).map_err(|_| ())?,
@@ -877,20 +866,16 @@ fn encode(slot: NativeIntegerSlot) -> Result<u64, ()> {
         NativeIntegerSlot::Nil => proof.nil(),
         NativeIntegerSlot::NonValue => proof.non_value(),
     };
-    Ok(proof.execution_bits(word))
+    Ok(word)
 }
-fn decode(bits: u64) -> Result<NativeIntegerSlot, ()> {
-    match execution_word_proof().classify_raw(bits).map_err(|_| ())? {
+fn decode(word: ExecutionWord) -> Result<NativeIntegerSlot, ()> {
+    match execution_word_proof().classify(word).map_err(|_| ())? {
         DecodedExecutionWord::Small(value) => Ok(NativeIntegerSlot::Small(value)),
         DecodedExecutionWord::Nil => Ok(NativeIntegerSlot::Nil),
         DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
         DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::Direct(_)
-        | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(
-            execution_word_proof()
-                .classify_execution_storage(execution_word_proof().object_word(bits))
-                .map_err(|_| ())?,
-        )),
+        | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(word)),
     }
 }
 #[derive(Clone, Copy)]
@@ -913,7 +898,6 @@ struct QuietIntegerFrame {
 
 fn publish_quiet_frame(
     binding: &CodeBindingLease,
-    scratch: &mut Scratch,
     loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
     quiet: QuietIntegerFrame,
 ) -> Result<NativeExit, ()> {
@@ -924,19 +908,25 @@ fn publish_quiet_frame(
         .and_then(|artifact| artifact.integer_packet())
         .ok_or(())?;
     let site = packet.sites().get(quiet.site_index).ok_or(())?;
-    let capacity = u32::try_from(scratch.parents.len() / 2).map_err(|_| ())?;
-    let active = u32::try_from(quiet.frame.parent_count).map_err(|_| ())?;
-    let verified = packet
-        .verify_parent_records(&scratch.parents, active, capacity)
+    loan.publish_integer_bank_before_instruction(packet, quiet.frame, site)
         .map_err(|_| ())?;
-    loan.publish_before_instruction(
-        quiet.frame,
-        &scratch.typed_parents,
-        verified.actions(),
-        site.debit(),
-        site,
-    )
-    .map_err(|_| ())?;
+    Ok(NativeExit::Yield)
+}
+
+fn freeze_quiet_frame(
+    binding: &CodeBindingLease,
+    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    quiet: QuietIntegerFrame,
+) -> Result<NativeExit, ()> {
+    let packet = binding
+        .binding
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.integer_packet())
+        .ok_or(())?;
+    let site = packet.sites().get(quiet.site_index).ok_or(())?;
+    loan.freeze_integer_bank_before_instruction(packet, quiet.frame, site)
+        .map_err(|_| ())?;
     Ok(NativeExit::Yield)
 }
 
@@ -975,7 +965,7 @@ fn execute(
     else {
         return Ok(NativeExit::Declined);
     };
-    let capacity = scratch.parents.len() / 2;
+    let capacity = scratch.capacity;
     let (entry_reductions, observed_epoch, resume, parent_count) = if private_resume {
         let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
         let parent_count = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
@@ -989,9 +979,25 @@ fn execute(
             parent_count,
         )
     } else {
-        let initial = match loan.frame(packet) {
-            Ok(frame) => frame,
-            Err(_) => return Ok(NativeExit::Declined),
+        let initial = if let Some(frozen) = loan.frozen_integer_bank_resume() {
+            if frozen.parent_count > capacity {
+                return Err(());
+            }
+            NativeIntegerFrame {
+                x: [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS],
+                y: [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS],
+                frame_words: frozen.frame_words,
+                parent_count: frozen.parent_count,
+                source: frozen.source,
+                resume: frozen.source.offset.index() as u64 + 1,
+                reductions: frozen.reductions,
+                observed_epoch: frozen.observed_epoch,
+            }
+        } else {
+            match loan.initialize_integer_bank(packet, capacity) {
+                Ok(frame) => frame,
+                Err(_) => return Ok(NativeExit::Declined),
+            }
         };
         if initial.resume == 0
             && (initial.source.offset.index() != request.entry_ip()
@@ -999,29 +1005,6 @@ fn execute(
         {
             return Ok(NativeExit::Declined);
         }
-        if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
-            return Ok(NativeExit::Declined);
-        }
-        for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
-            *word = encode(slot)?;
-        }
-        for (word, slot) in scratch.y.iter_mut().zip(initial.y) {
-            *word = encode(slot)?;
-        }
-        scratch.typed_parents.clear();
-        for index in 0..initial.parent_count {
-            let parent = loan.parent(index).map_err(|_| ())?;
-            scratch.parents[index * 2] = encode(parent.y0)?;
-            scratch.parents[index * 2 + 1] = parent.return_coordinate;
-            scratch.typed_parents.push(parent);
-        }
-        packet
-            .verify_parent_records(
-                &scratch.parents,
-                initial.parent_count as u32,
-                capacity as u32,
-            )
-            .map_err(|_| ())?;
         if initial.resume != 0 {
             let site = packet
                 .verify_current_frame(
@@ -1049,12 +1032,16 @@ fn execute(
             initial.parent_count,
         )
     };
-    let (status, original_x, original_y, original_metadata) = loan.with_read_scope(|reader| {
+    let (status, original_x, original_y, original_metadata) = loan
+        .with_integer_bank_read_scope(|bank, reader| {
+        let active = u32::try_from(parent_count).map_err(|_| ())?;
+        let capacity = u32::try_from(capacity).map_err(|_| ())?;
+        packet.verify_parent_records(&bank.parents, active, capacity).map_err(|_| ())?;
         let mut inputs = IntegerEntryInputs::new(
             reader.code_epoch(),
-            &mut scratch.x,
-            &mut scratch.y,
-            &mut scratch.parents,
+            &mut bank.x,
+            &mut bank.y,
+            &mut bank.parents,
             &mut scratch.metadata,
             entry_reductions,
             observed_epoch,
@@ -1096,7 +1083,7 @@ fn execute(
             }
             let active = u32::try_from(metadata[3]).map_err(|_| ())?;
             packet
-                .verify_parent_records(parents, active, capacity as u32)
+                .verify_parent_records(parents, active, capacity)
                 .map_err(|_| ())?;
             let source_selector = metadata[2];
             if status == 3
@@ -1124,7 +1111,7 @@ fn execute(
                             let Register::X(index) = register else {
                                 return Err(());
                             };
-                            x[usize::from(index)] = execution_word_proof().execution_bits(word);
+                            x[usize::from(index)] = word;
                         }
                         metadata[2] = step.successor as u64 + 1;
                         continue;
@@ -1180,7 +1167,7 @@ fn execute(
                         .map_err(|_| ())?
                         .map(|remaining| {
                             (
-                                Ok(execution_word_proof().execution_bits(*result)),
+                                Ok(*result),
                                 reductions.saturating_sub(remaining),
                             )
                         }),
@@ -1197,21 +1184,18 @@ fn execute(
             }
             break Ok((status, original_x, original_y, original_metadata));
         }
-    })?;
+    })
+    .map_err(|_| ())??;
     let private_deopt = status == 4 && private_resume;
     if status == 4 {
-        let unchanged_parents = scratch
-            .typed_parents
-            .iter()
-            .enumerate()
-            .all(|(index, parent)| {
-                encode(parent.y0).ok() == Some(scratch.parents[index * 2])
-                    && parent.return_coordinate == scratch.parents[index * 2 + 1]
-            });
-        let unchanged = scratch.x == original_x
-            && scratch.y == original_y
-            && scratch.metadata == original_metadata
-            && unchanged_parents;
+        // The sealed Refused block is reachable only during entry reload,
+        // before the body can write X, Y or a parent row. It stores only the
+        // scalar receipt. Keep the live current-bank equality as a runtime
+        // check without copying every parent on every machine entry.
+        let unchanged = loan
+            .with_integer_bank(|bank| bank.x == original_x && bank.y == original_y)
+            .map_err(|_| ())?
+            && scratch.metadata == original_metadata;
         if !unchanged {
             return Err(());
         }
@@ -1224,9 +1208,13 @@ fn execute(
         return Err(());
     }
     let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
-    let verified = packet
-        .verify_parent_records(&scratch.parents, active, capacity as u32)
-        .map_err(|_| ())?;
+    loan.with_integer_bank(|bank| {
+        packet
+            .verify_parent_records(&bank.parents, active, capacity as u32)
+            .map(|_| ())
+    })
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
     if status == 0 {
         if active != 0 {
             return Err(());
@@ -1243,7 +1231,9 @@ fn execute(
         ) {
             return Err(());
         }
-        loan.publish_return(decode(scratch.x[0])?, reductions)
+        let result = loan.with_integer_bank(|bank| decode(bank.x[0]))
+            .map_err(|_| ())??;
+        loan.publish_return(result, reductions)
             .map_err(|_| ())?;
         return Ok(NativeExit::Bytecode);
     }
@@ -1259,20 +1249,18 @@ fn execute(
         .position(|site| site.source().offset.index() as u64 + 1 == source_selector)
         .ok_or(())?;
     let site = &packet.sites()[site_index];
-    scratch.typed_parents.clear();
-    for record in scratch.parents.chunks_exact(2).take(active as usize) {
-        scratch.typed_parents.push(NativeIntegerParent {
-            y0: decode(record[0])?,
-            return_coordinate: record[1],
-        });
-    }
-    let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
-    for (slot, word) in x.iter_mut().zip(scratch.x) {
-        *slot = decode(word)?;
-    }
+    let (x, y) = loan
+        .with_integer_bank(|bank| {
+            let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+            for (slot, word) in x.iter_mut().zip(bank.x) {
+                *slot = decode(word)?;
+            }
+            Ok::<_, ()>((x, [decode(bank.y[0])?, decode(bank.y[1])?]))
+        })
+        .map_err(|_| ())??;
     let frame = NativeIntegerFrame {
         x,
-        y: [decode(scratch.y[0])?, decode(scratch.y[1])?],
+        y,
         frame_words: site.frame_words(),
         parent_count: active as usize,
         source: site.source(),
@@ -1295,14 +1283,8 @@ fn execute(
             NativeExit::Quiet(quiet)
         });
     }
-    loan.publish_before_instruction(
-        frame,
-        &scratch.typed_parents,
-        verified.actions(),
-        site.debit(),
-        site,
-    )
-    .map_err(|_| ())?;
+    loan.publish_integer_bank_before_instruction(packet, frame, site)
+        .map_err(|_| ())?;
     // Interrupt deopts to ordinary bytecode, which processes changed code/trace
     // policy. Only an unchanged-epoch reduction yield retains native control.
     if status == 3

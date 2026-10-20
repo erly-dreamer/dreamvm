@@ -104,8 +104,9 @@ pub struct NativeIntegerBank {
     pub x: [ExecutionWord; INTEGER_RUNNING_X_WORDS],
     pub y: [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
     pub parents: Vec<dreamvm_native_statepoint::NativeIntegerParentWord>,
-    live_x: u8,
-    live_y: u8,
+    pub(super) live_x: u8,
+    pub(super) live_y: u8,
+    pub(super) frozen: bool,
 }
 
 impl NativeIntegerBank {
@@ -125,7 +126,45 @@ impl NativeIntegerBank {
             parents,
             live_x: 0,
             live_y: 0,
+            frozen: false,
         })
+    }
+}
+
+/// Scalar receipt for the original frozen bank, with no copied term cells.
+#[doc(hidden)]
+pub struct NativeIntegerBankResume {
+    pub source: InstructionSource,
+    pub frame_words: u16,
+    pub parent_count: usize,
+    pub reductions: i32,
+    pub observed_epoch: u64,
+}
+
+fn native_integer_word(slot: NativeIntegerSlot) -> Result<ExecutionWord, NativeLocalCallEntryRefusal> {
+    let proof = dreamvm_term::execution_word_proof();
+    match slot {
+        NativeIntegerSlot::Small(value) => proof
+            .small(value)
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot),
+        NativeIntegerSlot::Resident(word) => Ok(word),
+        NativeIntegerSlot::Nil => Ok(proof.nil()),
+        NativeIntegerSlot::NonValue => Ok(proof.non_value()),
+    }
+}
+
+fn native_integer_slot(word: ExecutionWord) -> Result<NativeIntegerSlot, NativeLocalCallEntryRefusal> {
+    use dreamvm_term::DecodedExecutionWord;
+    match dreamvm_term::execution_word_proof()
+        .classify(word)
+        .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+    {
+        DecodedExecutionWord::Small(value) => Ok(NativeIntegerSlot::Small(value)),
+        DecodedExecutionWord::Nil => Ok(NativeIntegerSlot::Nil),
+        DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
+        DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::Direct(_)
+        | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(word)),
     }
 }
 /// Typed current frame with inert values and no heap ownership capability.
@@ -265,6 +304,27 @@ pub(super) struct NativeLocalCallControl {
     bank: Option<NativeIntegerBank>,
     pending_external: Option<NativeExternalCallerAttachmentBox>,
     external_spare: Option<NativeExternalCallerAttachmentBox>,
+}
+impl NativeLocalCallControl {
+    pub(super) fn frozen_bank(&self) -> Option<(&NativeIntegerBank, usize)> {
+        let bank = self.bank.as_ref()?;
+        if !bank.frozen {
+            return None;
+        }
+        let parents = self.active.as_ref()?.parents;
+        assert!(parents <= bank.parents.len(), "frozen native parent prefix fits bank");
+        Some((bank, parents))
+    }
+
+    pub(super) fn frozen_bank_mut(&mut self) -> Option<(&mut NativeIntegerBank, usize)> {
+        let parents = self.active.as_ref()?.parents;
+        let bank = self.bank.as_mut()?;
+        if !bank.frozen {
+            return None;
+        }
+        assert!(parents <= bank.parents.len(), "frozen native parent prefix fits bank");
+        Some((bank, parents))
+    }
 }
 /// Inert control retirement owned by one actual ordinary return frame.
 #[doc(hidden)]
@@ -2897,6 +2957,22 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }))
     }
 
+    /// Inspect only inert words in the original bank after the machine and
+    /// projection reader have ended. This cannot enter the heap or run a BIF.
+    #[doc(hidden)]
+    pub fn with_integer_bank<R>(
+        &self,
+        inspect: impl FnOnce(&NativeIntegerBank) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let bank = self
+            .process
+            .native_local_call
+            .bank
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        Ok(inspect(bank))
+    }
+
     /// Qualify current native slots against the original process heap.
     /// Fresh entry reads only arguments; resume reads the sealed site's X roots.
     /// Unused bank slots normalize to nil without projecting stale values.
@@ -3049,6 +3125,91 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .capacity = capacity;
         Ok(())
     }
+
+    /// Return the sole frozen bank's scalar continuation, if one exists.
+    #[doc(hidden)]
+    pub fn frozen_integer_bank_resume(&self) -> Option<NativeIntegerBankResume> {
+        let bank = self.process.native_local_call.bank.as_ref()?;
+        if !bank.frozen {
+            return None;
+        }
+        let state = self.process.native_local_call.active.as_ref()?;
+        Some(NativeIntegerBankResume {
+            source: state.source,
+            frame_words: state.frame_words,
+            parent_count: state.parents,
+            reductions: self.process.fcalls,
+            observed_epoch: state.observed,
+        })
+    }
+
+    /// Move one admitted canonical entry into the sole machine bank.
+    /// The canonical slots retain authority until a sealed exit freezes it.
+    #[doc(hidden)]
+    pub fn initialize_integer_bank(
+        &mut self,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        capacity: usize,
+    ) -> Result<NativeIntegerFrame, NativeLocalCallEntryRefusal> {
+        if self
+            .process
+            .native_local_call
+            .bank
+            .as_ref()
+            .is_some_and(|bank| bank.frozen)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let frame = self.frame(packet)?;
+        if frame.parent_count > capacity {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        self.prepare_parent_capacity(capacity)?;
+        if self
+            .process
+            .native_local_call
+            .bank
+            .as_ref()
+            .is_none_or(|bank| bank.parents.len() != capacity)
+        {
+            self.process.native_local_call.bank = Some(
+                NativeIntegerBank::try_new(
+                    capacity,
+                    self.heap.nil(),
+                    self.heap.non_value(),
+                )
+                .ok_or(NativeLocalCallEntryRefusal::Allocation)?,
+            );
+        }
+        let bank = self
+            .process
+            .native_local_call
+            .bank
+            .as_mut()
+            .expect("bank admitted above");
+        for (word, slot) in bank.x.iter_mut().zip(frame.x) {
+            *word = native_integer_word(slot)?;
+        }
+        for (word, slot) in bank.y.iter_mut().zip(frame.y) {
+            *word = native_integer_word(slot)?;
+        }
+        bank.live_x = 0;
+        bank.live_y = 0;
+        bank.frozen = false;
+        for index in 0..frame.parent_count {
+            let parent = self.parent(index)?;
+            self.process
+                .native_local_call
+                .bank
+                .as_mut()
+                .expect("bank admitted above")
+                .parents[index] = dreamvm_native_statepoint::NativeIntegerParentWord {
+                y0: native_integer_word(parent.y0)?,
+                return_coordinate: parent.return_coordinate,
+            };
+        }
+        Ok(frame)
+    }
     /// Measure a validated scalar frame while this original loan stays live.
     ///
     /// The caller owns the only scratch bank and must publish it before this
@@ -3102,6 +3263,203 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         run(self.process, heap)
     }
 
+    /// Transfer a sealed before-instruction frame from canonical native
+    /// slots to the process bank at a real reduction boundary.
+    #[doc(hidden)]
+    pub fn freeze_integer_bank_before_instruction(
+        &mut self,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        frame: NativeIntegerFrame,
+        site: &IntegerRecursionBeforeInstructionSite,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let stack_words = self.private_stack_words_before_instruction(&frame, site)?;
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let (base_y, base_calls, capacity) = (state.base_y, state.base_calls, state.capacity);
+        let bank = self
+            .process
+            .native_local_call
+            .bank
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if bank.frozen || bank.parents.len() != capacity || frame.parent_count > bank.parents.len() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        for (slot, word) in frame.x.iter().zip(bank.x) {
+            if native_integer_word(*slot)? != word {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+        for (slot, word) in frame.y.iter().zip(bank.y) {
+            if native_integer_word(*slot)? != word {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+        let mut live_x = 0u8;
+        let mut live_y = 0u8;
+        for root in site.roots() {
+            let (word, mask) = match root.location {
+                StatepointLocation::RunningXBank { index }
+                    if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
+                {
+                    (bank.x[index as usize], &mut live_x)
+                }
+                StatepointLocation::ActivationWordSpill { word, .. }
+                    if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
+                {
+                    (bank.y[word as usize], &mut live_y)
+                }
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
+            };
+            if native_integer_slot(word)? == NativeIntegerSlot::NonValue {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let index = match root.location {
+                StatepointLocation::RunningXBank { index } => index,
+                StatepointLocation::ActivationWordSpill { word, .. } => word,
+                _ => unreachable!(),
+            };
+            *mask |= 1u8 << index;
+        }
+        let capacity = u32::try_from(bank.parents.len())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let active = u32::try_from(frame.parent_count)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let verified = packet
+            .verify_parent_records(&bank.parents, active, capacity)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let module = self.request.owner.module();
+        let mut actions = verified.actions();
+        for parent in bank.parents.iter().take(frame.parent_count) {
+            let action = actions
+                .next()
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let target = action
+                .target
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            if parent.return_coordinate != target.offset().index() as u64 + 1
+                || target.source().function.module != module.semantic_identity()
+                || action.source.source().function.module != module.semantic_identity()
+                || !matches!(
+                    action.kind,
+                    dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }
+                )
+                || action.source.offset().index().checked_add(1) != Some(target.offset().index())
+                || !matches!(
+                    module.instructions.get(action.source.offset().index()),
+                    Some(Instruction::Call { .. })
+                )
+                || native_integer_slot(parent.y0)? == NativeIntegerSlot::NonValue
+            {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+        if actions.next().is_some() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        // Heap validation precedes moving the root authority. The read loan
+        // above has ended, so none of these words can change while qualified.
+        for index in 0..INTEGER_RUNNING_X_WORDS {
+            if live_x & (1 << index) != 0 {
+                let word = self.process.native_local_call.bank.as_ref().unwrap().x[index];
+                self.word(native_integer_slot(word)?)?;
+            }
+        }
+        for index in 0..INTEGER_CURRENT_Y_WORDS {
+            if live_y & (1 << index) != 0 {
+                let word = self.process.native_local_call.bank.as_ref().unwrap().y[index];
+                self.word(native_integer_slot(word)?)?;
+            }
+        }
+        for index in 0..frame.parent_count {
+            let word = self.process.native_local_call.bank.as_ref().unwrap().parents[index].y0;
+            self.word(native_integer_slot(word)?)?;
+        }
+        self.process.call_stack.truncate(base_calls);
+        self.process.y_top = base_y;
+        self.process.scrub_unrestorable_y_tail();
+        self.process.x_regs.fill(self.process.nil_word);
+        self.process.stack_words = stack_words;
+        self.process.ip = frame.source.offset.index();
+        self.process.fcalls = frame.reductions;
+        let state = self.process.native_local_call.active.as_mut().unwrap();
+        state.parents = frame.parent_count;
+        state.frame_words = frame.frame_words;
+        state.source = frame.source;
+        state.resume = frame.resume;
+        state.paid = site.debit().paid_reductions();
+        state.returned_x_clobber = false;
+        let bank = self.process.native_local_call.bank.as_mut().unwrap();
+        bank.live_x = live_x;
+        bank.live_y = live_y;
+        bank.frozen = true;
+        Ok(())
+    }
+
+    /// Materialize the sole bank into the preadmitted interpreter frame.
+    /// A frozen bank stays installed on refusal, so no recovery may run with
+    /// an older canonical frame as if it owned the native continuation.
+    #[doc(hidden)]
+    pub fn publish_integer_bank_before_instruction(
+        &mut self,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        frame: NativeIntegerFrame,
+        site: &IntegerRecursionBeforeInstructionSite,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let mut bank = self
+            .process
+            .native_local_call
+            .bank
+            .take()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let was_frozen = bank.frozen;
+        let result = (|| {
+            if frame.parent_count > bank.parents.len()
+                || frame
+                    .x
+                    .iter()
+                    .zip(bank.x)
+                    .any(|(slot, word)| native_integer_word(*slot).ok() != Some(word))
+                || frame
+                    .y
+                    .iter()
+                    .zip(bank.y)
+                    .any(|(slot, word)| native_integer_word(*slot).ok() != Some(word))
+            {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let capacity = u32::try_from(bank.parents.len())
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let active = u32::try_from(frame.parent_count)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let verified = packet
+                .verify_parent_records(&bank.parents, active, capacity)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let parent_count = frame.parent_count;
+            self.publish_before_instruction(
+                frame,
+                &bank.parents[..parent_count],
+                verified.actions(),
+                site.debit(),
+                site,
+            )
+        })();
+        if result.is_ok() {
+            bank.frozen = false;
+            bank.live_x = 0;
+            bank.live_y = 0;
+        }
+        self.process.native_local_call.bank = Some(bank);
+        if was_frozen && result.is_err() {
+            panic!("frozen native bank refused preadmitted materialization");
+        }
+        result
+    }
+
     /// Validate the complete original packet publication before changing slots.
     ///
     /// # Errors
@@ -3114,7 +3472,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     pub fn publish_before_instruction<'actions>(
         &mut self,
         frame: NativeIntegerFrame,
-        parents: &[NativeIntegerParent],
+        parents: &[dreamvm_native_statepoint::NativeIntegerParentWord],
         actions: impl Iterator<Item = &'actions ExecutionAction>,
         debit: IntegerRecursionInstructionDebit,
         site: &IntegerRecursionBeforeInstructionSite,
@@ -3189,6 +3547,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         let mut count = 0;
         let mut actions = actions;
         for parent in parents {
+            let y0 = native_integer_slot(parent.y0)?;
             let action = actions
                 .next()
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
@@ -3208,11 +3567,11 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     Some(Instruction::Call { .. })
                 )
                 || target.offset().index() >= module.instructions.len()
-                || parent.y0 == NativeIntegerSlot::NonValue
+                || y0 == NativeIntegerSlot::NonValue
             {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
-            self.word(parent.y0)?;
+            self.word(y0)?;
             count += 1;
         }
         if count != parents.len() || actions.next().is_some() {
@@ -3240,7 +3599,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         self.process.call_stack.truncate(base_calls);
         for (index, parent) in parents.iter().enumerate() {
             self.process.y_stack[base_y + index] = self
-                .word(parent.y0)
+                .word(native_integer_slot(parent.y0).expect("parent validated before publication"))
                 .expect("scalar validated before publication");
             self.process.push_return_frame(ReturnFrame {
                 return_ip: (parent.return_coordinate - 1) as usize,
@@ -3334,6 +3693,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         self.process.fcalls = reductions;
         self.process.direct_tail_return_pending = true;
         self.process.native_local_call.active = None;
+        self.process.native_local_call.bank = None;
         self.published = true;
         Ok(())
     }
