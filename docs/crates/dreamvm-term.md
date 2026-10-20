@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Under `test-observability`, the existing per-thread storage-access snapshot
+counts entries to DREAM's full-lifecycle `Pid::local_parts` wrapper, including
+foreign-domain refusals. The separately owner-held `local_parts_in_runtime`
+projection is excluded. Snapshot differences bracket real fixture execution;
+ordinary builds contain neither this counter nor its increment.
+
 Canonical Small integers use OTP's signed i60 range, from `-2^59` through
 `2^59-1`. The selected three-bit word encoding retains its physical layout;
 its spare payload range is not admitted as Small. Machine and arbitrary

@@ -13,7 +13,7 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{RunResult, Scheduler, SchedulerSet};
 use erly_etf::Term;
 
-fn generation_reads(module_name: &str, rounds: i32) -> u64 {
+fn custody_counts(module_name: &str, rounds: i32) -> (u64, u64) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -70,6 +70,8 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
         .prepare_selected_direct_entry(function, &args)
         .unwrap();
     let before = scheduler.test_generation_reads();
+    let local_parts_before =
+        dreamvm_term::storage_access_observation::snapshot().pid_local_parts_calls;
     let pid = scheduler.spawn_activated_module(entry_module.unwrap(), entry, SpawnOpts::default());
     for _ in 0..500_000 {
         match scheduler.run_one() {
@@ -84,7 +86,11 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
                     Err(_) => Term::Integer(expected),
                 };
                 assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), expected);
-                return scheduler.test_generation_reads() - before;
+                return (
+                    scheduler.test_generation_reads() - before,
+                    dreamvm_term::storage_access_observation::snapshot().pid_local_parts_calls
+                        - local_parts_before,
+                );
             }
             RunResult::Exception(
                 exited,
@@ -110,12 +116,21 @@ fn assert_zero_per_operation(module: &'static str) {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
-            let short = generation_reads(module, 80);
-            let long = generation_reads(module, 240);
+            let (short, short_local_parts) = custody_counts(module, 80);
+            let (long, long_local_parts) = custody_counts(module, 240);
             // Each run starts the same number of residents and performs the
             // same final read/stop protocol. Only loop operations increase.
             assert_eq!(long, short,
                 "{module}: extra operations reread directory generations (short {short}, long {long})");
+            if module == "ping_pong_bench" {
+                // Both runs use the same birth, final get_count and stop
+                // protocol. Each extra round performs one increment call.
+                let calls = long_local_parts.checked_sub(short_local_parts)
+                    .expect("additional gen_server calls do not reduce identity work");
+                assert!(calls <= 70 * (240 - 80),
+                    "{calls} full-lifecycle Pid::local_parts calls for 160 extra gen_server calls \
+                     (short {short_local_parts}, long {long_local_parts})");
+            }
         })
         .unwrap()
         .join()

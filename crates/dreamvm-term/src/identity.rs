@@ -272,6 +272,8 @@ impl Pid {
     #[doc(hidden)]
     #[must_use]
     pub fn local_parts(&self, domain: &VmIdentityDomain) -> Option<(u32, u32)> {
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_pid_local_parts_call();
         self.origin.local(domain).then_some((self.id, self.serial))
     }
 
@@ -863,6 +865,24 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::hash::Hasher;
     use std::sync::Arc;
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn pid_local_parts_observation_counts_success_and_domain_refusal_only() {
+        use crate::storage_access_observation::snapshot;
+
+        let domain = VmIdentityDomain::new();
+        let foreign = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let pid = domain.mint_pid(7, 2).unwrap();
+        let before = snapshot().pid_local_parts_calls;
+        assert_eq!(pid.local_parts(&domain), Some((7, 2)));
+        assert_eq!(snapshot().pid_local_parts_calls, before + 1);
+        assert_eq!(pid.local_parts(&foreign), None);
+        assert_eq!(snapshot().pid_local_parts_calls, before + 2);
+        assert_eq!(pid.local_parts_in_runtime(&domain, &owner), Some((7, 2)));
+        assert_eq!(snapshot().pid_local_parts_calls, before + 2);
+    }
 
     #[test]
     fn runtime_owner_local_projection_requires_exact_domain_and_preserves_terminal_fallback() {

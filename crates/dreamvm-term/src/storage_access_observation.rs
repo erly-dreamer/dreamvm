@@ -16,6 +16,9 @@ pub struct StorageAccessCounts {
     pub domain_upgrades: u64,
     /// Reads of the VM wire identity.
     pub wire_identity_reads: u64,
+    /// Full-lifecycle `Pid::local_parts` calls, including refused domains.
+    /// The owner-held `Pid::local_parts_in_runtime` projection is excluded.
+    pub pid_local_parts_calls: u64,
 }
 
 thread_local! {
@@ -24,6 +27,7 @@ thread_local! {
             source_openings: 0,
             domain_upgrades: 0,
             wire_identity_reads: 0,
+            pid_local_parts_calls: 0,
         })
     };
 }
@@ -57,4 +61,8 @@ pub(crate) fn note_domain_upgrade() {
 
 pub(crate) fn note_wire_identity_read() {
     bump(|counts| counts.wire_identity_reads += 1);
+}
+
+pub(crate) fn note_pid_local_parts_call() {
+    bump(|counts| counts.pid_local_parts_calls += 1);
 }
