@@ -841,7 +841,11 @@ fn selected_relation_sites_use_no_rooted_engine_or_traversal_reductions() {
                     );
                     let now = dreamvm_term::storage_access_observation::snapshot();
                     assert_eq!(
-                        if ordering { now.order_pairs - before.order_pairs } else { now.exact_pairs - before.exact_pairs },
+                        if ordering {
+                            now.order_pairs - before.order_pairs
+                        } else {
+                            now.exact_pairs - before.exact_pairs
+                        },
                         (width + 1) as u64,
                         "{function}: all operand pairs complete before yielding"
                     );
@@ -925,11 +929,19 @@ fn selected_relation_sites_use_no_rooted_engine_or_traversal_reductions() {
             "{function}: traversal adds no scheduler yields"
         );
         assert!(
-            if ordering { counts.order_comparisons } else { counts.exact_comparisons } > 0,
+            if ordering {
+                counts.order_comparisons
+            } else {
+                counts.exact_comparisons
+            } > 0,
             "{function}: selected relation kernel runs"
         );
         assert!(
-            if ordering { counts.order_pairs } else { counts.exact_pairs } > 4_096,
+            if ordering {
+                counts.order_pairs
+            } else {
+                counts.exact_pairs
+            } > 4_096,
             "{function}: useful work crosses the former bound"
         );
         assert_eq!(
@@ -941,17 +953,22 @@ fn selected_relation_sites_use_no_rooted_engine_or_traversal_reductions() {
             "{function}: no legacy pair memoization"
         );
     }
-    let owner = scheduler.activate_portable_module(Arc::new(lower_fixture(FIXTURE))).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(FIXTURE)))
+        .unwrap();
     for function in ["min_first", "max_first", "cmp_equal"] {
         let (tiny, tiny_yields, _) = measure(&mut scheduler, &owner, function, 1, true, true);
-        let (large, large_yields, counts) = measure(&mut scheduler, &owner, function, 8_192, true, true);
+        let (large, large_yields, counts) =
+            measure(&mut scheduler, &owner, function, 8_192, true, true);
         assert_eq!(large, tiny, "{function}: no traversal reduction charge");
         assert_eq!(large_yields, tiny_yields, "{function}: no traversal yield");
         assert!(counts.order_comparisons > 0 && counts.order_pairs > 4_096);
         assert_eq!(counts.semantic_child_root_admissions, 0);
         assert_eq!(counts.semantic_seen_insertions, 0);
     }
-    let owner = scheduler.activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE))).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
+        .unwrap();
     for (left, right, expected) in [
         (EtfTerm::Nil, EtfTerm::Nil, true),
         (EtfTerm::Integer(1), etf_float(1.0), false),
@@ -978,66 +995,202 @@ fn order_pairs() -> Vec<(EtfTerm, EtfTerm, i32, i32)> {
     let int = EtfTerm::Integer;
     let tuple = |value| EtfTerm::Tuple(vec![value]);
     let map = |key, value| EtfTerm::Map(vec![(key, value)]);
-    let many = |last_key, first_value| EtfTerm::Map((0..40).rev().map(|index| (
-        int(if index == 39 { last_key } else { index }),
-        int(if index == 0 { first_value } else { index }),
-    )).collect());
-    let nested = |value| EtfTerm::Map((0..40).rev().map(|index| (
-        map(int(index), int(index)), int(if index == 0 { value } else { index }),
-    )).collect());
+    let many = |last_key, first_value| {
+        EtfTerm::Map(
+            (0..40)
+                .rev()
+                .map(|index| {
+                    (
+                        int(if index == 39 { last_key } else { index }),
+                        int(if index == 0 { first_value } else { index }),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let nested = |value| {
+        EtfTerm::Map(
+            (0..40)
+                .rev()
+                .map(|index| {
+                    (
+                        map(int(index), int(index)),
+                        int(if index == 0 { value } else { index }),
+                    )
+                })
+                .collect(),
+        )
+    };
     vec![
         (int(1), etf_float(1.0), -1, 0),
         (int(2), etf_float(1.0), -1, 1),
         (int(-2), etf_float(-1.0), -1, -1),
         (etf_float(-0.0), etf_float(0.0), -1, 0),
-        (int(9_007_199_254_740_993), etf_float(9_007_199_254_740_992.0), -1, 1),
-        (int(-9_007_199_254_740_993), etf_float(-9_007_199_254_740_992.0), -1, -1),
+        (
+            int(9_007_199_254_740_993),
+            etf_float(9_007_199_254_740_992.0),
+            -1,
+            1,
+        ),
+        (
+            int(-9_007_199_254_740_993),
+            etf_float(-9_007_199_254_740_992.0),
+            -1,
+            -1,
+        ),
         (tuple(int(2)), tuple(etf_float(1.0)), -1, 1),
         (map(int(1), int(99)), map(etf_float(1.0), int(-99)), -1, -1),
         (map(int(1), int(2)), map(int(1), etf_float(2.0)), -1, 0),
-        (map(tuple(int(1)), int(99)), map(tuple(etf_float(1.0)), int(-99)), -1, -1),
-        (map(map(int(1), int(2)), int(99)), map(map(int(1), etf_float(2.0)), int(-99)), -1, -1),
+        (
+            map(tuple(int(1)), int(99)),
+            map(tuple(etf_float(1.0)), int(-99)),
+            -1,
+            -1,
+        ),
+        (
+            map(map(int(1), int(2)), int(99)),
+            map(map(int(1), etf_float(2.0)), int(-99)),
+            -1,
+            -1,
+        ),
         (many(40, 99), many(41, -99), -1, -1),
         (many(40, -99), many(40, 99), -1, -1),
         (nested(1), nested(2), -1, -1),
-        (EtfTerm::Binary(vec![0x80]), EtfTerm::Binary(vec![0x80, 0]), -1, -1),
-        (EtfTerm::Tuple(vec![int(99)]), EtfTerm::Tuple(vec![int(-1), int(-1)]), -1, -1),
-        (EtfTerm::List { elements: vec![int(1)], tail: Box::new(int(3)) },
-         EtfTerm::List { elements: vec![etf_float(1.0)], tail: Box::new(int(2)) }, -1, 1),
+        (
+            EtfTerm::Binary(vec![0x80]),
+            EtfTerm::Binary(vec![0x80, 0]),
+            -1,
+            -1,
+        ),
+        (
+            EtfTerm::Tuple(vec![int(99)]),
+            EtfTerm::Tuple(vec![int(-1), int(-1)]),
+            -1,
+            -1,
+        ),
+        (
+            EtfTerm::List {
+                elements: vec![int(1)],
+                tail: Box::new(int(3)),
+            },
+            EtfTerm::List {
+                elements: vec![etf_float(1.0)],
+                tail: Box::new(int(2)),
+            },
+            -1,
+            1,
+        ),
     ]
 }
 
 #[test]
 fn selected_order_sites_keep_key_mode_numeric_ties_and_both_guard_branches() {
     let (mut scheduler, owner) = scenario();
-    let sites = scheduler.activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE))).unwrap();
+    let sites = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
+        .unwrap();
     for (left, right, total, arithmetic) in order_pairs() {
         for (left, right, total, arithmetic) in [
             (left.clone(), right.clone(), total, arithmetic),
             (right, left, -total, -arithmetic),
         ] {
-            for (suffix, expected) in [("lt", arithmetic < 0), ("gt", arithmetic > 0), ("le", arithmetic <= 0), ("ge", arithmetic >= 0)] {
+            for (suffix, expected) in [
+                ("lt", arithmetic < 0),
+                ("gt", arithmetic > 0),
+                ("le", arithmetic <= 0),
+                ("ge", arithmetic >= 0),
+            ] {
                 for prefix in ["bif", "gc_bif", "call_ext"] {
                     let function = format!("{prefix}_{suffix}");
-                    assert_eq!(run_selected_bool(&mut scheduler, &sites, &function, vec![left.clone(), right.clone()]), expected, "{function}");
+                    assert_eq!(
+                        run_selected_bool(
+                            &mut scheduler,
+                            &sites,
+                            &function,
+                            vec![left.clone(), right.clone()]
+                        ),
+                        expected,
+                        "{function}"
+                    );
                 }
-                assert_eq!(run_selected_bool(&mut scheduler, &owner, suffix, vec![left.clone(), right.clone()]), expected, "source {suffix}");
+                assert_eq!(
+                    run_selected_bool(
+                        &mut scheduler,
+                        &owner,
+                        suffix,
+                        vec![left.clone(), right.clone()]
+                    ),
+                    expected,
+                    "source {suffix}"
+                );
             }
-            for (function, expected) in [("lt_guard", arithmetic < 0), ("ge_guard", arithmetic >= 0)] {
-                assert_eq!(run_selected_bool(&mut scheduler, &sites, function, vec![left.clone(), right.clone()]), expected, "{function}");
+            for (function, expected) in
+                [("lt_guard", arithmetic < 0), ("ge_guard", arithmetic >= 0)]
+            {
+                assert_eq!(
+                    run_selected_bool(
+                        &mut scheduler,
+                        &sites,
+                        function,
+                        vec![left.clone(), right.clone()]
+                    ),
+                    expected,
+                    "{function}"
+                );
             }
-            for (function, expected) in [("cmp_less", total < 0), ("cmp_equal", total == 0), ("min_first", arithmetic <= 0), ("max_first", arithmetic >= 0)] {
-                assert_eq!(run_selected_bool(&mut scheduler, &owner, function, vec![left.clone(), right.clone()]), expected, "{function}");
+            for (function, expected) in [
+                ("cmp_less", total < 0),
+                ("cmp_equal", total == 0),
+                ("min_first", arithmetic <= 0),
+                ("max_first", arithmetic >= 0),
+            ] {
+                assert_eq!(
+                    run_selected_bool(
+                        &mut scheduler,
+                        &owner,
+                        function,
+                        vec![left.clone(), right.clone()]
+                    ),
+                    expected,
+                    "{function}"
+                );
             }
         }
     }
     for function in ["hybrid_key_order", "record_order"] {
-        assert!(run_selected_bool(&mut scheduler, &owner, function, vec![]), "{function}");
+        assert!(
+            run_selected_bool(&mut scheduler, &owner, function, vec![]),
+            "{function}"
+        );
     }
-    let operand = |last| EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::List { elements: vec![EtfTerm::Integer(last)], tail: Box::new(EtfTerm::Nil) }]);
+    let operand = |last| {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Integer(1),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Integer(last)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ])
+    };
     for (last, right, left) in [(1, true, false), (2, false, false), (3, false, true)] {
-        assert_eq!(run_selected_bool(&mut scheduler, &sites, "literal_right_lt_guard", vec![operand(last)]), right);
-        assert_eq!(run_selected_bool(&mut scheduler, &sites, "literal_left_lt_guard", vec![operand(last)]), left);
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &sites,
+                "literal_right_lt_guard",
+                vec![operand(last)]
+            ),
+            right
+        );
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &sites,
+                "literal_left_lt_guard",
+                vec![operand(last)]
+            ),
+            left
+        );
     }
 }
 
@@ -1050,7 +1203,8 @@ fn borrowed_order_laws_match_pinned_otp_operators_and_qualified_cmp_term() {
     let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
     // These map keys have no direct atom-key FlatMap shortcut. The documented
     // cmp_term atom-intern-history exception is not claimed by this oracle.
-    let eval = format!(r#"
+    let eval = format!(
+        r#"
         {{module,compare}} = code:load_abs("{}"),
         M=fun(K,V)->#{{K=>V}} end,
         Many=fun(K,V)->maps:from_list([{{case I of 39->K; _->I end,case I of 0->V; _->I end}} || I<-lists:seq(0,39)]) end,
@@ -1067,8 +1221,23 @@ fn borrowed_order_laws_match_pinned_otp_operators_and_qualified_cmp_term() {
         halt()."#,
         fixture.display(),
     );
-    let output = Command::new(otp.root().join("bin/erl")).args(["-noshell", "-eval"]).arg(eval).output().expect("run pinned order oracle");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let pairs = order_pairs().into_iter().map(|(_, _, total, arithmetic)| format!("{{{total},{arithmetic}}}")).collect::<Vec<_>>().join(",");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("[{pairs}]\n{{true,true,true,true}}\n"));
+    let output = Command::new(otp.root().join("bin/erl"))
+        .args(["+S", "2:2", "+A", "1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned order oracle");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pairs = order_pairs()
+        .into_iter()
+        .map(|(_, _, total, arithmetic)| format!("{{{total},{arithmetic}}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("[{pairs}]\n{{true,true,true,true}}\n")
+    );
 }

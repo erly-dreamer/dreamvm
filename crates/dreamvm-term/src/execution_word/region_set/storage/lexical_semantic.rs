@@ -1927,16 +1927,21 @@ pub(super) fn compare_arithmetic_scalars(
     right: &SemanticScalar<'_>,
 ) -> Result<Ordering, PersistentMapRejection> {
     let (small, big, float, reverse) = match (left, right) {
-        (SemanticScalar::Small(integer), SemanticScalar::Float(float)) =>
-            (Some(integer.value()), None, *float, false),
-        (SemanticScalar::BigInt(integer), SemanticScalar::Float(float)) =>
-            (None, Some(*integer), *float, false),
-        (SemanticScalar::Float(float), SemanticScalar::Small(integer)) =>
-            (Some(integer.value()), None, *float, true),
-        (SemanticScalar::Float(float), SemanticScalar::BigInt(integer)) =>
-            (None, Some(*integer), *float, true),
+        (SemanticScalar::Small(integer), SemanticScalar::Float(float)) => {
+            (Some(integer.value()), None, *float, false)
+        }
+        (SemanticScalar::BigInt(integer), SemanticScalar::Float(float)) => {
+            (None, Some(*integer), *float, false)
+        }
+        (SemanticScalar::Float(float), SemanticScalar::Small(integer)) => {
+            (Some(integer.value()), None, *float, true)
+        }
+        (SemanticScalar::Float(float), SemanticScalar::BigInt(integer)) => {
+            (None, Some(*integer), *float, true)
+        }
         (SemanticScalar::Float(left), SemanticScalar::Float(right)) => {
-            return Ok(f64::from_bits(left.0).partial_cmp(&f64::from_bits(right.0))
+            return Ok(f64::from_bits(left.0)
+                .partial_cmp(&f64::from_bits(right.0))
                 .expect("admitted arithmetic floats are finite"));
         }
         _ => return Ok(compare_scalars(left, right)),
@@ -1945,9 +1950,12 @@ pub(super) fn compare_arithmetic_scalars(
     loop {
         match compare_integer_float_step(small, big, float, offset)? {
             PreparedLexicalScalarPairStep::Pending { next_offset } => offset = next_offset,
-            PreparedLexicalScalarPairStep::Ordering(order) =>
-                return Ok(if reverse { order.reverse() } else { order }),
-            PreparedLexicalScalarPairStep::Equality(_) => unreachable!("numeric order returns order"),
+            PreparedLexicalScalarPairStep::Ordering(order) => {
+                return Ok(if reverse { order.reverse() } else { order });
+            }
+            PreparedLexicalScalarPairStep::Equality(_) => {
+                unreachable!("numeric order returns order")
+            }
         }
     }
 }

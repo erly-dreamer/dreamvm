@@ -709,6 +709,8 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
             }
             let mut roots = tuple_roots.clone();
             let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            #[cfg(feature = "test-observability")]
+            let observed_before = crate::storage_access_observation::snapshot();
             let result = try_finish_map_update_semantic_pair_for_test(
                 &tuple_owner,
                 &domain.lease,
@@ -724,6 +726,20 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
             )
             .unwrap();
             assert_eq!(result, PreparedLexicalSemanticResult::Ordering(expected));
+            #[cfg(feature = "test-observability")]
+            if compound {
+                let observed_after = crate::storage_access_observation::snapshot();
+                assert!(
+                    observed_after.semantic_child_root_admissions
+                        > observed_before.semantic_child_root_admissions,
+                    "the retained map-order consumer positively exercises child-root hooks"
+                );
+                assert!(
+                    observed_after.semantic_seen_insertions
+                        > observed_before.semantic_seen_insertions,
+                    "the retained map-order consumer positively exercises visit hooks"
+                );
+            }
             if compound {
                 assert!(
                     roots.len() > tuple_roots.len(),

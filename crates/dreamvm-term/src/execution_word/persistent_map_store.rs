@@ -786,6 +786,7 @@ impl<P> PreparedSemanticOperation<P> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn try_prepare(
         prepare: impl FnOnce(&SemanticWorkspaceBudget) -> Result<P, PersistentMapRejection>,
     ) -> Result<Self, PersistentMapRejection> {
