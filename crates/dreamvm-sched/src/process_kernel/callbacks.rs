@@ -78,28 +78,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    fn visit_any_process_by_key(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
-    ) {
-        match self {
-            Self::Current(lease) => lease.visit_any_process_by_key(key, visit),
-            Self::Unleased(store) => store.visit_any_process_by_key(key, visit),
-        }
-    }
-
-    fn visit_any_process_by_key_mut(
-        &mut self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
-    ) {
-        match self {
-            Self::Current(lease) => lease.visit_any_process_by_key_mut(key, visit),
-            Self::Unleased(store) => store.visit_any_process_by_key_mut(key, visit),
-        }
-    }
-
     /// Mutate one noncurrent resident and name its exact membership.
     ///
     /// `current` is the leased resident's own process when one is leased. A
@@ -458,8 +436,6 @@ impl ResidentCallbackContext<'_, '_> {
         let mut callbacks = ResidentCallbacks::new(
             Self::visit_process,
             Self::visit_process_mut,
-            Self::visit_process_by_key,
-            Self::visit_process_by_key_mut,
             Self::visit_current,
             Self::visit_current_mut,
             |context| context.state.identity_domain(),
@@ -614,22 +590,6 @@ impl ResidentCallbackContext<'_, '_> {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
     ) {
         self.residents.visit_any_process_mut(pid, visit);
-    }
-
-    fn visit_process_by_key(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident dreamvm_process::Process>),
-    ) {
-        self.residents.visit_any_process_by_key(key, visit);
-    }
-
-    fn visit_process_by_key_mut(
-        &mut self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut dreamvm_process::Process>),
-    ) {
-        self.residents.visit_any_process_by_key_mut(key, visit);
     }
 
     fn visit_current(

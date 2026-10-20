@@ -193,8 +193,6 @@ declare_resident_semantic_callbacks! {
 pub struct ResidentCallbacks<C> {
     pub(super) visit_process: VisitProcess<C>,
     pub(super) visit_process_mut: VisitProcessMut<C>,
-    pub(super) visit_process_by_key: VisitProcessByKey<C>,
-    pub(super) visit_process_by_key_mut: VisitProcessByKeyMut<C>,
     pub(super) visit_current: VisitProcessByKey<C>,
     pub(super) visit_current_mut: VisitProcessByKeyMut<C>,
     identity_domain: IdentityDomain<C>,
@@ -225,8 +223,6 @@ impl<C> ResidentCallbacks<C> {
     pub const fn new(
         visit_process: VisitProcess<C>,
         visit_process_mut: VisitProcessMut<C>,
-        visit_process_by_key: VisitProcessByKey<C>,
-        visit_process_by_key_mut: VisitProcessByKeyMut<C>,
         visit_current: VisitProcessByKey<C>,
         visit_current_mut: VisitProcessByKeyMut<C>,
         identity_domain: IdentityDomain<C>,
@@ -240,8 +236,6 @@ impl<C> ResidentCallbacks<C> {
         Self {
             visit_process,
             visit_process_mut,
-            visit_process_by_key,
-            visit_process_by_key_mut,
             visit_current,
             visit_current_mut,
             identity_domain,
@@ -404,22 +398,6 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         (self.callbacks.visit_process_mut)(self.context, pid, visit);
     }
 
-    fn visit_process_by_key(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        (self.callbacks.visit_process_by_key)(self.context, key, visit);
-    }
-
-    fn visit_process_by_key_mut(
-        &mut self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        (self.callbacks.visit_process_by_key_mut)(self.context, key, visit);
-    }
-
     fn visit_current(&self, key: &LocalPidKey, visit: &mut dyn for<'r> FnMut(Option<&'r Process>)) {
         (self.callbacks.visit_current)(self.context, key, visit);
     }
@@ -511,40 +489,6 @@ pub(super) fn visit_process_mut_owned<R>(
     output.expect("a resident backend must invoke its visitor once")
 }
 
-pub(super) fn visit_process_by_key_owned<R>(
-    backend: &dyn ResidentBackend,
-    key: &LocalPidKey,
-    read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
-) -> R {
-    let mut read = Some(read);
-    let mut output = None;
-    backend.visit_process_by_key(key, &mut |process| {
-        output = Some(read
-            .take()
-            .expect("a resident backend must invoke its visitor once")(
-            process
-        ));
-    });
-    output.expect("a resident backend must invoke its visitor once")
-}
-
-pub(super) fn visit_process_by_key_mut_owned<R>(
-    backend: &mut dyn ResidentBackend,
-    key: &LocalPidKey,
-    write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
-) -> R {
-    let mut write = Some(write);
-    let mut output = None;
-    backend.visit_process_by_key_mut(key, &mut |process| {
-        output = Some(write
-            .take()
-            .expect("a resident backend must invoke its visitor once")(
-            process
-        ));
-    });
-    output.expect("a resident backend must invoke its visitor once")
-}
-
 impl ResidentBackend for ProcessTable {
     fn visit_process(
         &self,
@@ -560,22 +504,6 @@ impl ResidentBackend for ProcessTable {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
         visit(ProcessTable::get_mut(self, pid));
-    }
-
-    fn visit_process_by_key(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        visit(ProcessTable::get_by_local_key(self, key));
-    }
-
-    fn visit_process_by_key_mut(
-        &mut self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        visit(ProcessTable::get_mut_by_local_key(self, key));
     }
 
     fn visit_current(&self, key: &LocalPidKey, visit: &mut dyn for<'r> FnMut(Option<&'r Process>)) {

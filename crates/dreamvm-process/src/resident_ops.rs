@@ -92,10 +92,7 @@ pub use mailbox::{
 mod backend;
 use backend::ResidentSemanticBackend;
 pub use backend::ResidentSemanticCallbacks;
-use backend::{
-    CallbackBackend, visit_process_by_key_mut_owned, visit_process_by_key_owned,
-    visit_process_mut_owned, visit_process_owned,
-};
+use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
     CurrentResident, FittingOwnerLocalSend, ResidentCallbackBackend, ResidentCallbacks,
 };
@@ -199,18 +196,6 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn visit_process_mut(
         &mut self,
         pid: &Pid,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    );
-
-    fn visit_process_by_key(
-        &self,
-        key: &LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    );
-
-    fn visit_process_by_key_mut(
-        &mut self,
-        key: &LocalPidKey,
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     );
 
@@ -349,8 +334,8 @@ impl ResidentExitWatch {
 impl<'a> CurrentResident<'a> {
     /// Pair a scheduler-owned pid with its claimed local resident key.
     ///
-    /// [`ResidentOps`] validates the VM, key, and exact seated row before it
-    /// exposes any operation scope.
+    /// [`ResidentOps`] validates the VM, key and backend's actual current
+    /// projection before it exposes any operation scope.
     #[doc(hidden)]
     #[must_use]
     pub const fn new(pid: &'a Pid, key: &'a LocalPidKey) -> Self {
@@ -1162,8 +1147,8 @@ impl<'a> ResidentOps<'a> {
         pid: &Pid,
         read: impl for<'resident> FnOnce(Option<&'resident Process>) -> R,
     ) -> R {
-        if let Some(current) = self.current.filter(|_| self.addresses_current(pid)) {
-            visit_process_by_key_owned(self.backend, current.key, read)
+        if self.addresses_current(pid) {
+            self.read_current_process(read)
         } else {
             visit_process_owned(self.backend, pid, read)
         }
@@ -1175,8 +1160,8 @@ impl<'a> ResidentOps<'a> {
         pid: &Pid,
         write: impl for<'resident> FnOnce(Option<&'resident mut Process>) -> R,
     ) -> R {
-        if let Some(current) = self.current.filter(|_| self.addresses_current(pid)) {
-            visit_process_by_key_mut_owned(self.backend, current.key, write)
+        if self.addresses_current(pid) {
+            self.write_current_process(write)
         } else {
             visit_process_mut_owned(self.backend, pid, write)
         }

@@ -5393,23 +5393,6 @@ impl ResidentStore {
         self.writable_address_by_resident_key_with_runtime(key, runtime_owner)
     }
 
-    fn writable_address_by_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        let Some(key) = ResidentKey::from_local_key(&self.identity_domain, key) else {
-            return Ok(None);
-        };
-        self.writable_address_by_resident_key(key)
-    }
-
-    fn writable_address_by_resident_key(
-        &self,
-        key: ResidentKey,
-    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        self.writable_address_by_resident_key_with_runtime(key, None)
-    }
-
     fn writable_address_by_resident_key_with_runtime(
         &self,
         key: ResidentKey,
@@ -6247,42 +6230,6 @@ impl ResidentStore {
         visit(Some(&self.resident_body(address).process));
     }
 
-    /// Read any resident by packed local key while no resident is leased.
-    pub(crate) fn visit_any_process_by_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        let observed = (|| -> Result<Option<ResidentAddress>, ResidentSeatError> {
-            let key = ResidentKey::from_local_key(&self.identity_domain, key)
-                .ok_or(ResidentSeatError::ForeignPid)?;
-            let Some(slot_id) = self.index.get(&key).copied() else {
-                return Ok(None);
-            };
-            let slot = self
-                .arena
-                .get(slot_id.index())
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            let body = slot
-                .body
-                .as_ref()
-                .ok_or(ResidentSeatError::StaleDirectory)?;
-            if slot.key != key || self.pid_key(&body.process.pid) != Some(key) {
-                return Err(ResidentSeatError::StaleDirectory);
-            }
-            self.live_observation_address(&body.process.pid)
-        })();
-        let Some(address) = observed.unwrap_or(None) else {
-            #[cfg(feature = "test-observability")]
-            self.resident_observation.record_read(false);
-            visit(None);
-            return;
-        };
-        #[cfg(feature = "test-observability")]
-        self.resident_observation.record_read(true);
-        visit(Some(&self.resident_body(address).process));
-    }
-
     /// Mutate any resident while no resident is leased, preserving membership.
     ///
     /// The lease arm of this operation restores the peer's exact adjacency
@@ -6303,25 +6250,6 @@ impl ResidentStore {
         let mut lease = self
             .lease(address)
             .expect("an idle resident callback leases its writable resident");
-        visit(Some(lease.process_mut()));
-        lease
-            .restore_origin()
-            .expect("an idle resident callback restores its exact resident");
-    }
-
-    /// Mutate any resident by packed local key while no resident is leased.
-    pub(crate) fn visit_any_process_by_key_mut(
-        &mut self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        let Some(address) = self.writable_address_by_key(key).unwrap_or(None) else {
-            visit(None);
-            return;
-        };
-        let mut lease = self
-            .lease(address)
-            .expect("an idle resident callback leases its observed resident");
         visit(Some(lease.process_mut()));
         lease
             .restore_origin()
@@ -11489,26 +11417,12 @@ impl ActiveBeamResidentScope<'_> {
         self.addresses_pid(pid)
     }
 
-    fn addresses_key(&self, key: &dreamvm_process::LocalPidKey) -> bool {
-        ResidentKey::from_local_key(&self.store.identity_domain, key) == Some(self.address.key)
-    }
-
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         // A prepared terminal still occupies its indexed seat after live route
         // withdrawal. Qualify its original close authority before observing
         // that peer as absent, just as reciprocal writes do.
         self.store
             .writable_address_with_runtime(pid, self.runtime_owner)
-    }
-
-    fn address_by_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-    ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        let Some(key) = ResidentKey::from_local_key(&self.store.identity_domain, key) else {
-            return Ok(None);
-        };
-        self.store.writable_address_by_resident_key(key)
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
@@ -11611,42 +11525,6 @@ impl ActiveBeamResidentScope<'_> {
             return;
         }
         let Some(peer) = self.store.writable_address(pid).unwrap_or(None) else {
-            visit(None);
-            return;
-        };
-        self.with_peer_process_address_mut(peer, |_, peer| {
-            visit(Some(peer));
-            ((), PeerDisposition::Restore)
-        })
-        .expect("an active BEAM scope restores its exact peer");
-    }
-
-    pub(crate) fn visit_any_process_by_key(
-        &self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        if self.addresses_key(key) {
-            visit(Some(self.process));
-            return;
-        }
-        let Some(peer) = self.address_by_key(key).unwrap_or(None) else {
-            visit(None);
-            return;
-        };
-        visit(Some(&self.read_peer_body(peer).process));
-    }
-
-    pub(crate) fn visit_any_process_by_key_mut(
-        &mut self,
-        key: &dreamvm_process::LocalPidKey,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
-    ) {
-        if self.addresses_key(key) {
-            visit(Some(self.process));
-            return;
-        }
-        let Some(peer) = self.store.writable_address_by_key(key).unwrap_or(None) else {
             visit(None);
             return;
         };
