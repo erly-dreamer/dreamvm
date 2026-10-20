@@ -4851,7 +4851,7 @@ struct SelectedOwnerExitDistSpawnReply {
 }
 
 struct SelectedOwnerExitSystemTask {
-    request_id: ExecutionWord,
+    request_id: crate::inbox::SelectedSystemTaskRequestId,
     requester: Pid,
     kind: crate::SystemTaskKind,
 }
@@ -5111,6 +5111,7 @@ pub struct PreparedSelectedOwnerExit {
     queued_reply_order: Vec<crate::inbox::SelectedQueuedExitReplyOrder>,
     queued_system_task_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     system_task_failures: Vec<PreparedResidentSignalDelivery>,
+    system_task_id_retirements: Vec<OwnedTerm>,
     pending_system_code_check_failures: Vec<Option<PreparedResidentSignalDelivery>>,
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
     pending_internal_system_task_failures: Vec<PendingInternalSystemTask>,
@@ -5539,7 +5540,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             system_tasks.try_reserve_exact(queued_system_tasks.len())?;
             system_tasks.extend(queued_system_tasks.iter().map(|task| {
                 SelectedOwnerExitSystemTask {
-                    request_id: task.request_id,
+                    request_id: task.request_id.clone(),
                     requester: task.requester.clone(),
                     kind: task.kind.clone(),
                 }
@@ -5548,7 +5549,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 system_tasks.try_reserve_exact(pending_system_gc_count)?;
                 system_tasks.extend(rare.pending_system_gc.iter().map(|task| {
                     SelectedOwnerExitSystemTask {
-                        request_id: task.request_id.word(),
+                        request_id: crate::inbox::SelectedSystemTaskRequestId::from_original(
+                            &task.request_id,
+                        ),
                         requester: task.requester.clone(),
                         kind: crate::SystemTaskKind::GarbageCollect {
                             mode: crate::GcRequest::Major,
@@ -5558,7 +5561,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 system_tasks.try_reserve_exact(pending_system_code_check_count)?;
                 system_tasks.extend(rare.pending_system_code_checks.iter().map(|task| {
                     SelectedOwnerExitSystemTask {
-                        request_id: task.request_id.word(),
+                        request_id: crate::inbox::SelectedSystemTaskRequestId::from_original(
+                            &task.request_id,
+                        ),
                         requester: task.requester.clone(),
                         kind: crate::SystemTaskKind::CheckProcessCode {
                             module: task.module.clone(),
@@ -5908,6 +5913,21 @@ pub fn prepare_selected_owner_exit<DetachError>(
     } else {
         snapshot.trace.as_ref().map(|trace| trace.fanout_parts())
     };
+    let mut system_task_id_retirements = Vec::new();
+    system_task_id_retirements
+        .try_reserve_exact(
+            snapshot
+                .system_tasks
+                .iter()
+                .filter(|task| {
+                    matches!(
+                        task.request_id,
+                        crate::inbox::SelectedSystemTaskRequestId::Owned(_)
+                    )
+                })
+                .count(),
+        )
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let mut selected_monitor_tags = Vec::new();
     #[cfg(feature = "test-observability")]
     if FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION.with(|failure| failure.replace(false))
@@ -6205,7 +6225,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             system_task_roots
                 .try_reserve_exact(snapshot.system_tasks.len())
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
-            system_task_roots.extend(snapshot.system_tasks.iter().map(|task| task.request_id));
+            system_task_roots.extend(snapshot.system_tasks.iter().filter_map(|task| task.request_id.resident_word()));
             let (fanout, system_task_ids) =
                 if destinations.is_empty() && system_task_roots.is_empty() {
                     (None, None)
@@ -6238,10 +6258,12 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .try_reserve_exact(snapshot.pending_system_code_check_count)
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             for (index, task) in snapshot.system_tasks.iter().enumerate() {
-                let request_id = system_task_ids
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .expect("each selected system task detaches one request identifier");
+                let request_id = match &task.request_id {
+                    crate::inbox::SelectedSystemTaskRequestId::Resident(_) => system_task_ids
+                        .as_mut().and_then(Iterator::next)
+                        .expect("each resident system task detaches one request identifier"),
+                    crate::inbox::SelectedSystemTaskRequestId::Owned(owned) => owned.clone(),
+                };
                 let failure = system_task_routes
                     .next()
                     .expect("each selected system task retains one prepared route")
@@ -6664,6 +6686,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         queued_reply_order: snapshot.queued_reply_order,
         queued_system_task_failures: detached.queued_system_task_failures,
         system_task_failures: detached.system_task_failures,
+        system_task_id_retirements,
         pending_system_code_check_failures: detached.pending_system_code_check_failures,
         process_liveness_failures: detached.process_liveness_failures,
         pending_internal_system_task_failures: detached.pending_internal_system_task_failures,
@@ -6706,6 +6729,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 ) -> std::thread::Result<()> {
     let PreparedSelectedOwnerExit {
         timer_cancellations,
+        system_task_id_retirements,
         pid,
         process_liveness_failures,
         pending_internal_system_task_failures,
@@ -6752,7 +6776,10 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
                 lifecycle.pending_introspect_count,
                 introspect_retirements,
             );
-            process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
+            process.commit_selected_exit_system_tasks(
+                &lifecycle.queued_system_tasks,
+                system_task_id_retirements,
+            );
             let observed_pending_gc = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_gc.len());
@@ -6769,8 +6796,22 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             );
             if observed_pending_gc != 0 || observed_pending_code != 0 {
                 let rare = process.rare_mut();
-                rare.pending_system_gc.clear();
-                rare.pending_system_code_checks.clear();
+                let owned = rare.pending_system_gc.iter().filter(|task|
+                    matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))).count()
+                    + rare.pending_system_code_checks.iter().filter(|task|
+                    matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))).count();
+                assert!(system_task_id_retirements.capacity().saturating_sub(system_task_id_retirements.len()) >= owned,
+                    "selected exit preadmits every original owned pending identifier");
+                for task in rare.pending_system_gc.drain(..) {
+                    if let crate::PendingSystemTaskRequestId::Owned(owned) = task.request_id {
+                        system_task_id_retirements.push(owned);
+                    }
+                }
+                for task in rare.pending_system_code_checks.drain(..) {
+                    if let crate::PendingSystemTaskRequestId::Owned(owned) = task.request_id {
+                        system_task_id_retirements.push(owned);
+                    }
+                }
             }
             for queued in &lifecycle.queued_relationships {
                 if let crate::inbox::SelectedQueuedExitRelationship::Unlink { from, .. } = queued {
@@ -6951,6 +6992,7 @@ pub fn commit_selected_owner_exit(
         queued_reply_order,
         queued_system_task_failures,
         system_task_failures,
+        system_task_id_retirements,
         pending_system_code_check_failures,
         process_liveness_failures,
         pending_internal_system_task_failures,
@@ -6970,6 +7012,12 @@ pub fn commit_selected_owner_exit(
     );
 
     let mut incident = None;
+    for original in system_task_id_retirements {
+        retain_first_selected_incident(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(original))),
+            &mut incident,
+        );
+    }
     for failure in introspect_failures {
         let published = commit_prepared_resident_signal_delivery(owner, failure);
         retain_first_selected_incident(published, &mut incident);

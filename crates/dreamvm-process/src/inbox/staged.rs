@@ -196,10 +196,53 @@ impl SelectedQueuedExitRelationship {
     }
 }
 
+/// Exact request source observed by selected owner-exit preparation.
+#[derive(Debug, Clone)]
+pub(crate) enum SelectedSystemTaskRequestId {
+    Resident(ExecutionWord),
+    Owned(OwnedTerm),
+}
+
+impl SelectedSystemTaskRequestId {
+    pub(crate) fn from_original(id: &crate::PendingSystemTaskRequestId) -> Self {
+        match id {
+            crate::PendingSystemTaskRequestId::Resident(root) => Self::Resident(root.word()),
+            crate::PendingSystemTaskRequestId::Owned(owned) => Self::Owned(owned.clone()),
+        }
+    }
+
+    pub(crate) fn resident_word(&self) -> Option<ExecutionWord> {
+        match self {
+            Self::Resident(word) => Some(*word),
+            Self::Owned(_) => None,
+        }
+    }
+}
+
+impl PartialEq for SelectedSystemTaskRequestId {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resident(left), Self::Resident(right)) => left == right,
+            (Self::Owned(left), Self::Owned(right)) => {
+                left.has_same_retained_root(right)
+                    || left
+                        .as_portable_small()
+                        .is_some_and(|value| right.as_portable_small() == Some(value))
+                    || left
+                        .as_portable_atom()
+                        .is_some_and(|value| right.as_portable_atom() == Some(value))
+                    || (left.is_portable_nil() && right.is_portable_nil())
+            }
+            _ => false,
+        }
+    }
+}
+impl Eq for SelectedSystemTaskRequestId {}
+
 /// One queued selected system task visible to owner-exit preflight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectedQueuedExitSystemTask {
-    pub(crate) request_id: ExecutionWord,
+    pub(crate) request_id: SelectedSystemTaskRequestId,
     pub(crate) requester: dreamvm_term::Pid,
     pub(crate) kind: SystemTaskKind,
 }
@@ -224,7 +267,7 @@ impl SelectedQueuedExitSystemTask {
             return None;
         };
         Some(Self {
-            request_id: request_id.word(),
+            request_id: SelectedSystemTaskRequestId::from_original(request_id),
             requester: requester.clone(),
             kind: kind.clone(),
         })
