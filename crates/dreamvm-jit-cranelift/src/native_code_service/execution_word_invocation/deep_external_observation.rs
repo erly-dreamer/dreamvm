@@ -7,6 +7,9 @@ pub(in crate::native_code_service) struct Counts {
     pub integer_nominations: usize,
     pub ready_transfers: usize,
     pub ready_refusals: usize,
+    pub candidate_epoch_changes: usize,
+    pub refused_candidate_entries: usize,
+    pub refused_candidate_retirements: usize,
     pub resumed: usize,
     pub max_parked: usize,
     pub max_owned_controls: usize,
@@ -26,6 +29,8 @@ struct Watch {
     counts: Counts,
     resumed_controls: std::collections::BTreeSet<usize>,
     epoch_after_retention: Option<(RawBeamSha256, usize)>,
+    epoch_after_candidate: Option<(RawBeamSha256, usize)>,
+    refused_candidate: Option<usize>,
 }
 
 std::thread_local! {
@@ -45,6 +50,8 @@ pub(in crate::native_code_service) fn begin(sources: [RawBeamSha256; 2]) {
             counts: Counts::default(),
             resumed_controls: std::collections::BTreeSet::new(),
             epoch_after_retention: None,
+            epoch_after_candidate: None,
+            refused_candidate: None,
         });
     });
 }
@@ -75,6 +82,56 @@ pub(super) fn record_ready_transfer(request: &NativeLocalCallEntryRequest) {
     }
 }
 
+pub(in crate::native_code_service) fn arm_epoch_after_candidate(
+    source: RawBeamSha256,
+    entry: usize,
+) {
+    WATCH.with_borrow_mut(|watch| {
+        watch
+            .as_mut()
+            .expect("original candidate observation")
+            .epoch_after_candidate = Some((source, entry));
+    });
+}
+
+pub(super) fn record_ready_candidate(
+    caller: &NativeLocalCallEntryRequest,
+    candidate: &NativeLocalCallEntryRequest,
+) -> bool {
+    WATCH.with_borrow_mut(|watch| {
+        let Some(watch) = watch.as_mut() else {
+            return false;
+        };
+        if !watch.epoch_after_candidate.is_some_and(|(source, entry)| {
+            caller.entry_ip() == entry
+                && caller.callable().module().module().metadata.source_identity
+                    == BeamSourceIdentity::RawBeam(source)
+        }) {
+            return false;
+        }
+        assert_eq!(watch.counts.retained_calls, 1, "actual A pending bank");
+        assert_eq!(
+            watch.counts.retained_parents, 16,
+            "actual A recursive prefix"
+        );
+        watch.epoch_after_candidate = None;
+        watch.refused_candidate = Some(std::ptr::from_ref(candidate).addr());
+        watch.counts.candidate_epoch_changes += 1;
+        true
+    })
+}
+
+pub(super) fn record_candidate_retirement(request: &NativeLocalCallEntryRequest) {
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(watch) = watch.as_mut()
+            && watch.refused_candidate == Some(std::ptr::from_ref(request).addr())
+        {
+            watch.refused_candidate = None;
+            watch.counts.refused_candidate_retirements += 1;
+        }
+    });
+}
+
 pub(super) fn record_ready_refusal(request: &NativeLocalCallEntryRequest) {
     if watches(request) {
         WATCH.with_borrow_mut(|watch| watch.as_mut().unwrap().counts.ready_refusals += 1);
@@ -89,6 +146,9 @@ pub(super) fn record(
 ) {
     WATCH.with_borrow_mut(|watch| {
         let watch = watch.as_mut().expect("selected watched source");
+        if watch.refused_candidate == Some(std::ptr::from_ref(request).addr()) {
+            watch.counts.refused_candidate_entries += 1;
+        }
         watch.counts.max_parked = watch.counts.max_parked.max(parked);
         watch.counts.max_owned_controls = watch.counts.max_owned_controls.max(owned);
         if resumed {

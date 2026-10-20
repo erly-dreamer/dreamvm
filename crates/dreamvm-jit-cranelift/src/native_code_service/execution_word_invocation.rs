@@ -497,6 +497,13 @@ struct Continuation {
     scalar_calls: Option<ScalarCalls>,
 }
 
+#[cfg(test)]
+impl Drop for Continuation {
+    fn drop(&mut self) {
+        deep_external_observation::record_candidate_retirement(&self.request);
+    }
+}
+
 // Data projections of current exported arithmetic leaves, never callable owners.
 // Epoch checks before each use preserve current-MFA and code/trace invalidation.
 struct ScalarCalls {
@@ -1001,6 +1008,13 @@ impl SelectedNativeContinuation for Continuation {
                                 candidate.external = external;
                                 candidate.scalar_calls =
                                     prepare_scalar_calls_in_scope(&mut scope, &candidate.binding);
+                                #[cfg(test)]
+                                if deep_external_observation::record_ready_candidate(
+                                    &self.request,
+                                    &candidate.request,
+                                ) {
+                                    scope.test_advance_native_code_epoch();
+                                }
                                 if scope.commit_ready_native_external_call(
                                     &self.request,
                                     &candidate.request,

@@ -6822,6 +6822,7 @@ mod tests {
         Return,
         QuietReturn,
         PendingEpoch,
+        CandidateEpoch,
         MajorGc,
         MinorGc,
         Observe,
@@ -6842,6 +6843,12 @@ mod tests {
         observation: Option<erly_etf::Term>,
         reductions: u64,
         retained_calls: usize,
+        ready_transfers: usize,
+        ready_refusals: usize,
+        candidate_epoch_changes: usize,
+        refused_candidate_entries: usize,
+        refused_candidate_retirements: usize,
+        ready_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
         retained_parents: usize,
         published_external_parents: usize,
         recollected_parents: usize,
@@ -6960,6 +6967,22 @@ mod tests {
             _ => panic!("committed source-backed fixture"),
         };
         let sources = [source(&caller), source(chained.as_ref().unwrap_or(&nested))];
+        let ready_selector = (head == "hold_chain").then(|| {
+            let entry = caller.resolve_exported_function(&erly_symbols::Atom::known(head), 2).unwrap();
+            let function = caller.function_at_ip(entry).unwrap();
+            let offset = caller.instructions.iter().position(|instruction| matches!(instruction,
+                dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if caller.atom_image.get(dest.module).unwrap().as_str() == "jit_retained_recursive_callee"))
+                .expect("actual A to B non-tail call");
+            dreamvm_native_code::NativeBoundarySelector::new(
+                dreamvm_native_code::SharedNativeDefinitionIdentity::new(caller.metadata.source_identity,
+                    dreamvm_native_code::NativeFunctionIdentity::new(function.entry.0, dreamvm_native_code::NativeFunctionRole::Entry)),
+                dreamvm_native_code::NativeSourceLocation::BeamInstruction { offset: offset as u64 },
+                "jit_retained_recursive_callee", "hold", 2)
+        });
+        let candidate_caller_entry = caller
+            .resolve_exported_function(&erly_symbols::Atom::known(head), 2)
+            .unwrap();
         let put_selector = (head == "hold_retire").then(|| {
             let entry = target
                 .resolve_exported_function(&erly_symbols::Atom::known("retire_nested"), 1)
@@ -7087,11 +7110,21 @@ mod tests {
             dreamvm_native_code::NativeBoundaryProbe::install(selector)
                 .expect("exact original put boundary")
         });
+        let ready_probe = ready_selector.map(|selector| {
+            dreamvm_native_code::NativeBoundaryProbe::install(selector)
+                .expect("exact original ready source")
+        });
         let mut result = RetainedCallerRun {
             outcome: None,
             observation: None,
             reductions: 0,
             retained_calls: 0,
+            ready_transfers: 0,
+            ready_refusals: 0,
+            candidate_epoch_changes: 0,
+            refused_candidate_entries: 0,
+            refused_candidate_retirements: 0,
+            ready_boundary: None,
             retained_parents: 0,
             published_external_parents: 0,
             recollected_parents: 0,
@@ -7158,6 +7191,9 @@ mod tests {
             if let Some(probe) = &put_probe {
                 probe.reset();
             }
+            if let Some(probe) = &ready_probe {
+                probe.reset();
+            }
             if head == "hold_retire" || action == RetainedCallerAction::QuietReturn {
                 execution_word_invocation::observation::begin(sources[1], 256);
             } else if recursive {
@@ -7169,6 +7205,12 @@ mod tests {
             let mut outcome = None;
             if measured_run {
                 execution_word_invocation::deep_external_observation::begin(sources);
+                if native && action == RetainedCallerAction::CandidateEpoch {
+                    execution_word_invocation::deep_external_observation::arm_epoch_after_candidate(
+                        sources[0],
+                        candidate_caller_entry,
+                    );
+                }
                 if native && action == RetainedCallerAction::PendingEpoch {
                     execution_word_invocation::deep_external_observation::arm_epoch_after_retention(
                         sources[1],
@@ -7210,6 +7252,15 @@ mod tests {
                                 "epoch materialization consumes A and pending B before C's effect"
                             );
                         } else {
+                            if head == "hold_chain"
+                                && action != RetainedCallerAction::CandidateEpoch
+                            {
+                                assert_eq!(
+                                    (banks, parents),
+                                    (2, 24),
+                                    "ready A16 and native B8 retain their actual banks"
+                                );
+                            }
                             assert!(
                                 banks > 0
                                     && (if recursive { parents > 0 } else { parents == 0 })
@@ -7239,6 +7290,13 @@ mod tests {
                             }
                             for _ in 0..1000 {
                                 scheduler.run_one();
+                                let committed = dreamvm_gc::take_gc_observation();
+                                if measured_run
+                                    && committed.minor_passes + committed.major_full_sweep_passes
+                                        != 0
+                                {
+                                    result.collection_ends.push(committed);
+                                }
                                 if scheduler.vm_registries().gc_accounting.totals().0 > collections
                                 {
                                     break;
@@ -7380,6 +7438,12 @@ mod tests {
                 result.reductions =
                     scheduler.vm_registries().runtime_metrics.reductions_total() - before;
                 result.retained_calls = counts.retained_calls;
+                result.ready_transfers = counts.ready_transfers;
+                result.ready_refusals = counts.ready_refusals;
+                result.candidate_epoch_changes = counts.candidate_epoch_changes;
+                result.refused_candidate_entries = counts.refused_candidate_entries;
+                result.refused_candidate_retirements = counts.refused_candidate_retirements;
+                result.ready_boundary = ready_probe.as_ref().map(|probe| probe.snapshot());
                 result.retained_parents = counts.retained_parents;
                 result.published_external_parents = counts.published_external_parents;
                 result.recollected_parents = counts.recollected_parents;
@@ -7570,7 +7634,7 @@ mod tests {
                 P!continue,
                 receive {'DOWN',R,process,P,normal}->ok
                     after 1000->erlang:error(exit_timeout) end
-                end,[{hold_pause,4132},{hold_zero_pause,35}]),
+                end,[{hold_pause,4132},{hold_zero_pause,35},{hold_chain,53}]),
             io:format("recursive_retained_oracle_ok~n"),halt()."#
             .replace("$FIXTURES", &fixtures.display().to_string());
         let output = std::process::Command::new(otp.executable("erl").unwrap())
@@ -7594,6 +7658,8 @@ mod tests {
             ("hold_zero", RetainedCallerAction::Return),
             ("hold_pause", RetainedCallerAction::Observe),
             ("hold_zero_pause", RetainedCallerAction::Observe),
+            ("hold_chain", RetainedCallerAction::Observe),
+            ("hold_chain", RetainedCallerAction::Cancel),
             ("hold_pause", RetainedCallerAction::Cancel),
             ("hold_native", RetainedCallerAction::CodeBarrier),
         ] {
@@ -7608,7 +7674,11 @@ mod tests {
             assert_eq!(native.outcome, control.outcome, "{head}");
             assert_eq!(native.observation, control.observation, "{head}");
             if action == RetainedCallerAction::Observe {
-                let expected = if head == "hold_zero_pause" { 35 } else { 4132 };
+                let expected = match head {
+                    "hold_zero_pause" => 35,
+                    "hold_chain" => 53,
+                    _ => 4132,
+                };
                 let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
                     panic!("real recursive frame observer result: {native:?}");
                 };
@@ -7622,6 +7692,13 @@ mod tests {
             if action == RetainedCallerAction::Return && matches!(head, "hold" | "hold_zero") {
                 assert_eq!(native.published_external_parents, 0, "{native:?}");
                 assert_eq!(native.recollected_parents, 0, "{native:?}");
+            }
+            if head == "hold_chain" {
+                assert!(
+                    native.ready_transfers > 0,
+                    "actual ready opaque-bank transfer: {native:?}"
+                );
+                assert_eq!(native.ready_refusals, 0, "{native:?}");
             }
             if action != RetainedCallerAction::Cancel {
                 native.assert_same_semantic_reductions(&control);
@@ -7637,7 +7714,7 @@ mod tests {
     ))]
     #[test]
     fn real_scheduler_retained_recursive_external_banks_survive_moving_gc() {
-        for head in ["hold_pause", "hold_zero_pause", "hold_native"] {
+        for head in ["hold_pause", "hold_zero_pause", "hold_native", "hold_chain"] {
             for action in [RetainedCallerAction::MinorGc, RetainedCallerAction::MajorGc] {
                 let native = real_scheduler_retained_external_from(
                     true,
@@ -7653,6 +7730,14 @@ mod tests {
                 );
                 assert_eq!(native.outcome, control.outcome, "{head}");
                 assert_eq!(native.observation, control.observation, "{head}");
+                if head == "hold_chain" {
+                    assert!(
+                        native.ready_transfers > 0,
+                        "actual ready opaque-bank transfer: {native:?}"
+                    );
+                    assert_eq!(native.ready_refusals, 0, "{native:?}");
+                    native.assert_same_semantic_reductions(&control);
+                }
             }
         }
     }
@@ -7754,6 +7839,11 @@ mod tests {
             (1, 2, 24),
             "{native:?}"
         );
+        assert!(
+            native.ready_transfers > 0,
+            "actual ready A to native B: {native:?}"
+        );
+        assert_eq!(native.ready_refusals, 0, "{native:?}");
         assert_eq!(native.outcome, control.outcome);
         assert_eq!(native.observation, control.observation);
         let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
@@ -7769,6 +7859,38 @@ mod tests {
             "the exact pinned-OTP A16/B8 stack extent survives"
         );
         native.assert_same_semantic_reductions(&control);
+
+        // The actual bound B candidate exists before A's source is paid.
+        // Epoch invalidation must retire it, then dispatch that same unpaid
+        // A call once through the original path without entering the candidate.
+        let refused = real_scheduler_retained_external_from(
+            true,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::CandidateEpoch,
+        );
+        let ordinary = real_scheduler_retained_external_from(
+            false,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::CandidateEpoch,
+        );
+        assert_eq!(refused.candidate_epoch_changes, 1, "{refused:?}");
+        assert_eq!(refused.ready_refusals, 1, "{refused:?}");
+        assert_eq!(refused.refused_candidate_entries, 0, "{refused:?}");
+        assert_eq!(refused.refused_candidate_retirements, 1, "{refused:?}");
+        assert_eq!(
+            refused.ready_boundary.unwrap().interpreter_callsite_hits,
+            1,
+            "the original unpaid A source dispatches once"
+        );
+        assert_eq!(refused.outcome, ordinary.outcome);
+        assert_eq!(refused.observation, ordinary.observation);
+        assert_eq!(
+            refused.observation, native.observation,
+            "the original A16/B8 stack survives"
+        );
+        refused.assert_same_semantic_reductions(&ordinary);
     }
 
     #[cfg(all(

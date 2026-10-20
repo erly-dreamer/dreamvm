@@ -237,6 +237,13 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         }
     }
 
+    /// Advance this test's original epoch at a successful candidate frontier.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_advance_native_code_epoch(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// Observe the original Task's parked controls after caller preparation.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
