@@ -6757,7 +6757,7 @@ mod tests {
         retained_parents: usize,
         max_owned_controls: usize,
         collections: u64,
-        collection_ends: Vec<(u64, Option<dreamvm_process::ProcessHeapObservation>)>,
+        collection_ends: Vec<dreamvm_gc::GcObservationSnapshot>,
         put_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
         nested_execution: Option<execution_word_invocation::observation::Counts>,
     }
@@ -6962,17 +6962,15 @@ mod tests {
             if depth != 0 {
                 execution_word_invocation::deep_external_observation::begin(sources);
             }
+            dreamvm_gc::reset_gc_observation();
             for _ in 0..20000 {
-                let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
                 let step = scheduler.run_one();
-                let collections_after = scheduler.vm_registries().gc_accounting.totals().0;
-                if depth != 0 && collections_after != collections_before {
-                    // This scalar observation does not publish a native bank.
-                    // The running collection commits at the physical slot end.
-                    result.collection_ends.push((
-                        collections_after - collections_before,
-                        scheduler.test_selected_process_heap_observation(&pid),
-                    ));
+                let collections = dreamvm_gc::take_gc_observation();
+                if depth != 0 && collections.minor_passes + collections.major_full_sweep_passes != 0
+                {
+                    // The collector records actual committed stats. These
+                    // scalar counters neither publish nor inspect native banks.
+                    result.collection_ends.push(collections);
                 }
                 if head == "hold_pause"
                     && inspected.is_none()
