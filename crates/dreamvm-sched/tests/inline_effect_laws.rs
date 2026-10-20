@@ -575,7 +575,7 @@ fn assert_relationship_fault_does_not_replay(fault: RelationshipFault) {
 }
 
 #[test]
-fn fitting_monitor_preserves_the_post_bif_gc_boundary() {
+fn fitting_demonitor_preserves_the_post_bif_gc_boundary() {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
@@ -593,31 +593,18 @@ fn fitting_monitor_preserves_the_post_bif_gc_boundary() {
             let module = scheduler
                 .activate_portable_module(Arc::new(lowered))
                 .unwrap();
-            let idle = scheduler.atom_table().intern("idle").unwrap();
-            let target = scheduler.spawn_activated_module(
-                Arc::clone(&module),
-                EntryPoint {
-                    function: idle,
-                    args: vec![],
-                },
-                SpawnOpts::default(),
-            );
-            assert!(matches!(scheduler.run_one(), RunResult::Waiting(ref pid) if pid == &target));
+            let reference = scheduler.vm_identity_domain().mint_ref([91, 0, 0]).unwrap();
             let function = scheduler
                 .atom_table()
-                .intern("monitor_gc_boundary")
+                .intern("demonitor_gc_boundary")
                 .unwrap();
             let entry = scheduler
-                .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(target.to_erly())])
+                .prepare_selected_direct_entry(
+                    function,
+                    &[erly_etf::Term::Reference(reference.to_erly())],
+                )
                 .unwrap();
-            let pid = scheduler.spawn_activated_module(
-                module,
-                entry,
-                SpawnOpts {
-                    min_heap_size: Some(8000),
-                    ..SpawnOpts::default()
-                },
-            );
+            let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
             scheduler
                 .test_with_resident_mut_preserving_membership(&pid, |process| {
                     process.request_gc(dreamvm_process::GcRequest::Major);
@@ -627,10 +614,10 @@ fn fitting_monitor_preserves_the_post_bif_gc_boundary() {
             drop(effect_counters::take());
             let result = scheduler.run_one();
             let counts = effect_counters::take();
-            assert_eq!(counts.fitting_monitor_commits, 1, "{counts:?}");
+            assert_eq!(counts.fitting_monitor_commits, 0, "{counts:?}");
             assert_eq!(
-                counts.fitting_demonitor_commits, 0,
-                "collection precedes the next bytecode relationship: {counts:?}"
+                counts.fitting_demonitor_commits, 1,
+                "the unknown ordinary reference uses the fitting atom terminal: {counts:?}"
             );
             assert!(
                 matches!(result, RunResult::Yielded(ref ran) if ran == &pid),
@@ -643,18 +630,18 @@ fn fitting_monitor_preserves_the_post_bif_gc_boundary() {
                     RunResult::Exited(exited, _, value) if exited == pid => {
                         assert_eq!(
                             dreamvm_etf::owned_to_etf(value).unwrap(),
-                            erly_etf::Term::Atom(erly_symbols::Atom::known("ok"))
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("reached"))
                         );
                         let resumed = effect_counters::take();
                         assert_eq!(resumed.fitting_monitor_commits, 0, "{resumed:?}");
-                        assert_eq!(resumed.fitting_demonitor_commits, 1, "{resumed:?}");
+                        assert_eq!(resumed.fitting_demonitor_commits, 0, "{resumed:?}");
                         return;
                     }
                     RunResult::Exception(exited, error) if exited == pid => panic!("{error:?}"),
                     _ => {}
                 }
             }
-            panic!("the original monitor call resumes and returns once");
+            panic!("the original demonitor call resumes and returns once");
         })
         .unwrap()
         .join()
