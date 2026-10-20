@@ -1540,6 +1540,7 @@ pub struct PidLifecycleObservation {
     dead_publications: u64,
     reclamations: u64,
     lookup_pin_acquisitions: u64,
+    generation_reads: u64,
     lookup_pin_releases: u64,
     generation_exhaustions: u64,
     route_exhaustions: u64,
@@ -1569,6 +1570,7 @@ impl PidLifecycleObservation {
             dead_publications: inner.dead_publications,
             reclamations: inner.reclamations,
             lookup_pin_acquisitions: inner.lookup_pin_acquisitions,
+            generation_reads: inner.generation_reads,
             lookup_pin_releases: inner.lookup_pin_releases,
             generation_exhaustions: inner.generation_exhaustions,
             route_exhaustions: inner.route_exhaustions,
@@ -1608,6 +1610,10 @@ impl PidLifecycleObservation {
     }
     pub const fn lookup_pin_acquisitions(self) -> u64 {
         self.lookup_pin_acquisitions
+    }
+    /// Directory generation lookups, including unsuccessful observations.
+    pub const fn generation_reads(self) -> u64 {
+        self.generation_reads
     }
     pub const fn lookup_pin_releases(self) -> u64 {
         self.lookup_pin_releases
@@ -2369,6 +2375,20 @@ mod tests {
             "cleanup releases +P even while the old route pin retains Dead"
         );
         drop(terminal);
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn generation_read_counter_observes_success_and_absence() {
+        let directory = directory(2);
+        let (pid, generation, _) = publish_routed(&directory, 0, PublicationPhase::Active);
+        let before = directory.lifecycle_observation().generation_reads();
+        assert_eq!(directory.directory_generation(&pid), Some(generation));
+        assert_eq!(directory.lifecycle_observation().generation_reads(), before + 1);
+        assert!(directory.begin_close(&pid).unwrap().finish());
+        let before = directory.lifecycle_observation().generation_reads();
+        assert!(directory.directory_generation(&pid).is_none());
+        assert_eq!(directory.lifecycle_observation().generation_reads(), before + 1);
     }
 
     #[cfg(feature = "test-observability")]

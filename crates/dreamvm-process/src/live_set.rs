@@ -466,6 +466,7 @@ struct LifecycleCounters {
     dead_publications: AtomicU64,
     reclamations: AtomicU64,
     lookup_pin_acquisitions: AtomicU64,
+    generation_reads: AtomicU64,
     lookup_pin_releases: AtomicU64,
     generation_exhaustions: AtomicU64,
     route_exhaustions: AtomicU64,
@@ -510,6 +511,7 @@ pub(crate) struct LifecycleObservation {
     pub(crate) dead_publications: u64,
     pub(crate) reclamations: u64,
     pub(crate) lookup_pin_acquisitions: u64,
+    pub(crate) generation_reads: u64,
     pub(crate) lookup_pin_releases: u64,
     pub(crate) generation_exhaustions: u64,
     pub(crate) route_exhaustions: u64,
@@ -837,6 +839,9 @@ impl ProcessPublication {
     }
 
     fn generation_key(&self, key: LocalLivePidKey) -> Option<DirectoryGeneration> {
+        #[cfg(feature = "test-observability")]
+        self.lifecycle_counters
+            .increment(&self.lifecycle_counters.generation_reads);
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1290,6 +1295,7 @@ impl ProcessPublication {
             dead_publications: counters.dead_publications.load(Ordering::Relaxed),
             reclamations: counters.reclamations.load(Ordering::Relaxed),
             lookup_pin_acquisitions: counters.lookup_pin_acquisitions.load(Ordering::Relaxed),
+            generation_reads: counters.generation_reads.load(Ordering::Relaxed),
             lookup_pin_releases: counters.lookup_pin_releases.load(Ordering::Relaxed),
             generation_exhaustions: counters.generation_exhaustions.load(Ordering::Relaxed),
             route_exhaustions: counters.route_exhaustions.load(Ordering::Relaxed),

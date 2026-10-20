@@ -4996,6 +4996,17 @@ impl Scheduler {
             .lookup_pin_acquisitions()
     }
 
+    /// Count directory generation lookups, including unsuccessful observations.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_generation_reads(&self) -> u64 {
+        self.kernel
+            .state()
+            .pid_directory_handle()
+            .lifecycle_observation()
+            .generation_reads()
+    }
+
     /// Observe whether one selected BEAM task retains a resident yielding BIF.
     ///
     /// This scalar test projection exposes neither the interpreter nor task
