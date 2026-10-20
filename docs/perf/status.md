@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [shifted-byte binary copier](runs/binary-copy-shifted-2026-10-20.md)
+uses 76% to 98% fewer instructions on unaligned direct copies and fitting,
+growing and copy-on-write appends. Extended aligned controls show unchanged
+instruction work and overlapping timing ranges. This is optimized direct-crate
+unit-test evidence; the whole-runtime recovery basket remains unqualified.
+
 The selected [child-request cleanup sender](runs/sched-child-request-lazy-sender-2026-10-15.md)
 captures its owners only after the first dequeue. In the recorded comparison,
 empty-drain CPU falls 34.466%/34.101% and cutoff CPU falls 55.976%/55.738%

@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Shifted-byte binary copying, 2026-10-20](binary-copy-shifted-2026-10-20.md)
+
 - [Inbound monitor reference index, 2026-10-19](inbound-monitor-reference-index-2026-10-19.md)
 
 - [PG member-list tail cursor, 2026-10-19](pg-member-list-tail-cursor-2026-10-19.md)
