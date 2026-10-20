@@ -3854,12 +3854,20 @@ undef and registry-free resolution preserve their existing paths.
 
 ## External generated caller attachment
 
-The current producer admits acyclic external heads; its recursive typed-hot
-gate excludes external calls. Reachable retained external callers therefore
-hold current Y slots and an empty native parent prefix. Nested native callees
-still own an independent active bank. Recursive-member external support needs
-its own producer proof before claiming deep-parent external publication is
-removed.
+The selected integer producer admits non-tail `CallExt` in acyclic heads
+and admitted recursive members. Recursive selection reuses SCC and frame-depth
+analysis while the existing integer lowerer and sealed statepoints prove
+initialized terms, handler state, frame shape and the exact successor. The
+historical compiler's recursive external-call refusal remains unchanged.
+The bounded recursive member bank retains its one-word Y0 parent records;
+a warmed external handoff can retain both current Y and a nonempty actual
+native parent prefix instead of publishing and recollecting those parents.
+Nested native callees own an independent active bank. External calls carry
+zero through three arguments; zero arguments publish no canonical X inputs,
+so opaque caller terms can remain solely in retained Y and parent roots.
+Tail external calls, unsupported source shapes and failed qualification keep
+their original publication and bytecode paths. This producer adds no direct
+native link, helper execution or wider bank ABI.
 
 Cold external publication parks original native scalar control and its exact
 source/debit. Warmed nonintercept non-tail user-module sites can instead move
