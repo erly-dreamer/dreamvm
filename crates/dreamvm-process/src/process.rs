@@ -10291,6 +10291,14 @@ impl Process {
         &mut self,
         monitor_refs: &[DreamRef],
     ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
+        self.prepare_deferred_monitor_flushes_with_receive(monitor_refs, None)
+    }
+
+    pub(crate) fn prepare_deferred_monitor_flushes_with_receive(
+        &mut self,
+        monitor_refs: &[DreamRef],
+        receive: Option<crate::inbox::ResidentReceiveCandidate>,
+    ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
         // Allocate all selection state before reserving the original inbox.
         // One slot per supplied role avoids a second reference authority.
         let mut terminal_selected = Vec::new();
@@ -10302,13 +10310,15 @@ impl Process {
             .rare
             .as_deref()
             .map(|rare| &rare.deferred_message_builders);
-        let inbox = self.inbox.prepare_deferred_monitor_flush(|id| {
-            match builders
+        let inbox = self.inbox.prepare_deferred_monitor_flush(
+            |id| match builders
                 .and_then(|builders| builders.get(&id))
                 .and_then(|entry| entry.monitor_flush.as_ref())
             {
                 Some(DeferredMonitorMessagePurpose::Down(reference)) => {
-                    let Some(index) = monitor_refs.iter().position(|candidate| candidate == reference)
+                    let Some(index) = monitor_refs
+                        .iter()
+                        .position(|candidate| candidate == reference)
                     else {
                         return false;
                     };
@@ -10322,8 +10332,9 @@ impl Process {
                     monitor_refs.iter().any(|candidate| candidate == reference)
                 }
                 _ => false,
-            }
-        })?;
+            },
+            receive,
+        )?;
         let mut retired = Vec::new();
         retired
             .try_reserve_exact(inbox.as_ref().map_or(0, |inbox| inbox.len()))
@@ -10341,6 +10352,18 @@ impl Process {
         prepared: PreparedDeferredMonitorFlush,
         retirement: &mut DeferredMonitorFlushRetirement,
     ) {
+        let token = self.commit_deferred_monitor_flush_with_receive(prepared, retirement);
+        assert!(
+            token.is_none(),
+            "a standalone flush has no selected receive"
+        );
+    }
+
+    pub(crate) fn commit_deferred_monitor_flush_with_receive(
+        &mut self,
+        prepared: PreparedDeferredMonitorFlush,
+        retirement: &mut DeferredMonitorFlushRetirement,
+    ) -> Option<ResidentInboxMsgToken> {
         if let Some(inbox) = prepared.inbox {
             assert!(
                 retirement.retired.is_empty() && retirement.retired.capacity() >= inbox.len(),
@@ -10351,7 +10374,8 @@ impl Process {
                 .as_deref_mut()
                 .expect("a reserved deferred message retains cold state")
                 .deferred_message_builders;
-            self.inbox
+            let token = self
+                .inbox
                 .commit_deferred_monitor_flush(inbox, |id, signal| {
                     let builder = builders
                         .remove(&id)
@@ -10360,6 +10384,9 @@ impl Process {
                 });
             // Inbox indices retire backwards; source Drop retains FIFO order.
             retirement.retired.reverse();
+            token
+        } else {
+            None
         }
     }
 

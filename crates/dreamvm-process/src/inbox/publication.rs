@@ -25,6 +25,7 @@ pub(crate) struct PreparedDeferredMonitorFlush {
     reservation: InboxPublicationReservation,
     snapshot: InboxPublicationSnapshot,
     indices: Vec<usize>,
+    receive: Option<ResidentReceiveCandidate>,
 }
 
 impl PreparedDeferredMonitorFlush {
@@ -2567,7 +2568,12 @@ impl Inbox {
     pub(crate) fn prepare_deferred_monitor_flush(
         &mut self,
         mut remove: impl FnMut(u64) -> bool,
+        receive: Option<ResidentReceiveCandidate>,
     ) -> Result<Option<PreparedDeferredMonitorFlush>, ()> {
+        if let Some(candidate) = receive.as_ref() {
+            self.validate_resident_receive_candidate(candidate)
+                .map_err(|_| ())?;
+        }
         let mut indices = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             let InboxEntry::Signal(signal) = entry else {
@@ -2585,11 +2591,15 @@ impl Inbox {
                 indices.push(index);
             }
         }
-        if indices.is_empty() {
+        if indices.is_empty() && receive.is_none() {
             return Ok(None);
         }
+        let removals = indices
+            .len()
+            .checked_add(usize::from(receive.is_some()))
+            .ok_or(())?;
         self.removals
-            .checked_add(u64::try_from(indices.len()).map_err(|_| ())?)
+            .checked_add(u64::try_from(removals).map_err(|_| ())?)
             .ok_or(())?;
         let reservation = self.publication_identity.reserve().map_err(|_| ())?;
         let snapshot = self.publication_snapshot();
@@ -2597,6 +2607,7 @@ impl Inbox {
             reservation: reservation.seal(snapshot),
             snapshot,
             indices,
+            receive,
         }))
     }
 
@@ -2606,12 +2617,32 @@ impl Inbox {
         &mut self,
         prepared: PreparedDeferredMonitorFlush,
         mut retire: impl FnMut(u64, Box<Signal>),
-    ) {
+    ) -> Option<ResidentInboxMsgToken> {
         prepared
             .reservation
             .validate(self, prepared.snapshot, Some(prepared.snapshot))
             .expect("a monitor flush retains its exact original inbox");
+        let ordinary_receive = prepared.receive.as_ref().and_then(|candidate| {
+            self.validate_resident_receive_candidate(candidate)
+                .expect("the fused receive retains its original coordinate");
+            matches!(candidate.lane, ResidentReceiveLane::Ordinary).then_some(candidate.index)
+        });
+        assert!(
+            ordinary_receive.is_none_or(|index| !prepared.indices.contains(&index)),
+            "the selected message cannot also be a deferred signal placeholder"
+        );
+        // Both proofs name the original snapshot. Consume the original receive
+        // first, then adjust only ordinary coordinates of the same rewrite.
+        // No re-selection, refreshed proof, or fallible admission follows it.
+        let token = prepared
+            .receive
+            .map(|candidate| self.commit_resident_receive_candidate(candidate));
         for index in prepared.indices.into_iter().rev() {
+            let index = if ordinary_receive.is_some_and(|removed| removed < index) {
+                index - 1
+            } else {
+                index
+            };
             let InboxEntry::Signal(signal) = self.remove_entry(index) else {
                 unreachable!("the reserved deferred slot remains a signal");
             };
@@ -2632,6 +2663,7 @@ impl Inbox {
         self.save_ptr = 0;
         prepared.reservation.finish();
         self.debug_assert_signal_floor();
+        token
     }
 
     pub(crate) fn prepare_deferred_owned_arrival(
