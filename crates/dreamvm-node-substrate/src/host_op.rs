@@ -1234,7 +1234,7 @@ impl HostOpSender {
     #[doc(hidden)]
     pub fn wake_scheduler(&self) {
         if let Some(doorbell) = &self.doorbell {
-            doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
         }
         if let Some(notify) = &self.notify {
             notify.notify_one();

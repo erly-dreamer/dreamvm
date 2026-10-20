@@ -5893,7 +5893,7 @@ impl Scheduler {
         self.env
             .socket_delivery_registry
             .register_waker(Arc::new(move || {
-                doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+                doorbell.ring();
                 notify.notify_one();
             }));
     }
@@ -5905,7 +5905,7 @@ impl Scheduler {
         self.env
             .vm_registries
             .register_selected_trace_session_retirement_waker(Arc::new(move || {
-                doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+                doorbell.ring();
                 notify.notify_one();
             }))
             .expect("scheduler construction reserves its trace retirement waker");

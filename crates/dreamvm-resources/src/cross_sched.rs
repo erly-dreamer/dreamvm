@@ -3958,7 +3958,7 @@ impl<T> Sender<T> {
         guard.push(value);
         self.0.queued.fetch_add(1, Ordering::Release);
         if let Some(doorbell) = &self.0.doorbell {
-            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
         }
     }
 
@@ -3990,7 +3990,7 @@ impl<T> Sender<T> {
         if len != 0
             && let Some(doorbell) = &self.0.doorbell
         {
-            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
         }
         Ok(())
     }
@@ -4074,7 +4074,7 @@ impl<T> PreparedSendCommit<'_, T> {
         if len != 0
             && let Some(doorbell) = &self.shared.doorbell
         {
-            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
         }
     }
 }

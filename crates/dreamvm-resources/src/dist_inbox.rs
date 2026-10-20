@@ -186,7 +186,7 @@ impl DistInboxInner {
 
     fn ring(&self) {
         if let Some(doorbell) = &self.doorbell {
-            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
         }
     }
 }

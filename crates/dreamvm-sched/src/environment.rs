@@ -61,7 +61,7 @@ impl SchedulerDoorbells {
             let (Some(doorbell), Some(notify)) = (doorbell.upgrade(), notify.upgrade()) else {
                 return false;
             };
-            doorbell.ring(SchedulerDoorbell::EXTERNAL);
+            doorbell.ring();
             notify.notify_one();
             true
         });

@@ -1115,12 +1115,12 @@ struct TrapCompletionWake {
 
 impl std::task::Wake for TrapCompletionWake {
     fn wake(self: Arc<Self>) {
-        self.doorbell.ring(SchedulerDoorbell::EXTERNAL);
+        self.doorbell.ring();
         self.notify.notify_one();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.doorbell.ring(SchedulerDoorbell::EXTERNAL);
+        self.doorbell.ring();
         self.notify.notify_one();
     }
 }
