@@ -988,17 +988,39 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
         let prepared = scheduler
             .prepare_selected_direct_entry(function_atom, &[operand.clone(), operand])
             .unwrap();
-        let entry =
-            scheduler.spawn_activated_module(Arc::clone(owner), prepared, SpawnOpts::default());
+        // Both sizes start with room for the imported operands and call frame.
+        // A collection would measure its live-word debit instead of equality.
+        let entry = scheduler.spawn_activated_module(
+            Arc::clone(owner),
+            prepared,
+            SpawnOpts {
+                min_heap_size: Some(65_536),
+                ..SpawnOpts::default()
+            },
+        );
         // Admission, import and spawning precede the measured runtime work.
         let metrics = scheduler.vm_registries().runtime_metrics.clone();
+        let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
         let reductions_before = metrics.reductions_total();
         let before = dreamvm_term::storage_access_observation::snapshot();
         let mut yielded = 0;
         let mut observed = None;
         for _ in 0..DRIVE_BUDGET {
             match scheduler.run_one() {
-                RunResult::Yielded(pid) if pid == entry => yielded += 1,
+                RunResult::Yielded(pid) if pid == entry => {
+                    yielded += 1;
+                    assert!(
+                        !scheduler.test_has_resident_yielding_bif(&entry),
+                        "{function}: equality retains no suspended comparison"
+                    );
+                    let now = dreamvm_term::storage_access_observation::snapshot();
+                    assert_eq!(
+                        now.exact_pairs - before.exact_pairs,
+                        (width + 1) as u64,
+                        "{function}: all operand pairs complete before yielding"
+                    );
+                }
+
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                     observed = Some(decode_bool(value));
                     break;
@@ -1010,6 +1032,11 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
             }
         }
         assert_eq!(observed, Some(expected), "{function} at width {width}");
+        assert_eq!(
+            scheduler.vm_registries().gc_accounting.totals().0,
+            collections_before,
+            "{function}: measured equality window performs no collection"
+        );
         let mut counts = dreamvm_term::storage_access_observation::snapshot();
         counts.exact_comparisons -= before.exact_comparisons;
         counts.exact_pairs -= before.exact_pairs;
@@ -1043,14 +1070,18 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
         ("exact_guard", true),
         ("exact_ne_guard", false),
     ] {
-        let (tiny_reductions, _, _) = measure(&mut scheduler, &owner, function, 1, expected);
+        let (tiny_reductions, tiny_yields, _) =
+            measure(&mut scheduler, &owner, function, 1, expected);
         let (large_reductions, yielded, counts) =
             measure(&mut scheduler, &owner, function, 8_192, expected);
         assert_eq!(
             large_reductions, tiny_reductions,
             "{function}: completed traversal adds no reductions"
         );
-        assert_eq!(yielded, 0, "{function}: no comparison suspension");
+        assert_eq!(
+            yielded, tiny_yields,
+            "{function}: traversal adds no scheduler yields"
+        );
         assert!(
             counts.exact_comparisons > 0,
             "{function}: selected equality kernel runs"
