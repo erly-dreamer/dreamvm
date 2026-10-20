@@ -1955,9 +1955,13 @@ impl SelectedEtfEncodeStream {
             .checked_add(header_len)
             .and_then(|n| n.checked_add(bytes))
             .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
-        prefix_end
+        let body_end = prefix_end
             .checked_add(tail_len)
             .filter(|n| *n <= self.visitor.max_len)
+            .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+        body_end
+            .checked_add(1)
+            .filter(|n| *n <= self.wire_limit)
             .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
         u32::try_from(
             bytes
