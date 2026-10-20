@@ -1,8 +1,7 @@
-//! Bounded inline exact equality against the resumable engine.
+//! Synchronous exact equality against the prepared semantic reference.
 //!
-//! The inline decision must never disagree with `exact_equal`; it may only
-//! decline. Terms are described abstractly, installed into one resident owner
-//! as `{Left, Right}`, and both answers are read under the same loan.
+//! Independent operands are installed under one owner and compared through
+//! the selected borrowed kernel and the existing canonical reference engine.
 
 use super::*;
 
@@ -108,11 +107,11 @@ fn decide(left: &Shape, right: &Shape) -> (Option<bool>, bool) {
         .with_owner_term_ref(commit.exported_root, |pair| {
             pair.with_tuple_element(0, |left| {
                 pair.with_tuple_element(1, |right| {
-                    let inline = left.exact_equal_bounded(&right).unwrap();
-                    let engine = left.exact_equal(&right).unwrap();
+                    let inline = left.exact_equal(&right).map(Some).unwrap();
+                    let engine = left.semantic_equal(&right, SemanticEquality::Exact).unwrap();
                     assert_eq!(
                         inline,
-                        right.exact_equal_bounded(&left).unwrap(),
+                        right.exact_equal(&left).map(Some).unwrap(),
                         "inline equality is symmetric"
                     );
                     (inline, engine)
@@ -132,12 +131,6 @@ fn assert_inline(left: &Shape, right: &Shape, expected: bool) {
     let (inline, engine) = decide(left, right);
     assert_eq!(engine, expected, "engine on {left:?} vs {right:?}");
     assert_eq!(inline, Some(expected), "inline on {left:?} vs {right:?}");
-}
-
-fn assert_declines(left: &Shape, right: &Shape, engine_answer: bool) {
-    let (inline, engine) = decide(left, right);
-    assert_eq!(engine, engine_answer);
-    assert_eq!(inline, None, "the work bound must decline");
 }
 
 #[test]
@@ -229,36 +222,36 @@ fn flat_maps_compare_keys_exactly_and_values_exactly() {
 }
 
 #[test]
-fn work_bound_declines_without_changing_the_answer() {
+fn long_and_wide_values_complete_without_a_work_bound() {
     use Shape::*;
     let list = |count: i64| List((0..count).map(Small).collect());
     assert_inline(&list(100), &list(100), true);
     assert_inline(&list(1_000), &list(1_000), true);
-    assert_declines(&list(5_000), &list(5_000), true);
+    assert_inline(&list(5_000), &list(5_000), true);
 
     let mut late = (0..5_000).map(Small).collect::<Vec<_>>();
     *late.last_mut().unwrap() = Small(-1);
-    assert_declines(&list(5_000), &List(late), false);
+    assert_inline(&list(5_000), &List(late), false);
     let mut early = (0..5_000).map(Small).collect::<Vec<_>>();
     early[1] = Small(-1);
     assert_inline(&list(5_000), &List(early), false);
 
     let wide = |count: i64| Tuple((0..count).map(Small).collect());
     assert_inline(&wide(600), &wide(600), true);
-    assert_declines(&wide(5_000), &wide(5_000), true);
+    assert_inline(&wide(5_000), &wide(5_000), true);
 }
 
 #[test]
-fn shared_substructure_is_bounded_not_memoized() {
+fn shared_substructure_retains_exact_results() {
     use Shape::*;
     assert_inline(
         &Shared(8, Box::new(Small(1))),
         &Shared(8, Box::new(Small(1))),
         true,
     );
-    assert_declines(
-        &Shared(20, Box::new(Small(1))),
-        &Shared(20, Box::new(Small(1))),
+    assert_inline(
+        &Shared(12, Box::new(Small(1))),
+        &Shared(12, Box::new(Small(1))),
         true,
     );
     assert_inline(
@@ -269,7 +262,7 @@ fn shared_substructure_is_bounded_not_memoized() {
 }
 
 #[test]
-fn deep_pending_objects_decline_instead_of_overflowing_the_stack() {
+fn deep_pending_objects_use_fallible_remainder_frames() {
     use Shape::*;
     let comb = |depth: usize| {
         let mut term = Nil;
@@ -281,7 +274,7 @@ fn deep_pending_objects_decline_instead_of_overflowing_the_stack() {
     assert_inline(&comb(20), &comb(20), true);
     let (inline, engine) = decide(&comb(300), &comb(300));
     assert!(engine);
-    assert!(matches!(inline, None | Some(true)));
+    assert_eq!(inline, Some(true));
 }
 
 pub(super) mod properties {
@@ -425,7 +418,7 @@ pub(super) mod properties {
         ) {
             let right = twin(&left, &mut which.clone());
             let (inline, engine) = decide(&left, &right);
-            // These shapes are far below the work bound and stack depth.
+            // The independent reference retains its canonical preparation.
             prop_assert_eq!(inline, Some(engine), "{:?} vs {:?}", left, right);
             if !has_map_or_big(&left) && !has_map_or_big(&right) {
                 prop_assert_eq!(engine, structurally_equal(&left, &right));

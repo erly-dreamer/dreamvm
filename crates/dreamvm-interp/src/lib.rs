@@ -246,7 +246,7 @@ pub use resident::introspect::{
 pub use resident::lexical::SchedulerInfo;
 use resident::lexical::{
     charge_lexical_semantic_work, map_map_update_semantic_plan_failure, resident_lexical_word,
-    shared_selected_equality, with_lexical_operand,
+    shared_selected_equality, shared_selected_exact_equality, with_lexical_operand,
 };
 pub use resident::map::{
     GetMapElementsFailureSettlement, GetMapElementsSemanticRootAdmission,
@@ -10038,20 +10038,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.gates.paid_call_source().is_none() || paid_call_source,
                     "unfinished call admission retains its exact paid source"
                 );
-                let semantic_continuation = matches!(
-                    instr,
-                    Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
-                ) && self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|context| context.lexical_semantics.as_ref())
-                    .is_some_and(|context| {
-                        context.workspace.instruction_barrier_matches(
-                            ip,
-                            PreparedLexicalSemanticPurpose::ExactEquality,
-                        )
-                    })
-                    || self
+                let semantic_continuation = self
                         .process
                         .selected_trace_pattern_call_cost_already_paid(ip)
                     || self
@@ -10104,27 +10091,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     cost,
                 )
             } else {
-                // No obligation holds: the instruction pays its static cost,
-                // unless an exact comparison resumes a semantic continuation.
-                let semantic_continuation = matches!(
-                    instr,
-                    Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
-                ) && self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|context| context.lexical_semantics.as_ref())
-                    .is_some_and(|context| {
-                        context.workspace.instruction_barrier_matches(
-                            ip,
-                            PreparedLexicalSemanticPurpose::ExactEquality,
-                        )
-                    });
-                let cost = if semantic_continuation {
-                    0
-                } else {
-                    self.selected_instruction_cost(instr, &module_arc, ip)
-                };
-                (false, false, false, semantic_continuation, cost)
+                // No retained instruction obligation is active.
+                let cost = self.selected_instruction_cost(instr, &module_arc, ip);
+                (false, false, false, false, cost)
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);

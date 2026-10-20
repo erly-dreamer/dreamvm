@@ -487,3 +487,19 @@ impl RegionSetTermRef<'_> {
         exact_equal(&left, &right).map_err(term_ref::map_live_semantic_rejection)
     }
 }
+
+impl ActivatedModuleLiteralTermRef<'_> {
+    /// Compare two activated literal values with BEAM exact equality.
+    ///
+    /// The comparison completes in this immutable borrow without charging
+    /// traversal reductions or retaining roots for a continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or stack refusal.
+    pub fn exact_equal(&self, other: &ActivatedModuleLiteralTermRef<'_>) -> Result<bool, RegionSetTermProjectionRejection> {
+        let left = ExactSource::Activated(self);
+        let right = ExactSource::Activated(other);
+        exact_equal(&left, &right).map_err(term_ref::map_live_semantic_rejection)
+    }
+}

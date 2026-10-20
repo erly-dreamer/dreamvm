@@ -1184,14 +1184,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         process: &mut ProcessImpl<P>,
         request: &NativeLocalCallEntryRequest,
         terms: &dreamvm_process::ProcessTermContext<'_>,
-        workspace: &mut PreparedLexicalSemanticWorkspace,
-        read_used_this_lease: &mut bool,
-        zero_charge_lexical_root_admissions: &mut usize,
+        _workspace: &mut PreparedLexicalSemanticWorkspace,
+        _read_used_this_lease: &mut bool,
+        _zero_charge_lexical_root_admissions: &mut usize,
         site: dreamvm_native_statepoint::TermControlSite,
         epoch: &std::sync::atomic::AtomicU64,
         steps: u32,
         poll: bool,
-        lease: &SchedulerTermLease,
+        _lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         if poll && let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
@@ -1206,28 +1206,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             Instruction::IsNeExact { fail, a, b } => (*fail, a, b, true),
             _ => return Ok(NativeTermControlResult::BeforeInstructionDeopt),
         };
-        let mut context = ProcessBifLexicalSemantics {
-            workspace,
-            read_used_this_lease,
-            zero_charge_lexical_root_admissions,
-        };
-        let activated_module = owner.activated_module();
-        let mut fcalls = process.fcalls;
-        let source_ip = process.ip;
-        let result = shared_selected_equality(
-            process,
-            activated_module,
-            terms,
-            &mut context,
-            lease,
-            identity_domain,
-            a,
-            b,
-            source_ip,
-            &mut fcalls,
-            PreparedLexicalSemanticPurpose::ExactEquality,
+        let result = shared_selected_exact_equality(
+            process, owner.activated_module(), terms, identity_domain, a, b,
         );
-        process.fcalls = fcalls;
         let equal = match result {
             Ok(equal) => equal,
             Err(error) => return Ok(NativeTermControlResult::Pending(error)),
