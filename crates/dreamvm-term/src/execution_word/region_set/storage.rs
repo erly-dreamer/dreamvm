@@ -22056,7 +22056,7 @@ fn extend_b5_reachability(
                 if index >= source.descriptor.cold_len {
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
                 }
-                let (_, plan, record) = source.record_pointer(index)?;
+                let (slot, plan, record) = source.record_pointer(index)?;
                 match plan.kind {
                     DescriptorRecordKind::ResidentBinaryLease => {
                         return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
