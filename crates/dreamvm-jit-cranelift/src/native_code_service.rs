@@ -7398,6 +7398,14 @@ mod tests {
         let pid = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
+        // This test injects an external observer between native turns.
+        // A private ABI budget exit can refill quietly in the same run_one;
+        // scheduler tracing requires the actual public stop needed here.
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("live native observer target");
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
             scheduler.run_one();
@@ -7572,6 +7580,14 @@ mod tests {
         let pid = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
+        // This test injects an external observer between native turns.
+        // A private ABI budget exit can refill quietly in the same run_one;
+        // scheduler tracing requires the actual public stop needed here.
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("live native observer target");
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
             scheduler.run_one();
@@ -7731,6 +7747,14 @@ mod tests {
         let pid = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
+        // This test injects an external observer between native turns.
+        // A private ABI budget exit can refill quietly in the same run_one;
+        // scheduler tracing requires the actual public stop needed here.
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("live native observer target");
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
             scheduler.run_one();
@@ -7943,6 +7967,14 @@ mod tests {
         let target = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
+        // This test injects an external observer between native turns.
+        // A private ABI budget exit can refill quietly in the same run_one;
+        // scheduler tracing requires the actual public stop needed here.
+        scheduler
+            .test_with_resident_mut_preserving_membership(&target, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("live native observer target");
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
             scheduler.run_one();
@@ -8621,6 +8653,14 @@ mod tests {
             .expect("original boot-driver entry");
         // The joined fib owner remains in the original dispatch registry.
         drop(activated);
+        // This test injects an external observer between native turns.
+        // A private ABI budget exit can refill quietly in the same run_one;
+        // scheduler tracing requires the actual public stop needed here.
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("live native observer target");
         execution_word_invocation::observation::begin(source, 256);
         for _ in 0..1000 {
             match scheduler.run_one() {
