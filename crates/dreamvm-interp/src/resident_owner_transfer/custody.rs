@@ -3199,6 +3199,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
 pub(crate) struct ResidentTraceRetirementOwnerFlight {
     stateless: crate::resident_owner_transfer::Flight<Option<StatelessRetirement>>,
     port_sources: Option<dreamvm_port::SelectedPortRetirement>,
+    // Canceled sources are inert Drop owners, never destination root inputs.
+    deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     source: Option<ResidentTraceSource>,
     incident: Option<Box<dyn std::any::Any + Send>>,
@@ -3320,6 +3322,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
         let ResidentTraceRetirement {
             stateless,
             port_sources,
+            deferred_monitor_messages,
             admissions,
             source,
             incident,
@@ -3335,7 +3338,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = self;
-        ResidentTraceRetirementOwnerFlight { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(stateless, stateless_storage), port_sources, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::withdraw(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
+        ResidentTraceRetirementOwnerFlight { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::withdraw(stateless, stateless_storage), port_sources, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::withdraw(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::withdraw(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -3348,6 +3351,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
         let ResidentTraceRetirementOwnerFlight {
             stateless,
             port_sources,
+            deferred_monitor_messages,
             admissions,
             source,
             incident,
@@ -3363,7 +3367,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
             permission,
             attempt,
         } = source;
-        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless_storage), port_sources, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
+        ResidentTraceRetirement { stateless: <Option<StatelessRetirement> as crate::resident_owner_transfer::Custody>::restore(stateless, stateless_storage), port_sources, deferred_monitor_messages, admissions, source, incident, notification, meta_callback, call_routes, call_holder: <Option<SelectedCallTraceRetirement> as crate::resident_owner_transfer::Custody>::restore(call_holder, call_holder_storage), meta_pattern, meta_tracer, owned_trace_pattern: <Option<OwnedTracePatternStateRetirement> as crate::resident_owner_transfer::Custody>::restore(owned_trace_pattern, owned_trace_pattern_storage), owned_build_recipe: <Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)> as crate::resident_owner_transfer::Custody>::restore(owned_build_recipe, owned_build_recipe_storage), yielding_continuation, permission, attempt }
     }
 }
 

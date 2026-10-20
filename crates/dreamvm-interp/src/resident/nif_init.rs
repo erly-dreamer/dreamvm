@@ -169,6 +169,7 @@ pub enum ResidentCodeMutationRetirement {
 pub struct ResidentTraceRetirement {
     pub(crate) stateless: Option<StatelessRetirement>,
     pub(crate) port_sources: Option<dreamvm_port::SelectedPortRetirement>,
+    pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     pub(crate) admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     pub(crate) source: Option<ResidentTraceSource>,
     pub(crate) incident: Option<Box<dyn std::any::Any + Send>>,
@@ -207,6 +208,7 @@ impl ResidentTraceRetirement {
         Self {
             stateless: None,
             port_sources: None,
+            deferred_monitor_messages: None,
             admissions: [None, None],
             source: None,
             incident: None,
@@ -323,14 +325,13 @@ impl ResidentTraceRetirement {
                 self.attempt = Some((attempt, rollback));
             }
             ResidentCodeMutationRetirement::TraceCleanup(other) => {
-                if let Some(body) = other.yielding_continuation {
+                if let Some(messages) = other.deferred_monitor_messages {
                     assert!(
-                        self.yielding_continuation.is_none(),
-                        "one yielding body retires after its lease"
+                        self.deferred_monitor_messages.is_none(),
+                        "one cleanup barrier retires one prepared monitor flush"
                     );
-                    self.yielding_continuation = Some(body);
+                    self.deferred_monitor_messages = Some(messages);
                 }
-
                 if let Some(owner) = other.stateless {
                     self.absorb(ResidentCodeMutationRetirement::Stateless(owner));
                 }
@@ -414,6 +415,10 @@ impl ResidentTraceRetirement {
             }))
             .chain(std::iter::once_with(|| {
                 self.port_sources.map_or(Ok(()), |sources| sources.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.deferred_monitor_messages
+                    .map_or(Ok(()), |messages| messages.retire())
             }))
             .chain(std::iter::once_with(|| {
                 self.source.map_or(Ok(()), |source| source.retire())
@@ -725,6 +730,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             "one slot owns one code mutation retirement"
         );
         *self.gates.resident_code_mutation_retirement_mut() = Some(retirement);
+    }
+
+    /// Keep original canceled message owners until the existing cleanup
+    /// barrier restores the process and heap. Their words are Drop-only.
+    #[doc(hidden)]
+    pub fn retain_deferred_monitor_flush_retirement(
+        &mut self,
+        retirement: dreamvm_process::DeferredMonitorFlushRetirement,
+    ) {
+        if retirement.is_empty() {
+            return;
+        }
+        let mut cleanup = ResidentTraceRetirement::empty();
+        cleanup.deferred_monitor_messages = Some(retirement);
+        self.retain_resident_code_mutation_retirement(
+            ResidentCodeMutationRetirement::TraceCleanup(cleanup),
+        );
     }
 
     pub(crate) fn withdraw_selected_meta_callback(&mut self) {
