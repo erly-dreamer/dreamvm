@@ -4646,6 +4646,20 @@ impl Scheduler {
         const MAX_FRAMES: usize = 8;
         let mut module = task.interp.current_dispatch_activated_module();
         let mut frames = Vec::new();
+        if task.interp.frozen_native_integer_bank_pending() {
+            match task.pending_native_execution.as_ref().and_then(|control| {
+                control.frozen_parent_frames(&task.interp, MAX_FRAMES)
+            }) {
+                Some((native, active)) => {
+                    frames = native;
+                    if active > MAX_FRAMES {
+                        frames.push("...".to_owned());
+                        return frames.join(" <- ");
+                    }
+                }
+                None => frames.push("<unavailable-native-frames>".to_owned()),
+            }
+        }
         for frame in task.interp.call_stack.iter().rev() {
             if frames.len() == MAX_FRAMES {
                 frames.push("...".to_owned());
@@ -5384,6 +5398,15 @@ impl Scheduler {
         self.kernel
             .with_beam_task(pid, |task| task.interp.test_frozen_native_integer_parent_word())
             .flatten()
+    }
+
+    /// Observe whether the resident retains a frozen native frame bank.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_frozen_native_integer_bank_pending(&self, pid: &DreamPid) -> bool {
+        self.kernel
+            .with_beam_task(pid, |task| task.interp.frozen_native_integer_bank_pending())
+            .unwrap_or(false)
     }
 
     /// Make the next committed RegionSet-replacing process term build report

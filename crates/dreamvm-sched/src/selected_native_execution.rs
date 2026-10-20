@@ -734,6 +734,15 @@ pub trait SelectedNativeContinuation: Send + Sync {
         _heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
     }
+    /// Render only frozen native parent returns for the stopped wedge snapshot.
+    /// The original binding qualifies the coordinates without publishing roots.
+    fn frozen_parent_frames(
+        &self,
+        _process: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        _limit: usize,
+    ) -> Option<(Vec<String>, usize)> {
+        None
+    }
     /// Resume retained control within the scheduler's original active quantum.
     /// All original interpreter publication completes before the outcome returns.
     fn resume_in_scope(

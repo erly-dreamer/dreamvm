@@ -2069,6 +2069,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.native_local_call.frozen_bank().is_some()
     }
 
+    /// Lend the actual frozen parent records to one immutable frame observer.
+    /// The active prefix remains qualified by the original native packet.
+    #[doc(hidden)]
+    pub fn with_frozen_native_integer_parents<R>(
+        &self,
+        inspect: impl FnOnce(&[dreamvm_native_statepoint::NativeIntegerParentWord], usize) -> R,
+    ) -> Option<R> {
+        let (bank, active) = self.native_local_call.frozen_bank()?;
+        Some(inspect(&bank.parents, active))
+    }
+
     /// Inspect inert bits in the first active frozen parent for a moving-GC law.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
@@ -3314,10 +3325,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 .bank
                 .as_ref()
                 .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-            if bank.frozen
-                || bank.parents.len() != capacity
-                || frame.parent_count > bank.parents.len()
-            {
+            if bank.parents.len() != capacity || frame.parent_count > bank.parents.len() {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
             for (slot, word) in frame.x.iter().zip(bank.x) {

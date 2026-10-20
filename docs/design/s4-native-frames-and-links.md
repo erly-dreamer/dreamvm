@@ -175,9 +175,9 @@ every assumption.
 
 ## 2. Design
 
-### 2.1 Next frame consumer: retain the current integer bank across real yields
+### 2.1 Current-ABI frame consumer: retain the integer bank across real yields
 
-The next complete cut keeps the current `ExecutionWordIntegerAbi20` product
+The bounded cut keeps the current `ExecutionWordIntegerAbi20` product
 and its admitted operations and bounded parent capacity. Its X, current Y and
 parent banks become process-owned storage that survives a real budget yield.
 GC visits that storage directly. Before ordinary bytecode, an interpreted
@@ -193,9 +193,11 @@ The current `rec_hold:hold/2` fixture retains its opaque second argument in
 every recursive parent's Y0. The native service test
 `real_scheduler_opaque_parent_survives_yield_and_major_gc` supplies a tuple
 containing another tuple and a binary, forces a major collection after an
-actual native yield and before native resume, and checks the returned value.
-Today the interpreter frames supply those roots. Retaining the native bank
-therefore replaces an existing root producer and consumer.
+actual native yield and before native resume, observes the frozen parent
+word change when GC moves the value, and checks the returned value. The
+process-owned bank supplies those roots without publishing interpreter
+parents at each yield. The real debugger fixture also asserts that its
+requester encounters a frozen bank before asking for frame observations.
 
 **Physical owner and live extents.** Keep the bank with the existing
 `ProcessImpl::native_local_call` state. Allocate it lazily for an admitted

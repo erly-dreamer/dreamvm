@@ -6818,6 +6818,11 @@ mod tests {
             let frozen_parent = scheduler
                 .test_frozen_native_integer_parent_word(&pid)
                 .expect("real yield retains the opaque parent in the typed bank");
+            let wedge = scheduler.render_process_snapshot();
+            assert!(
+                wedge.contains("callers=rec_hold:hold/2 <- rec_hold:hold/2"),
+                "stopped diagnostic renders frozen native parents before canonical callers: {wedge}"
+            );
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             assert!(scheduler.test_request_major_gc(&pid, &pid, 97003));
             let mut collected = false;
@@ -6918,6 +6923,13 @@ mod tests {
         let target = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
             .expect("original target");
+        if native && target_function == "native_spin" {
+            scheduler
+                .test_with_resident_mut_preserving_membership(&target, |process| {
+                    process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+                })
+                .expect("selected target remains resident");
+        }
         execution_word_invocation::observation::begin(source, 256);
         let mut witnessed = false;
         for _ in 0..1000 {
@@ -6930,6 +6942,12 @@ mod tests {
                     1
                 };
                 if counts.calls > 0 && counts.exits[stop] > 0 {
+                    if target_function == "native_spin" {
+                        assert!(
+                            scheduler.test_frozen_native_integer_bank_pending(&target),
+                            "the real debugger must inspect a frozen native bank"
+                        );
+                    }
                     witnessed = true;
                     break;
                 }

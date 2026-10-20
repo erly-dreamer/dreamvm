@@ -4487,7 +4487,7 @@ pub struct Task<P: SchedulingPolicy> {
     /// bounded continuation before any row can become ready.
     lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
 
-    /// Term-free native control; published words live in ordinary interp roots.
+    /// Rootless native control; frozen words live in interpreter bank roots.
     pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     pub(crate) parked_native_callers:
         Vec<crate::selected_native_execution::NativeExternalCallerControl>,

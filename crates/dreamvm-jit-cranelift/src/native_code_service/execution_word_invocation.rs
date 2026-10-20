@@ -711,6 +711,45 @@ impl SelectedNativeContinuation for Continuation {
     fn requires_process_term_context(&self) -> bool {
         true
     }
+    fn frozen_parent_frames(
+        &self,
+        process: &dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        limit: usize,
+    ) -> Option<(Vec<String>, usize)> {
+        let packet = self.binding.binding.artifact.as_ref()?.integer_packet()?;
+        let owner = self.request.callable().module();
+        let module = owner.module();
+        process
+            .with_frozen_native_integer_parents(|parents, active| {
+                packet
+                    .verify_parent_records(
+                        parents,
+                        u32::try_from(active).ok()?,
+                        u32::try_from(parents.len()).ok()?,
+                    )
+                    .ok()?;
+                let mut frames = Vec::new();
+                frames.try_reserve_exact(active.min(limit)).ok()?;
+                let name = owner
+                    .atom(module.name)
+                    .map(|atom| atom.atom().as_str())
+                    .unwrap_or("<invalid-module-atom>");
+                for parent in parents[..active].iter().rev().take(limit) {
+                    let ip = usize::try_from(parent.return_coordinate.checked_sub(1)?).ok()?;
+                    frames.push(match module.function_at_ip(ip) {
+                        Some(shape) => match owner.atom(shape.name) {
+                            Some(function) => {
+                                format!("{name}:{}/{}", function.atom().as_str(), shape.arity)
+                            }
+                            None => "<invalid-function-atom>".to_owned(),
+                        },
+                        None => name.to_owned(),
+                    });
+                }
+                Some((frames, active))
+            })
+            .flatten()
+    }
     fn materialize_for_frame_observer(
         &self,
         process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
