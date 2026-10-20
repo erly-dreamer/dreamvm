@@ -1473,9 +1473,10 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// owner-qualified resident overlay under the same borrowed RegionSet.
     /// Tuple fields are retained only when every element is a small integer
     /// and the arity fits `tuple_small_limit`. All other values become `Other`.
-    /// Loan-backed references reuse their checked geometry and validate the
-    /// selected map and children. Standalone references validate the full
-    /// descriptor directory before projecting the map.
+    /// External HAMT maps reuse a loan-backed reference's checked geometry
+    /// and validate the selected map and children. Standalone external HAMT
+    /// references validate the full descriptor directory before projection.
+    /// Other map forms retain their semantic-source traversal.
     /// No word, Fragment root, or owner reference leaves this call.
     ///
     /// # Errors

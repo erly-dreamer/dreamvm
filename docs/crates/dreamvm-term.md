@@ -127,11 +127,11 @@ and selected array offset, checks word capacity and alignment, then reads the
 same exact object-start tag. No source geometry, owner identity or locus
 certificate is retained beyond that borrow.
 
-Loan-backed bounded map and binary-size projections reuse the loan's checked
-geometry and validate the selected root, descriptor, and traversed children.
-Standalone term references open the full descriptor directory before
-projection, so malformed unrelated records retain standalone refusal
-precedence. Writable detach pinning first validates the full directory and
+Loan-backed external HAMT map and referenced-binary-size projections reuse
+the loan's checked geometry and validate the selected root, descriptor, and
+traversed children. Their standalone counterparts open the full descriptor
+directory before projection, preserving refusal of malformed unrelated
+records. Other map representations retain their semantic-source traversal. Writable detach pinning first validates the full directory and
 every selected binary-lease kind before mutation, then opens each selected
 slot from local geometry and ends that source borrow before pinning it.
 
