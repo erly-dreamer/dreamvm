@@ -478,6 +478,7 @@ impl RegionSetOwner {
                 let excluded_end = range
                     .checked_end(roots.len())
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                let literal_marks = literal_reachability_marks(&source)?;
                 let (mut reachability, mut pending, mut origins, traversal_bound) =
                     new_b5_reachability_trace(
                         &source,
@@ -512,7 +513,8 @@ impl RegionSetOwner {
                             },
                         )),
                 )?;
-                let ordinary = b5_reachability_totals(&source, &reachability)?;
+                let ordinary =
+                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref())?;
 
                 // Extend the same mark state with the selected roots. The
                 // cumulative difference is exact exclusive reachability,
@@ -532,7 +534,8 @@ impl RegionSetOwner {
                             (word, RelocationWordLocation::Root(range.start + index))
                         }),
                 )?;
-                let with_excluded = b5_reachability_totals(&source, &reachability)?;
+                let with_excluded =
+                    b5_reachability_totals(&source, &reachability, literal_marks.as_ref())?;
                 let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
 
                 // Minor collection keeps every old object alive implicitly.
@@ -964,8 +967,15 @@ fn reachable_direct_words(
     source: &LiveB5Source<'_>,
     reachability: &B5Reachability,
     space: DirectSpace,
+    literal_marks: Option<&B5Reachability>,
 ) -> Result<usize, B5RelocationRejection> {
-    reachable_direct_words_in_prefix(source, reachability, space, direct_live_len(source, space))
+    reachable_direct_words_in_prefix(
+        source,
+        reachability,
+        space,
+        direct_live_len(source, space),
+        literal_marks,
+    )
 }
 
 fn reachable_direct_words_in_prefix(
@@ -973,6 +983,7 @@ fn reachable_direct_words_in_prefix(
     reachability: &B5Reachability,
     space: DirectSpace,
     end: usize,
+    literal_marks: Option<&B5Reachability>,
 ) -> Result<usize, B5RelocationRejection> {
     if end > direct_live_len(source, space) {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -984,7 +995,9 @@ fn reachable_direct_words_in_prefix(
         if object_end > end {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
-        if reachability.object_marks(space).get(index).copied() == Some(1) {
+        let is_literal =
+            literal_marks.is_some_and(|lit| lit.object_marks(space).get(index).copied() == Some(1));
+        if reachability.object_marks(space).get(index).copied() == Some(1) && !is_literal {
             words = words
                 .checked_add(object_end - index)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
@@ -997,19 +1010,25 @@ fn reachable_direct_words_in_prefix(
 fn b5_reachability_totals(
     source: &LiveB5Source<'_>,
     reachability: &B5Reachability,
+    literal_marks: Option<&B5Reachability>,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
-    let young_direct_words = reachable_direct_words(source, reachability, DirectSpace::Young)?;
+    let young_direct_words =
+        reachable_direct_words(source, reachability, DirectSpace::Young, literal_marks)?;
     let young_survivor_direct_words = reachable_direct_words_in_prefix(
         source,
         reachability,
         DirectSpace::Young,
         source.descriptor.young_survivor_words,
+        literal_marks,
     )?;
     let mut young_fragment_words = 0_usize;
     let mut index = 0_usize;
     while index < source.descriptor.young_len {
         let end = direct_object_end(source, DirectSpace::Young, index)?;
+        let is_literal = literal_marks
+            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1));
         if reachability.object_marks(DirectSpace::Young)[index] == 1
+            && !is_literal
             && source.start_metadata(DirectSpace::Young, index)?.placement
                 == HeapObjectPlacement::Fragment
         {
@@ -1019,8 +1038,9 @@ fn b5_reachability_totals(
         }
         index = end;
     }
-    let old_direct_words = reachable_direct_words(source, reachability, DirectSpace::Old)?;
-    let cold = reachability.cold_heap_words;
+    let old_direct_words =
+        reachable_direct_words(source, reachability, DirectSpace::Old, literal_marks)?;
+    let cold = reachable_cold_heap_words(source, reachability, literal_marks)?;
     let add = |direct: usize, cold: usize| {
         direct
             .checked_add(cold)
@@ -1730,6 +1750,73 @@ fn literal_reachability_marks(
             .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
     )?;
     Ok(Some(marks))
+}
+
+pub(super) fn semantic_direct_occupancy(
+    owner: &RegionSetOwner,
+    geometry: Option<&SegmentGeometry>,
+) -> Result<(usize, usize, usize, usize), B5RelocationRejection> {
+    let source = LiveB5Source::open_detach_in(owner, geometry)?;
+    let literal_marks = literal_reachability_marks(&source)?;
+    let mut non_literal_young_contiguous = 0_usize;
+    let mut non_literal_young_total = 0_usize;
+    let mut non_literal_young_survivors = 0_usize;
+    let mut index = 0_usize;
+    while index < source.descriptor.young_len {
+        let end = direct_object_end(&source, DirectSpace::Young, index)?;
+        let word = source.direct_root_word(DirectSpace::Young, index)?;
+        let is_literal = literal_marks
+            .as_ref()
+            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1))
+            || source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == word);
+        if !is_literal {
+            let count = end - index;
+            non_literal_young_total = non_literal_young_total
+                .checked_add(count)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            if index < source.descriptor.young_survivor_words {
+                non_literal_young_survivors = non_literal_young_survivors
+                    .checked_add(count)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+            if source.start_metadata(DirectSpace::Young, index)?.placement
+                != HeapObjectPlacement::Fragment
+            {
+                non_literal_young_contiguous = non_literal_young_contiguous
+                    .checked_add(count)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+        }
+        index = end;
+    }
+    let mut non_literal_old_total = 0_usize;
+    let mut index = 0_usize;
+    while index < source.descriptor.old_len {
+        let end = direct_object_end(&source, DirectSpace::Old, index)?;
+        let word = source.direct_root_word(DirectSpace::Old, index)?;
+        let is_literal = literal_marks
+            .as_ref()
+            .is_some_and(|lit| lit.object_marks(DirectSpace::Old).get(index).copied() == Some(1))
+            || source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == word);
+        if !is_literal {
+            non_literal_old_total = non_literal_old_total
+                .checked_add(end - index)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
+        index = end;
+    }
+    Ok((
+        non_literal_young_contiguous,
+        non_literal_young_total,
+        non_literal_old_total,
+        non_literal_young_survivors,
+    ))
 }
 
 /// Project the original allocated objects without retaining an observation cache.

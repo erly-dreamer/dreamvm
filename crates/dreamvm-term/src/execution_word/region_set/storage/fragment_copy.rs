@@ -2831,7 +2831,7 @@ impl FragmentCopyPlan {
         let copied_map = |object: &PlannedFragmentObject| {
             if source.module_literal_hamt_states().is_some()
                 || source.borrowed_literal_source_origin().is_some()
-                || !source.detached_module_literal_origins().is_empty()
+                || LiveB5Source::literal_origin_for_fragment(source, object.root).is_some()
                 || !matches!(
                     object.root.shape(),
                     FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap

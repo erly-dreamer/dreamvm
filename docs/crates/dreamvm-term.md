@@ -2002,3 +2002,17 @@ Graph loci track physical and semantic identity:
 Immediates (small integers, atoms, nil) contribute zero words. This provides
 exact semantic compatibility with OTP's `size_shared` BIF while observing
 the process-resident representation without allocating or copying.
+
+## Semantic Heap Observation and Module Literals
+
+`RegionSetOwner::heap_word_observation()` and `RegionSetOwner::semantic_direct_young_and_old_word_len()`
+observe qualified semantic occupancy for process inspection BIFs (`process_info/2`
+for `heap_size`, `total_heap_size`, and `garbage_collection_info`) and collection
+sizing policies.
+
+All objects reachable from `literal_origins` (direct heap objects and cold
+descriptors) are traced via `literal_reachability_marks` and excluded from
+semantic word counts. This ensures that processes importing large module literals
+report heap sizes matching OTP's separate literal area, and prevents GC sizing,
+allocation pressure checks, and on-heap incoming message fit from distorting
+survivor limits or thrashing collections.

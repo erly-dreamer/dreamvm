@@ -484,8 +484,9 @@ Snapshots use the original logical stack count, including saved continuations.
 GC-info and trace heap_size exclude original direct Fragment placement and
 mbuf_size reports those words instead. Actual Minor/Full collection converts
 that placement to Heap before publishing the mature prefix; an owning law
-retains complete message roots across both transitions. Cold/literal semantic
-geometry remains a separate obligation.
+retains complete message roots across both transitions. Subgraphs reachable from
+imported module literals (`literal_origins`) are excluded from semantic `heap_word_observation()`
+and post-collection survivor sizing.
 
 A message's fragment words join `total_heap_size` only once its receiver takes
 the message, in either queue mode (`erts_save_message_in_proc`). The copy that
@@ -533,8 +534,8 @@ trace stream), so the two cannot disagree. A major collection places all survivo
 in fresh young space, frees old space, and resets the minor counter. Hibernate
 uses the major path, runs resource cleanup, and then shrinks young space to
 `max(INITIAL_HEAP_SIZE, live + 1)`.
-For the selected RegionSet, `live` is physical BEAM-word occupancy rather than
-the number of cons cells.
+For the selected RegionSet, `live` is semantic BEAM-word occupancy excluding imported
+module literals rather than the number of cons cells.
 
 The size policy follows the pinned 64-bit OTP reference:
 
@@ -591,9 +592,10 @@ boxed integers, finite floats and ordinary identity shells. Their canonical
 header, payload or identity quantity contributes once per original object.
 Internal PID and Port values contribute zero. A transient directory walk uses
 each qualified record's allocation age;
-reference aliases add no second box. Remaining cold families, opaque map
-payloads and immutable literal provenance do not yet have a complete semantic
-occupancy contract. The generic heap observation remains a direct-header
+reference aliases add no second box. Subgraphs reachable from imported module
+literals (`literal_origins`) are traced and excluded so their direct words and
+cold descriptors do not contribute to process heap sizes or survivor limits.
+The generic heap observation remains a direct-header
 snapshot; the semantic walk runs for selected GC-info requests and at stopped
 collection boundaries. The header observation's young survivor length reads the
 original direct mature-prefix ordinal from that same descriptor, without

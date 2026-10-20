@@ -10226,6 +10226,61 @@ impl RegionSetOwner {
         (descriptor.young_len, descriptor.old_len)
     }
 
+    /// Return semantic direct young and old word lengths, excluding imported module literals.
+    ///
+    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn semantic_direct_young_and_old_word_len(&self) -> (usize, usize) {
+        if self
+            .live_header()
+            .map_or(true, |h| h.literal_origins.is_empty())
+        {
+            (self.young_heap_word_len(), self.old_word_len())
+        } else {
+            let (young_contiguous, _, old_total, _) =
+                collection::semantic_direct_occupancy(self, None)
+                    .expect("a published RegionSet retains checked physical storage");
+            (young_contiguous, old_total)
+        }
+    }
+
+    /// Return semantic generation word lengths (young_words, old_words), excluding imported module literals.
+    ///
+    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn semantic_generation_word_lens(&self) -> (usize, usize) {
+        if self
+            .live_header()
+            .map_or(true, |h| h.literal_origins.is_empty())
+        {
+            self.generation_word_lens()
+        } else {
+            let (_, young_total, old_total, _) = collection::semantic_direct_occupancy(self, None)
+                .expect("a published RegionSet retains checked physical storage");
+            (young_total, old_total)
+        }
+    }
+
+    /// Return semantic young survivor direct-word length (mature prefix), excluding imported module literals.
+    ///
+    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn semantic_young_survivor_word_len(&self) -> usize {
+        if self
+            .live_header()
+            .map_or(true, |h| h.literal_origins.is_empty())
+        {
+            self.young_survivor_word_len()
+        } else {
+            let (_, _, _, young_survivors) = collection::semantic_direct_occupancy(self, None)
+                .expect("a published RegionSet retains checked physical storage");
+            young_survivors
+        }
+    }
+
     /// Observe qualified semantic occupancy and the original mature prefix.
     ///
     /// The directory walk borrows each qualified numeric or identity record once. Its slot age
@@ -22178,6 +22233,85 @@ fn extend_b5_reachability(
         }
     }
     Ok(())
+}
+
+fn reachable_cold_heap_words(
+    source: &LiveB5Source<'_>,
+    reachability: &B5Reachability,
+    literal_marks: Option<&B5Reachability>,
+) -> Result<RegionSetHeapWordObservation, B5RelocationRejection> {
+    let Some(literal_marks) = literal_marks else {
+        return Ok(reachability.cold_heap_words);
+    };
+    let mut cold = RegionSetHeapWordObservation::default();
+    for index in 0..source.descriptor.cold_len {
+        let is_marked = reachability.descriptors.get(index).copied().unwrap_or(0) == 1;
+        let is_literal = literal_marks.descriptors.get(index).copied().unwrap_or(0) != 0
+            || source.literal_origins.iter().any(|origin| {
+                matches!(
+                    origin.word.decode(),
+                    Ok(DecodedExecutionWord::External(reference))
+                        if reference.owner_slot() as usize == index + 1
+                )
+            });
+        if is_marked && !is_literal {
+            let (slot, plan, record) = source.record_pointer(index)?;
+            let count = match plan.kind {
+                DescriptorRecordKind::ResidentBigInt => {
+                    let integer = unsafe { &*record.cast::<ResidentBigIntDescriptor>().as_ptr() };
+                    integer
+                        .validate()
+                        .map_err(DescriptorPayloadRejection::BigInt)?;
+                    Some(
+                        normalized_bigint_heap_words(integer.limbs.len())
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                }
+                DescriptorRecordKind::ResidentFloat => {
+                    unsafe { &*record.cast::<ResidentFloatDescriptor>().as_ptr() }
+                        .validate()
+                        .map_err(DescriptorPayloadRejection::Float)?;
+                    Some(FLOAT_HEAP_WORDS)
+                }
+                DescriptorRecordKind::ResidentRef => {
+                    let descriptor = unsafe { &*record.cast::<ResidentRefDescriptor>().as_ptr() };
+                    Some(
+                        usize::try_from(descriptor.identity.beam_heap_words())
+                            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                }
+                DescriptorRecordKind::ResidentPort => {
+                    let descriptor = unsafe { &*record.cast::<ResidentPortDescriptor>().as_ptr() };
+                    Some(
+                        usize::try_from(descriptor.identity.beam_heap_words())
+                            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                }
+                DescriptorRecordKind::ResidentPid => {
+                    let descriptor = unsafe { &*record.cast::<ResidentPidDescriptor>().as_ptr() };
+                    Some(
+                        usize::try_from(descriptor.identity.beam_heap_words())
+                            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                }
+                DescriptorRecordKind::ResidentFlatMap => {
+                    let descriptor =
+                        unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+                    descriptor.validate()?;
+                    Some(if descriptor.pair_count == 0 {
+                        3
+                    } else {
+                        4 + 2 * descriptor.pair_count
+                    })
+                }
+                _ => None,
+            };
+            if let Some(count) = count {
+                cold.include_cold(slot.age, slot.placement, count)?;
+            }
+        }
+    }
+    Ok(cold)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

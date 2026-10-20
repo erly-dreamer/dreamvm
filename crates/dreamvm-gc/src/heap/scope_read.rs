@@ -687,10 +687,8 @@ impl ProcessTermScope<'_> {
     #[doc(hidden)]
     #[must_use]
     pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
-        (
-            self.policy.young_limit,
-            self.region.owner().young_heap_word_len(),
-        )
+        let (young_len, _) = self.region.owner().semantic_direct_young_and_old_word_len();
+        (self.policy.young_limit, young_len)
     }
 
     /// Retain the original receiver's contiguous fit for one on-heap arrival.
@@ -705,7 +703,7 @@ impl ProcessTermScope<'_> {
         stack_words: usize,
     ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
         on_heap.then(|| {
-            let occupied = self.region.owner().young_heap_word_len();
+            let (occupied, _) = self.region.owner().semantic_direct_young_and_old_word_len();
             let free = self.policy.young_limit.saturating_sub(
                 occupied
                     .saturating_add(stack_words)
