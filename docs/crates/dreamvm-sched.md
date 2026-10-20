@@ -1215,6 +1215,21 @@ route may already be withdrawn; the original close authority validates the
 resident generations, membership, and attachment instead. Other inconsistent
 seats remain structural errors.
 
+Local lease acquisition reads the unique generation claim inside the seated
+process and joins it to the scheduler's slot and queue coordinates. Projection,
+peer withdrawal and restore retain that body and use local geometry rather than
+resolving its directory route again. The lease carries no retained route
+observation. Its staged-arrival check reads the live claim's ingress, including
+arrivals whose posted notice has not yet been folded.
+
+A body without its live claim qualifies only through the existing selected or
+deferred terminal that owns its `ResidentCloseClaim`. Closing projections use
+the original prepared closing disposition; a plain active or seated body with
+no claim is invalid. Activation tokens, GC root admission, queue adjacency,
+allocation admission and cross-owner routing retain their own checks. The
+randomized peer withdrawal law audits slot, claim and directory mirrors after
+each operation and after restoration, independently of production custody.
+
 One resident close is a two-phase `CloseTransaction`: the lease claims
 `Closing`, the body's fields are destroyed under per-field containment, the
 directory publishes `Dead`, and the `+P` seat is released exactly once. Peer

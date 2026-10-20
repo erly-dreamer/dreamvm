@@ -1,11 +1,9 @@
 //! A slot round trip resolves a process's PID route a bounded number of times.
 //!
-//! Every lease cycle re-proves that the resident still owns its directory row.
-//! The proof is an invariant while this scheduler holds the body, so it needs
-//! the directory only at acquisition and at restore. The law counts route
-//! resolutions per `erlang:yield/0` round trip, the cheapest complete slot exit
-//! and re-entry, as the difference between a short and a long run of the same
-//! loop so that spawn and exit costs cancel.
+//! Each resident body owns the only generation claim that can close or move
+//! its directory row. Local lease acquisition, projection and restore need no
+//! route resolution. The law compares short and long real-fixture yield loops
+//! so fixed spawn and exit costs cancel.
 #![cfg(feature = "test-observability")]
 
 use dreamvm_atom_table::AtomTable;
@@ -16,7 +14,7 @@ use erly_etf::Term;
 use std::sync::Arc;
 
 /// Route resolutions allowed for one yield round trip.
-const MAX_RESOLUTIONS_PER_YIELD: u64 = 2;
+const MAX_RESOLUTIONS_PER_YIELD: u64 = 0;
 
 #[test]
 fn a_yield_round_trip_resolves_the_pid_route_a_bounded_number_of_times() {

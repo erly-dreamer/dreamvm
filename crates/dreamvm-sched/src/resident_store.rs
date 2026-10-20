@@ -2898,8 +2898,8 @@ impl ResidentAddress {
 ///
 /// This token is not close authority by itself. Closing-only Store operations
 /// also require the [`dreamvm_process::PreparedSelectedOwnerExit`] which owns
-/// the matching [`ResidentCloseClaim`]. Ordinary [`RunLease`] validation keeps
-/// requiring a current PID-directory route.
+/// the matching [`ResidentCloseClaim`]. Ordinary [`RunLease`] acquisition uses
+/// the unique generation claim held by the resident body.
 pub(crate) struct PreparedClosingResident {
     address: ResidentAddress,
 }
@@ -2913,8 +2913,6 @@ pub(crate) struct PreparedClosingLeaseDisposition {
 struct DequeuePlan {
     address: ResidentAddress,
     rotations: usize,
-    /// The route observation that proved `address`, retained by the lease.
-    route: Option<ResolvedPidRoute>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5245,18 +5243,6 @@ impl ResidentStore {
         }
     }
 
-    fn directory_generation_with_runtime(
-        &self,
-        pid: &Pid,
-        owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Option<DirectoryGeneration> {
-        let owner = owner.or(self.runtime_owner.as_ref());
-        match owner {
-            Some(owner) => self.directory.directory_generation_in_runtime(pid, owner),
-            None => self.directory.directory_generation(pid),
-        }
-    }
-
     fn validate_route(
         &self,
         pid: &Pid,
@@ -5322,33 +5308,69 @@ impl ResidentStore {
         Ok(route.key().route_epoch())
     }
 
+    #[cfg(test)]
+    fn audit_body_directory_mirror(&self, address: ResidentAddress, body: &ResidentBody) {
+        let pid = &body.process.pid;
+        if let Some(claim) = body.process.generation_claim() {
+            assert!(claim.matches_resident(&self.directory, pid));
+            assert_eq!(
+                self.directory.directory_generation(pid),
+                Some(address.directory)
+            );
+            assert_eq!(claim.generation(), address.directory);
+            assert_eq!(claim.home().map(|_| claim.route_epoch()), address.route);
+            match self.directory.resolve_route(pid) {
+                Ok(route) => {
+                    assert_eq!(Some(route.key().route_epoch()), address.route);
+                    assert_eq!(route.key().directory_generation(), address.directory);
+                    assert!(matches!(route.state(),
+                        ResolvedPidRouteState::Active { home }
+                        | ResolvedPidRouteState::PendingSpawn { home }
+                        if Some(home) == claim.home() && home == self.home));
+                }
+                Err(PidMigrationError::RoutesDisabled) => assert!(address.route.is_none()),
+                Err(error) => panic!("a seated generation retains its directory route: {error:?}"),
+            }
+        } else {
+            let prepared = body
+                .pending_owner_exit
+                .as_ref()
+                .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+                .or(body.deferred_owner_exit.as_ref())
+                .expect("a seated body without a live claim retains its selected close");
+            assert_eq!(prepared.closing_resident().address, address);
+            assert!(prepared.closing_owner_exit().matches_resident_close(
+                &self.directory,
+                pid,
+                address.directory,
+            ));
+            assert!(self.directory.directory_generation(pid).is_none());
+        }
+    }
+
+    #[cfg(test)]
+    fn audit_directory_mirror(&self) {
+        for (index, slot) in self.arena.iter().enumerate() {
+            let Some(body) = slot.body.as_ref() else {
+                continue;
+            };
+            self.audit_body_directory_mirror(
+                ResidentAddress {
+                    key: slot.key,
+                    directory: slot
+                        .directory_generation
+                        .expect("a seated slot has a generation"),
+                    route: slot.route_epoch,
+                    resident: slot.resident_generation,
+                    slot: SlotId(u32::try_from(index).expect("an existing arena index fits")),
+                    slot_generation: slot.slot_generation,
+                },
+                body,
+            );
+        }
+    }
+
     fn current_address(&self, slot_id: SlotId) -> Result<ResidentAddress, ResidentSeatError> {
-        self.current_address_with_runtime(slot_id, None)
-    }
-
-    fn current_address_and_route(
-        &self,
-        slot_id: SlotId,
-    ) -> Result<(ResidentAddress, Option<ResolvedPidRoute>), ResidentSeatError> {
-        self.current_address_and_route_with_runtime(slot_id, None)
-    }
-
-    fn current_address_with_runtime(
-        &self,
-        slot_id: SlotId,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Result<ResidentAddress, ResidentSeatError> {
-        self.current_address_and_route_with_runtime(slot_id, runtime_owner)
-            .map(|(address, _)| address)
-    }
-
-    /// The current address and the route observation that proved it.
-    fn current_address_and_route_with_runtime(
-        &self,
-        slot_id: SlotId,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Result<(ResidentAddress, Option<ResolvedPidRoute>), ResidentSeatError> {
-        let runtime_owner = runtime_owner.or(self.runtime_owner.as_ref());
         #[cfg(test)]
         self.dequeue_validation_visits
             .set(self.dequeue_validation_visits.get().saturating_add(1));
@@ -5363,52 +5385,34 @@ impl ResidentStore {
             .body
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        let pid = &body.process.pid;
-        let directory = slot
-            .directory_generation
+        let claim = body
+            .process
+            .generation_claim()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        let (epoch, route) = match self.resolve_route_with_runtime(pid, runtime_owner) {
-            Ok(route) => (
-                Some(self.validate_fresh_route(pid, directory, &route)?),
-                Some(route),
-            ),
-            Err(PidMigrationError::RoutesDisabled) => (None, None),
-            Err(error) => return Err(ResidentSeatError::Route(error)),
-        };
-        if epoch != slot.route_epoch
-            || ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
-                != Some(slot.key)
-        {
+        let directory = claim.generation();
+        let route = claim.home().map(|_| claim.route_epoch());
+        if slot.directory_generation != Some(directory) || slot.route_epoch != route {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        if !body
-            .execution
-            .attachments_match(&self.identity_domain, pid, directory)
-        {
-            return Err(ResidentSeatError::ProcessIdentity);
-        }
-        Ok((
-            ResidentAddress {
-                key: slot.key,
-                directory,
-                route: epoch,
-                resident: slot.resident_generation,
-                slot: slot_id,
-                slot_generation: slot.slot_generation,
-            },
+        debug_assert!(claim.matches_resident(&self.directory, &body.process.pid));
+        debug_assert!(claim.home().is_none_or(|home| home == self.home));
+        debug_assert_eq!(self.pid_key(&body.process.pid), Some(slot.key));
+        debug_assert!(body.execution.attachments_match(
+            &self.identity_domain,
+            &body.process.pid,
+            directory,
+        ));
+        Ok(ResidentAddress {
+            key: slot.key,
+            directory,
             route,
-        ))
+            resident: slot.resident_generation,
+            slot: slot_id,
+            slot_generation: slot.slot_generation,
+        })
     }
 
     pub(crate) fn observe(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        Ok(self.observe_with_route(pid)?.map(|(address, _)| address))
-    }
-
-    /// [`Self::observe`], also returning the route observation that proved it.
-    pub(crate) fn observe_with_route(
-        &self,
-        pid: &Pid,
-    ) -> Result<Option<(ResidentAddress, Option<ResolvedPidRoute>)>, ResidentSeatError> {
         let Some(key) = self.pid_key(pid) else {
             return Err(ResidentSeatError::ForeignPid);
         };
@@ -5421,7 +5425,7 @@ impl ResidentStore {
         ) {
             return Ok(None);
         }
-        self.current_address_and_route(slot).map(Some)
+        self.current_address(slot).map(Some)
     }
 
     /// Resolve one resident that may still be withdrawn for an owner write.
@@ -5445,13 +5449,12 @@ impl ResidentStore {
         else {
             return Ok(None);
         };
-        self.writable_address_by_resident_key_with_runtime(key, runtime_owner)
+        self.writable_address_by_resident_key(key)
     }
 
-    fn writable_address_by_resident_key_with_runtime(
+    fn writable_address_by_resident_key(
         &self,
         key: ResidentKey,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
@@ -5489,8 +5492,7 @@ impl ResidentStore {
                 return Ok(None);
             }
         }
-        self.current_address_with_runtime(slot_id, runtime_owner)
-            .map(Some)
+        self.current_address(slot_id).map(Some)
     }
 
     /// Validate one indexed owner-exit address through its current authority.
@@ -5554,24 +5556,24 @@ impl ResidentStore {
         &mut self,
         pid: &Pid,
     ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
-        let Some((address, route)) = self.observe_with_route(pid)? else {
+        let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
-        self.lease_observed(address, route).map(Some)
+        self.lease(address).map(Some)
     }
 
     /// Lease the resident only if it is still exactly `expected` and no
     /// stronger terminal purpose owns it.
     ///
-    /// One route observation proves the address, answers the terminal question
-    /// and becomes the lease's retained route. `None` is a refusal to lease.
+    /// The local body claim proves its directory generation and owner.
+    /// `None` is a refusal to lease.
     #[cfg(feature = "beam")]
     pub(crate) fn lease_exact(
         &mut self,
         pid: &Pid,
         expected: ResidentAddress,
     ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
-        let Some((address, route)) = self.observe_with_route(pid)? else {
+        let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
         if address != expected
@@ -5579,18 +5581,7 @@ impl ResidentStore {
         {
             return Ok(None);
         }
-        self.lease_observed(address, route).map(Some)
-    }
-
-    /// Lease an address observed by the caller in this same call: the route
-    /// half of the proof is not repeated, and the observation is retained.
-    fn lease_observed(
-        &mut self,
-        address: ResidentAddress,
-        route: Option<ResolvedPidRoute>,
-    ) -> Result<RunLease<'_>, ResidentSeatError> {
-        self.prevalidate_lease_with(address, true)?;
-        Ok(self.lease_prevalidated(address, route))
+        self.lease(address).map(Some)
     }
 
     /// Lease the exact child already pinned by its directory activation.
@@ -5648,7 +5639,7 @@ impl ResidentStore {
             .0
             .checked_add(1)
             .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-        Ok(Some(self.lease_prevalidated(address, None)))
+        Ok(Some(self.lease_prevalidated(address)))
     }
 
     /// Snapshot live observable PID addresses without granting body authority.
@@ -7442,7 +7433,7 @@ impl ResidentStore {
             .0
             .checked_add(1)
             .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-        let mut lease = self.lease_prevalidated(address, None);
+        let mut lease = self.lease_prevalidated(address);
         let prepared = lease.take_pending_current(PendingResidentKind::OwnerExit);
         Ok(Some((lease, prepared)))
     }
@@ -7481,7 +7472,7 @@ impl ResidentStore {
             .0
             .checked_add(1)
             .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-        let mut lease = self.lease_prevalidated(address, None);
+        let mut lease = self.lease_prevalidated(address);
         lease.store_mut().pending_owner_exit.remove(address.slot);
         let retry = PreparedPendingResident {
             address,
@@ -7568,7 +7559,7 @@ impl ResidentStore {
         let plan = self.prevalidate_dequeue(lane, head)?;
         self.apply_rotations(plan.rotations);
         debug_assert_eq!(self.first_queued_in_lane(lane), Some(plan.address.slot));
-        Ok(Some(self.lease_prevalidated(plan.address, plan.route)))
+        Ok(Some(self.lease_prevalidated(plan.address)))
     }
 
     /// Keep explicitly bound processes queued while their scheduler is offline.
@@ -7640,42 +7631,20 @@ impl ResidentStore {
         address: ResidentAddress,
     ) -> Result<RunLease<'_>, ResidentSeatError> {
         self.prevalidate_lease(address)?;
-        Ok(self.lease_prevalidated(address, None))
+        Ok(self.lease_prevalidated(address))
     }
 
     /// Qualify an ordinary lease without withdrawing its resident body.
     fn prevalidate_lease(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
-        self.prevalidate_lease_with(address, false)
-    }
-
-    /// `fresh` marks an address observed in this same call, which needs only
-    /// its slot-local coordinates requalified, not a second route resolution.
-    fn prevalidate_lease_with(
-        &self,
-        address: ResidentAddress,
-        fresh: bool,
-    ) -> Result<(), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        if fresh {
-            self.prevalidate_address_local(address)?;
-        } else {
-            self.prevalidate_address(address)?;
-        }
+        self.prevalidate_address(address)?;
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-            Membership::Migrating { .. } => {
-                return Err(ResidentSeatError::StaleDirectory);
-            }
-            Membership::Leased { .. }
-            | Membership::Closing { .. }
-            | Membership::Vacant { .. }
-            | Membership::RecoveryPending { .. } => {
-                return Err(ResidentSeatError::StaleDirectory);
-            }
+            _ => return Err(ResidentSeatError::StaleDirectory),
         };
         self.next_lease_generation
             .0
@@ -7724,7 +7693,7 @@ impl ResidentStore {
         );
         self.prevalidate_closing_installed(address, closing, owner_exit)
             .expect("a selected closing address retains its exact Store slot and claim");
-        let lease = self.lease_prevalidated(address, None);
+        let lease = self.lease_prevalidated(address);
         lease
             .prevalidate_closing(closing, owner_exit)
             .expect("a leased selected closing resident retains its exact claim");
@@ -7759,7 +7728,7 @@ impl ResidentStore {
             prepared.closing_resident(),
             prepared.closing_owner_exit(),
         )?;
-        Ok(Some(self.lease_prevalidated(address, None)))
+        Ok(Some(self.lease_prevalidated(address)))
     }
 
     /// Whether this exact indexed PID still owns a deferred close.
@@ -7863,16 +7832,11 @@ impl ResidentStore {
             lease_generation: lease,
             origin,
             body: Some(body),
-            route: None,
             _thread_bound: PhantomData,
         })
     }
 
-    fn lease_prevalidated(
-        &mut self,
-        address: ResidentAddress,
-        route: Option<ResolvedPidRoute>,
-    ) -> RunLease<'_> {
+    fn lease_prevalidated(&mut self, address: ResidentAddress) -> RunLease<'_> {
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
@@ -7900,7 +7864,6 @@ impl ResidentStore {
             lease_generation: lease,
             origin,
             body: Some(body),
-            route: route.map(Box::new),
             _thread_bound: PhantomData,
         }
     }
@@ -7917,7 +7880,7 @@ impl ResidentStore {
         if head_gap.lane != lane {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let (head_address, head_route) = self.current_address_and_route(head)?;
+        let head_address = self.current_address(head)?;
         if lane != QueueLane::Normal
             || head_gap.schedule_count <= 1
             || head_gap.next == SlotId::NONE
@@ -7926,7 +7889,6 @@ impl ResidentStore {
             return Ok(DequeuePlan {
                 address: head_address,
                 rotations: 0,
-                route: head_route,
             });
         }
 
@@ -7963,10 +7925,10 @@ impl ResidentStore {
                     slot = gap.next;
                     continue;
                 }
-                let (address, route) = if selected_count == 1 && slot == head {
-                    (head_address, head_route.clone())
+                let address = if selected_count == 1 && slot == head {
+                    head_address
                 } else {
-                    self.current_address_and_route(slot)?
+                    self.current_address(slot)?
                 };
                 if gap.schedule_count == selected_count {
                     if rotations > 0 {
@@ -7977,11 +7939,7 @@ impl ResidentStore {
                         };
                         self.prevalidate_gap(tail, tail_gap)?;
                     }
-                    return Ok(DequeuePlan {
-                        address,
-                        rotations,
-                        route,
-                    });
+                    return Ok(DequeuePlan { address, rotations });
                 }
                 rotations = rotations
                     .checked_add(1)
@@ -8026,11 +7984,10 @@ impl ResidentStore {
     fn prevalidate_address_with_runtime(
         &self,
         address: ResidentAddress,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+        _runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), ResidentSeatError> {
         self.prevalidate_address_local(address)?;
-        let current = self.current_address_with_runtime(address.slot, runtime_owner)?;
-        (current == address)
+        (self.current_address(address.slot)? == address)
             .then_some(())
             .ok_or(ResidentSeatError::StaleDirectory)
     }
@@ -8049,48 +8006,34 @@ impl ResidentStore {
         body: &ResidentBody,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), ResidentSeatError> {
-        self.prevalidate_extracted_route_with_runtime(address, body, runtime_owner)
-            .map(|_| ())
-    }
-
-    /// The complete extracted proof, returning the route observation it used.
-    fn prevalidate_extracted_route_with_runtime(
-        &self,
-        address: ResidentAddress,
-        body: &ResidentBody,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Result<Option<ResolvedPidRoute>, ResidentSeatError> {
         self.prevalidate_extracted_local_with_runtime(address, body, runtime_owner)?;
-        let pid = &body.process.pid;
-        // One resolution serves the generation proof, the route proof and the
-        // epoch comparison: its key carries the directory generation.
-        let route = match self.resolve_route_with_runtime(pid, runtime_owner) {
-            Ok(route) => {
-                if route.key().directory_generation() != address.directory {
-                    return Err(ResidentSeatError::StaleDirectory);
-                }
-                Some(route)
+        if let Some(claim) = body.process.generation_claim() {
+            if claim.generation() != address.directory
+                || claim.home().map(|_| claim.route_epoch()) != address.route
+                || claim.home().is_some_and(|home| home != self.home)
+            {
+                return Err(ResidentSeatError::StaleDirectory);
             }
-            Err(error) => {
-                if self.directory_generation_with_runtime(pid, runtime_owner)
-                    != Some(address.directory)
-                {
-                    return Err(ResidentSeatError::StaleDirectory);
-                }
-                match error {
-                    PidMigrationError::RoutesDisabled => None,
-                    error => return Err(ResidentSeatError::Route(error)),
-                }
-            }
-        };
-        let epoch = match route.as_ref() {
-            Some(route) => Some(self.validate_fresh_route(pid, address.directory, route)?),
-            None => None,
-        };
-        if epoch != address.route {
+            return Ok(());
+        }
+        // A terminal may have consumed the live claim before parking its
+        // body. Only its retained selected close can replace that authority.
+        let prepared = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(body.deferred_owner_exit.as_ref())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if prepared.closing_resident().address != address
+            || !prepared.closing_owner_exit().matches_resident_close(
+                &self.directory,
+                &body.process.pid,
+                address.directory,
+            )
+        {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        Ok(route)
+        Ok(())
     }
 
     fn prevalidate_extracted_local(
@@ -8107,7 +8050,10 @@ impl ResidentStore {
         body: &ResidentBody,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), ResidentSeatError> {
+        #[cfg(debug_assertions)]
         let runtime_owner = runtime_owner.or(self.runtime_owner.as_ref());
+        #[cfg(not(debug_assertions))]
+        let _ = (body, runtime_owner);
         if self.index.get(&address.key) != Some(&address.slot) {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -8124,15 +8070,12 @@ impl ResidentStore {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
+        #[cfg(debug_assertions)]
         let pid = &body.process.pid;
-        if ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
-            != Some(address.key)
-            || !body
-                .execution
-                .attachments_match(&self.identity_domain, pid, address.directory)
-        {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
+        debug_assert_eq!(
+            ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner,),
+            Some(address.key)
+        );
         Ok(())
     }
 
@@ -8663,7 +8606,6 @@ pub(crate) struct RunLease<'store> {
     /// The route observation that proved this lease at acquisition, once one
     /// exists. While this scheduler holds the body, the retained arrival cell
     /// answers whether the directory still routes the PID here.
-    route: Option<Box<ResolvedPidRoute>>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -9587,43 +9529,17 @@ impl<'store> RunLease<'store> {
     /// cell. Without a retained observation the first projection takes the
     /// complete proof and keeps the observation it made.
     #[cfg(feature = "beam")]
-    fn prevalidate_armed_with_runtime(
-        &mut self,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-    ) -> Result<(), ResidentSeatError> {
-        let store = self.store();
-        let Some(route) = self.route.as_deref() else {
-            let route = store.prevalidate_extracted_route_with_runtime(
-                self.address,
-                self.body(),
-                runtime_owner,
-            )?;
-            self.route = route.map(Box::new);
-            return Ok(());
-        };
-        store.prevalidate_extracted_local_with_runtime(self.address, self.body(), runtime_owner)?;
-        route
-            .revalidate_current()
-            .map_err(ResidentSeatError::Route)?;
-        let epoch =
-            store.validate_fresh_route(&self.body().process.pid, self.address.directory, route)?;
-        if Some(epoch) != self.address.route {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        Ok(())
-    }
-
     #[cfg(feature = "beam")]
     pub(crate) fn with_active_beam_owner<R>(
         &mut self,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         run: impl for<'scope> FnOnce(ActiveBeamLeaseScope<'scope>) -> R,
     ) -> Result<R, ResidentExecutionKind> {
-        self.prevalidate_armed_with_runtime(runtime_owner)
-            .expect("an armed lease retains exact runtime identity and lifecycle authority");
+        self.prevalidate();
         // Membership is still checked by the original local lease geometry.
+        #[cfg(debug_assertions)]
         let slot = &self.store().arena[self.address.slot.index()];
-        assert_eq!(
+        debug_assert_eq!(
             slot.membership,
             Membership::Leased {
                 lease: self.lease_generation,
@@ -9640,7 +9556,6 @@ impl<'store> RunLease<'store> {
         let address = self.address;
         let lease_generation = self.lease_generation;
         let origin = &mut self.origin;
-        let route = self.route.as_deref();
         let store = self
             .store
             .as_deref_mut()
@@ -9699,7 +9614,6 @@ impl<'store> RunLease<'store> {
                     address,
                     lease_generation,
                     origin,
-                    route,
                     closing: None,
                     _thread_bound: PhantomData,
                 },
@@ -10128,7 +10042,19 @@ impl<'store> RunLease<'store> {
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
         self.prevalidate();
-        self.with_resident_projection(None, run)
+        let closing = self
+            .body()
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+            .or(self.body().deferred_owner_exit.as_ref())
+            .map(|prepared| {
+                self.prepare_closing_disposition(
+                    prepared.closing_resident(),
+                    prepared.closing_owner_exit(),
+                )
+            });
+        self.with_resident_projection(closing.as_ref(), run)
     }
 
     /// Project one closing resident after its exact claim join was validated.
@@ -10163,7 +10089,6 @@ impl<'store> RunLease<'store> {
         let address = self.address;
         let lease_generation = self.lease_generation;
         let origin = &mut self.origin;
-        let route = self.route.as_deref();
         let store = self
             .store
             .as_deref_mut()
@@ -10218,7 +10143,6 @@ impl<'store> RunLease<'store> {
                     address,
                     lease_generation,
                     origin,
-                    route,
                     closing,
                     _thread_bound: PhantomData,
                 },
@@ -10704,10 +10628,7 @@ impl<'store> RunLease<'store> {
     }
 
     fn address_by_pid(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        match self.store().observe(pid) {
-            Err(ResidentSeatError::ForeignPid) => Ok(None),
-            result => result,
-        }
+        self.store().writable_address(pid)
     }
 
     #[cfg(test)]
@@ -11154,20 +11075,24 @@ impl<'store> RunLease<'store> {
     }
 
     fn prevalidate(&self) {
-        self.store()
-            .prevalidate_extracted(self.address, self.body())
-            .expect("an armed lease retains exact lifecycle authority");
+        debug_assert!(
+            self.store()
+                .prevalidate_extracted(self.address, self.body())
+                .is_ok(),
+            "an armed lease retains its local geometry and live or closing claim"
+        );
+        #[cfg(debug_assertions)]
         let slot = &self.store().arena[self.address.slot.index()];
-        assert_eq!(slot.slot_generation, self.address.slot_generation);
-        assert_eq!(slot.resident_generation, self.address.resident);
-        assert_eq!(
+        debug_assert_eq!(slot.slot_generation, self.address.slot_generation);
+        debug_assert_eq!(slot.resident_generation, self.address.resident);
+        debug_assert_eq!(
             slot.membership,
             Membership::Leased {
                 lease: self.lease_generation,
                 origin: self.origin,
             }
         );
-        assert!(slot.body.is_none());
+        debug_assert!(slot.body.is_none());
     }
 
     #[cfg(feature = "beam")]
@@ -11268,20 +11193,18 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
     origin: &'scope mut LeaseOrigin,
-    /// The lease's retained route observation, when it has one.
-    route: Option<&'scope ResolvedPidRoute>,
 
     closing: Option<&'scope PreparedClosingLeaseDisposition>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl ActiveBeamResidentScope<'_> {
-    /// Whether the retained route observation reports a staged arrival, or
-    /// `None` when this lease holds no observation to ask.
+    /// Observe the live generation's ingress before its notice is folded.
     #[cfg(feature = "beam")]
-    pub(crate) fn retained_route_has_staged_arrival(&self) -> Option<bool> {
-        self.route
-            .map(|route| route.has_staged_arrival().unwrap_or(false))
+    pub(crate) fn generation_has_staged_arrival(&self) -> bool {
+        self.process
+            .generation_claim()
+            .is_some_and(|claim| claim.has_staged_arrival())
     }
 
     /// Admit original General Service before a final suspender-exit mutation.
@@ -11488,66 +11411,41 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
-        let directory_matches = match self.closing {
-            Some(closing) => {
-                closing.address == self.address
-                    && self
-                        .store
-                        .directory_generation_with_runtime(&self.process.pid, self.runtime_owner)
-                        .is_none()
+        debug_assert_eq!(
+            self.store.index.get(&self.address.key),
+            Some(&self.address.slot)
+        );
+        debug_assert!(
+            self.closing
+                .is_none_or(|closing| closing.address == self.address)
+        );
+        #[cfg(debug_assertions)]
+        let slot = &self.store.arena[self.address.slot.index()];
+        debug_assert!(
+            slot.key == self.address.key
+                && slot.directory_generation == Some(self.address.directory)
+                && slot.route_epoch == self.address.route
+                && slot.resident_generation == self.address.resident
+                && slot.slot_generation == self.address.slot_generation
+                && slot.body.is_none()
+                && slot.membership
+                    == (Membership::Leased {
+                        lease: self.lease_generation,
+                        origin: *self.origin,
+                    })
+        );
+        match (self.process.generation_claim(), self.closing) {
+            (Some(claim), None) => {
+                debug_assert_eq!(claim.generation(), self.address.directory);
+                debug_assert_eq!(
+                    claim.home().map(|_| claim.route_epoch()),
+                    self.address.route
+                );
             }
-            None => {
-                self.store
-                    .directory_generation_with_runtime(&self.process.pid, self.runtime_owner)
-                    == Some(self.address.directory)
-            }
-        };
-
-        if self.store.index.get(&self.address.key) != Some(&self.address.slot)
-            || ResidentKey::from_pid_with_runtime(
-                &self.store.identity_domain,
-                &self.process.pid,
-                self.runtime_owner,
-            ) != Some(self.address.key)
-            || !directory_matches
-        {
-            return Err(ResidentSeatError::StaleDirectory);
+            (None, Some(closing)) if closing.address == self.address => {}
+            _ => return Err(ResidentSeatError::StaleDirectory),
         }
-        let slot = self
-            .store
-            .arena
-            .get(self.address.slot.index())
-            .ok_or(ResidentSeatError::StaleDirectory)?;
-        if slot.key != self.address.key
-            || slot.directory_generation != Some(self.address.directory)
-            || slot.route_epoch != self.address.route
-            || slot.resident_generation != self.address.resident
-            || slot.slot_generation != self.address.slot_generation
-            || slot.body.is_some()
-            || slot.membership
-                != (Membership::Leased {
-                    lease: self.lease_generation,
-                    origin: *self.origin,
-                })
-        {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        let attachment_matches = match self.terminal_attachment {
-            ResidentTerminalAttachment::None => true,
-            ResidentTerminalAttachment::RustHost(key) => key.matches(
-                &self.store.identity_domain,
-                &self.process.pid,
-                self.address.directory,
-            ),
-            ResidentTerminalAttachment::Fiber(key) => key.matches(
-                &self.store.identity_domain,
-                &self.process.pid,
-                self.address.directory,
-            ),
-        };
-        attachment_matches
-            .then_some(())
-            .ok_or(ResidentSeatError::StaleDirectory)
+        Ok(())
     }
 
     fn read_peer_body(&self, peer: ResidentAddress) -> &ResidentBody {
@@ -13782,6 +13680,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_seated_body_without_live_or_closing_claim_cannot_be_leased() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let claim = fixture.store.arena[address.slot.index()]
+            .body
+            .as_mut()
+            .unwrap()
+            .process
+            .take_generation_claim()
+            .expect("one live generation claim");
+        assert!(matches!(
+            fixture.store.observe(&pid),
+            Err(ResidentSeatError::StaleDirectory)
+        ));
+        assert!(matches!(
+            fixture.store.lease(address),
+            Err(ResidentSeatError::StaleDirectory)
+        ));
+        fixture.store.arena[address.slot.index()]
+            .body
+            .as_mut()
+            .unwrap()
+            .process
+            .install_generation_claim(claim);
+        let mut lease = fixture
+            .store
+            .lease(address)
+            .expect("the restored live claim qualifies");
+        lease.with_exact_resident(|mut resident, _heap| {
+            let claim = resident
+                .process_mut()
+                .take_generation_claim()
+                .expect("the live projection holds its claim");
+            assert!(matches!(
+                resident.prevalidate_close(),
+                Err(ResidentSeatError::StaleDirectory)
+            ));
+            resident.process_mut().install_generation_claim(claim);
+        });
+        lease.finish_parked();
+        fixture.store.audit_directory_mirror();
+    }
+
     #[cfg(feature = "beam")]
     #[test]
     fn migration_placeholder_restores_original_slot_after_neighbors_run() {
@@ -14844,13 +14786,39 @@ mod tests {
             let seated = (0..RESIDENTS)
                 .map(|_| fixture.seat(ProcessPriority::Normal, InitialMembership::Queued))
                 .collect::<Vec<_>>();
+            #[cfg(feature = "beam")]
+            let seated = {
+                let mut seated = seated;
+                route_fixture_residents(&mut fixture);
+                for (pid, address) in &mut seated {
+                    *address = fixture.store.observe(pid).unwrap().unwrap();
+                }
+                seated
+            };
+            fixture.store.audit_directory_mirror();
 
+            #[cfg(feature = "test-observability")]
+            let before_dequeue = fixture
+                .store
+                .directory
+                .lifecycle_observation()
+                .lookup_pin_acquisitions();
             let mut current = fixture
                 .store
                 .dequeue()
                 .expect("valid queue")
                 .expect("the lane holds every seated resident");
             assert_eq!(current.body().process.pid, seated[0].0);
+            #[cfg(feature = "test-observability")]
+            assert_eq!(
+                current
+                    .store()
+                    .directory
+                    .lifecycle_observation()
+                    .lookup_pin_acquisitions(),
+                before_dequeue,
+                "local dequeue consults no shared route"
+            );
 
             // Index 0 is the current lease, so peers are drawn from the rest.
             // Parking removes a peer from the lane, which is what forces the
@@ -14858,6 +14826,12 @@ mod tests {
             // adjacent.
             let mut queued = [true; RESIDENTS];
             for _ in 0..OPERATIONS {
+                #[cfg(feature = "test-observability")]
+                let before_peer = current
+                    .store()
+                    .directory
+                    .lifecycle_observation()
+                    .lookup_pin_acquisitions();
                 let first = 1 + (next_random(&mut random) as usize % (RESIDENTS - 1));
                 let second = 1 + (next_random(&mut random) as usize % (RESIDENTS - 1));
                 match next_random(&mut random) % 3 {
@@ -14892,11 +14866,26 @@ mod tests {
                     }
                     _ => {}
                 }
+                #[cfg(feature = "test-observability")]
+                assert_eq!(
+                    current
+                        .store()
+                        .directory
+                        .lifecycle_observation()
+                        .lookup_pin_acquisitions(),
+                    before_peer,
+                    "local peer access and restoration consult no shared route"
+                );
+                current.store().audit_directory_mirror();
+                current
+                    .store()
+                    .audit_body_directory_mirror(current.address, current.body());
             }
 
             current
                 .restore_origin()
                 .expect("the current lease restores its exact gap");
+            fixture.store.audit_directory_mirror();
 
             let expected = seated
                 .iter()
@@ -14916,6 +14905,7 @@ mod tests {
                     "seed {seed} reordered lane position {position}"
                 );
                 lease.finish_parked();
+                fixture.store.audit_directory_mirror();
             }
             assert!(
                 fixture
