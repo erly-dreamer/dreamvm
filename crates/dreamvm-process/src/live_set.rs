@@ -1753,16 +1753,14 @@ pub(crate) struct PreparedProcessPublication {
 /// The owner's unique pin on one published generation. The directory keeps
 /// the other pin for cross-owner routing and arrival staging.
 pub(crate) struct GenerationCellClaim {
-    key: LocalLivePidKey,
     cell: Arc<ArrivalCell>,
-    generation: DirectoryGeneration,
     epoch: RouteEpoch,
     home: Option<u16>,
 }
 
 impl GenerationCellClaim {
     pub(crate) fn generation(&self) -> DirectoryGeneration {
-        self.generation
+        self.cell.generation
     }
 
     pub(crate) fn epoch(&self) -> RouteEpoch {
@@ -1777,6 +1775,17 @@ impl GenerationCellClaim {
         self.cell
             .ingress()
             .is_some_and(|ingress| ingress.has_staged())
+    }
+
+    pub(crate) fn belongs_to(&self, live_set: &LiveSet) -> bool {
+        self.cell
+            .owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &live_set.publication))
+    }
+
+    pub(crate) fn matches_pid(&self, live_set: &LiveSet, pid: &Pid) -> bool {
+        self.belongs_to(live_set) && live_set.publication.local_key(pid) == Some(self.cell.key)
     }
 }
 
@@ -2033,9 +2042,7 @@ impl PreparedProcessPublication {
         }
         state.control = state.control.with_phase(phase);
         self.generation_claim = Some(GenerationCellClaim {
-            key: self.key,
             cell: Arc::clone(&self.cell),
-            generation: self.cell.generation,
             epoch: RouteEpoch::INITIAL,
             home,
         });

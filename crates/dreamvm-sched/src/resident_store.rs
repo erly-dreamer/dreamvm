@@ -25,8 +25,9 @@ use dreamvm_process::PendingSpawnActivation;
 use dreamvm_process::PreparedResidentPostleaseReconcile;
 use dreamvm_process::{
     DirectoryGeneration, PidDirectory, PidMigrationError, PidRouteRelation, Process,
-    ProcessPriority, ProcessStatus, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteState,
-    RouteEpoch, RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
+    ProcessPriority, ProcessStatus, ResidentCloseClaim, ResidentGenerationClaim, ResolvedPidRoute,
+    ResolvedPidRouteState, RouteEpoch, RuntimePidPublication, RuntimeResidentCandidate,
+    RuntimeResidentPhase,
 };
 use dreamvm_process::{ProcessState, SpawnOpts};
 #[cfg(feature = "beam")]
@@ -3309,7 +3310,22 @@ impl CommittedResidentSeat<'_> {
     }
 
     /// Disarm private rollback after the directory publication succeeds.
-    pub(crate) fn commit(mut self) -> ResidentAddress {
+    pub(crate) fn commit(mut self, claim: ResidentGenerationClaim) -> ResidentAddress {
+        assert_eq!(claim.generation(), self.address.directory);
+        assert_eq!(
+            claim.route_epoch(),
+            self.address.route.unwrap_or(RouteEpoch::INITIAL)
+        );
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("a private seat retains its store");
+        assert!(claim.matches_resident(
+            &store.directory,
+            &store.resident_body(self.address).process.pid
+        ));
+        let body = store.resident_body_mut(self.address);
+        body.process.install_generation_claim(claim);
         self.store = None;
         self.address
     }

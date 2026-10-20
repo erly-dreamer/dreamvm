@@ -32,8 +32,6 @@ use crate::live_set::{
 /// only this move-only value may authorize its lifecycle transition.
 #[doc(hidden)]
 pub struct ResidentGenerationClaim {
-    owner: Arc<PidDirectory>,
-    pid: Pid,
     cell: GenerationCellClaim,
 }
 
@@ -58,14 +56,15 @@ impl ResidentGenerationClaim {
 
     #[doc(hidden)]
     #[must_use]
-    pub fn pid(&self) -> &Pid {
-        &self.pid
+    pub fn belongs_to_directory(&self, directory: &Arc<PidDirectory>) -> bool {
+        self.cell.belongs_to(&directory.live_set)
     }
 
+    /// Check the private seat against the cell's immutable local identity.
     #[doc(hidden)]
     #[must_use]
-    pub fn belongs_to_directory(&self, directory: &Arc<PidDirectory>) -> bool {
-        Arc::ptr_eq(&self.owner, directory)
+    pub fn matches_resident(&self, directory: &Arc<PidDirectory>, pid: &Pid) -> bool {
+        self.cell.matches_pid(&directory.live_set, pid)
     }
 
     /// Read the retained ingress without re-proving an owner-held route.
@@ -1873,11 +1872,7 @@ impl FreshPidReservation {
             let cell = publication
                 .take_generation_claim()
                 .expect("a published generation mints one owner claim");
-            commit(ResidentGenerationClaim {
-                owner: Arc::clone(&self.owner),
-                pid: self.pid.clone(),
-                cell,
-            });
+            commit(ResidentGenerationClaim { cell });
             true
         };
         match self.lifecycle.as_ref() {

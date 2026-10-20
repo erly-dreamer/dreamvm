@@ -248,8 +248,8 @@ pub use pid_directory::{
     ExactRouteKey, FreshPidReservation, PendingSpawnActivation, PidActivationError, PidDirectory,
     PidLifecycleReserveFailure, PidMigration, PidMigrationError, PidReserveError,
     PidRouteUpdateError, PreparedPidMigrationActivation, PreparedPidMigrationRestoration,
-    PreparedRuntimeInitialRoute, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteSourcePhase,
-    ResolvedPidRouteState,
+    PreparedRuntimeInitialRoute, ResidentCloseClaim, ResidentGenerationClaim, ResolvedPidRoute,
+    ResolvedPidRouteSourcePhase, ResolvedPidRouteState,
 };
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]

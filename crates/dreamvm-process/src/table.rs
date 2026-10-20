@@ -13618,6 +13618,22 @@ impl RuntimePidPublication {
         self.reservation.try_publish_with(commit)
     }
 
+    /// Publish and transfer the sole generation claim to the installed seat
+    /// within the original birth admission closure.
+    #[doc(hidden)]
+    pub fn try_publish_with_claim(
+        &mut self,
+        commit: &mut impl FnMut(crate::ResidentGenerationClaim),
+    ) -> Option<bool> {
+        self.reservation.try_publish_with_claim(commit)
+    }
+
+    /// Take the claim after a plain or predicate-guarded publication.
+    #[doc(hidden)]
+    pub fn take_published_generation_claim(&mut self) -> Option<crate::ResidentGenerationClaim> {
+        self.reservation.take_published_generation_claim()
+    }
+
     /// Move the exact published birth admission into its original completion.
     /// Target acknowledgement, rather than first PID visibility, ends an
     /// accepted cross-home birth's frozen-inheritance publication.
@@ -14146,6 +14162,16 @@ impl ReservedProcess {
         if !reservation.try_publish() {
             let _ = table.processes.remove_by_key(key);
             table.pending_work_limited_processes.remove(&key);
+        } else {
+            let claim = reservation
+                .take_published_generation_claim()
+                .expect("a published table process owns its generation");
+            let stored = table
+                .processes
+                .inner
+                .get_mut(&key.0)
+                .expect("the published table process remains seated");
+            stored.process.install_generation_claim(claim);
         }
         pid
     }
@@ -15183,7 +15209,19 @@ impl ProcessTable {
             self.pending_work_limited_processes.insert(key);
         }
         self.processes.insert(key, process);
-        reservation.publish();
+        assert!(
+            reservation.try_publish(),
+            "an installed process publishes once"
+        );
+        let claim = reservation
+            .take_published_generation_claim()
+            .expect("an installed process owns its generation");
+        let stored = self
+            .processes
+            .inner
+            .get_mut(&key.0)
+            .expect("the installed process remains seated");
+        stored.process.install_generation_claim(claim);
     }
 
     /// Whether `pid` has a live `Process` record in this table.

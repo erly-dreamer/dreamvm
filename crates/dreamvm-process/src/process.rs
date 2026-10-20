@@ -4779,6 +4779,10 @@ pub struct Process {
     /// boundary.
     arrival_owner: Option<crate::ArrivalOwnerClaim>,
 
+    /// Move-only authority for this process's published directory generation.
+    /// A private admission has none until its physical seat is committed.
+    generation_claim: Option<crate::ResidentGenerationClaim>,
+
     // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
     // `priority_monitors_out`, `alias_monitors_out`, `monitors_in`,
     // `name_monitors_in`) plus the suspend / busy_dist_port /
@@ -5448,6 +5452,30 @@ impl Process {
     #[doc(hidden)]
     pub fn restore_arrival_owner_claim(&mut self, claim: crate::ArrivalOwnerClaim) {
         assert!(self.arrival_owner.replace(claim).is_none());
+    }
+
+    /// Borrow the exact published generation while this physical process is seated.
+    #[doc(hidden)]
+    pub fn generation_claim(&self) -> Option<&crate::ResidentGenerationClaim> {
+        self.generation_claim.as_ref()
+    }
+
+    /// Install the unique generation claim at the publication edge.
+    #[doc(hidden)]
+    pub fn install_generation_claim(&mut self, claim: crate::ResidentGenerationClaim) {
+        assert!(self.generation_claim.replace(claim).is_none());
+    }
+
+    /// Withdraw the exact generation for a terminal or migration transaction.
+    #[doc(hidden)]
+    pub fn take_generation_claim(&mut self) -> Option<crate::ResidentGenerationClaim> {
+        self.generation_claim.take()
+    }
+
+    /// Restore a claim after a retryable owner transaction.
+    #[doc(hidden)]
+    pub fn restore_generation_claim(&mut self, claim: crate::ResidentGenerationClaim) {
+        self.install_generation_claim(claim);
     }
 
     /// Observe whether the exact claimed arrival ingress retains staged work.
@@ -7725,6 +7753,7 @@ impl Process {
                 inbox: Inbox::new(),
 
                 arrival_owner: None,
+                generation_claim: None,
                 unlink_id_counter: AtomicU64::new(1),
                 flags: ProcessFlags {
                     min_heap_size: initial_heap,
@@ -11676,6 +11705,7 @@ pub struct ProcessOwnerTransfer {
     scheduler_binding: Option<core::num::NonZeroUsize>,
     inbox: Inbox,
     arrival_owner: Option<crate::ArrivalOwnerClaim>,
+    generation_claim: Option<crate::ResidentGenerationClaim>,
     unlink_id_counter: AtomicU64,
     flags: ProcessFlags,
     status: ProcessStatus,
@@ -11735,6 +11765,7 @@ impl Process {
             scheduler_binding,
             inbox,
             arrival_owner,
+            generation_claim,
             unlink_id_counter,
             flags,
             status,
@@ -11769,6 +11800,7 @@ impl Process {
                 scheduler_binding,
                 inbox,
                 arrival_owner,
+                generation_claim,
                 unlink_id_counter,
                 flags,
                 status,
@@ -11855,6 +11887,7 @@ impl ProcessOwnerTransfer {
             scheduler_binding,
             inbox,
             arrival_owner,
+            generation_claim,
             unlink_id_counter,
             flags,
             status,
@@ -11885,6 +11918,7 @@ impl ProcessOwnerTransfer {
             scheduler_binding,
             inbox,
             arrival_owner,
+            generation_claim,
             unlink_id_counter,
             flags,
             status,
