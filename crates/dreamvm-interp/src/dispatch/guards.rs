@@ -40,13 +40,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
         let passed = self
-            .selected_equality(
-                a,
-                b,
-                *ip,
-                _fcalls,
-                PreparedLexicalSemanticPurpose::ExactEquality,
-            )
+            .selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)
             .map_err(DispatchStop::Error)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
@@ -64,13 +58,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
         let passed = !self
-            .selected_equality(
-                a,
-                b,
-                *ip,
-                _fcalls,
-                PreparedLexicalSemanticPurpose::ExactEquality,
-            )
+            .selected_equality(a, b, *ip, PreparedLexicalSemanticPurpose::ExactEquality)
             .map_err(DispatchStop::Error)?;
 
         self.branch_guard_local(module, fail, passed, ip)?;
@@ -421,9 +409,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
-    /// is_eq {fail, a, b} -- branch to fail if a /= b (structural ==).
-    /// OTP opcode 41. Selected execution uses the bounded lexical semantic
-    /// workspace and BEAM numeric coercion while retaining exact map keys.
+    /// Branch to fail if a /= b (BEAM numeric-equivalence equality).
+    /// OTP opcode 41. The immutable comparison retains exact map keys and
+    /// charges no reductions for traversal.
     /// Opcode helper for [`Instruction::IsEq`].
     pub(crate) fn op_is_eq(
         &mut self,
@@ -436,15 +424,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         {
             let ip = self.process.ip;
-            let mut fcalls = self.process.fcalls;
             let result = self.selected_equality(
                 a,
                 b,
                 ip,
-                &mut fcalls,
                 PreparedLexicalSemanticPurpose::EquivalentEquality,
             );
-            self.process.fcalls = fcalls;
             let passed = result?;
             if passed {
                 self.process.ip += 1;
@@ -455,7 +440,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// is_ne {fail, a, b} -- branch to fail if a == b (structural /=).
+    /// Branch to fail if a == b (BEAM numeric-equivalence inequality).
     /// OTP opcode 42.
     /// Opcode helper for [`Instruction::IsNe`].
     pub(crate) fn op_is_ne(
@@ -469,15 +454,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         {
             let ip = self.process.ip;
-            let mut fcalls = self.process.fcalls;
             let result = self.selected_equality(
                 a,
                 b,
                 ip,
-                &mut fcalls,
                 PreparedLexicalSemanticPurpose::EquivalentEquality,
             );
-            self.process.fcalls = fcalls;
             let passed = !result?;
             if passed {
                 self.process.ip += 1;

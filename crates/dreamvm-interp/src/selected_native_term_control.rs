@@ -1206,13 +1206,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             Instruction::IsNeExact { fail, a, b } => (*fail, a, b, true),
             _ => return Ok(NativeTermControlResult::BeforeInstructionDeopt),
         };
-        let result = shared_selected_exact_equality(
+        let result = shared_selected_equality(
             process,
             owner.activated_module(),
             terms,
             identity_domain,
             a,
             b,
+            PreparedLexicalSemanticPurpose::ExactEquality,
         );
         let equal = match result {
             Ok(equal) => equal,

@@ -246,7 +246,7 @@ pub use resident::introspect::{
 pub use resident::lexical::SchedulerInfo;
 use resident::lexical::{
     charge_lexical_semantic_work, map_map_update_semantic_plan_failure, resident_lexical_word,
-    shared_selected_equality, shared_selected_exact_equality, with_lexical_operand,
+    shared_selected_equality, with_lexical_operand,
 };
 pub use resident::map::{
     GetMapElementsFailureSettlement, GetMapElementsSemanticRootAdmission,
