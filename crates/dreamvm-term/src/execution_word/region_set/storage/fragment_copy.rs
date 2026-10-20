@@ -1065,6 +1065,12 @@ fn planning_allocation(capacity: usize) -> u64 {
     u64::from(capacity != 0)
 }
 
+type FragmentCopyReuse<'a, 'source> = (
+    &'a LiveB5Source<'source>,
+    &'a crate::vm_identity::VmIdentityDomain,
+    Option<(&'a [FragmentHeapCopySource], &'a [FragmentCopyPlan])>,
+);
+
 impl FragmentCopyPlan {
     #[cfg_attr(
         not(test),
@@ -2481,11 +2487,7 @@ impl FragmentCopyPlan {
     fn open_discovery(
         source: &FragmentHeapCopySource,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
     ) -> Result<FragmentCopyDiscovery, FragmentHeapCopyRejection> {
         source
             .prepare_persistent_literal_borrowing(
@@ -3054,11 +3056,7 @@ impl FragmentCopyPlan {
     fn finish_discovery(
         source: &FragmentHeapCopySource,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
         charge: &mut Option<&mut dyn FnMut(usize)>,
         discovery: &mut FragmentCopyDiscovery,
         resident_miss: Option<ResolvedFragmentRoot>,
@@ -3159,7 +3157,7 @@ impl FragmentCopyPlan {
                 )
             })
         {
-            let mut held = plan_map(&allocator);
+            let mut held = plan_map(allocator);
             let mut opaque = false;
             for root in roots.iter().copied() {
                 held.try_reserve(1)
