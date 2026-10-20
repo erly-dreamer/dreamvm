@@ -29,6 +29,10 @@ pub struct StorageAccessCounts {
     pub order_pairs: u64,
     /// Resident child roots actually installed for the legacy semantic engine.
     pub semantic_child_root_admissions: u64,
+    /// Successful binary payload chunk reads by the qualified ETF reader.
+    pub etf_binary_chunk_reads: u64,
+    /// Successful magnitude limb reads by the qualified ETF reader.
+    pub etf_bigint_limb_reads: u64,
     /// New pair-visit rows actually inserted by legacy semantic engines.
     pub semantic_seen_insertions: u64,
 }
@@ -46,6 +50,8 @@ thread_local! {
             order_pairs: 0,
             semantic_child_root_admissions: 0,
             semantic_seen_insertions: 0,
+            etf_binary_chunk_reads: 0,
+            etf_bigint_limb_reads: 0,
         })
     };
 }
@@ -107,4 +113,12 @@ pub(crate) fn note_order_comparison() {
 
 pub(crate) fn note_order_pair() {
     bump(|counts| counts.order_pairs += 1);
+}
+
+pub(crate) fn note_etf_binary_chunk_read() {
+    bump(|counts| counts.etf_binary_chunk_reads += 1);
+}
+
+pub(crate) fn note_etf_bigint_limb_read() {
+    bump(|counts| counts.etf_bigint_limb_reads += 1);
 }

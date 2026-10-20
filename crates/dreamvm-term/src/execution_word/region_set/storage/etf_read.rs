@@ -843,7 +843,14 @@ impl RegionSetTermReadLoan<'_> {
         self.with_encode_read(value, |source| {
             source.with_scalar(|scalar| {
                 Ok(match scalar {
-                    SemanticScalar::BigInt(value) => value.limb(index),
+                    SemanticScalar::BigInt(value) => {
+                        let limb = value.limb(index);
+                        #[cfg(feature = "test-observability")]
+                        if limb.is_some() {
+                            crate::storage_access_observation::note_etf_bigint_limb_read();
+                        }
+                        limb
+                    }
                     _ => None,
                 })
             })
@@ -863,7 +870,14 @@ impl RegionSetTermReadLoan<'_> {
         self.with_encode_read(value, |source| {
             source.with_scalar(|scalar| {
                 Ok(match scalar {
-                    SemanticScalar::Binary(binary) => binary.chunk_bits(start),
+                    SemanticScalar::Binary(binary) => {
+                        let chunk = binary.chunk_bits(start);
+                        #[cfg(feature = "test-observability")]
+                        if chunk.is_some() {
+                            crate::storage_access_observation::note_etf_binary_chunk_read();
+                        }
+                        chunk
+                    }
                     _ => None,
                 })
             })

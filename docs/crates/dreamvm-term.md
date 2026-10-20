@@ -4,7 +4,13 @@ Under `test-observability`, the existing per-thread storage-access snapshot
 counts entries to DREAM's full-lifecycle `Pid::local_parts` wrapper, including
 foreign-domain refusals. The separately owner-held `local_parts_in_runtime`
 projection is excluded. Snapshot differences bracket real fixture execution;
-ordinary builds contain neither this counter nor its increment.
+ordinary builds contain neither this counter nor its increment. The same
+snapshot counts successful binary payload chunk and bignum limb reads at
+the qualified ETF reader sites, including resident and persistent source
+projections. Those counters distinguish metadata-only sizing from payload
+traversal; source-opening counts cannot, because one read loan shares its
+qualified source. These are functional traversal assertions, not release
+performance measurements.
 
 Canonical Small integers use OTP's signed i60 range, from `-2^59` through
 `2^59-1`. The selected three-bit word encoding retains its physical layout;
