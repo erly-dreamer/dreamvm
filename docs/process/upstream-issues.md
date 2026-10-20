@@ -575,3 +575,37 @@ Either running the getopt result through `dec_cmsgs/2` as well, or having
 `esock_encode_level` name the protocol levels, would make the two agree.
 DREAM reproduces the numeric level, because that is the observable behaviour,
 and records the divergence from the declared type here.
+
+### `encode_sctp_send_recv_info_flags` returns `BOOLEAN_T` instead of `ERL_NIF_TERM` in `prim_socket_nif.c`
+
+- **Project / module:** `erlang/otp`, `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** hosting modern SCTP socket options in DREAM.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+In `erts/emulator/nifs/common/prim_socket_nif.c`, the helper function `encode_sctp_send_recv_info_flags` builds an Erlang term (a list of atom flags) using `enif_make_list` and `enif_make_atom`, and returns that term. However, its C function declaration specifies:
+
+```c
+static BOOLEAN_T encode_sctp_send_recv_info_flags(ErlNifEnv* env,
+                                                  uint16_t   flags,
+                                                  ERL_NIF_TERM* flagsTerm);
+```
+
+While other flag encoders return `BOOLEAN_T` indicating success and write to an out-parameter, or return `ERL_NIF_TERM` directly, this helper returns the term directly in its return value while its return type is typed `BOOLEAN_T` (which is `int` or narrower). On platforms or toolchains with 64-bit `ERL_NIF_TERM` and 32-bit (or narrower) `BOOLEAN_T`, the return value truncates the high bits of the term pointer, resulting in heap pointer corruption or crashes when retrieving `default_send_param`.
+
+DREAM's native implementation uses strongly-typed Rust builders and produces the flag list safely without pointer truncation.
+
+### `optLevelSCTP` entry collisions and duplicate `peer_addr_params` in `prim_socket_nif.c`
+
+- **Project / module:** `erlang/otp`, `erts/emulator/nifs/common/prim_socket_nif.c`
+- **Found while:** implementing modern `{sctp, ...}` socket options in DREAM.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+Two table layout defects exist in `optLevelSCTP`:
+
+1. `SCTP_RTOINFO` has numeric value `0` on Linux, colliding with `reset_streams` which is given option number `0` in the option table. Because binary search (`bsearch`) on the option table resolves to `reset_streams` (which has NULL `get`/`set` callbacks), attempts to get or set `rtoinfo` fail with `{error, {invalid, {socket_option, rtoinfo}}}` rather than invoking the RTO parameter handler.
+2. `peer_addr_params` appears twice in `optLevelSCTP`, creating duplicate entries in the option table. In `supports(options, sctp)`, this causes duplicate or conflicting support entries.
+
+DREAM maps these options faithfully to match OTP 29.0.5 observable behavior: `rtoinfo` is refused as an invalid socket option matching OTP's collision behavior, and `peer_addr_params` is deduplicated and marked unsupported in modern socket option capabilities.
+

@@ -1,5 +1,6 @@
 //! `supports`, `is_supported`, `info` and `use_registry`.
 
+use super::option_tables::UNIMPLEMENTED_SCTP_OPTIONS;
 use super::*;
 use std::sync::OnceLock;
 
@@ -152,6 +153,22 @@ pub(super) fn selected_capability_terminal<'call>(
             }
             SelectedCapabilityQuery::Options => {
                 for (level, _) in OPTION_LEVELS.iter().rev() {
+                    if *level == "sctp" {
+                        for name in UNIMPLEMENTED_SCTP_OPTIONS.iter().rev() {
+                            list = selected_capability_cons(
+                                builder,
+                                SelectedCapabilityName::Option(level, name),
+                                false,
+                                list,
+                            )?;
+                        }
+                        list = selected_capability_cons(
+                            builder,
+                            SelectedCapabilityName::Option(level, "peer_addr_params"),
+                            false,
+                            list,
+                        )?;
+                    }
                     for name in supported_option_names(level).into_iter().rev() {
                         list = selected_capability_cons(
                             builder,
@@ -167,6 +184,22 @@ pub(super) fn selected_capability_terminal<'call>(
                     .iter()
                     .find(|(candidate, _)| *candidate == level.as_str())
                 {
+                    if *level == "sctp" {
+                        for name in UNIMPLEMENTED_SCTP_OPTIONS.iter().rev() {
+                            list = selected_capability_cons(
+                                builder,
+                                SelectedCapabilityName::Atom(name),
+                                false,
+                                list,
+                            )?;
+                        }
+                        list = selected_capability_cons(
+                            builder,
+                            SelectedCapabilityName::Atom("peer_addr_params"),
+                            false,
+                            list,
+                        )?;
+                    }
                     for name in supported_option_names(level).into_iter().rev() {
                         list = selected_capability_cons(
                             builder,
@@ -259,6 +292,17 @@ pub(super) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32>
             ("ipv6", "mtu_discover") => Some(libc::IPV6_MTU_DISCOVER),
             ("ipv6", "multicast_hops") => Some(libc::IPV6_MULTICAST_HOPS),
             ("ipv6", "unicast_hops") => Some(libc::IPV6_UNICAST_HOPS),
+            ("sctp", "adaptation_layer") => Some(crate::sctp_sys::SCTP_ADAPTATION_LAYER),
+            ("sctp", "associnfo") => Some(crate::sctp_sys::SCTP_ASSOCINFO),
+            ("sctp", "default_send_param") => Some(crate::sctp_sys::SCTP_DEFAULT_SEND_PARAM),
+            ("sctp", "events") => Some(crate::sctp_sys::SCTP_EVENTS),
+            ("sctp", "get_assoc_stats") => Some(crate::sctp_sys::SCTP_GET_ASSOC_STATS),
+            ("sctp", "get_peer_addr_info") => Some(crate::sctp_sys::SCTP_GET_PEER_ADDR_INFO),
+            ("sctp", "initmsg") => Some(crate::sctp_sys::SCTP_INITMSG),
+            ("sctp", "primary_addr") => Some(crate::sctp_sys::SCTP_PRIMARY_ADDR),
+            ("sctp", "rtoinfo") => Some(crate::sctp_sys::SCTP_RTOINFO),
+            ("sctp", "set_peer_primary_addr") => Some(crate::sctp_sys::SCTP_SET_PEER_PRIMARY_ADDR),
+            ("sctp", "status") => Some(crate::sctp_sys::SCTP_STATUS),
             _ => None,
         }
     }
@@ -329,6 +373,9 @@ pub fn bif_ps_nif_supports_1_selected<'call>(
                     {
                         names.extend_from_slice(structured);
                     }
+                    if *level == "sctp" {
+                        names.extend_from_slice(UNIMPLEMENTED_SCTP_OPTIONS);
+                    }
                     names.sort_unstable();
                     for name in names.into_iter().rev() {
                         let name_word = builder.atom(Atom::known(name))?;
@@ -346,6 +393,7 @@ pub fn bif_ps_nif_supports_1_selected<'call>(
                         "ipv6" => libc::IPPROTO_IPV6,
                         "tcp" => libc::IPPROTO_TCP,
                         "udp" => libc::IPPROTO_UDP,
+                        "sctp" => crate::sctp_sys::IPPROTO_SCTP,
                         _ => unreachable!("only hosted option levels are iterated"),
                     };
                     let level = builder.atom(Atom::known(level))?;
@@ -457,6 +505,9 @@ pub fn bif_ps_is_supported_1_selected<'call>(
 }
 
 pub(super) fn is_supported_option_name(level: &str, name: &str) -> bool {
+    if level == "sctp" && name == "peer_addr_params" {
+        return false;
+    }
     find_plain_option(level, name).is_some_and(|opt| opt.advertised)
         || STRUCTURED_OPTIONS
             .iter()

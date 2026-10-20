@@ -40,6 +40,7 @@ pub(super) enum OptShape {
 pub(super) enum OptAccess {
     ReadWrite,
     ReadOnly,
+    WriteOnly,
 }
 
 /// One kernel socket option DREAM carries to and from `setsockopt(2)` without
@@ -85,6 +86,17 @@ macro_rules! plain_opt {
             sys_opt: $opt,
             shape: $shape,
             access: OptAccess::ReadOnly,
+            hosted: true,
+            advertised: true,
+        }
+    };
+    ($name:literal, $level:expr, $opt:expr, $shape:expr, write_only) => {
+        PlainOpt {
+            name: $name,
+            sys_level: $level,
+            sys_opt: $opt,
+            shape: $shape,
+            access: OptAccess::WriteOnly,
             hosted: true,
             advertised: true,
         }
@@ -485,6 +497,60 @@ pub(super) const PLAIN_UDP_OPTIONS: &[PlainOpt] = &[plain_opt!(
     OptShape::Bool
 )];
 
+/// `IPPROTO_SCTP` options with a plain value.
+pub(super) const PLAIN_SCTP_OPTIONS: &[PlainOpt] = &[
+    plain_opt!(
+        "autoclose",
+        crate::sctp_sys::IPPROTO_SCTP,
+        crate::sctp_sys::SCTP_AUTOCLOSE,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "disable_fragments",
+        crate::sctp_sys::IPPROTO_SCTP,
+        crate::sctp_sys::SCTP_DISABLE_FRAGMENTS,
+        OptShape::Bool
+    ),
+    plain_opt!(
+        "i_want_mapped_v4_addr",
+        crate::sctp_sys::IPPROTO_SCTP,
+        crate::sctp_sys::SCTP_I_WANT_MAPPED_V4_ADDR,
+        OptShape::Bool,
+        write_only
+    ),
+    plain_opt!(
+        "maxseg",
+        crate::sctp_sys::IPPROTO_SCTP,
+        crate::sctp_sys::SCTP_MAXSEG,
+        OptShape::Int
+    ),
+    plain_opt!(
+        "nodelay",
+        crate::sctp_sys::IPPROTO_SCTP,
+        crate::sctp_sys::SCTP_NODELAY,
+        OptShape::Bool
+    ),
+];
+
+/// Options under `IPPROTO_SCTP` defined in OTP's table without NIF getters/setters (opt=0).
+pub(super) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
+    "auth_active_key",
+    "auth_chunk",
+    "auth_delete_key",
+    "auth_key",
+    "context",
+    "delayed_ack_time",
+    "explicit_eor",
+    "fragment_interleave",
+    "hmac_ident",
+    "local_auth_chunks",
+    "maxburst",
+    "partial_delivery",
+    "peer_auth_chunks",
+    "reset_streams",
+    "use_ext_recvinfo",
+];
+
 /// `TCP_CA_NAME_MAX`, which `libc` does not export.
 ///
 /// OTP: `ESOCK_OPT_TCP_CONGESTION_NAME_MAX`, defined as `TCP_CA_NAME_MAX`
@@ -502,6 +568,7 @@ pub(super) const OPTION_LEVELS: &[(&str, &[PlainOpt])] = &[
     ("ipv6", PLAIN_IPV6_OPTIONS),
     ("tcp", PLAIN_TCP_OPTIONS),
     ("udp", PLAIN_UDP_OPTIONS),
+    ("sctp", PLAIN_SCTP_OPTIONS),
 ];
 
 /// Options this host serves with a handler of its own because their value has
@@ -553,6 +620,21 @@ const STRUCTURED_IP_OPTIONS: &[&str] = &[
     "unblock_source",
 ];
 
+pub(super) const STRUCTURED_SCTP_OPTIONS: &[&str] = &[
+    "adaptation_layer",
+    "associnfo",
+    "default_send_param",
+    "events",
+    "get_assoc_stats",
+    "get_peer_addr_info",
+    "initmsg",
+    "peer_addr_params",
+    "primary_addr",
+    "rtoinfo",
+    "set_peer_primary_addr",
+    "status",
+];
+
 pub(super) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
     ("socket", &["domain", "linger", "protocol", "type"]),
     ("ip", STRUCTURED_IP_OPTIONS),
@@ -567,6 +649,7 @@ pub(super) const STRUCTURED_OPTIONS: &[(&str, &[&str])] = &[
             "unicast_hops",
         ],
     ),
+    ("sctp", STRUCTURED_SCTP_OPTIONS),
 ];
 
 /// Look up a plain kernel option by its public level and name.
@@ -599,6 +682,9 @@ pub(super) fn supported_option_names(level: &str) -> Vec<&'static str> {
         .find(|(candidate, _)| *candidate == level)
     {
         names.extend_from_slice(structured);
+    }
+    if level == "sctp" {
+        names.retain(|name| *name != "peer_addr_params");
     }
     names.sort_unstable();
     names

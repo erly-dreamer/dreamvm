@@ -256,6 +256,9 @@ pub(super) fn selected_option_level(
         Some(atom) if atom.as_str() == "socket" => {
             Ok(SelectedOptionLevel::Native(libc::SOL_SOCKET))
         }
+        Some(atom) if atom.as_str() == "sctp" => {
+            Ok(SelectedOptionLevel::Native(crate::sctp_sys::IPPROTO_SCTP))
+        }
         Some(_) => Err(ExceptionSpec::Badarg),
         None => Ok(match selected_socket_option_number(args, 1)? {
             Some(level) => SelectedOptionLevel::Native(level),
@@ -395,6 +398,9 @@ pub(super) fn selected_plain_get<'call>(
     let Some(option) = selected_plain_option(level, number) else {
         return selected_structured_get(call, args, slot, level, number);
     };
+    if option.access == OptAccess::WriteOnly {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
     let value = match option.shape {
         OptShape::Str { max, strip_nul } => {
             let size = if strip_nul { max } else { max + 1 };
@@ -528,11 +534,15 @@ pub(super) fn selected_structured_option(
     level: i32,
     number: i32,
 ) -> Option<(&'static str, &'static str)> {
+    if level == crate::sctp_sys::IPPROTO_SCTP && number == crate::sctp_sys::SCTP_RTOINFO {
+        return None;
+    }
     STRUCTURED_OPTIONS.iter().find_map(|(name, options)| {
         let native_level = match *name {
             "socket" => libc::SOL_SOCKET,
             "ip" => libc::IPPROTO_IP,
             "ipv6" => libc::IPPROTO_IPV6,
+            "sctp" => crate::sctp_sys::IPPROTO_SCTP,
             _ => return None,
         };
         if native_level != level {
@@ -562,6 +572,929 @@ pub(super) fn selected_option_int(fd: i32, level: i32, number: i32) -> io::Resul
     Ok(i32::from_ne_bytes(bytes))
 }
 
+fn sockaddr_to_storage_bytes(sa: &socket2::SockAddr) -> [u8; 128] {
+    let mut out = [0u8; 128];
+    if let Some(socket_addr) = sa.as_socket() {
+        let (bytes, _) = crate::sctp_sys::sockaddr_to_bytes(&socket_addr);
+        bytes
+    } else {
+        out[0..2].copy_from_slice(&(libc::AF_UNSPEC as u16).to_ne_bytes());
+        out
+    }
+}
+
+fn encode_sctp_sockaddr<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    if bytes.len() < 2 {
+        let addr = builder.binary(bytes.to_vec())?;
+        let family = builder.atom(Atom::known("unspec"))?;
+        return builder
+            .ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)]);
+    }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    match i32::from(family) {
+        libc::AF_INET if bytes.len() >= 8 => {
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let a = builder.small(i64::from(bytes[4]))?;
+            let b = builder.small(i64::from(bytes[5]))?;
+            let c = builder.small(i64::from(bytes[6]))?;
+            let d = builder.small(i64::from(bytes[7]))?;
+            let addr = builder.tuple(&[a, b, c, d])?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let port = builder.small(i64::from(port))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("port"), port),
+            ])
+        }
+        libc::AF_INET6 if bytes.len() >= 28 => {
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let flowinfo = u32::from_ne_bytes(bytes[4..8].try_into().expect("checked sockaddr"));
+            let mut addr_parts = Vec::with_capacity(8);
+            for i in 0..8 {
+                let part = u16::from_be_bytes([bytes[8 + i * 2], bytes[8 + i * 2 + 1]]);
+                addr_parts.push(builder.small(i64::from(part))?);
+            }
+            let addr = builder.tuple(&addr_parts)?;
+            let scope_id = u32::from_ne_bytes(bytes[24..28].try_into().expect("checked sockaddr"));
+            let family = builder.atom(Atom::known("inet6"))?;
+            let flowinfo = builder.unsigned_integer(u64::from(flowinfo))?;
+            let port = builder.small(i64::from(port))?;
+            let scope_id = builder.unsigned_integer(u64::from(scope_id))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("flowinfo"), flowinfo),
+                (Atom::known("port"), port),
+                (Atom::known("scope_id"), scope_id),
+            ])
+        }
+        _ => {
+            let family_atom = if i32::from(family) == libc::AF_UNSPEC {
+                builder.atom(Atom::known("unspec"))?
+            } else {
+                builder.small(i64::from(family))?
+            };
+            let addr = builder.binary(bytes[2..].to_vec())?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family_atom),
+            ])
+        }
+    }
+}
+
+fn encode_sctp_spinfo_state<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    state: i32,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match state {
+        0 => builder.atom(Atom::known("inactive")),
+        1 => builder.atom(Atom::known("potentially_failed")),
+        2 => builder.atom(Atom::known("active")),
+        3 => builder.atom(Atom::known("unconfirmed")),
+        0xffff => builder.atom(Atom::known("unknown")),
+        other => builder.signed_integer(i64::from(other)),
+    }
+}
+
+fn encode_sctp_sstat_state<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    state: i32,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match state {
+        0 => builder.atom(Atom::known("empty")),
+        1 => builder.atom(Atom::known("closed")),
+        2 => builder.atom(Atom::known("cookie_wait")),
+        3 => builder.atom(Atom::known("cookie_echoed")),
+        4 => builder.atom(Atom::known("established")),
+        5 => builder.atom(Atom::known("shutdown_pending")),
+        6 => builder.atom(Atom::known("shutdown_sent")),
+        7 => builder.atom(Atom::known("shutdown_received")),
+        8 => builder.atom(Atom::known("shutdown_ack_sent")),
+        other => builder.signed_integer(i64::from(other)),
+    }
+}
+
+fn encode_sctp_assoc_id<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    assoc_id: i32,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    if assoc_id >= 0 {
+        builder.small(i64::from(assoc_id))
+    } else {
+        builder.unsigned_integer(assoc_id as u32 as u64)
+    }
+}
+
+fn encode_sctp_paddrinfo<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    info: &crate::sctp_sys::SctpPaddrInfo,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let esock_name = builder.atom(Atom::known("sctp_paddrinfo"))?;
+    let address = encode_sctp_sockaddr(builder, &info.address)?;
+    let assoc_id = encode_sctp_assoc_id(builder, info.assoc_id)?;
+    let cwnd = builder.unsigned_integer(u64::from(info.cwnd))?;
+    let mtu = builder.unsigned_integer(u64::from(info.mtu))?;
+    let rto = builder.unsigned_integer(u64::from(info.rto))?;
+    let srtt = builder.unsigned_integer(u64::from(info.srtt))?;
+    let state = encode_sctp_spinfo_state(builder, info.state)?;
+    builder.ordered_atom_map(&[
+        (Atom::known("$esock_name"), esock_name),
+        (Atom::known("address"), address),
+        (Atom::known("assoc_id"), assoc_id),
+        (Atom::known("cwnd"), cwnd),
+        (Atom::known("mtu"), mtu),
+        (Atom::known("rto"), rto),
+        (Atom::known("srtt"), srtt),
+        (Atom::known("state"), state),
+    ])
+}
+
+fn encode_sctp_send_recv_info_flags<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    flags: u16,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    if (flags & crate::sctp_sys::SCTP_EOF) != 0 {
+        let eof = builder.atom(Atom::known("eof"))?;
+        list = builder.cons(eof, list)?;
+    }
+    if (flags & crate::sctp_sys::SCTP_ABORT) != 0 {
+        let abort = builder.atom(Atom::known("abort"))?;
+        list = builder.cons(abort, list)?;
+    }
+    if (flags & crate::sctp_sys::SCTP_ADDR_OVER) != 0 {
+        let addr_over = builder.atom(Atom::known("addr_over"))?;
+        list = builder.cons(addr_over, list)?;
+    }
+    if (flags & crate::sctp_sys::SCTP_UNORDERED) != 0 {
+        let unordered = builder.atom(Atom::known("unordered"))?;
+        list = builder.cons(unordered, list)?;
+    }
+    Ok(list)
+}
+
+fn decode_sctp_addr_from_map(value: TermRef<'_>) -> Result<Option<[u8; 128]>, ExceptionSpec> {
+    let projected_address = match value.socket_message_address() {
+        Ok(dreamvm_term::LexicalSocketField::Value(address)) => address,
+        Ok(_) => return Ok(None),
+        Err(RegionSetTermProjectionRejection::Allocation) => {
+            return Err(ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return Err(ExceptionSpec::RustPanic),
+    };
+    let address = match transfer::selected_sendmsg_address(projected_address) {
+        Ok(Some(address)) => address,
+        Ok(None) => return Ok(None),
+        Err(exception) => return Err(exception),
+    };
+    Ok(Some(sockaddr_to_storage_bytes(&address)))
+}
+
+fn get_map_uint(value: TermRef<'_>, key: &'static str) -> Result<Option<u32>, ExceptionSpec> {
+    let scalar = value
+        .atom_map_scalar(&Atom::known(key), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    let Some((None, Some(val))) = scalar else {
+        return Ok(None);
+    };
+    if (0..=u32::MAX as i64).contains(&val) {
+        Ok(Some(val as u32))
+    } else {
+        Ok(None)
+    }
+}
+
+fn get_map_u16(value: TermRef<'_>, key: &'static str) -> Result<Option<u16>, ExceptionSpec> {
+    match get_map_uint(value, key)? {
+        Some(val) if val <= u16::MAX as u32 => Ok(Some(val as u16)),
+        _ => Ok(None),
+    }
+}
+
+fn get_map_assoc_id(value: TermRef<'_>, key: &'static str) -> Result<Option<i32>, ExceptionSpec> {
+    let scalar = value
+        .atom_map_scalar(&Atom::known(key), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    let Some((None, Some(val))) = scalar else {
+        return Ok(None);
+    };
+    if val >= i32::MIN as i64 && val <= u32::MAX as i64 {
+        Ok(Some(val as u32 as i32))
+    } else {
+        Ok(None)
+    }
+}
+
+fn get_map_sctp_flags(value: TermRef<'_>) -> Result<Option<u16>, ExceptionSpec> {
+    if let Some(int_val) = get_map_u16(value, "flags")? {
+        return Ok(Some(int_val));
+    }
+    let mut flags: u16 = 0;
+    let mut invalid = false;
+    let visit_res = value
+        .visit_atom_map_list(&Atom::known("flags"), 0, |item| match item {
+            LexicalBoundedMapField::Atom(atom) if atom.as_str() == "unordered" => {
+                flags |= crate::sctp_sys::SCTP_UNORDERED;
+                true
+            }
+            LexicalBoundedMapField::Atom(atom) if atom.as_str() == "addr_over" => {
+                flags |= crate::sctp_sys::SCTP_ADDR_OVER;
+                true
+            }
+            LexicalBoundedMapField::Atom(atom) if atom.as_str() == "abort" => {
+                flags |= crate::sctp_sys::SCTP_ABORT;
+                true
+            }
+            LexicalBoundedMapField::Atom(atom) if atom.as_str() == "eof" => {
+                flags |= crate::sctp_sys::SCTP_EOF;
+                true
+            }
+            _ => {
+                invalid = true;
+                false
+            }
+        })
+        .map_err(selected_option_projection_failure)?;
+    match visit_res {
+        Some(RegionSetListVisit::Proper { .. }) if !invalid => Ok(Some(flags)),
+        _ => Ok(None),
+    }
+}
+
+fn get_map_bool_default(
+    value: TermRef<'_>,
+    key: &'static str,
+    default: bool,
+) -> Result<Option<bool>, ExceptionSpec> {
+    let scalar = value
+        .atom_map_scalar(&Atom::known(key), usize::MAX)
+        .map_err(selected_option_projection_failure)?;
+    match scalar {
+        Some((Some(atom), None)) => {
+            if atom.as_str() == "true" {
+                Ok(Some(true))
+            } else if atom.as_str() == "false" {
+                Ok(Some(false))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(_) => Ok(None),
+        None => Ok(Some(default)),
+    }
+}
+
+pub(super) fn selected_sctp_structured_get<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: &Slot,
+    number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    drop(state);
+
+    match number {
+        crate::sctp_sys::SCTP_ADAPTATION_LAYER => {
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::SetAdaptation>()];
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::SetAdaptation>(&bytes)
+            else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let esock_name = builder.atom(Atom::known("sctp_adaptation_layer"))?;
+                let indication = builder.unsigned_integer(u64::from(val.adaptation_ind))?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("$esock_name"), esock_name),
+                    (Atom::known("indication"), indication),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_ASSOCINFO => {
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::AssocParams>()];
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::AssocParams>(&bytes) else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let esock_name = builder.atom(Atom::known("sctp_associnfo"))?;
+                let asocmaxrxt = builder.unsigned_integer(u64::from(val.asocmaxrxt))?;
+                let assoc_id = encode_sctp_assoc_id(builder, val.assoc_id)?;
+                let cookie_life = builder.unsigned_integer(u64::from(val.cookie_life))?;
+                let local_rwnd = builder.unsigned_integer(u64::from(val.local_rwnd))?;
+                let number_peer_destinations =
+                    builder.unsigned_integer(u64::from(val.number_peer_destinations))?;
+                let peer_rwnd = builder.unsigned_integer(u64::from(val.peer_rwnd))?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("$esock_name"), esock_name),
+                    (Atom::known("asocmaxrxt"), asocmaxrxt),
+                    (Atom::known("assoc_id"), assoc_id),
+                    (Atom::known("cookie_life"), cookie_life),
+                    (Atom::known("local_rwnd"), local_rwnd),
+                    (
+                        Atom::known("number_peer_destinations"),
+                        number_peer_destinations,
+                    ),
+                    (Atom::known("peer_rwnd"), peer_rwnd),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_DEFAULT_SEND_PARAM => {
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::SndRcvInfo>()];
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::SndRcvInfo>(&bytes) else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let esock_name = builder.atom(Atom::known("sctp_send_recv_info"))?;
+                let assoc_id = encode_sctp_assoc_id(builder, val.assoc_id)?;
+                let context = builder.unsigned_integer(u64::from(val.context))?;
+                let cum_tsn = builder.unsigned_integer(u64::from(val.cumtsn))?;
+                let flags = encode_sctp_send_recv_info_flags(builder, val.flags)?;
+                let ppid = builder.unsigned_integer(u64::from(val.ppid))?;
+                let ssn = builder.unsigned_integer(u64::from(val.ssn))?;
+                let stream = builder.unsigned_integer(u64::from(val.stream))?;
+                let time_to_live = builder.unsigned_integer(u64::from(val.timetolive))?;
+                let tsn = builder.unsigned_integer(u64::from(val.tsn))?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("$esock_name"), esock_name),
+                    (Atom::known("assoc_id"), assoc_id),
+                    (Atom::known("context"), context),
+                    (Atom::known("cum_tsn"), cum_tsn),
+                    (Atom::known("flags"), flags),
+                    (Atom::known("ppid"), ppid),
+                    (Atom::known("ssn"), ssn),
+                    (Atom::known("stream"), stream),
+                    (Atom::known("time_to_live"), time_to_live),
+                    (Atom::known("tsn"), tsn),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_GET_ASSOC_STATS => {
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::SctpAssocStats>()];
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::SctpAssocStats>(&bytes)
+            else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let esock_name = builder.atom(Atom::known("sctp_assoc_stats"))?;
+                let assoc_id = encode_sctp_assoc_id(builder, val.assoc_id)?;
+                let gap_ack_recv = builder.unsigned_integer(val.gapcnt)?;
+                let in_ctrl_chunks = builder.unsigned_integer(val.ictrlchunks)?;
+                let in_dup_chunks = builder.unsigned_integer(val.idupchunks)?;
+                let in_ordered_chunks = builder.unsigned_integer(val.iodchunks)?;
+                let in_packets = builder.unsigned_integer(val.ipackets)?;
+                let in_sacks = builder.unsigned_integer(val.isacks)?;
+                let in_unordered_chunks = builder.unsigned_integer(val.iuodchunks)?;
+                let max_rto = builder.unsigned_integer(val.maxrto)?;
+                let max_rto_addr = encode_sctp_sockaddr(builder, &val.obs_rto_ipaddr)?;
+                let out_ctrl_chunks = builder.unsigned_integer(val.octrlchunks)?;
+                let out_of_seq_tsns = builder.unsigned_integer(val.outofseqtsns)?;
+                let out_ordered_chunks = builder.unsigned_integer(val.oodchunks)?;
+                let out_packets = builder.unsigned_integer(val.opackets)?;
+                let out_sacks = builder.unsigned_integer(val.osacks)?;
+                let out_unordered_chunks = builder.unsigned_integer(val.ouodchunks)?;
+                let rtx_chunks = builder.unsigned_integer(val.rtxchunks)?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("$esock_name"), esock_name),
+                    (Atom::known("assoc_id"), assoc_id),
+                    (Atom::known("gap_ack_recv"), gap_ack_recv),
+                    (Atom::known("in_ctrl_chunks"), in_ctrl_chunks),
+                    (Atom::known("in_dup_chunks"), in_dup_chunks),
+                    (Atom::known("in_ordered_chunks"), in_ordered_chunks),
+                    (Atom::known("in_packets"), in_packets),
+                    (Atom::known("in_sacks"), in_sacks),
+                    (Atom::known("in_unordered_chunks"), in_unordered_chunks),
+                    (Atom::known("max_rto"), max_rto),
+                    (Atom::known("max_rto_addr"), max_rto_addr),
+                    (Atom::known("out_ctrl_chunks"), out_ctrl_chunks),
+                    (Atom::known("out_of_seq_tsns"), out_of_seq_tsns),
+                    (Atom::known("out_ordered_chunks"), out_ordered_chunks),
+                    (Atom::known("out_packets"), out_packets),
+                    (Atom::known("out_sacks"), out_sacks),
+                    (Atom::known("out_unordered_chunks"), out_unordered_chunks),
+                    (Atom::known("rtx_chunks"), rtx_chunks),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_GET_PEER_ADDR_INFO => {
+            if args.len() < 5 {
+                return selected_socket_raise(call, ExceptionSpec::Badarg);
+            }
+            let (assoc_id, addr_bytes) = match args.with_term_ref(
+                4,
+                |eval| -> Result<Option<(i32, [u8; 128])>, ExceptionSpec> {
+                    if !matches!(
+                        eval.class().map_err(selected_option_projection_failure)?,
+                        dreamvm_term::LexicalTermClass::Map { .. }
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(assoc_id) = get_map_assoc_id(eval, "assoc_id")? else {
+                        return Ok(None);
+                    };
+                    let Some(addr) = decode_sctp_addr_from_map(eval)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some((assoc_id, addr)))
+                },
+            ) {
+                Ok(Ok(Some(pair))) => pair,
+                Ok(Ok(None)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+                Ok(Err(exception)) => return selected_socket_raise(call, exception),
+                Err(BifArgAccessRejection::Projection(
+                    RegionSetTermProjectionRejection::Allocation,
+                )) => {
+                    return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+                }
+                Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+            };
+            let val = crate::sctp_sys::SctpPaddrInfo {
+                assoc_id,
+                address: addr_bytes,
+                ..Default::default()
+            };
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::SctpPaddrInfo>()];
+            bytes.copy_from_slice(crate::sctp_sys::as_bytes(&val));
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::SctpPaddrInfo>(&bytes)
+            else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let map = encode_sctp_paddrinfo(builder, &val)?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_INITMSG => {
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::InitMsg>()];
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::InitMsg>(&bytes) else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let max_attempts = builder.unsigned_integer(u64::from(val.max_attempts))?;
+                let max_init_timeo = builder.unsigned_integer(u64::from(val.max_init_timeo))?;
+                let max_instreams = builder.unsigned_integer(u64::from(val.max_instreams))?;
+                let num_outstreams = builder.unsigned_integer(u64::from(val.num_ostreams))?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("max_attempts"), max_attempts),
+                    (Atom::known("max_init_timeo"), max_init_timeo),
+                    (Atom::known("max_instreams"), max_instreams),
+                    (Atom::known("num_outstreams"), num_outstreams),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        crate::sctp_sys::SCTP_STATUS => {
+            let assoc_id = if args.len() >= 5 {
+                match args.with_term_ref(4, |eval| -> Result<Option<i32>, ExceptionSpec> {
+                    if eval
+                        .as_atom()
+                        .map_err(selected_option_projection_failure)?
+                        .is_some_and(|a| a.as_str() == "undefined")
+                    {
+                        return Ok(Some(0));
+                    }
+                    if !matches!(
+                        eval.class().map_err(selected_option_projection_failure)?,
+                        dreamvm_term::LexicalTermClass::Map { .. }
+                    ) {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    match get_map_assoc_id(eval, "assoc_id")? {
+                        Some(id) => Ok(Some(id)),
+                        None => Err(ExceptionSpec::Badarg),
+                    }
+                }) {
+                    Ok(Ok(Some(id))) => id,
+                    Ok(Ok(None)) => 0,
+                    Ok(Err(exception)) => return selected_socket_raise(call, exception),
+                    Err(BifArgAccessRejection::Projection(
+                        RegionSetTermProjectionRejection::Allocation,
+                    )) => {
+                        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+                    }
+                    Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+                }
+            } else {
+                0
+            };
+            let val = crate::sctp_sys::SctpStatus {
+                assoc_id,
+                ..Default::default()
+            };
+            let mut bytes = [0u8; std::mem::size_of::<crate::sctp_sys::SctpStatus>()];
+            bytes.copy_from_slice(crate::sctp_sys::as_bytes(&val));
+            if let Err(error) = crate::raw_sockopt::raw_getsockopt_into_ordinal(
+                slot.primary_fd,
+                crate::sctp_sys::IPPROTO_SCTP,
+                number,
+                &mut bytes,
+            ) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let Some(val) = crate::sctp_sys::decode::<crate::sctp_sys::SctpStatus>(&bytes) else {
+                return selected_socket_raise(call, ExceptionSpec::RustPanic);
+            };
+            call.return_built(args, &[], move |builder| {
+                let esock_name = builder.atom(Atom::known("sctp_status"))?;
+                let assoc_id = encode_sctp_assoc_id(builder, val.assoc_id)?;
+                let fragmentation_point =
+                    builder.unsigned_integer(u64::from(val.fragmentation_point))?;
+                let in_streams = builder.unsigned_integer(u64::from(val.instrms))?;
+                let out_streams = builder.unsigned_integer(u64::from(val.outstrms))?;
+                let pending_data = builder.unsigned_integer(u64::from(val.penddata))?;
+                let primary = encode_sctp_paddrinfo(builder, &val.primary)?;
+                let rwnd = builder.unsigned_integer(u64::from(val.rwnd))?;
+                let state = encode_sctp_sstat_state(builder, val.state)?;
+                let unacked_data = builder.unsigned_integer(u64::from(val.unackdata))?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("$esock_name"), esock_name),
+                    (Atom::known("assoc_id"), assoc_id),
+                    (Atom::known("fragmentation_point"), fragmentation_point),
+                    (Atom::known("in_streams"), in_streams),
+                    (Atom::known("out_streams"), out_streams),
+                    (Atom::known("pending_data"), pending_data),
+                    (Atom::known("primary"), primary),
+                    (Atom::known("rwnd"), rwnd),
+                    (Atom::known("state"), state),
+                    (Atom::known("unacked_data"), unacked_data),
+                ])?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let tuple = builder.tuple(&[ok, map])?;
+                builder.select(tuple)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+        }
+        _ => selected_open_result(call, args, "invalid", "socket_option"),
+    }
+}
+
+pub(super) fn selected_sctp_structured_set<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: Arc<Slot>,
+    number: i32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    if matches!(
+        number,
+        crate::sctp_sys::SCTP_STATUS
+            | crate::sctp_sys::SCTP_GET_ASSOC_STATS
+            | crate::sctp_sys::SCTP_GET_PEER_ADDR_INFO
+            | crate::sctp_sys::SCTP_RTOINFO
+            | crate::sctp_sys::SCTP_PEER_ADDR_PARAMS
+    ) {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
+
+    let result = args.with_term_ref(
+        3,
+        |value| -> Result<Option<socket_setopt_host_selected::HostSetOption>, ExceptionSpec> {
+            if !matches!(
+                value.class().map_err(selected_option_projection_failure)?,
+                dreamvm_term::LexicalTermClass::Map { .. }
+            ) {
+                return Ok(None);
+            }
+            let level = crate::sctp_sys::IPPROTO_SCTP;
+            match number {
+                crate::sctp_sys::SCTP_ADAPTATION_LAYER => {
+                    let Some(indication) = get_map_uint(value, "indication")? else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::SetAdaptation {
+                        adaptation_ind: indication,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_ASSOCINFO => {
+                    let Some(assoc_id) = get_map_assoc_id(value, "assoc_id")? else {
+                        return Ok(None);
+                    };
+                    let Some(asocmaxrxt) = get_map_u16(value, "asocmaxrxt")? else {
+                        return Ok(None);
+                    };
+                    let Some(number_peer_destinations) =
+                        get_map_u16(value, "number_peer_destinations")?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(peer_rwnd) = get_map_uint(value, "peer_rwnd")? else {
+                        return Ok(None);
+                    };
+                    let Some(local_rwnd) = get_map_uint(value, "local_rwnd")? else {
+                        return Ok(None);
+                    };
+                    let Some(cookie_life) = get_map_uint(value, "cookie_life")? else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::AssocParams {
+                        assoc_id,
+                        asocmaxrxt,
+                        number_peer_destinations,
+                        peer_rwnd,
+                        local_rwnd,
+                        cookie_life,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_DEFAULT_SEND_PARAM => {
+                    let Some(stream) = get_map_u16(value, "stream")? else {
+                        return Ok(None);
+                    };
+                    let Some(flags) = get_map_sctp_flags(value)? else {
+                        return Ok(None);
+                    };
+                    let Some(ppid) = get_map_uint(value, "ppid")? else {
+                        return Ok(None);
+                    };
+                    let Some(context) = get_map_uint(value, "context")? else {
+                        return Ok(None);
+                    };
+                    let Some(time_to_live) = get_map_uint(value, "time_to_live")? else {
+                        return Ok(None);
+                    };
+                    let assoc_id: i32 = match value
+                        .atom_map_scalar(&Atom::known("assoc_id"), usize::MAX)
+                        .map_err(selected_option_projection_failure)?
+                    {
+                        None => 0,
+                        Some((Some(atom), None)) if atom.as_str() == "undefined" => 0,
+                        Some((None, Some(val)))
+                            if (i32::MIN as i64..=u32::MAX as i64).contains(&val) =>
+                        {
+                            val as u32 as i32
+                        }
+                        _ => return Ok(None),
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::SndRcvInfo {
+                        stream,
+                        ssn: 0,
+                        flags,
+                        pad: 0,
+                        ppid,
+                        context,
+                        timetolive: time_to_live,
+                        tsn: 0,
+                        cumtsn: 0,
+                        assoc_id,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_EVENTS => {
+                    let Some(data_io) = get_map_bool_default(value, "data_io", true)? else {
+                        return Ok(None);
+                    };
+                    let Some(association) = get_map_bool_default(value, "association", true)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(address) = get_map_bool_default(value, "address", true)? else {
+                        return Ok(None);
+                    };
+                    let Some(send_failure) = get_map_bool_default(value, "send_failure", true)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(peer_error) = get_map_bool_default(value, "peer_error", true)? else {
+                        return Ok(None);
+                    };
+                    let Some(shutdown) = get_map_bool_default(value, "shutdown", true)? else {
+                        return Ok(None);
+                    };
+                    let Some(partial_delivery) =
+                        get_map_bool_default(value, "partial_delivery", true)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(adaptation_layer) =
+                        get_map_bool_default(value, "adaptation_layer", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(_authentication) =
+                        get_map_bool_default(value, "authentication", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(_sender_dry) = get_map_bool_default(value, "sender_dry", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(_stream_reset) = get_map_bool_default(value, "stream_reset", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(_assoc_reset) = get_map_bool_default(value, "assoc_reset", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(_stream_change) = get_map_bool_default(value, "stream_change", false)?
+                    else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::EventSubscribe {
+                        data_io: if data_io { 1 } else { 0 },
+                        association: if association { 1 } else { 0 },
+                        address: if address { 1 } else { 0 },
+                        send_failure: if send_failure { 1 } else { 0 },
+                        peer_error: if peer_error { 1 } else { 0 },
+                        shutdown: if shutdown { 1 } else { 0 },
+                        partial_delivery: if partial_delivery { 1 } else { 0 },
+                        adaptation_layer: if adaptation_layer { 1 } else { 0 },
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_INITMSG => {
+                    let Some(num_outstreams) = get_map_u16(value, "num_outstreams")? else {
+                        return Ok(None);
+                    };
+                    let Some(max_instreams) = get_map_u16(value, "max_instreams")? else {
+                        return Ok(None);
+                    };
+                    let Some(max_attempts) = get_map_u16(value, "max_attempts")? else {
+                        return Ok(None);
+                    };
+                    let Some(max_init_timeo) = get_map_u16(value, "max_init_timeo")? else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::InitMsg {
+                        num_ostreams: num_outstreams,
+                        max_instreams,
+                        max_attempts,
+                        max_init_timeo,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_PRIMARY_ADDR => {
+                    let Some(assoc_id) = get_map_assoc_id(value, "assoc_id")? else {
+                        return Ok(None);
+                    };
+                    let Some(addr_bytes) = decode_sctp_addr_from_map(value)? else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::SctpPrim {
+                        assoc_id,
+                        addr: addr_bytes,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                crate::sctp_sys::SCTP_SET_PEER_PRIMARY_ADDR => {
+                    let Some(assoc_id) = get_map_assoc_id(value, "assoc_id")? else {
+                        return Ok(None);
+                    };
+                    let Some(addr_bytes) = decode_sctp_addr_from_map(value)? else {
+                        return Ok(None);
+                    };
+                    let payload = crate::sctp_sys::as_bytes(&crate::sctp_sys::SctpSetPeerPrim {
+                        assoc_id,
+                        addr: addr_bytes,
+                    })
+                    .to_vec();
+                    Ok(Some(socket_setopt_host_selected::HostSetOption::Raw {
+                        level,
+                        number,
+                        payload,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        },
+    );
+    drop(state);
+    match result {
+        Ok(Ok(Some(operation))) => socket_setopt_host_selected::start(slot, operation),
+        Ok(Ok(None)) => selected_open_result(call, args, "invalid", "value"),
+        Ok(Err(exception)) => selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_socket_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Err(_) => selected_socket_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
 pub(super) fn selected_structured_get<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -572,6 +1505,9 @@ pub(super) fn selected_structured_get<'call>(
     let Some(kind) = selected_structured_option(level, number) else {
         return selected_open_result(call, args, "invalid", "socket_option");
     };
+    if kind.0 == "sctp" {
+        return selected_sctp_structured_get(call, args, slot, number);
+    }
     #[cfg(target_os = "linux")]
     if kind == ("ip", "pktoptions") {
         return selected_pktoptions_get(call, args, slot, level, number);
@@ -1585,6 +2521,9 @@ pub(super) fn selected_structured_set<'call>(
     let Some(kind) = selected_structured_option(level, number) else {
         return selected_open_result(call, args, "invalid", "socket_option");
     };
+    if kind.0 == "sctp" {
+        return selected_sctp_structured_set(call, args, slot, number);
+    }
     if !matches!(
         kind,
         ("socket", "linger")
@@ -1955,7 +2894,7 @@ pub(super) fn selected_plain_set<'call>(
     let Some(option) = selected_plain_option(level, number) else {
         return selected_structured_set(call, args, slot, level, number);
     };
-    if option.access != OptAccess::ReadWrite {
+    if option.access == OptAccess::ReadOnly {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
     let state = slot.state.lock().expect("socket slot poisoned");

@@ -1799,18 +1799,18 @@ claims that the behavior is permanently out of scope.
   `IP_MSFILTER`, and `IP_MULTICAST_IF` on the live descriptor, so a request
   the host refuses reports its errno rather than a structured error, and a
   value that does not decode reports the structured error before any syscall.
-  The modern `{sctp, ...}` option level is the one the modern host still
-  refuses outright, answering `{error, {invalid, {socket_option, _}}}` for
-  every name and reporting nothing from `socket:supports(options)`. The pinned
-  OTP answers identically, because it was built without `HAVE_SCTP` and so
-  never registers `optLevelSCTP`. `socket:is_supported(sctp)` is `false` there
-  even though `socket:open(inet, seqpacket, sctp)` succeeds, since the kernel
-  has SCTP and the NIF's option tables do not. There is therefore no
-  oracle for that level on the pinned toolchain, and hosting it would mean
-  writing behaviour the differential cannot check; it stays refused until the
-  reference build can answer for it. `socket:supports(options)` also omits the
-  names the pinned OTP itself reports as unsupported, so its list is shorter
-  than OTP's while agreeing exactly on the set both report as supported.
+  The modern `{sctp, ...}` option level is hosted with table-driven plain options
+  (`nodelay`, `autoclose`, `disable_fragments`, `i_want_mapped_v4_addr`, `maxseg`)
+  and structured option codecs (`initmsg`, `events`, `adaptation_layer`,
+  `default_send_param`, `associnfo`, `status`, `get_assoc_stats`,
+  `get_peer_addr_info`, `primary_addr`, `set_peer_primary_addr`), matching OTP
+  29.0.5 behavior across live SCTP, closed, and non-SCTP descriptors.
+  `socket:supports(options, sctp)` advertises the complete 32-option set with
+  exact parity, matching OTP's 16 supported and 16 unsupported options (accounting
+  for the `rtoinfo` numeric-0 collision and deduplicating `peer_addr_params`).
+  `socket:supports(options)` also omits the names the pinned OTP itself reports as
+  unsupported, so its list is shorter than OTP's while agreeing exactly on the set
+  both report as supported.
 - A well-formed `sockaddr()` naming `unspec` or an integer native family
   reaches the host as a raw `struct sockaddr` on OTP, which then reports the
   syscall's result. DREAM models neither family and answers

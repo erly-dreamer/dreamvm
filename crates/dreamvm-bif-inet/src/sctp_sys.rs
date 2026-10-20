@@ -78,6 +78,8 @@ pub const SCTP_STATUS: i32 = 14;
 pub const SCTP_GET_PEER_ADDR_INFO: i32 = 15;
 /// `SCTP_DELAYED_ACK_TIME` -- delayed SACK interval.
 pub const SCTP_DELAYED_ACK_TIME: i32 = 16;
+/// `SCTP_GET_ASSOC_STATS` -- association statistics.
+pub const SCTP_GET_ASSOC_STATS: i32 = 112;
 
 /// `SCTP_SOCKOPT_CONNECTX` -- legacy connectx fallback.
 pub const SCTP_SOCKOPT_CONNECTX: i32 = 110;
@@ -146,7 +148,7 @@ pub const SCTP_ADAPTATION_INDICATION: u16 = 32775;
 /// (each encoded `Pod` asserts its size equals the sum of its fields), so every
 /// byte of its representation is initialised and its layout equals the
 /// kernel's.
-fn as_bytes<T: Pod>(value: &T) -> &[u8] {
+pub fn as_bytes<T: Pod>(value: &T) -> &[u8] {
     // SAFETY: `T: Pod` restricts this to `#[repr(C)]` integer aggregates, whose
     // representation is fully initialised for `size_of::<T>()` bytes. The
     // borrow of `value` bounds the slice's lifetime.
@@ -495,6 +497,58 @@ pub struct SctpStatus {
 }
 unsafe impl Pod for SctpStatus {}
 const _: () = assert!(size_of::<SctpStatus>() == 176);
+
+/// `struct sctp_assoc_stats` -- `SCTP_GET_ASSOC_STATS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpAssocStats {
+    pub assoc_id: i32,
+    pub pad: u32,
+    pub obs_rto_ipaddr: [u8; 128],
+    pub maxrto: u64,
+    pub isacks: u64,
+    pub osacks: u64,
+    pub opackets: u64,
+    pub ipackets: u64,
+    pub rtxchunks: u64,
+    pub outofseqtsns: u64,
+    pub idupchunks: u64,
+    pub gapcnt: u64,
+    pub ouodchunks: u64,
+    pub iuodchunks: u64,
+    pub oodchunks: u64,
+    pub iodchunks: u64,
+    pub octrlchunks: u64,
+    pub ictrlchunks: u64,
+}
+
+unsafe impl Pod for SctpAssocStats {}
+const _: () = assert!(size_of::<SctpAssocStats>() == 256);
+
+impl Default for SctpAssocStats {
+    fn default() -> Self {
+        Self {
+            assoc_id: 0,
+            pad: 0,
+            obs_rto_ipaddr: [0u8; 128],
+            maxrto: 0,
+            isacks: 0,
+            osacks: 0,
+            opackets: 0,
+            ipackets: 0,
+            rtxchunks: 0,
+            outofseqtsns: 0,
+            idupchunks: 0,
+            gapcnt: 0,
+            ouodchunks: 0,
+            iuodchunks: 0,
+            oodchunks: 0,
+            iodchunks: 0,
+            octrlchunks: 0,
+            ictrlchunks: 0,
+        }
+    }
+}
 
 /// `struct sctp_assoc_change`, the association notification body.
 #[repr(C)]
@@ -1030,6 +1084,7 @@ mod tests {
         assert_eq!(size_of::<SctpPaddrParams>(), 156);
         assert_eq!(size_of::<SctpPaddrInfo>(), 152);
         assert_eq!(size_of::<SctpStatus>(), 176);
+        assert_eq!(size_of::<SctpAssocStats>(), 256);
     }
 
     #[test]

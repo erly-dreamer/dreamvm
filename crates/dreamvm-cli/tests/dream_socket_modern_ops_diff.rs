@@ -643,3 +643,116 @@ fn dream_socket_modern_multihoming_and_native_ops_match_otp() {
         "DREAM's modern socket multihoming and native ops diverged from OTP 29.0.5"
     );
 }
+
+/// The modern `{sctp, ...}` socket options driver.
+const SCTP_OPTIONS_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    p("supports_options_sctp", fun() -> lists:sort(socket:supports(options, sctp)) end),
+    {ok, S} = socket:open(inet, seqpacket, sctp),
+    p("nodelay_default", fun() -> socket:getopt(S, sctp, nodelay) end),
+    p("nodelay_set_true", fun() -> socket:setopt(S, sctp, nodelay, true) end),
+    p("nodelay_get_true", fun() -> socket:getopt(S, sctp, nodelay) end),
+    p("nodelay_set_false", fun() -> socket:setopt(S, sctp, nodelay, false) end),
+    p("nodelay_set_invalid", fun() -> socket:setopt(S, sctp, nodelay, invalid) end),
+    p("autoclose_get", fun() -> socket:getopt(S, sctp, autoclose) end),
+    p("autoclose_set", fun() -> socket:setopt(S, sctp, autoclose, 10) end),
+    p("autoclose_get_set", fun() -> socket:getopt(S, sctp, autoclose) end),
+    p("autoclose_reset", fun() -> socket:setopt(S, sctp, autoclose, 0) end),
+    p("autoclose_invalid", fun() -> socket:setopt(S, sctp, autoclose, invalid) end),
+    p("disable_fragments_get", fun() -> socket:getopt(S, sctp, disable_fragments) end),
+    p("disable_fragments_set", fun() -> socket:setopt(S, sctp, disable_fragments, true) end),
+    p("disable_fragments_get_set", fun() -> socket:getopt(S, sctp, disable_fragments) end),
+    p("disable_fragments_reset", fun() -> socket:setopt(S, sctp, disable_fragments, false) end),
+    p("i_want_mapped_v4_addr_get", fun() -> socket:getopt(S, sctp, i_want_mapped_v4_addr) end),
+    p("i_want_mapped_v4_addr_set", fun() -> socket:setopt(S, sctp, i_want_mapped_v4_addr, true) end),
+    p("i_want_mapped_v4_addr_reset", fun() -> socket:setopt(S, sctp, i_want_mapped_v4_addr, false) end),
+    p("initmsg_get", fun() -> canon(socket:getopt(S, sctp, initmsg)) end),
+    p("initmsg_set", fun() -> socket:setopt(S, sctp, initmsg, #{num_outstreams => 10, max_instreams => 10, max_attempts => 4, max_init_timeo => 1000}) end),
+    p("initmsg_get_set", fun() -> canon(socket:getopt(S, sctp, initmsg)) end),
+    p("initmsg_invalid_key", fun() -> socket:setopt(S, sctp, initmsg, #{bad => 1}) end),
+    p("initmsg_not_a_map", fun() -> socket:setopt(S, sctp, initmsg, not_a_map) end),
+    p("events_get", fun() -> canon(socket:getopt(S, sctp, events)) end),
+    p("events_set", fun() -> socket:setopt(S, sctp, events, #{data_io => true, association => true, address => false}) end),
+    p("events_get_set", fun() -> canon(socket:getopt(S, sctp, events)) end),
+    p("adaptation_layer_get", fun() -> canon(socket:getopt(S, sctp, adaptation_layer)) end),
+    p("adaptation_layer_set", fun() -> socket:setopt(S, sctp, adaptation_layer, #{indication => 42}) end),
+    p("adaptation_layer_get_set", fun() -> canon(socket:getopt(S, sctp, adaptation_layer)) end),
+    p("default_send_param_get", fun() -> canon(socket:getopt(S, sctp, default_send_param)) end),
+    p("default_send_param_set", fun() -> socket:setopt(S, sctp, default_send_param, #{stream => 1, flags => [], ppid => 123, context => 456, time_to_live => 1000, assoc_id => 0}) end),
+    p("default_send_param_get_set", fun() -> canon(socket:getopt(S, sctp, default_send_param)) end),
+    p("status_set", fun() -> socket:setopt(S, sctp, status, #{}) end),
+    p("status_get", fun() -> socket:getopt(S, sctp, status) end),
+    p("get_assoc_stats_set", fun() -> socket:setopt(S, sctp, get_assoc_stats, #{}) end),
+    p("get_assoc_stats_get", fun() -> socket:getopt(S, sctp, get_assoc_stats) end),
+    p("get_peer_addr_info_set", fun() -> socket:setopt(S, sctp, get_peer_addr_info, #{}) end),
+    p("get_peer_addr_info_get", fun() -> socket:getopt(S, sctp, get_peer_addr_info) end),
+    p("primary_addr_get", fun() -> socket:getopt(S, sctp, primary_addr) end),
+    p("primary_addr_set", fun() -> socket:setopt(S, sctp, primary_addr, #{assoc_id => 0, addr => #{family => inet, addr => loopback, port => 0}}) end),
+    p("set_peer_primary_addr_get", fun() -> socket:getopt(S, sctp, set_peer_primary_addr) end),
+    p("set_peer_primary_addr_set", fun() -> socket:setopt(S, sctp, set_peer_primary_addr, #{assoc_id => 0, addr => #{family => inet, addr => loopback, port => 0}}) end),
+    p("rtoinfo_get", fun() -> socket:getopt(S, sctp, rtoinfo) end),
+    p("rtoinfo_set", fun() -> socket:setopt(S, sctp, rtoinfo, #{}) end),
+    p("peer_addr_params_get", fun() -> socket:getopt(S, sctp, peer_addr_params) end),
+    p("peer_addr_params_set", fun() -> socket:setopt(S, sctp, peer_addr_params, #{}) end),
+    p("bogus_opt_get", fun() -> socket:getopt(S, sctp, bogus_opt) end),
+    p("bogus_opt_set", fun() -> socket:setopt(S, sctp, bogus_opt, 1) end),
+    socket:close(S),
+    p("closed_nodelay_get", fun() -> socket:getopt(S, sctp, nodelay) end),
+    p("closed_nodelay_set", fun() -> socket:setopt(S, sctp, nodelay, true) end),
+    p("closed_initmsg_get", fun() -> socket:getopt(S, sctp, initmsg) end),
+    p("closed_initmsg_set", fun() -> socket:setopt(S, sctp, initmsg, #{num_outstreams => 1, max_instreams => 1, max_attempts => 1, max_init_timeo => 1}) end),
+    p("closed_events_get", fun() -> socket:getopt(S, sctp, events) end),
+    p("closed_events_set", fun() -> socket:setopt(S, sctp, events, #{}) end),
+    p("closed_adaptation_layer_get", fun() -> socket:getopt(S, sctp, adaptation_layer) end),
+    p("closed_adaptation_layer_set", fun() -> socket:setopt(S, sctp, adaptation_layer, #{indication => 1}) end),
+    p("closed_default_send_param_get", fun() -> socket:getopt(S, sctp, default_send_param) end),
+    p("closed_default_send_param_set", fun() -> socket:setopt(S, sctp, default_send_param, #{stream => 0, flags => [], ppid => 0, context => 0, time_to_live => 0}) end),
+    p("closed_status_get", fun() -> socket:getopt(S, sctp, status) end),
+    p("closed_get_assoc_stats_get", fun() -> socket:getopt(S, sctp, get_assoc_stats) end),
+    p("closed_get_peer_addr_info_get", fun() -> socket:getopt(S, sctp, get_peer_addr_info) end),
+    p("closed_primary_addr_set", fun() -> socket:setopt(S, sctp, primary_addr, #{assoc_id => 0, addr => #{family => inet, addr => loopback, port => 0}}) end),
+    p("closed_bogus_opt_get", fun() -> socket:getopt(S, sctp, bogus_opt) end),
+    halt(0).
+
+canon(M) when is_map(M) ->
+    lists:sort([{K, canon(V)} || {K, V} <- maps:to_list(M)]);
+canon(L) when is_list(L) ->
+    [canon(X) || X <- L];
+canon(T) when is_tuple(T) ->
+    list_to_tuple([canon(X) || X <- tuple_to_list(T)]);
+canon(Other) ->
+    Other.
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+"#;
+
+const SCTP_OPTIONS_PROBE_LINES: usize = 63;
+
+/// Modern `socket` SCTP option level (`{sctp, ...}`) produces byte-identical
+/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+#[test]
+fn dream_socket_modern_sctp_options_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = executable_tempfile("socket-sctp-options", ".escript", SCTP_OPTIONS_DRIVER);
+
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        SCTP_OPTIONS_PROBE_LINES,
+        "sanity: OTP 29.0.5 SCTP options driver emitted {} lines (want \
+         {SCTP_OPTIONS_PROBE_LINES}); output:\n{}",
+        otp_lines.len(),
+        otp_lines.join("\n")
+    );
+
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM's modern socket SCTP options diverged from OTP 29.0.5"
+    );
+}
