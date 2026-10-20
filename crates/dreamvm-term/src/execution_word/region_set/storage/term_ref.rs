@@ -2949,10 +2949,13 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Compare two lexical resident roots with BEAM `=:=` semantics.
     ///
+    /// Completes inside this immutable loan without a comparison yield or
+    /// traversal reduction charge.
+    ///
     /// # Errors
     ///
     /// Returns a projection rejection when either resident graph is malformed
-    /// or the bounded semantic workspace cannot be prepared.
+    /// or the fallible comparison stack cannot be reserved.
     pub fn exact_equal(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -2962,10 +2965,13 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Compare one resident root with one activated value using BEAM `=:=`.
     ///
+    /// Completes inside this immutable loan without a comparison yield or
+    /// traversal reduction charge.
+    ///
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
+    /// fallible comparison stack cannot be reserved.
     pub fn exact_equal_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -3655,7 +3661,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             .map_err(map_live_semantic_rejection)
     }
 
-    fn semantic_equal(
+    pub(super) fn semantic_equal(
         &self,
         other: &RegionSetTermRef<'_>,
         relation: SemanticEquality,

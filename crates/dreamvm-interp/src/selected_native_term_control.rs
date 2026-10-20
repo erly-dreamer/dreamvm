@@ -1207,7 +1207,12 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             _ => return Ok(NativeTermControlResult::BeforeInstructionDeopt),
         };
         let result = shared_selected_exact_equality(
-            process, owner.activated_module(), terms, identity_domain, a, b,
+            process,
+            owner.activated_module(),
+            terms,
+            identity_domain,
+            a,
+            b,
         );
         let equal = match result {
             Ok(equal) => equal,

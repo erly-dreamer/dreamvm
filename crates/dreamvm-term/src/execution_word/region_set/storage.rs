@@ -44,8 +44,8 @@ pub use term_build::{
 };
 mod collection;
 mod detach;
-mod inline_exact;
 mod exact_equality;
+mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod lexical_semantic;

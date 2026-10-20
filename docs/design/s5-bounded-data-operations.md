@@ -91,8 +91,9 @@ per list element at about 12.4k instructions each. The ETF row spends 273.3M of
 its 400M per iteration in `=:=`, and the rooted engine charges about 57K
 reductions for an 8,000-element compare where OTP charges none.
 
-OTP: `seqeq_2` is `CMP_EQ` (`erts/emulator/beam/erl_bif_op.c:118-121`), and
-`eq()` is a loop over raw `Eterm`s with a `WSTACK` and an `is_same` pointer
+OTP 29.0.5: `bif.tab:299` maps `=:=` to `seq_2`, which calls `eq()`
+(`erts/emulator/beam/erl_bif_op.c`). `seqeq_2` and `CMP_EQ` implement `==`.
+The exact `eq()` is a loop over raw `Eterm`s with a `WSTACK` and an `is_same` pointer
 short-circuit (`utils.c:1125-1531`). It never yields, allocates only its
 stack, holds no seen-set and charges nothing.
 
@@ -262,13 +263,31 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
 
 ### 3.1 Part A: one non-yielding relation kernel
 
+The implemented first cut is exact equality only: `=:=`, `=/=`,
+`is_eq_exact`, and `is_ne_exact`, including generated term-control callers.
+Its private kernel uses call-local fallible remainder frames under the
+existing source loan. It does not require the proposed native stack,
+scheduler scratch, or fence work. Equivalent equality, ordering, and runtime
+map queries retain their existing consumers.
+
+HAMT and Hybrid equality borrows physical entries and probes overlay then
+base using stored hashes. Different Hybrid partitions can compare equal.
+Mixed arrays and HAMTs hash each array key once through the existing semantic
+hash law. Canonical Fragment schedules remain qualified by each actual
+borrowed root and enclosing publication plan; raw Fragment field order is
+never inferred. Collision comparisons and retry use explicit frames.
+
+The wider relation design below remains proposed. `select_val` is not a
+compound-equality consumer: OTP validation restricts its choices to integers,
+floats, and atoms.
+
 #### 3.1.1 Scope
 
 One kernel, `RelationKernel`, decides every BEAM relation on resident words:
 
 | Relation | OTP | Callers |
 | --- | --- | --- |
-| exact equality | `eq()` | `=:=`, `=/=`, `is_eq_exact`, `is_ne_exact`, `select_val` on compound literals, `lists:member/2`, key BIFs with exact keys, match specs, map key equality |
+| exact equality | `eq()` | `=:=`, `=/=`, `is_eq_exact`, `is_ne_exact`, `lists:member/2`, key BIFs with exact keys, match specs, map key equality |
 | equivalent equality | `erts_cmp(.., 0, 1)` | `==`, `/=`, `is_eq`, `is_ne`, `lists:keyfind/3` (uses `==` on keys) |
 | arithmetic order | `erts_cmp(.., 0, 0)` | `<`, `>`, `=<`, `>=`, `max/2`, `min/2`, `is_lt`, `is_ge`, `lists:sort` paths in BIFs |
 | total order | `erts_cmp(.., 1, 0)` | map key order in `maps:from_list`, `maps:keys` sorting, term printer ordering |

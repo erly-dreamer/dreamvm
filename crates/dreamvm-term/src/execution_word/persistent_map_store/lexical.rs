@@ -1206,7 +1206,8 @@ pub(in crate::execution_word) fn socket_persistent_field_with_plan<'root>(
                 let pair_index = if index < count { index } else { index - count };
                 let pair = match plan {
                     Some(plan) => plan.borrowed_fragment_map_pair(root, resolved, pair_index)?,
-                    None => map.pair(pair_index)
+                    None => map
+                        .pair(pair_index)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
                 };
                 if index < count { pair.0 } else { pair.1 }

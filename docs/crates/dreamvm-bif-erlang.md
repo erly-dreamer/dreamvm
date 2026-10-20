@@ -26,16 +26,20 @@ owns public error framing and selective reply receive. The issued signal retains
 target service or retirement, including invalid operations and caller exit.
 No generic RPC closure or caller heap word crosses that boundary.
 
-Equality BIFs finish synchronously only for a validated Small/Float/Atom/Nil
-pair. The inequality BIFs apply bounded equivalent or exact equality to that
-same scalar pair and negate an accepted result. Both accepted paths record one
-semantic pair reduction through the original NativeCall receipt; an inequality
-terminal refusal retains the original comparison continuation, rooted argument
-seed and result-install failure policy. Compound, bignum, binary, resource and
-fun values use the existing rooted comparison continuation with bounded
-semantic slices, including shared-word inputs. Whole-graph lexical equality
-does not establish scheduler fairness; map-key equivalence still requires the
-exact key relation.
+Exact equality and inequality finish synchronously under the original
+immutable term loan for every admitted family. They retain no comparison
+continuation and charge no traversal reductions. The canonical fixed
+one-reduction declaration supplies only ordinary entry accounting: BIF and
+GC-BIF bytecode sites strip that entry declaration, while an external or
+applied call retains its ordinary call instruction charge. Fallible traversal
+stack refusal raises `system_limit`; malformed storage remains a typed
+framework failure. OTP 29.0.5 `bif.tab` maps `=:=` to `seq_2` and `=/=` to
+`sneq_2`, whose bodies call `eq()` without changing `FCALLS`.
+
+Equivalent equality still finishes synchronously only for a validated
+Small/Float/Atom/Nil pair; other operands use the rooted comparison
+continuation with bounded semantic slices. Ordering retains its original
+continuation. Map-key equivalence continues to require exact key equality.
 
 `term_to_binary/1` enters the same resident encoding continuation as its
 option-taking form. Bounded semantic slices preserve reduction charging,

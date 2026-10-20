@@ -467,6 +467,7 @@ pub(in crate::execution_word) struct InlineWork {
 }
 
 impl InlineWork {
+    #[cfg(test)]
     pub(in crate::execution_word) const fn new(limit: usize) -> Self {
         Self {
             remaining: limit,

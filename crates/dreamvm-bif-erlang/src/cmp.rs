@@ -232,11 +232,15 @@ fn exact_equality<'call>(
     let equal = match args.with_term_ref_pair(0, 1, |left, right| left.exact_equal(right)) {
         Ok(Ok(equal)) => equal,
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
-            return call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
                 .expect("exact stack refusal leaves the exception terminal available");
         }
-        _ => return call.raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
-            .expect("invalid exact operands leave the exception terminal available"),
+        _ => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                .expect("invalid exact operands leave the exception terminal available");
+        }
     };
     call.return_bool(args, equal != negate).unwrap_or_else(|_| {
         call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
@@ -266,12 +270,7 @@ pub fn bif_eq_selected<'call>(
     ))
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "=:=",
-    arity = 2,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "=:=", arity = 2, cost = 1)]
 pub fn bif_exact_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -304,12 +303,7 @@ pub fn bif_ne_selected<'call>(
     ))
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "=/=",
-    arity = 2,
-    cost = 1
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "=/=", arity = 2, cost = 1)]
 pub fn bif_exact_ne_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

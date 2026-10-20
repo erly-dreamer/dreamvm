@@ -444,9 +444,7 @@ impl<'a, K, V> OtpHamtBorrowedCandidates<'a, K, V> {
         match self.leaf {
             PointQueryLeaf::Empty => None,
             PointQueryLeaf::Entry(entry) => (index == 0).then_some(entry.as_ref()),
-            PointQueryLeaf::Collision(collision) => {
-                collision.entries.get(index).map(Arc::as_ref)
-            }
+            PointQueryLeaf::Collision(collision) => collision.entries.get(index).map(Arc::as_ref),
         }
     }
 }

@@ -341,6 +341,58 @@ fn selected_compare_fixture_matches_beam_equivalent_equality() {
     }
 }
 
+#[test]
+fn selected_exact_dispatch_sites_preserve_both_results_past_the_old_bound() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
+        .unwrap();
+    for (function, negate) in [
+        ("bif_exact_eq", false),
+        ("gc_bif_exact_eq", false),
+        ("call_ext_exact_eq", false),
+        ("bif_exact_ne", true),
+        ("gc_bif_exact_ne", true),
+        ("call_ext_exact_ne", true),
+        ("exact_guard", false),
+        ("exact_ne_guard", true),
+    ] {
+        let equal = EtfTerm::Tuple(vec![EtfTerm::Integer(1); 8_192]);
+        let mut unequal = vec![EtfTerm::Integer(1); 8_192];
+        *unequal.last_mut().unwrap() = EtfTerm::Integer(2);
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![equal.clone(), equal.clone()]
+            ),
+            !negate,
+            "{function}: equal"
+        );
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![equal, EtfTerm::Tuple(unequal)]
+            ),
+            negate,
+            "{function}: late unequal"
+        );
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![EtfTerm::Integer(1), etf_float(1.0)]
+            ),
+            negate,
+            "{function}: exact numeric types"
+        );
+    }
+}
+
 #[cfg(feature = "test-observability")]
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
@@ -599,7 +651,7 @@ fn compare_cases_match_pinned_otp() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_exact_guard_yields_and_charges_compound_comparison() {
+fn selected_exact_guard_completes_without_yielding_or_traversal_charge() {
     const WIDTH: usize = 8_192;
     let module = lower_fixture(SITE_FIXTURE);
     assert!(
@@ -639,13 +691,13 @@ fn selected_exact_guard_yields_and_charges_compound_comparison() {
         }
     }
     assert_eq!(observed, Some(true));
-    assert!(
-        yielded > 0,
-        "compound guard yields its semantic continuation"
+    assert_eq!(
+        yielded, 0,
+        "exact guards complete inside their immutable loan"
     );
     assert!(
-        reductions >= WIDTH as u64,
-        "compound guard accounts its logical pairs: {reductions}"
+        reductions < WIDTH as u64,
+        "exact guards charge no per-pair work: {reductions}"
     );
     for (left, right, expected) in [
         (EtfTerm::Nil, EtfTerm::Nil, true),

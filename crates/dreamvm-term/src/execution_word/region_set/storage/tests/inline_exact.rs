@@ -81,6 +81,14 @@ pub(super) fn stage<'build>(
 
 /// Answers of one pair: `(inline, engine)`.
 fn decide(left: &Shape, right: &Shape) -> (Option<bool>, bool) {
+    let (exact, reference) = decide_fallible(left, right);
+    (Some(exact.unwrap()), reference)
+}
+
+fn decide_fallible(
+    left: &Shape,
+    right: &Shape,
+) -> (Result<bool, RegionSetTermProjectionRejection>, bool) {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -107,11 +115,13 @@ fn decide(left: &Shape, right: &Shape) -> (Option<bool>, bool) {
         .with_owner_term_ref(commit.exported_root, |pair| {
             pair.with_tuple_element(0, |left| {
                 pair.with_tuple_element(1, |right| {
-                    let inline = left.exact_equal(&right).map(Some).unwrap();
-                    let engine = left.semantic_equal(&right, SemanticEquality::Exact).unwrap();
+                    let inline = left.exact_equal(&right);
+                    let engine = left
+                        .semantic_equal(&right, SemanticEquality::Exact)
+                        .unwrap();
                     assert_eq!(
                         inline,
-                        right.exact_equal(&left).map(Some).unwrap(),
+                        right.exact_equal(&left),
                         "inline equality is symmetric"
                     );
                     (inline, engine)
@@ -131,6 +141,22 @@ fn assert_inline(left: &Shape, right: &Shape, expected: bool) {
     let (inline, engine) = decide(left, right);
     assert_eq!(engine, expected, "engine on {left:?} vs {right:?}");
     assert_eq!(inline, Some(expected), "inline on {left:?} vs {right:?}");
+}
+
+#[test]
+fn exact_stack_refusal_preserves_the_readable_owner() {
+    use Shape::*;
+    let value = Tuple(vec![Tuple(vec![Small(1)]), Small(2)]);
+    {
+        let _fault = super::super::exact_equality::refuse_stack_reservations();
+        let (exact, reference) = decide_fallible(&value, &value);
+        assert_eq!(exact, Err(RegionSetTermProjectionRejection::Allocation));
+        assert!(
+            reference,
+            "the original operands remain readable after refusal"
+        );
+    }
+    assert_inline(&value, &value, true);
 }
 
 #[test]

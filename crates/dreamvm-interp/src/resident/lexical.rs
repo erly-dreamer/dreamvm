@@ -1415,32 +1415,51 @@ pub(crate) fn shared_selected_exact_equality<P: SchedulingPolicy>(
     let left_probe = selected_exact_probe(left, process, module, terms)?;
     let right_probe = selected_exact_probe(right, process, module, terms)?;
     match (&left_probe, &right_probe) {
-        (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => return Ok(left == right),
-        (LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)), LexicalExactProbe::OtherClass(class))
-        | (LexicalExactProbe::OtherClass(class), LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)))
-            if *class != LexicalTermClass::Atom => return Ok(false),
-        (LexicalExactProbe::Immediate(LexicalExactImmediate::Nil), LexicalExactProbe::OtherClass(class))
-        | (LexicalExactProbe::OtherClass(class), LexicalExactProbe::Immediate(LexicalExactImmediate::Nil))
-            if *class != LexicalTermClass::Nil => return Ok(false),
+        (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
+            return Ok(left == right);
+        }
+        (
+            LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+            LexicalExactProbe::OtherClass(class),
+        )
+        | (
+            LexicalExactProbe::OtherClass(class),
+            LexicalExactProbe::Immediate(LexicalExactImmediate::Atom(_)),
+        ) if *class != LexicalTermClass::Atom => return Ok(false),
+        (
+            LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+            LexicalExactProbe::OtherClass(class),
+        )
+        | (
+            LexicalExactProbe::OtherClass(class),
+            LexicalExactProbe::Immediate(LexicalExactImmediate::Nil),
+        ) if *class != LexicalTermClass::Nil => return Ok(false),
         _ => {}
     }
     let left = resolve_lexical_semantic_operand(left, process, module)?;
     let right = resolve_lexical_semantic_operand(right, process, module)?;
-    let projection = |rejection| InterpError::LexicalSemanticFailure(match rejection {
-        RegionSetTermProjectionRejection::Allocation => PreparedLexicalSemanticWorkspaceRejection::Allocation,
-        _ => PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
-    });
+    let projection = |rejection| {
+        InterpError::LexicalSemanticFailure(match rejection {
+            RegionSetTermProjectionRejection::Allocation => {
+                PreparedLexicalSemanticWorkspaceRejection::Allocation
+            }
+            _ => PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
+        })
+    };
     terms.with_term_read_loan(|loan| match (&left, &right) {
         (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => loan
             .with_term_ref_pair(*left, *right, |left, right| left.exact_equal(&right))
             .map_err(|_| InterpError::MalformedLexicalOperand)?
             .map_err(projection),
         (LexicalSemanticOperand::Resident(word), LexicalSemanticOperand::Activated(literal))
-        | (LexicalSemanticOperand::Activated(literal), LexicalSemanticOperand::Resident(word)) => loan
-            .with_term_ref(*word, |resident| literal.with_term_ref(|literal| resident.exact_equal_activated(&literal)))
+        | (LexicalSemanticOperand::Activated(literal), LexicalSemanticOperand::Resident(word)) => {
+            loan.with_term_ref(*word, |resident| {
+                literal.with_term_ref(|literal| resident.exact_equal_activated(&literal))
+            })
             .map_err(|_| InterpError::MalformedLexicalOperand)?
             .map_err(|_| InterpError::MalformedLexicalOperand)?
-            .map_err(projection),
+            .map_err(projection)
+        }
         (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Activated(right)) => left
             .with_term_ref(|left| right.with_term_ref(|right| left.exact_equal(&right)))
             .map_err(|_| InterpError::MalformedLexicalOperand)?
@@ -1468,7 +1487,14 @@ pub(crate) fn shared_selected_equality<P: SchedulingPolicy>(
     purpose: PreparedLexicalSemanticPurpose,
 ) -> Result<bool, InterpError> {
     if purpose == PreparedLexicalSemanticPurpose::ExactEquality {
-        return shared_selected_exact_equality(process, module, terms, identity_domain, left, right);
+        return shared_selected_exact_equality(
+            process,
+            module,
+            terms,
+            identity_domain,
+            left,
+            right,
+        );
     }
     match shared_selected_semantic_pair(
         process, module, terms, context, lease, left, None, right, None, ip, fcalls, purpose,
@@ -1976,8 +2002,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(InterpError::MissingLexicalTermLender)?;
         if purpose == PreparedLexicalSemanticPurpose::ExactEquality {
             return shared_selected_exact_equality(
-                process, cur_module.activated_module(), terms,
-                proc_ctx.services.identity_domain(), left, right,
+                process,
+                cur_module.activated_module(),
+                terms,
+                proc_ctx.services.identity_domain(),
+                left,
+                right,
             );
         }
         let context = proc_ctx

@@ -1007,18 +1007,18 @@ loses nested Fragment-map qualification.
   magnitude from the qualified literal producer. It adopts the limb storage
   into its existing bigint plan after constant-size normalization and returns
   the same source allocation on a refused step.
-- `RegionSetTermRef::exact_equal_bounded` and `exact_equal_activated_bounded`
-  decide BEAM `=:=` against a resident or activated operand inside the
-  caller's one read loan. They allocate nothing, keep no memo table, and
-  charge a fixed work budget shared by object visits, field visits and binary
-  words; a pending stack of fixed depth holds only unresolved object pairs.
-  Exhausting either bound returns `None` with nothing retained, and the caller
-  continues with the resumable comparison, which remains the only authority
-  for cycles and malformed storage. Scalars go through the one
-  `scalar_equal_with(.., Exact)` comparator. The inline-versus-engine property
-  tests generate near-equal pairs (1 against 1.0, -0.0 against 0.0, bignum sign,
-  last-bit binary and bitstring differences, flat-map keys) and the bound
-  tests pin the declining cases.
+- `RegionSetTermRef::exact_equal` and `exact_equal_activated` decide BEAM
+  exact equality inside the caller's immutable read loan. Activated literal
+  pairs use the same kernel. Tail traversal and fallible remainder frames
+  have no fixed work or depth cutoff, child-root admissions, or seen table.
+  Stack reservation refusal returns the typed allocation rejection.
+  Canonical arrays compare directly. HAMT and Hybrid maps enumerate borrowed
+  entries and reuse their hashes to probe the opposite overlay and base;
+  mixed maps hash each array key once. Collision retries use explicit frames.
+  Persistent Fragment descendants retain their actual borrowed root and its
+  enclosing publication plan, whose canonical pair schedule certifies order.
+  No child root or Store edge is cloned. Scalar identities still use the
+  existing canonical semantic projection, including its atom metadata.
 - `RegionSetTermRef::exact_map_query_bounded` decides one map query under the
   same read loan: `Present` with the owner-qualified resident value word (or
   no word when the value lives in an immutable Store base and would need

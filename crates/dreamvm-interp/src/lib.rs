@@ -10039,8 +10039,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     "unfinished call admission retains its exact paid source"
                 );
                 let semantic_continuation = self
-                        .process
-                        .selected_trace_pattern_call_cost_already_paid(ip)
+                    .process
+                    .selected_trace_pattern_call_cost_already_paid(ip)
                     || self
                         .process
                         .native_instruction_already_paid(ip, self.cur_module.owner());

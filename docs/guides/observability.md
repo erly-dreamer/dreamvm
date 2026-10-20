@@ -30,6 +30,12 @@ Moving a module literal into a register adds no reduction surcharge for
 literal lookup or admission. Its enclosing calls and returns keep their
 ordinary charges.
 
+Exact comparisons (`=:=` and `=/=`) complete without a comparison yield or
+per-element reduction charge. Exact guards also add no traversal charge.
+Ordinary function and BIF call entry accounting still applies. A comparison
+of a large value can therefore take longer without increasing its accounted
+reductions, as on Erlang/OTP.
+
 Allocation profiles using `call_memory` include committed tuple, list, map,
 binary, float, fun, record, identity and large-integer construction. A boxed
 integer contributes its header and normalized magnitude words; a Small integer

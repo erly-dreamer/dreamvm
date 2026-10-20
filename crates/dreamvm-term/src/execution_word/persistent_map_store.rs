@@ -8154,7 +8154,11 @@ impl PersistentSemanticPlan {
             .fragment_edge_indices
             .get(&identity)
             .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
-        if self.fragment_bindings.get(owner).is_none_or(|binding| binding.identity() != identity) {
+        if self
+            .fragment_bindings
+            .get(owner)
+            .is_none_or(|binding| binding.identity() != identity)
+        {
             return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
         }
         let schedule = self
@@ -8168,18 +8172,30 @@ impl PersistentSemanticPlan {
             return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
         }
         let view = FragmentMapScheduleView::from_canonical(schedule);
-        let map = view.map_index(object).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let order = view.order(map).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let map = view
+            .map_index(object)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = view
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         if index >= order.pair_count {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
-        let physical = *view.pair_indices.get(
-            order.order_start.checked_add(index).ok_or(PersistentMapRejection::CounterOverflow)?
-        ).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let physical = *view
+            .pair_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         let PersistentRootProjection::Fragment { backing, .. } = root.project()? else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        backing.structural_map_projection(object)?.pair(physical)
+        backing
+            .structural_map_projection(object)?
+            .pair(physical)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
@@ -8670,7 +8686,9 @@ impl PersistentSemanticForestRoot<'_> {
         &self,
         object: PreparedSemanticObject,
     ) -> Result<Option<&PersistentMapStore>, PersistentMapRejection> {
-        self.forest.source_for(self.root)?.borrowed_map_store(object)
+        self.forest
+            .source_for(self.root)?
+            .borrowed_map_store(object)
     }
 
     pub(super) fn borrowed_plan(&self) -> &PersistentSemanticPlan {

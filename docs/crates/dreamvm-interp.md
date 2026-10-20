@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+Exact guards decide through the same borrowed kernel as exact comparison
+BIFs, before requesting a lexical semantic workspace. They do not retain an
+instruction barrier, yield for comparison work, admit child roots, or charge
+per-pair reductions. Generated term-control exact guards share that helper;
+other semantic operations retain their existing lexical workspace.
+
+
 An accepted receive wait discards its dead X-register values before returning
 the wait outcome. Y slots and retained operation holders keep their original
 root roles. A receive timeout is classified before that frontier; its original

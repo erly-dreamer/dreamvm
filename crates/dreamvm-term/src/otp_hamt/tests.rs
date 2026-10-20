@@ -508,8 +508,10 @@ fn borrowed_candidates_keep_original_edges_for_collision_and_bitmap_routes() {
     assert_eq!(collision.len(), 2);
     for (index, key) in [17, 18].into_iter().enumerate() {
         let borrowed = collision.get(index).unwrap();
-        let found = source.get(hash(0x0011), &key, &U64Semantics, &mut ()).unwrap();
-        assert!(core::ptr::eq(borrowed, found.entry.unwrap()));
+        let found = source
+            .get(hash(0x0011), &key, &U64Semantics, &mut ())
+            .unwrap();
+        assert!(core::ptr::eq(borrowed, found.entry.unwrap().as_ref()));
         assert_eq!(*borrowed.value(), key + 100);
     }
     assert!(collision.get(2).is_none());

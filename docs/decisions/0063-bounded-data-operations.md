@@ -44,6 +44,34 @@ lane. This decision keeps OTP's reductions and changes what the engines are.
 
 ## Decision
 
+### Implemented exact-equality scope
+
+The current implementation cut covers `=:=`, `=/=`, `is_eq_exact` and
+`is_ne_exact`, including their generated term-control callers. It uses one
+private synchronous exact kernel under the existing immutable source loan.
+Call-local fallible remainder frames replace the bounded exact attempt and
+its yielding fallback. No scheduler scratch interface or native stack change
+is a prerequisite. Stack allocation refusal is typed and reaches
+`system_limit` at a BIF boundary.
+
+Flat and prepared Fragment maps use their existing canonical key/value
+arrays. HAMT and Hybrid maps borrow physical entries, reuse stored hashes,
+and probe the other overlay then its base. Mixed forms hash each array key
+once using the existing internal semantic hash law. Nested map keys and
+collision retry stay in explicit traversal frames. Every borrowed Fragment
+child keeps its actual root and publication plan so canonical schedules are
+qualified by the root's physical identity rather than reconstructed.
+
+Exact comparisons charge only the existing instruction or call entry. OTP
+29.0.5 `erts/emulator/beam/bif.tab:299` selects `seq_2` for `=:=`;
+`erl_bif_op.c` calls `eq()` from `seq_2` and `sneq_2`. `seqeq_2` and `CMP_EQ`
+are equivalent equality (`==`), not the exact-equality precedent.
+
+The broader relations, runtime map-query hash, fences, codecs, scans,
+collection and literals below remain proposed. Their existing consumers are
+not redirected or deleted by this exact-equality cut. This decision remains
+Proposed until its broader scope is qualified.
+
 ### Relations decide in one pass
 
 Exact and equivalent equality, arithmetic and total term order, `min`, `max`
