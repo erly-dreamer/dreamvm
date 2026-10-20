@@ -77,7 +77,17 @@ impl LineMap {
     /// `ip`. `None` when no `line` marker precedes `ip` (or the map is empty),
     /// in which case the caller falls back to the no-location behaviour.
     pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
-        let (file, line) = self.location_at_ip_borrowed(ip)?;
+        self.location_at_ip_bounded(ip, 0)
+    }
+
+    /// Resolve the `{file, line}` in effect at instruction offset `ip`, provided
+    /// that the location marker is at or after `min_ip`.
+    ///
+    /// Returns `None` when no `line` marker precedes `ip` (or the map is empty),
+    /// or if the matched marker offset is strictly less than `min_ip` (meaning
+    /// it belongs to a preceding function in the module).
+    pub fn location_at_ip_bounded(&self, ip: usize, min_ip: usize) -> Option<ResolvedLocation> {
+        let (file, line) = self.location_at_ip_borrowed_bounded(ip, min_ip)?;
         Some(ResolvedLocation {
             file: file.to_owned(),
             line,
@@ -89,13 +99,22 @@ impl LineMap {
     /// This uses the same preceding-marker rule as [`Self::location_at_ip`]
     /// without allocating. The borrow remains tied to this immutable map.
     pub fn location_at_ip_borrowed(&self, ip: usize) -> Option<(&str, u32)> {
+        self.location_at_ip_borrowed_bounded(ip, 0)
+    }
+
+    /// Borrow the source file and line active at an instruction offset, provided
+    /// that the location marker is at or after `min_ip`.
+    pub fn location_at_ip_borrowed_bounded(&self, ip: usize, min_ip: usize) -> Option<(&str, u32)> {
         // partition_point gives the count of entries with offset <= ip; the
         // last such entry is the active location. (entries is sorted by ip.)
         let idx = self.entries.partition_point(|&(off, _, _)| off <= ip);
         if idx == 0 {
             return None;
         }
-        let (_, file_idx, line) = self.entries[idx - 1];
+        let (off, file_idx, line) = self.entries[idx - 1];
+        if off < min_ip {
+            return None;
+        }
         Some((&self.files[file_idx as usize], line))
     }
 

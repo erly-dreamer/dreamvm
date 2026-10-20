@@ -14345,19 +14345,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         function: &Atom,
         arity: u32,
     ) -> bool {
-        self.proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.resident_ops.export_lookup())
-            .is_some_and(|exports| exports.is_exported(module, function, arity))
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        let Some(exports) = ctx.resident_ops.export_lookup() else {
+            return false;
+        };
+        exports.is_exported(module, function, arity)
             || self
                 .bif_table
                 .lookup(module.as_str(), function.as_str(), arity)
                 .is_some()
-            || self.proc_ctx.as_deref().is_some_and(|ctx| {
-                ctx.process_bif_table
-                    .lookup(module.as_str(), function.as_str(), arity)
-                    .is_some()
-            })
+            || ctx
+                .process_bif_table
+                .lookup(module.as_str(), function.as_str(), arity)
+                .is_some()
             || native_entry_intercept_kind(module.as_str(), function.as_str(), arity).is_some()
             || (module.as_str() == "ets"
                 && dreamvm_bif_erlang::is_canonical_bif("ets", function.as_str(), arity))

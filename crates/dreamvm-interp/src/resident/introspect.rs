@@ -998,7 +998,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .as_ref()
                 .map(ExecutionModuleOwner::dispatch_borrow)
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-            let (current, current_location) = if current_needed {
+            let (current, current_location, fallback_call_stack_idx) = if current_needed {
                 if self.hibernate_park == Some(HibernateParkKind::Mfa) {
                     (
                         Some((
@@ -1007,10 +1007,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             3,
                         )),
                         None,
+                        None,
                     )
-                } else if let Some(function) = current_module.function_at_ip(self.ip) {
+                } else if !current_module.is_native_process_entry()
+                    && let Some(function) = current_module.function_at_ip(self.ip)
+                {
                     let location = current_module
-                        .location_at_ip(self.ip)
+                        .location_at_ip_for_function(self.ip, function)
                         .map(|loc| (loc.file, loc.line));
                     (
                         Some((
@@ -1019,32 +1022,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             function.arity,
                         )),
                         location,
+                        None,
                     )
-                } else if let Some(frame) = self.call_stack.last() {
-                    let borrowed_frame_module = frame
-                        .return_module
-                        .as_ref()
-                        .map(ExecutionModuleOwner::dispatch_borrow);
-                    let frame_module = borrowed_frame_module.as_ref().unwrap_or(&current_module);
-                    let line_ip = frame.return_ip.saturating_sub(1);
-                    let mfa = frame_module
-                        .function_at_ip(frame.return_ip)
-                        .map(|function| {
-                            (
-                                frame_module.atom(frame_module.name).atom().clone(),
-                                frame_module.atom(function.name).atom().clone(),
-                                function.arity,
-                            )
-                        });
-                    let location = frame_module
-                        .location_at_ip(line_ip)
-                        .map(|loc| (loc.file, loc.line));
-                    (mfa, location)
                 } else {
-                    (None, None)
+                    let mut found = None;
+                    let mut active_module = None;
+                    for (idx, frame) in self.call_stack.iter().enumerate().rev() {
+                        let module = match &frame.return_module {
+                            Some(owner) => {
+                                active_module = Some(owner.dispatch_borrow());
+                                active_module
+                                    .as_ref()
+                                    .expect("a return owner was installed")
+                            }
+                            None => active_module.as_ref().unwrap_or(&current_module),
+                        };
+                        if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                            || frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                            || module.is_native_process_entry()
+                        {
+                            continue;
+                        }
+                        if let Some(function) = module.function_at_ip(frame.return_ip) {
+                            let line_ip = frame.return_ip.saturating_sub(1);
+                            let location = module
+                                .location_at_ip_for_function(line_ip, function)
+                                .map(|loc| (loc.file, loc.line));
+                            found = Some((
+                                Some((
+                                    module.atom(module.name).atom().clone(),
+                                    module.atom(function.name).atom().clone(),
+                                    function.arity,
+                                )),
+                                location,
+                                Some(idx),
+                            ));
+                            break;
+                        }
+                    }
+                    found.unwrap_or((None, None, None))
                 }
             } else {
-                (None, None)
+                (None, None, None)
             };
 
             let cap = if capture_frames {
@@ -1063,13 +1082,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     captured_frames.push(frame);
                 }
                 let mut active_module = None;
-                for frame in self.call_stack.iter().rev().take(
+                for (idx, frame) in self.call_stack.iter().enumerate().rev() {
                     if self.hibernate_park == Some(HibernateParkKind::Mfa) {
-                        0
-                    } else {
-                        usize::MAX
-                    },
-                ) {
+                        break;
+                    }
                     if captured_frames.len() == cap {
                         break;
                     }
@@ -1082,6 +1098,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         }
                         None => active_module.as_ref().unwrap_or(&current_module),
                     };
+                    if Some(idx) == fallback_call_stack_idx {
+                        continue;
+                    }
+                    if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                        || frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                        || module.is_native_process_entry()
+                    {
+                        continue;
+                    }
                     if let Some(function) = module.function_at_ip(frame.return_ip) {
                         captured_frames.push((
                             module.atom(module.name).atom().clone(),

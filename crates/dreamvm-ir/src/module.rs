@@ -912,6 +912,29 @@ impl DreamModule {
         self.line_map.location_at_ip(ip)
     }
 
+    /// Resolve the `{file, line}` source location active at instruction
+    /// offset `ip` bounded to a function beginning at `min_ip`.
+    pub fn location_at_ip_bounded(&self, ip: usize, min_ip: usize) -> Option<ResolvedLocation> {
+        self.line_map.location_at_ip_bounded(ip, min_ip)
+    }
+
+    /// Return the instruction offset where `function` begins.
+    #[must_use]
+    pub fn function_entry_ip(&self, function: &FunctionIr) -> Option<usize> {
+        self.label_offsets.get(&function.entry).copied()
+    }
+
+    /// Resolve the `{file, line}` source location active at instruction
+    /// offset `ip` within `function`.
+    pub fn location_at_ip_for_function(
+        &self,
+        ip: usize,
+        function: &FunctionIr,
+    ) -> Option<ResolvedLocation> {
+        let min_ip = self.function_entry_ip(function).unwrap_or(0);
+        self.line_map.location_at_ip_bounded(ip, min_ip)
+    }
+
     /// Resolve a target `(name, arity)` to its entry instruction offset.
     ///
     /// O(1) after the first call into this module: the first invocation
