@@ -2655,7 +2655,12 @@ fn measure_collection_lease_census() {
         let inner = PersistentRoot::from_nested_store_edge(
             PersistentNestedStoreEdge::from_shared(Arc::new(make_store(&value))),
         );
-        Arc::new(make_store(&inner))
+        // Keep outer construction bounded while the transitive physical
+        // census still visits the complete large inner Store once.
+        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(0), inner.clone()), (persistent_small(1), inner)],
+        ).unwrap())
     } else {
         Arc::new(make_store(&value))
     };
