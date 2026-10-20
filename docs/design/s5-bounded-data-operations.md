@@ -263,12 +263,16 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
 
 ### 3.1 Part A: one non-yielding relation kernel
 
-The implemented first cut is exact equality only: `=:=`, `=/=`,
-`is_eq_exact`, and `is_ne_exact`, including generated term-control callers.
-Its private kernel uses call-local fallible remainder frames under the
-existing source loan. It does not require the proposed native stack,
-scheduler scratch, or fence work. Equivalent equality, ordering, and runtime
-map queries retain their existing consumers.
+The implemented equality cut covers `=:=`, `=/=`, `==`, `/=`, `is_eq_exact`,
+`is_ne_exact`, `is_eq`, and `is_ne`, including existing generated exact-guard
+callers. Its private kernel uses call-local fallible remainder frames under
+the existing source loan. Exact or equivalent mode travels with each pending
+pair and remainder. Normal children and values inherit that mode; map keys
+force exact mode through their whole graph, including nested map values.
+Matched HAMT values restore the caller's mode after exact candidate matching.
+Scalar equivalence uses the existing precise integer/float comparison.
+The cut does not require the proposed native stack, scheduler scratch, or
+fence work. Ordering and runtime map queries retain their existing consumers.
 
 HAMT and Hybrid equality borrows physical entries and probes overlay then
 base using stored hashes. Different Hybrid partitions can compare equal.

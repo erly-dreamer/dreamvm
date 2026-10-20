@@ -26,8 +26,8 @@ owns public error framing and selective reply receive. The issued signal retains
 target service or retirement, including invalid operations and caller exit.
 No generic RPC closure or caller heap word crosses that boundary.
 
-Exact equality and inequality finish synchronously under the original
-immutable term loan for every admitted family. They retain no comparison
+Both equality relations and their inequalities finish synchronously under
+the original immutable term loan for every admitted family. They retain no comparison
 continuation and charge no traversal reductions. The canonical fixed
 one-reduction declaration supplies only ordinary entry accounting: BIF and
 GC-BIF bytecode sites strip that entry declaration, while an external or
@@ -36,10 +36,11 @@ stack refusal raises `system_limit`; malformed storage remains a typed
 framework failure. OTP 29.0.5 `bif.tab` maps `=:=` to `seq_2` and `=/=` to
 `sneq_2`, whose bodies call `eq()` without changing `FCALLS`.
 
-Equivalent equality still finishes synchronously only for a validated
-Small/Float/Atom/Nil pair; other operands use the rooted comparison
-continuation with bounded semantic slices. Ordering retains its original
-continuation. Map-key equivalence continues to require exact key equality.
+`==` and `/=` use OTP's precise integer/float equivalence for values while
+all map keys remain exact, including values inside a map used as a key.
+OTP 29.0.5 `seqeq_2` and `sneqeq_2` call `CMP_EQ` and `CMP_NE`; their
+`CMP_EQ_ONLY` path selects `erts_cmp(..., 0, 1)`. Ordering retains its
+original rooted comparison continuation and semantic slices.
 
 `term_to_binary/1` enters the same resident encoding continuation as its
 option-taking form. Bounded semantic slices preserve reduction charging,

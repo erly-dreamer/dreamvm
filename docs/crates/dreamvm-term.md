@@ -1007,9 +1007,9 @@ loses nested Fragment-map qualification.
   magnitude from the qualified literal producer. It adopts the limb storage
   into its existing bigint plan after constant-size normalization and returns
   the same source allocation on a refused step.
-- `RegionSetTermRef::exact_equal` and `exact_equal_activated` decide BEAM
-  exact equality inside the caller's immutable read loan. Activated literal
-  pairs use the same kernel. Tail traversal and fallible remainder frames
+- `RegionSetTermRef::exact_equal`, `equivalent_equal`, and their activated
+  counterparts decide BEAM equality inside the caller's immutable read loan.
+  Activated literal pairs use the same kernel. Tail traversal and fallible remainder frames
   have no fixed work or depth cutoff, child-root admissions, or seen table.
   Stack reservation refusal returns the typed allocation rejection.
   Canonical arrays compare directly. HAMT and Hybrid maps enumerate borrowed
@@ -1019,8 +1019,14 @@ loses nested Fragment-map qualification.
   enclosing publication plan, whose canonical pair schedule certifies order.
   No child root or Store edge is cloned. Scalar identities still use the
   existing canonical semantic projection, including its atom metadata.
-  Selected exact equality relies on admission acyclicity, as OTP's `eq()`
-  does. Safe builders accept only prior opaque handles, segment append writes
+  Pending pairs and remainder frames retain exact or equivalent mode.
+  Normal children and map values inherit that mode. Map keys force exact
+  mode through their whole graph, including values inside a map used as a
+  key. Collision retries compare candidate keys exactly and restore the
+  caller's mode for matched values. Scalar equivalence uses the existing
+  significand/exponent integer comparison without rounding through f64.
+  Selected equality relies on admission acyclicity, as OTP's relation kernels
+  do. Safe builders accept only prior opaque handles, segment append writes
   qualified existing children, record updates copy, and Fragment sealing
   rejects a gray-node revisit. These ADR 0041 source and publication rules
   prevent cycles in admitted terms. Test-only published-word mutation does

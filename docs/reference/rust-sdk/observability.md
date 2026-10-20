@@ -36,6 +36,11 @@ operations add no fixed body surcharge. Their entry follows the actual call
 route: an ordinary direct light BIF pays its entry, while a heavy BIF or an
 indirect BIF export call does not. Allocation and GC work remain visible.
 
+The equality operators `==`, `/=`, `=:=`, and `=/=` add no reductions for
+traversing compound values. Their guards also add no traversal charge.
+Ordinary call and return charges still apply, so comparing wider equal
+values does not increase the equality operation's reduction count.
+
 A native process has no useful BEAM instruction pointer while its Rust body is
 running, so `current_function` may be `undefined`. A plain native body starts
 with an empty process dictionary. Hosted services and supervisors have their

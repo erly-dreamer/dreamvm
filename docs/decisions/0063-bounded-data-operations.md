@@ -44,13 +44,13 @@ lane. This decision keeps OTP's reductions and changes what the engines are.
 
 ## Decision
 
-### Implemented exact-equality scope
+### Implemented equality scope
 
-The current implementation cut covers `=:=`, `=/=`, `is_eq_exact` and
-`is_ne_exact`, including their generated term-control callers. It uses one
-private synchronous exact kernel under the existing immutable source loan.
-Call-local fallible remainder frames replace the bounded exact attempt and
-its yielding fallback. No scheduler scratch interface or native stack change
+The current cut covers `=:=`, `=/=`, `==`, `/=`, `is_eq_exact`,
+`is_ne_exact`, `is_eq`, and `is_ne`, including existing generated exact-guard
+callers. It uses one private synchronous equality kernel under the existing
+immutable source loan. Call-local fallible remainder frames replace bounded
+equality attempts and their yielding fallbacks. No scheduler scratch interface or native stack change
 is a prerequisite. Stack allocation refusal is typed and reaches
 `system_limit` at a BIF boundary.
 
@@ -62,15 +62,20 @@ collision retry stay in explicit traversal frames. Every borrowed Fragment
 child keeps its actual root and publication plan so canonical schedules are
 qualified by the root's physical identity rather than reconstructed.
 
-Exact comparisons charge only the existing instruction or call entry. OTP
+Equality comparisons charge only the existing instruction or call entry. OTP
 29.0.5 `erts/emulator/beam/bif.tab:299` selects `seq_2` for `=:=`;
 `erl_bif_op.c` calls `eq()` from `seq_2` and `sneq_2`. `seqeq_2` and `CMP_EQ`
-are equivalent equality (`==`), not the exact-equality precedent.
+are the equivalent-equality precedent. `CMP_EQ_ONLY` selects
+`erts_cmp(..., 0, 1)` in `erl_utils.h`. `utils.c` compares map keys in exact
+mode and restores loose mode for values, including HAMT values. Pending
+pairs and remainder frames retain that mode explicitly; a map used as a key
+keeps exact mode for its whole graph. Scalars reuse the existing precise
+integer/float significand and exponent comparison.
 
-The broader relations, runtime map-query hash, fences, codecs, scans,
-collection and literals below remain proposed. Their existing consumers are
-not redirected or deleted by this exact-equality cut. This decision remains
-Proposed until its broader scope is qualified.
+Ordering, runtime map-query hash, fences, codecs, scans, collection and
+literals below remain proposed. Their existing consumers are not redirected
+or deleted by this equality cut. This decision remains Proposed until its
+broader scope is qualified.
 
 ### Relations decide in one pass
 

@@ -3556,12 +3556,13 @@ argument slots; the tuple plan and root count remain unchanged. Retained holders
 and unresolved or compound literals keep their original preparation and retry
 path. Destination publication remains the canonical prepared-build commit.
 
-Exact equality resolves qualified scalar and compound operands before any
+Exact and equivalent equality resolve qualified operands before any
 lexical semantic workspace request. Resident and activated literal operands
 use the synchronous borrowed kernel, with no comparison barrier, child-root
 admission, suspension, or per-pair reduction charge. Activated literals keep
-their module-owned source while their descendants are compared. Equivalent
-equality and ordering retain their original rooted protocols.
+their module-owned source while their descendants are compared. Numeric
+values coerce under equivalent equality, while map keys retain exact mode
+through their entire graph. Ordering retains its original rooted protocol.
 
 Arithmetic ordering of two qualified Small operands uses their signed values
 under the same clear-holder, clear-workspace and activated-VM checks. Both
@@ -3572,14 +3573,14 @@ canonical semantic pair, including numeric coercion and retained retries.
 Resident Small guards return through the owner scope's typed scalar projection;
 activated literals keep their original term view.
 
-The exact-equality scalar probe observes the peer's qualified root class.
+The equality scalar probe observes the peer's qualified root class.
 An Atom or Nil against a different class is a terminal mismatch. Congruent
-classes and compound descendants proceed through the synchronous exact
+classes and compound descendants proceed through the synchronous equality
 kernel under their original source loans.
 
-Yielding root equality may finish from two Small, Atom or Nil projections after
-the original heap owner admits both roots. Any numeric graph retains the
-ordinary exact or equivalent comparison. The scalar answer allocates no graph
+Rooted semantic exact equality for map iteration may finish from two Small,
+Atom or Nil projections after the original heap owner admits both roots.
+Other graphs retain that consumer's prepared exact comparison. The scalar answer allocates no graph
 workspace and changes neither the root holder nor the continuation's scan-work
 charge; it does not enter or replace a retained semantic-pair operation.
 

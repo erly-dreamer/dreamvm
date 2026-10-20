@@ -46,7 +46,7 @@ qualifies the exact source carrier and window under the current lease.
 
 - `NativeCall`, `BifArgs`, `TermScope`, and `TermRef` lend arguments through a
   destination owner. A body can inspect atoms, numbers, binaries, tuples,
-  lists, resource payloads, and exact equality without obtaining a raw
+  lists, resource payloads, and both equality relations without obtaining a raw
   execution word or another owning value.
 - `NativeBuild`, `NativePinned`, and the typed build and exception outcomes
   prepare destination-owned results. Prepared roots remain tied to the call

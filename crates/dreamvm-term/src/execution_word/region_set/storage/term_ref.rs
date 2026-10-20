@@ -2981,6 +2981,10 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Compare two lexical resident roots with BEAM `==` semantics.
     ///
+    /// Numeric values compare without rounding integers through f64. Map keys
+    /// remain exact through their whole graph. The comparison finishes in this
+    /// immutable borrow without traversal reductions or a continuation.
+    ///
     /// # Errors
     ///
     /// Returns a projection rejection when either resident graph is malformed
@@ -2993,6 +2997,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     }
 
     /// Compare one resident root with one activated value using BEAM `==`.
+    ///
+    /// Numeric values coerce while map keys remain exact. The comparison
+    /// finishes in this immutable borrow without traversal reductions.
     ///
     /// # Errors
     ///
@@ -3010,7 +3017,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection when either resident graph is malformed
-    /// or the comparison stack cannot be allocated.
+    /// or the bounded semantic workspace cannot be prepared.
     pub fn total_cmp(
         &self,
         other: &RegionSetTermRef<'_>,
@@ -3029,7 +3036,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// comparison stack cannot be allocated.
+    /// bounded semantic workspace cannot be prepared.
     pub fn total_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -3047,7 +3054,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection if either graph is malformed or the
-    /// comparison stack cannot be allocated.
+    /// bounded semantic workspace cannot be prepared.
     pub fn arithmetic_cmp_activated(
         &self,
         other: &ActivatedModuleLiteralTermRef<'_>,
@@ -3642,7 +3649,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// # Errors
     ///
     /// Returns a projection rejection when the resident graph is malformed or
-    /// the comparison stack cannot be allocated.
+    /// the bounded semantic workspace cannot be prepared.
     pub fn exact_hash(&self) -> Result<u64, RegionSetTermProjectionRejection> {
         self.exact_hash_with_limit(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }
