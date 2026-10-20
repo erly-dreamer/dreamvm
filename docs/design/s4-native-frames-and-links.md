@@ -380,6 +380,11 @@ A concurrent pattern publication after the frontier applies to subsequent
 admissions; it cannot retroactively replace the admitted call with a deferred
 trace service after its debit. The publisher's original code epoch barrier
 still invalidates native execution and preserves later trace/profile hooks.
+The same ordinary pending-control authority is checked again after this
+frontier and before debit. A newly pending signal refuses the ready candidate
+with the original source unpaid; ordinary admission then commits its target
+and performs its existing drain or yield before entry. The earlier admission
+also rejects a predicted post-cost exhausted budget.
 If that interruption publishes a paid local call, its existing move-only
 receipt survives the extra retained-frame materialization attempt before
 trace source settlement. This applies both to frame capture before an entry

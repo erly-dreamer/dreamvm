@@ -6824,6 +6824,7 @@ mod tests {
         PendingEpoch,
         CandidateEpoch,
         TraceFrontier,
+        SignalFrontier,
         MajorGc,
         MinorGc,
         Observe,
@@ -6851,6 +6852,7 @@ mod tests {
         refused_candidate_retirements: usize,
         ready_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
         trace_publications: usize,
+        signal_publications: usize,
         traced_callee_calls: u64,
         retained_parents: usize,
         published_external_parents: usize,
@@ -7143,6 +7145,7 @@ mod tests {
             refused_candidate_retirements: 0,
             ready_boundary: None,
             trace_publications: 0,
+            signal_publications: 0,
             traced_callee_calls: 0,
             retained_parents: 0,
             published_external_parents: 0,
@@ -7195,6 +7198,8 @@ mod tests {
             let pid = scheduler
                 .try_spawn_activated_boot_driver(Arc::clone(&observer), entry)
                 .unwrap();
+            let signal_from = (measured_run && action == RetainedCallerAction::SignalFrontier)
+                .then(|| scheduler.test_admit_resident(Default::default()));
             if !matches!(
                 action,
                 RetainedCallerAction::Repeat(_) | RetainedCallerAction::QuietReturn
@@ -7240,8 +7245,11 @@ mod tests {
             dreamvm_gc::reset_gc_observation();
             for _ in 0..20000 {
                 let step = if measured_run
-                    && action == RetainedCallerAction::TraceFrontier
-                    && result.trace_publications == 0
+                    && matches!(
+                        action,
+                        RetainedCallerAction::TraceFrontier | RetainedCallerAction::SignalFrontier
+                    )
+                    && result.trace_publications + result.signal_publications == 0
                 {
                     let environment = scheduler.arc_environment();
                     let vm = Arc::clone(&environment.vm_registries);
@@ -7249,7 +7257,19 @@ mod tests {
                     let tracer = pid.clone();
                     let (step, published) = dreamvm_interp::with_native_call_trace_frontier(
                         trace_frontier.unwrap(),
-                        move || {
+                        move |resident_ops| {
+                            if let Some(from) = signal_from {
+                                assert_ne!(from, tracer, "a distinct actual signal sender");
+                                assert!(resident_ops.enqueue_exit_signal(
+                                    &tracer,
+                                    from,
+                                    dreamvm_process::ExitReason::Normal,
+                                    false,
+                                    false,
+                                ));
+                                assert!(resident_ops.exact_current_has_pending_signal());
+                                return;
+                            }
                             use dreamvm_bif_erlang::trace::*;
                             let module = erly_symbols::Atom::known("jit_retained_recursive_callee");
                             let function = erly_symbols::Atom::known("hold");
@@ -7290,7 +7310,11 @@ mod tests {
                         },
                         || scheduler.run_one(),
                     );
-                    result.trace_publications += usize::from(published);
+                    if action == RetainedCallerAction::SignalFrontier {
+                        result.signal_publications += usize::from(published);
+                    } else {
+                        result.trace_publications += usize::from(published);
+                    }
                     step
                 } else {
                     scheduler.run_one()
@@ -7316,6 +7340,16 @@ mod tests {
                         if head != "hold_pause" { 0 } else { 2 },
                     )
                 {
+                    if measured_run && action == RetainedCallerAction::SignalFrontier {
+                        assert_eq!(
+                            scheduler
+                                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                                    process.pending_signal_len()
+                                }),
+                            Some(0),
+                            "ordinary admission drains the real frontier signal before the callee reaches C"
+                        );
+                    }
                     if native && measured_run {
                         let (banks, parents, reserved, _) =
                             scheduler.test_retained_native_integer_banks(&pid).unwrap();
@@ -7324,6 +7358,7 @@ mod tests {
                             RetainedCallerAction::PendingEpoch
                                 | RetainedCallerAction::CandidateEpoch
                                 | RetainedCallerAction::TraceFrontier
+                                | RetainedCallerAction::SignalFrontier
                         ) {
                             assert_eq!(
                                 (banks, parents, reserved),
@@ -7871,6 +7906,47 @@ mod tests {
             native.max_owned_controls > 0 && native.max_owned_controls <= 4,
             "{native:?}"
         );
+        native.assert_same_semantic_reductions(&control);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_ready_signal_publication_frontier() {
+        let run = |native| {
+            real_scheduler_retained_external_from(
+                native,
+                "jit_retained_recursive",
+                "hold_chain",
+                RetainedCallerAction::SignalFrontier,
+            )
+        };
+        let native = run(true);
+        let control = run(false);
+        assert_eq!(native.signal_publications, 1, "{native:?}");
+        assert_eq!(control.signal_publications, 1, "{control:?}");
+        assert_eq!(
+            native.ready_transfers, 0,
+            "pending control precedes callee entry: {native:?}"
+        );
+        assert_eq!(native.ready_refusals, 1, "{native:?}");
+        assert_eq!(native.refused_candidate_entries, 0, "{native:?}");
+        assert_eq!(native.refused_candidate_retirements, 1, "{native:?}");
+        assert_eq!(native.ready_boundary.unwrap().interpreter_callsite_hits, 1);
+        assert_eq!(control.ready_boundary.unwrap().interpreter_callsite_hits, 1);
+        assert_eq!(native.outcome, control.outcome);
+        assert_eq!(native.observation, control.observation);
+        let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
+            panic!("real stack: {native:?}");
+        };
+        assert!(matches!(
+            observed[0],
+            erly_etf::Term::SmallInteger(53) | erly_etf::Term::Integer(53)
+        ));
         native.assert_same_semantic_reductions(&control);
     }
 

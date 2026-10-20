@@ -19708,6 +19708,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 },
                                 offset: dreamvm_ir::InstructionOffset::new(self.process.ip),
                             },
+                            &mut self
+                                .proc_ctx
+                                .as_deref_mut()
+                                .expect("qualified call context")
+                                .resident_ops,
                         );
                     }
                 }

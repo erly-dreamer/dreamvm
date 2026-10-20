@@ -132,9 +132,18 @@ pub(super) fn record_candidate_retirement(request: &NativeLocalCallEntryRequest)
     });
 }
 
-pub(super) fn record_ready_refusal(request: &NativeLocalCallEntryRequest) {
+pub(super) fn record_ready_refusal(
+    request: &NativeLocalCallEntryRequest,
+    candidate: &NativeLocalCallEntryRequest,
+) {
     if watches(request) {
-        WATCH.with_borrow_mut(|watch| watch.as_mut().unwrap().counts.ready_refusals += 1);
+        WATCH.with_borrow_mut(|watch| {
+            let watch = watch.as_mut().unwrap();
+            watch.counts.ready_refusals += 1;
+            let candidate = std::ptr::from_ref(candidate).addr();
+            assert!(watch.refused_candidate.is_none_or(|held| held == candidate));
+            watch.refused_candidate = Some(candidate);
+        });
     }
 }
 

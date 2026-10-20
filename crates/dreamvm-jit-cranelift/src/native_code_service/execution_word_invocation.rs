@@ -1037,7 +1037,10 @@ impl SelectedNativeContinuation for Continuation {
                         }
                     }
                     #[cfg(test)]
-                    deep_external_observation::record_ready_refusal(&self.request);
+                    deep_external_observation::record_ready_refusal(
+                        &self.request,
+                        &candidate.request,
+                    );
                     let outcome = finish_invocation(self, result);
                     return SelectedNativeScopedRunResult::new(outcome, Some(candidate));
                 }

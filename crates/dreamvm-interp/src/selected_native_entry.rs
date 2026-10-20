@@ -35,7 +35,10 @@ pub fn with_native_scoped_caller_admission_refusal<R>(
 }
 
 #[cfg(feature = "test-observability")]
-type CallTraceFrontier = (InstructionSource, Option<Box<dyn FnOnce()>>);
+type CallTraceFrontier = (
+    InstructionSource,
+    Option<Box<dyn for<'a> FnOnce(&mut dreamvm_process::ResidentOps<'a>)>>,
+);
 #[cfg(feature = "test-observability")]
 std::thread_local! {
     static CALL_TRACE_FRONTIER: std::cell::RefCell<Option<CallTraceFrontier>> = const { std::cell::RefCell::new(None) };
@@ -46,7 +49,7 @@ std::thread_local! {
 #[doc(hidden)]
 pub fn with_native_call_trace_frontier<R>(
     source: InstructionSource,
-    publish: impl FnOnce() + 'static,
+    publish: impl for<'a> FnOnce(&mut dreamvm_process::ResidentOps<'a>) + 'static,
     run: impl FnOnce() -> R,
 ) -> (R, bool) {
     struct Restore(Option<CallTraceFrontier>);
@@ -71,7 +74,10 @@ pub fn with_native_call_trace_frontier<R>(
 }
 
 #[cfg(feature = "test-observability")]
-pub(super) fn observe_native_call_trace_frontier(source: InstructionSource) {
+pub(super) fn observe_native_call_trace_frontier(
+    source: InstructionSource,
+    resident_ops: &mut dreamvm_process::ResidentOps<'_>,
+) {
     let publish = CALL_TRACE_FRONTIER.with_borrow_mut(|frontier| {
         frontier
             .as_mut()
@@ -79,7 +85,7 @@ pub(super) fn observe_native_call_trace_frontier(source: InstructionSource) {
             .and_then(|(_, publish)| publish.take())
     });
     if let Some(publish) = publish {
-        publish();
+        publish(resident_ops);
     }
 }
 
@@ -2915,7 +2921,20 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         }
         let return_trace = None;
         #[cfg(feature = "test-observability")]
-        observe_native_call_trace_frontier(current.caller_source);
+        observe_native_call_trace_frontier(
+            current.caller_source,
+            &mut self
+                .proc_ctx
+                .as_deref_mut()
+                .expect("qualified call context")
+                .resident_ops,
+        );
+        // Ordinary entry checks pending controls after trace admission. Keep
+        // that same authority here before the unpaid source can commit. The
+        // earlier qualification also guards the predicted post-cost budget.
+        if self.call_prebody_stop_due() {
+            return false;
+        }
         let owner = self.cur_module.owner().dispatch_borrow();
         let instruction = &owner.instructions[self.process.ip];
         let cost = self.selected_instruction_cost(instruction, &owner, self.process.ip);
