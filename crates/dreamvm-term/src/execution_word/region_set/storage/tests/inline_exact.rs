@@ -89,6 +89,14 @@ fn decide_fallible(
     left: &Shape,
     right: &Shape,
 ) -> (Result<bool, RegionSetTermProjectionRejection>, bool) {
+    decide_relation_fallible(left, right, SemanticEquality::Exact)
+}
+
+fn decide_relation_fallible(
+    left: &Shape,
+    right: &Shape,
+    relation: SemanticEquality,
+) -> (Result<bool, RegionSetTermProjectionRejection>, bool) {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -115,18 +123,24 @@ fn decide_fallible(
         .with_owner_term_ref(commit.exported_root, |pair| {
             pair.with_tuple_element(0, |left| {
                 pair.with_tuple_element(1, |right| {
-                    let inline = left.exact_equal(&right);
+                    let compare = |left: &RegionSetTermRef<'_>, right: &RegionSetTermRef<'_>| {
+                        match relation {
+                            SemanticEquality::Exact => left.exact_equal(right),
+                            SemanticEquality::Equivalent => left.equivalent_equal(right),
+                        }
+                    };
+                    let inline = compare(&left, &right);
                     let engine = left
                         .semantic_equal_with_limit(
                             &right,
-                            SemanticEquality::Exact,
+                            relation,
                             MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
                         )
                         .unwrap();
                     assert_eq!(
                         inline,
-                        right.exact_equal(&left),
-                        "inline equality is symmetric"
+                        compare(&right, &left),
+                        "synchronous equality is symmetric"
                     );
                     (inline, engine)
                 })
@@ -345,6 +359,120 @@ fn exact_stack_refusal_preserves_the_readable_owner() {
         );
     }
     assert_inline(&value, &value, true);
+}
+
+fn assert_equivalent(left: &Shape, right: &Shape, expected: bool) {
+    let (selected, reference) = decide_relation_fallible(left, right, SemanticEquality::Equivalent);
+    assert_eq!(
+        selected.unwrap(),
+        expected,
+        "selected {left:?} == {right:?}"
+    );
+    assert_eq!(reference, expected, "reference {left:?} == {right:?}");
+}
+
+#[test]
+fn synchronous_equivalent_preserves_numeric_precision_and_signed_zero() {
+    use Shape::*;
+    for (left, right, expected) in [
+        (Small(1), float(1.0), true),
+        (Small(0), float(-0.0), true),
+        (float(0.0), float(-0.0), true),
+        (
+            Small(9_007_199_254_740_992),
+            float(9_007_199_254_740_992.0),
+            true,
+        ),
+        (
+            Small(9_007_199_254_740_993),
+            float(9_007_199_254_740_992.0),
+            false,
+        ),
+        (
+            Big(false, vec![0, 1]),
+            float(18_446_744_073_709_551_616.0),
+            true,
+        ),
+        (
+            Big(false, vec![1, 1]),
+            float(18_446_744_073_709_551_616.0),
+            false,
+        ),
+        (
+            Big(true, vec![0, 1]),
+            float(-18_446_744_073_709_551_616.0),
+            true,
+        ),
+    ] {
+        assert_equivalent(&left, &right, expected);
+    }
+    assert_equivalent(
+        &List(vec![Small(5); 8_192]),
+        &List(vec![float(5.0); 8_192]),
+        true,
+    );
+    assert_equivalent(
+        &Tuple(vec![Small(5); 8_192]),
+        &Tuple(vec![float(5.0); 8_192]),
+        true,
+    );
+    let (mut left, mut right) = (Small(7), float(7.0));
+    for _ in 0..512 {
+        left = Tuple(vec![left, Small(3)]);
+        right = Tuple(vec![right, float(3.0)]);
+    }
+    assert_equivalent(&left, &right, true);
+}
+
+#[test]
+fn synchronous_equivalent_keeps_whole_map_keys_exact_and_restores_values() {
+    use Shape::*;
+    let map = |key, value| Map(vec![(key, value)]);
+    let left = map(Small(1), Small(2));
+    let right = map(Small(1), float(2.0));
+    assert_equivalent(&left, &right, true);
+    assert_equivalent(&map(Small(1), Nil), &map(float(1.0), Nil), false);
+    assert_equivalent(
+        &map(left.clone(), Small(3)),
+        &map(right.clone(), float(3.0)),
+        false,
+    );
+    assert_equivalent(
+        &Tuple(vec![left.clone(), map(left.clone(), Nil)]),
+        &Tuple(vec![right, map(map(Small(1), float(2.0)), Nil)]),
+        false,
+    );
+    for width in [32, 40] {
+        let pairs = |loose| {
+            (0..width)
+                .map(|index| {
+                    let key = if index == 1 { float(1.0) } else { Small(index) };
+                    let value = if loose {
+                        float(index as f64)
+                    } else {
+                        Small(index)
+                    };
+                    (key, value)
+                })
+                .collect()
+        };
+        assert_equivalent(&Map(pairs(false)), &Map(pairs(true)), true);
+    }
+}
+
+#[test]
+fn synchronous_equivalent_stack_refusal_preserves_the_readable_owner() {
+    use Shape::*;
+    let left = Tuple(vec![Tuple(vec![Small(1)]), Small(2)]);
+    let right = Tuple(vec![Tuple(vec![float(1.0)]), float(2.0)]);
+    {
+        let _fault = super::super::exact_equality::refuse_stack_reservations();
+        let (selected, reference) =
+            decide_relation_fallible(&left, &right, SemanticEquality::Equivalent);
+        assert_eq!(selected, Err(RegionSetTermProjectionRejection::Allocation));
+        assert!(reference, "operands remain readable after refusal");
+    }
+    assert_equivalent(&left, &right, true);
 }
 
 #[test]

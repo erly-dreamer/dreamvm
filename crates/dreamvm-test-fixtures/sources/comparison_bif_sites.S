@@ -1,10 +1,10 @@
 {module, comparison_bif_sites}.
 
-{exports, [{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2},{literal_right_exact_guard,1},{literal_left_exact_guard,1}]}.
+{exports, [{gc_bif_ne,2},{call_ext_ne,2},{equivalent_guard,2},{equivalent_ne_guard,2},{literal_right_equivalent_guard,1},{literal_left_equivalent_guard,1},{literal_right_equivalent_ne_guard,1},{literal_left_equivalent_ne_guard,1},{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2},{literal_right_exact_guard,1},{literal_left_exact_guard,1}]}.
 
 {attributes, []}.
 
-{labels, 33}.
+{labels, 55}.
 
 %% OTP normally lowers comparison expressions to the allocation-free `bif`
 %% opcode. Assemble the other legal native-dispatch sites explicitly so the
@@ -30,8 +30,7 @@
   {label,6}.
     {call_ext_only,2,{extfunc,erlang,'==',2}}.
 
-%% Inequality retains the yielding semantic continuation even when equality
-%% can finish through its immutable lexical reader.
+%% Equality and inequality complete through their immutable lexical reader.
 {function, bif_ne, 2, 8}.
   {label,7}.
     {func_info,{atom,comparison_bif_sites},{atom,bif_ne},2}.
@@ -125,5 +124,84 @@
     {move,{atom,true},{x,0}}.
     return.
   {label,32}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, gc_bif_ne, 2, 34}.
+  {label,33}.
+    {func_info,{atom,comparison_bif_sites},{atom,gc_bif_ne},2}.
+  {label,34}.
+    {gc_bif,'/=',{f,0},2,[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, call_ext_ne, 2, 36}.
+  {label,35}.
+    {func_info,{atom,comparison_bif_sites},{atom,call_ext_ne},2}.
+  {label,36}.
+    {call_ext_only,2,{extfunc,erlang,'/=',2}}.
+
+{function, equivalent_guard, 2, 38}.
+  {label,37}.
+    {func_info,{atom,comparison_bif_sites},{atom,equivalent_guard},2}.
+  {label,38}.
+    {test,is_eq, {f,39},[{x,0},{x,1}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,39}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, equivalent_ne_guard, 2, 41}.
+  {label,40}.
+    {func_info,{atom,comparison_bif_sites},{atom,equivalent_ne_guard},2}.
+  {label,41}.
+    {test,is_ne, {f,42},[{x,0},{x,1}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,42}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_right_equivalent_guard, 1, 44}.
+  {label,43}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_right_equivalent_guard},1}.
+  {label,44}.
+    {test,is_eq, {f,45},[{x,0},{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,45}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_left_equivalent_guard, 1, 47}.
+  {label,46}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_left_equivalent_guard},1}.
+  {label,47}.
+    {test,is_eq, {f,48},[{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}},{x,0}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,48}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_right_equivalent_ne_guard, 1, 50}.
+  {label,49}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_right_equivalent_ne_guard},1}.
+  {label,50}.
+    {test,is_ne, {f,51},[{x,0},{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,51}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_left_equivalent_ne_guard, 1, 53}.
+  {label,52}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_left_equivalent_ne_guard},1}.
+  {label,53}.
+    {test,is_ne, {f,54},[{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}},{x,0}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,54}.
     {move,{atom,false},{x,0}}.
     return.

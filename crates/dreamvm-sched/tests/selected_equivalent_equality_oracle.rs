@@ -403,6 +403,136 @@ fn selected_exact_dispatch_sites_preserve_both_results_past_the_old_bound() {
 }
 
 #[test]
+fn selected_equivalent_sites_compare_numeric_children_past_the_old_bound() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
+        .unwrap();
+    for (function, negate) in [
+        ("bif_eq", false),
+        ("gc_bif_eq", false),
+        ("call_ext_eq", false),
+        ("bif_ne", true),
+        ("gc_bif_ne", true),
+        ("call_ext_ne", true),
+        ("equivalent_guard", false),
+        ("equivalent_ne_guard", true),
+    ] {
+        let integer = EtfTerm::Tuple(vec![EtfTerm::Integer(1); 8_192]);
+        let float = EtfTerm::Tuple(vec![etf_float(1.0); 8_192]);
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![integer.clone(), float]
+            ),
+            !negate,
+            "{function}: loose equal"
+        );
+        let mut unequal = vec![etf_float(1.0); 8_192];
+        *unequal.last_mut().unwrap() = etf_float(2.0);
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![integer, EtfTerm::Tuple(unequal)]
+            ),
+            negate,
+            "{function}: late unequal"
+        );
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![
+                    EtfTerm::Map(vec![(EtfTerm::Integer(1), EtfTerm::Integer(1))]),
+                    EtfTerm::Map(vec![(etf_float(1.0), etf_float(1.0))])
+                ]
+            ),
+            negate,
+            "{function}: numeric map keys remain exact"
+        );
+    }
+}
+
+#[test]
+fn equivalent_guards_compare_real_compound_literal_operands_and_negations() {
+    let module = lower_fixture(SITE_FIXTURE);
+    for function in [
+        "literal_right_equivalent_guard",
+        "literal_left_equivalent_guard",
+        "literal_right_equivalent_ne_guard",
+        "literal_left_equivalent_ne_guard",
+    ] {
+        assert!(
+            function_body(&module, function, 1)
+                .iter()
+                .any(|instruction| matches!(
+                    instruction,
+                    Instruction::IsEq {
+                        a: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    } | Instruction::IsEq {
+                        b: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    } | Instruction::IsNe {
+                        a: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    } | Instruction::IsNe {
+                        b: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    }
+                )),
+            "{function}: actual compound literal operand"
+        );
+    }
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .unwrap();
+    let literal = |last| {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("literal_marker")),
+            EtfTerm::Map(
+                (0..40)
+                    .map(|index| {
+                        (
+                            EtfTerm::Integer(index),
+                            EtfTerm::Map(vec![(
+                                EtfTerm::Atom(Atom::known("inner")),
+                                etf_float(if index == 39 { last } else { index as f64 }),
+                            )]),
+                        )
+                    })
+                    .collect(),
+            ),
+        ])
+    };
+    for (function, negate) in [
+        ("literal_right_equivalent_guard", false),
+        ("literal_left_equivalent_guard", false),
+        ("literal_right_equivalent_ne_guard", true),
+        ("literal_left_equivalent_ne_guard", true),
+    ] {
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, function, vec![literal(39.0)]),
+            !negate
+        );
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, function, vec![literal(-1.0)]),
+            negate
+        );
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, function, vec![EtfTerm::Nil]),
+            negate
+        );
+    }
+}
+
+#[test]
 fn exact_guards_compare_real_compound_literal_operands_in_both_positions() {
     let module = lower_fixture(SITE_FIXTURE);
     for function in ["literal_right_exact_guard", "literal_left_exact_guard"] {
@@ -467,7 +597,7 @@ fn exact_guards_compare_real_compound_literal_operands_in_both_positions() {
 }
 
 #[test]
-fn exact_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
+fn equality_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
     struct ContinuedVisitor(Vec<String>);
     impl OwnedTermVisitor for ContinuedVisitor {
         type Error = &'static str;
@@ -483,12 +613,21 @@ fn exact_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
         }
     }
     let (mut scheduler, owner) = scenario();
-    for (operator, expected) in [(b"=:=".as_slice(), true), (b"=/=".as_slice(), false)] {
+    for (operator, expected, loose) in [
+        (b"=:=".as_slice(), true, false),
+        (b"=/=".as_slice(), false, false),
+        (b"==".as_slice(), true, true),
+        (b"/=".as_slice(), false, true),
+    ] {
         let value = EtfTerm::Tuple(vec![EtfTerm::Integer(1); 8_192]);
         let args = vec![
             EtfTerm::Atom(Atom::from_utf8(operator).unwrap()),
             value.clone(),
-            value,
+            if loose {
+                EtfTerm::Tuple(vec![etf_float(1.0); 8_192])
+            } else {
+                value
+            },
         ];
         assert_eq!(
             run_selected_bool(&mut scheduler, &owner, "apply_compare", args.clone()),
@@ -561,12 +700,12 @@ fn selected_numeric_equality_preserves_small_float_precision() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
+fn selected_nested_hybrid_order_accounts_semantic_slice_receipts() {
     let (mut scheduler, owner) = scenario();
     scheduler.test_surrender_slot_per_yielded_slice(true);
     let function = scheduler
         .atom_table()
-        .intern("nested_hybrid_eq")
+        .intern("nested_hybrid_order")
         .expect("intern nested Hybrid comparison");
     let entry = scheduler.spawn_activated_module(
         owner,
@@ -578,8 +717,12 @@ fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
     );
     let mut semantic_slice_receipts = Vec::new();
     let mut observed = None;
+    let mut comparison_before = None;
     for _ in 0..DRIVE_BUDGET {
         let continuation_live = scheduler.test_has_resident_yielding_bif(&entry);
+        if continuation_live && comparison_before.is_none() {
+            comparison_before = Some(dreamvm_term::storage_access_observation::snapshot());
+        }
         let reductions_before = scheduler
             .test_with_resident(&entry, |process| process.reductions)
             .unwrap_or(0);
@@ -615,11 +758,22 @@ fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
         semantic_slice_receipts.contains(&64),
         "live nested-map comparison receipts: {semantic_slice_receipts:?}"
     );
+    let before = comparison_before.expect("order comparison suspends with a live holder");
+    let after = dreamvm_term::storage_access_observation::snapshot();
+    assert_eq!(after.exact_comparisons, before.exact_comparisons);
+    assert!(
+        after.semantic_child_root_admissions > before.semantic_child_root_admissions,
+        "live order comparison proves child-admission hooks observe work"
+    );
+    assert!(
+        after.semantic_seen_insertions > before.semantic_seen_insertions,
+        "live order comparison proves pair-visit hooks observe work"
+    );
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
+fn selected_nested_hybrid_order_survives_collection_while_pair_is_live() {
     let (mut scheduler, owner) = scenario();
     scheduler.test_surrender_slot_per_yielded_slice(true);
     let requester_function = scheduler
@@ -641,7 +795,7 @@ fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
 
     let function = scheduler
         .atom_table()
-        .intern("nested_hybrid_eq")
+        .intern("nested_hybrid_order")
         .expect("intern nested Hybrid comparison");
     let entry = scheduler.spawn_activated_module(
         owner,
@@ -775,7 +929,7 @@ fn compare_cases_match_pinned_otp() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_exact_sites_use_no_rooted_engine_or_traversal_reductions() {
+fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
     fn measure(
         scheduler: &mut Scheduler,
         owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -830,6 +984,14 @@ fn selected_exact_sites_use_no_rooted_engine_or_traversal_reductions() {
         .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
         .unwrap();
     for (function, expected) in [
+        ("bif_eq", true),
+        ("gc_bif_eq", true),
+        ("call_ext_eq", true),
+        ("bif_ne", false),
+        ("gc_bif_ne", false),
+        ("call_ext_ne", false),
+        ("equivalent_guard", true),
+        ("equivalent_ne_guard", false),
         ("bif_exact_eq", true),
         ("gc_bif_exact_eq", true),
         ("call_ext_exact_eq", true),
@@ -849,7 +1011,7 @@ fn selected_exact_sites_use_no_rooted_engine_or_traversal_reductions() {
         assert_eq!(yielded, 0, "{function}: no comparison suspension");
         assert!(
             counts.exact_comparisons > 0,
-            "{function}: selected exact kernel runs"
+            "{function}: selected equality kernel runs"
         );
         assert!(
             counts.exact_pairs > 4_096,
@@ -864,17 +1026,6 @@ fn selected_exact_sites_use_no_rooted_engine_or_traversal_reductions() {
             "{function}: no legacy pair memoization"
         );
     }
-    // A real equivalent comparison proves the legacy hooks observe work.
-    let (_, _, control) = measure(&mut scheduler, &owner, "bif_eq", 8_192, true);
-    assert_eq!(control.exact_comparisons, 0);
-    assert!(
-        control.semantic_child_root_admissions > 0,
-        "equivalent equality admits children"
-    );
-    assert!(
-        control.semantic_seen_insertions > 0,
-        "equivalent equality inserts pair visits"
-    );
     for (left, right, expected) in [
         (EtfTerm::Nil, EtfTerm::Nil, true),
         (EtfTerm::Integer(1), etf_float(1.0), false),
