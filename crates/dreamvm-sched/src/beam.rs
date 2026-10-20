@@ -386,10 +386,7 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
 #[derive(Clone, Debug)]
 pub struct TestClock {
     clock: Arc<dreamvm_timer::VirtualClock>,
-    /// The scheduler-owned wake channel (`sched_inbox_notify`). Every clock
-    /// effect routes its wake through this rather than touching scheduler state
-    /// directly, so the scheduler stays the single owner of when it re-drives.
-    wake: Arc<tokio::sync::Notify>,
+    doorbells: Arc<crate::environment::SchedulerDoorbells>,
 }
 
 impl TestClock {
@@ -398,7 +395,7 @@ impl TestClock {
     /// it or [`unfreeze`](Self::unfreeze) restores real time.
     pub fn freeze(&self) {
         self.clock.freeze();
-        self.wake.notify_one();
+        self.doorbells.ring_all();
     }
 
     /// Advance virtual time by `delta`, freezing first if the clock was running.
@@ -408,14 +405,14 @@ impl TestClock {
     pub fn advance(&self, delta: Duration) {
         let delta_ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
         self.clock.advance(delta_ns);
-        self.wake.notify_one();
+        self.doorbells.ring_all();
     }
 
     /// Release the freeze: time reads resume from the real OS monotonic clock.
     /// Also leaves timeout-compression mode.
     pub fn unfreeze(&self) {
         self.clock.unfreeze();
-        self.wake.notify_one();
+        self.doorbells.ring_all();
     }
 
     /// Engage timeout-compression mode: freeze time (if it was running), then
@@ -432,7 +429,7 @@ impl TestClock {
     pub fn compress(&self) {
         self.clock.freeze();
         self.clock.set_compression(true);
-        self.wake.notify_one();
+        self.doorbells.ring_all();
     }
 
     /// Whether virtual time is currently frozen (or advanced) on this VM.
@@ -2294,6 +2291,7 @@ impl Scheduler {
             kernel.state().identity_domain().clone(),
             0,
         );
+        kernel.install_scheduler_doorbell(Arc::clone(&io.doorbell));
         // Dirty workers submit read-only process queries through the scheduler
         // owner rather than touching resident storage off-slot. Notify after every
         // successful enqueue: the receiver may already be parked, and a worker
@@ -2316,6 +2314,8 @@ impl Scheduler {
             kernel.state().identity_domain().clone(),
             term_domain_owner,
         ));
+        env.scheduler_doorbells
+            .register(&io.doorbell, &io.sched_inbox_notify);
         env.tcp_registry.bind_classic_membership(
             kernel.state().identity_domain().clone(),
             io.port_table.selected_port_membership(),
@@ -2664,6 +2664,7 @@ impl Scheduler {
             )
             .expect("configured scheduler home fits usize"),
         );
+        kernel.install_scheduler_doorbell(Arc::clone(&io.doorbell));
         io.port_table.set_max_ports(self.io.port_table.max_ports());
 
         io.port_table.bind_selected_port_profile_timestamp(
@@ -2687,6 +2688,8 @@ impl Scheduler {
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
+        env.scheduler_doorbells
+            .register(&io.doorbell, &io.sched_inbox_notify);
         // Clone identity ownership before acquiring the fresh non-cloneable
         // term lease. If a later construction step unwinds, reverse local-drop
         // order releases the lease before this runtime-owner clone. Successful
@@ -5886,17 +5889,23 @@ impl Scheduler {
     /// (layer 5) never names tokio, matching the other typed ingress lanes.
     fn register_socket_delivery_waker(&self) {
         let notify = Arc::clone(&self.io.socket_delivery_notify);
+        let doorbell = Arc::clone(&self.io.doorbell);
         self.env
             .socket_delivery_registry
-            .register_waker(Arc::new(move || notify.notify_one()));
+            .register_waker(Arc::new(move || {
+                doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+                notify.notify_one();
+            }));
     }
 
     /// Wake this scheduler when a final session handle queues retirement.
     fn register_selected_trace_session_retirement_waker(&self) {
         let notify = Arc::clone(&self.io.socket_delivery_notify);
+        let doorbell = Arc::clone(&self.io.doorbell);
         self.env
             .vm_registries
             .register_selected_trace_session_retirement_waker(Arc::new(move || {
+                doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
                 notify.notify_one();
             }))
             .expect("scheduler construction reserves its trace retirement waker");
@@ -6243,7 +6252,7 @@ impl Scheduler {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         TestClock {
             clock: Arc::clone(&self.env.vm_registries.virtual_clock),
-            wake: Arc::clone(&self.io.sched_inbox_notify),
+            doorbells: Arc::clone(&self.env.scheduler_doorbells),
         }
     }
 
@@ -6287,7 +6296,7 @@ impl Scheduler {
         {
             Ok(TestClock {
                 clock: Arc::clone(&self.env.vm_registries.virtual_clock),
-                wake: Arc::clone(&self.io.sched_inbox_notify),
+                doorbells: Arc::clone(&self.env.scheduler_doorbells),
             })
         } else {
             Err(ClockCapabilityError)

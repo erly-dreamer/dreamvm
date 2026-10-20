@@ -34,6 +34,7 @@ use dreamvm_resources::cross_sched::{
 };
 
 use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
+use dreamvm_resources::scheduler_doorbell::SchedulerDoorbell;
 
 use dreamvm_resources::os_signal_inbox::{SelectedOsSignalDelivery, SelectedOsSignalFrontClaim};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
@@ -586,6 +587,8 @@ impl Drop for PendingSelectedNodeDownFanout {
 /// channel pair, the idle-wake notify, pending noproc wire replies, and the
 /// pending halt code. Each scheduler owns its inboxes and port table.
 pub struct SchedulerIo {
+    /// Publication notice shared with this home's off-thread producers.
+    pub(crate) doorbell: Arc<SchedulerDoorbell>,
     /// Port ownership registry.
     ///
     /// Tracks which ports are owned by which process. When a process exits,
@@ -1105,15 +1108,20 @@ pub struct HaltDrain {
 }
 
 /// Rootless readiness for the original home's existing trap park source.
-struct TrapCompletionWake(Arc<tokio::sync::Notify>);
+struct TrapCompletionWake {
+    notify: Arc<tokio::sync::Notify>,
+    doorbell: Arc<SchedulerDoorbell>,
+}
 
 impl std::task::Wake for TrapCompletionWake {
     fn wake(self: Arc<Self>) {
-        self.0.notify_one();
+        self.doorbell.ring(SchedulerDoorbell::EXTERNAL);
+        self.notify.notify_one();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.notify_one();
+        self.doorbell.ring(SchedulerDoorbell::EXTERNAL);
+        self.notify.notify_one();
     }
 }
 
@@ -1127,35 +1135,45 @@ impl SchedulerIo {
         identity_domain: VmIdentityDomain,
         port_home: usize,
     ) -> Self {
-        let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
-        let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
-        let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
+        let doorbell = Arc::new(SchedulerDoorbell::new());
+        let (dist_inbox_tx, dist_inbox_rx) =
+            DistInbox::new_waking(identity_domain.clone(), Arc::clone(&doorbell));
+        let (sched_inbox_tx, sched_inbox_rx) =
+            Channel::<CrossSchedSignal>::new_waking(Arc::clone(&doorbell));
+        let (routed_pid_inbox_tx, routed_pid_inbox_rx) =
+            Channel::<RoutedPidSignal>::new_waking(Arc::clone(&doorbell));
 
-        let (arrival_inbox_tx, arrival_inbox_rx) = Channel::<ArrivalWakeNotice>::new();
+        let (arrival_inbox_tx, arrival_inbox_rx) =
+            Channel::<ArrivalWakeNotice>::new_waking(Arc::clone(&doorbell));
 
         let (trace_delivered_start_tx, trace_delivered_start_rx) =
-            Channel::<SelectedTraceDeliveredStart>::new();
+            Channel::<SelectedTraceDeliveredStart>::new_waking(Arc::clone(&doorbell));
 
         let (trace_delivered_participant_tx, trace_delivered_participant_rx) =
-            Channel::<SelectedTraceDeliveredParticipant>::new();
+            Channel::<SelectedTraceDeliveredParticipant>::new_waking(Arc::clone(&doorbell));
 
         let (trace_delivered_completion_tx, trace_delivered_completion_rx) =
-            Channel::<Arc<SelectedTraceDeliveredResult>>::new();
+            Channel::<Arc<SelectedTraceDeliveredResult>>::new_waking(Arc::clone(&doorbell));
         let sched_inbox_notify = Arc::new(tokio::sync::Notify::new());
         let socket_delivery_notify = Arc::new(tokio::sync::Notify::new());
-        let trap_completion_waker = std::task::Waker::from(Arc::new(TrapCompletionWake(
-            Arc::clone(&socket_delivery_notify),
-        )));
+        let trap_completion_waker = std::task::Waker::from(Arc::new(TrapCompletionWake {
+            notify: Arc::clone(&socket_delivery_notify),
+            doorbell: Arc::clone(&doorbell),
+        }));
 
         let trace_delivered_routes = Arc::from([SelectedTraceDeliveredRoute {
             sender: trace_delivered_participant_tx.clone(),
             notify: Arc::clone(&sched_inbox_notify),
         }]);
-        let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
-        let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
+        let (autoload_tx, autoload_rx) =
+            Channel::<AutoloadPrepared>::new_waking(Arc::clone(&doorbell));
+        let (code_operation_tx, code_operation_rx) =
+            Channel::<CodeOperationPrepared>::new_waking(Arc::clone(&doorbell));
 
-        let (inet_control_tx, inet_control_rx) = Channel::<SelectedInetControlQuiesced>::new();
+        let (inet_control_tx, inet_control_rx) =
+            Channel::<SelectedInetControlQuiesced>::new_waking(Arc::clone(&doorbell));
         Self {
+            doorbell,
             port_table: PortTable::with_vm_resources_and_id_generator_on_home(
                 io_accounting,
                 environment,

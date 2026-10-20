@@ -3852,6 +3852,7 @@ struct ChannelInner<T> {
     queue: Mutex<OwnedBatchQueue<T>>,
     queued: AtomicUsize,
     receiver_open: AtomicBool,
+    doorbell: Option<std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
 }
 
 type Inner<T> = Arc<ChannelInner<T>>;
@@ -3893,10 +3894,26 @@ impl<T> Channel<T> {
     /// [`Sender::send`]; the single consumer calls [`Receiver::drain`].
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (Sender<T>, Receiver<T>) {
+        Self::new_with_doorbell(None)
+    }
+
+    /// Create a scheduler-bound channel whose accepted publications wake the
+    /// original home's slot head.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new_waking(
+        doorbell: std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> (Sender<T>, Receiver<T>) {
+        Self::new_with_doorbell(Some(doorbell))
+    }
+
+    fn new_with_doorbell(
+        doorbell: Option<std::sync::Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+    ) -> (Sender<T>, Receiver<T>) {
         let inner: Inner<T> = Arc::new(ChannelInner {
             queue: Mutex::new(OwnedBatchQueue::new()),
             queued: AtomicUsize::new(0),
             receiver_open: AtomicBool::new(true),
+            doorbell,
         });
         (Sender(Arc::clone(&inner)), Receiver(inner))
     }
@@ -3940,6 +3957,9 @@ impl<T> Sender<T> {
         }
         guard.push(value);
         self.0.queued.fetch_add(1, Ordering::Release);
+        if let Some(doorbell) = &self.0.doorbell {
+            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+        }
     }
 
     /// Commit one allocation-complete batch under the channel lock.
@@ -3967,6 +3987,11 @@ impl<T> Sender<T> {
         let len = batch.len();
         guard.commit_prepared(batch);
         self.0.queued.fetch_add(len, Ordering::Release);
+        if len != 0
+            && let Some(doorbell) = &self.0.doorbell
+        {
+            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+        }
         Ok(())
     }
 
@@ -4046,6 +4071,11 @@ impl<T> PreparedSendCommit<'_, T> {
         };
         queue.commit_prepared(batch);
         self.shared.queued.fetch_add(len, Ordering::Release);
+        if len != 0
+            && let Some(doorbell) = &self.shared.doorbell
+        {
+            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+        }
     }
 }
 

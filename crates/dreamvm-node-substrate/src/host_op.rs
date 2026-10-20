@@ -1038,6 +1038,7 @@ pub struct HostOpSender {
     accounting: Option<dreamvm_alloc::AccountingContext>,
     tx: std::sync::mpsc::Sender<HostOp>,
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    doorbell: Option<std::sync::Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
     reply_scope: ReplyScope,
     live_node: LiveNodeIdentity,
     pid_directory: Option<std::sync::Arc<PidDirectory>>,
@@ -1085,6 +1086,17 @@ pub enum SupervisedHostTaskRole {
 }
 
 impl HostOpSender {
+    /// Bind accepted host effects to their scheduler home's slot-head wake.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_scheduler_doorbell(
+        mut self,
+        doorbell: std::sync::Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> Self {
+        self.doorbell = Some(doorbell);
+        self
+    }
+
     /// Retains the original VM context for asynchronous host work.
     #[doc(hidden)]
     #[must_use]
@@ -1122,6 +1134,7 @@ impl HostOpSender {
         Self {
             tx,
             notify: Some(notify),
+            doorbell: None,
             reply_scope,
             live_node,
             pid_directory: None,
@@ -1144,6 +1157,7 @@ impl HostOpSender {
         Self {
             tx,
             notify: None,
+            doorbell: None,
             reply_scope: ReplyScope::from_domain(identity_domain.clone()),
             live_node: LiveNodeIdentity::from_domain(identity_domain),
             pid_directory: None,
@@ -1219,6 +1233,9 @@ impl HostOpSender {
     /// Prompt scheduler service without carrying a message or mutation authority.
     #[doc(hidden)]
     pub fn wake_scheduler(&self) {
+        if let Some(doorbell) = &self.doorbell {
+            doorbell.ring(dreamvm_resources::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
+        }
         if let Some(notify) = &self.notify {
             notify.notify_one();
         }
@@ -1283,9 +1300,7 @@ impl HostOpSender {
                 .send(op)
                 .map_err(|failure| SelectedHostOpRejected::new(failure.0))?;
         }
-        if let Some(notify) = &self.notify {
-            notify.notify_one();
-        }
+        self.wake_scheduler();
         Ok(())
     }
 
@@ -1334,9 +1349,7 @@ impl HostOpSender {
                 };
                 source
             })?;
-        if let Some(notify) = &self.notify {
-            notify.notify_one();
-        }
+        self.wake_scheduler();
         Ok(())
     }
 

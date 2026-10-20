@@ -1570,6 +1570,7 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
 struct HostOpSenderCapture<'scope> {
     tx: &'scope std::sync::mpsc::Sender<HostOp>,
     notify: &'scope Arc<tokio::sync::Notify>,
+    doorbell: Option<&'scope Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
     reply_scope: &'scope ReplyScope,
     live_node: &'scope LiveNodeIdentity,
     directory: Arc<dreamvm_process::PidDirectory>,
@@ -1587,6 +1588,10 @@ impl HostOpSenderCapture<'_> {
             self.live_node.clone(),
         )
         .with_pid_directory(self.directory);
+        let sender = match self.doorbell {
+            Some(doorbell) => sender.with_scheduler_doorbell(Arc::clone(doorbell)),
+            None => sender,
+        };
 
         #[cfg(feature = "beam")]
         let sender = match self.vm_registries {
@@ -2785,6 +2790,7 @@ pub struct ProcessKernel {
     eval_pending: EvalPending,
     live_node: LiveNodeIdentity,
     external_ingress_notify: Arc<tokio::sync::Notify>,
+    scheduler_doorbell: Option<Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
     reply_scope: ReplyScope,
     resource_owner_registry: Arc<ResourceOwnerRegistry>,
     /// VM-wide collection totals used by BEAM-visible system GC requests.
@@ -2941,6 +2947,17 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
+    /// Bind off-thread host effects to this physical home's slot-head notice.
+    pub(crate) fn install_scheduler_doorbell(
+        &mut self,
+        doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    ) {
+        assert!(
+            self.scheduler_doorbell.replace(doorbell).is_none(),
+            "one physical scheduler installs one doorbell"
+        );
+    }
+
     /// Reoffer only the exact original unsent send after its busy wait.
     #[cfg(feature = "beam")]
     pub(crate) fn install_parked_busy_port_send_retry(
@@ -3130,6 +3147,7 @@ impl ProcessKernel {
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_node,
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
+            scheduler_doorbell: None,
             reply_scope,
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain)),
             #[cfg(feature = "beam")]

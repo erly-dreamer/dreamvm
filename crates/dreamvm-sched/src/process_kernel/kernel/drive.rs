@@ -324,6 +324,7 @@ impl ProcessKernel {
             eval_pending: _,
             live_node,
             external_ingress_notify,
+            scheduler_doorbell,
             reply_scope,
             resource_owner_registry: _,
             #[cfg(feature = "beam")]
@@ -343,6 +344,7 @@ impl ProcessKernel {
             capture: HostOpSenderCapture {
                 tx: host_op_tx,
                 notify: external_ingress_notify,
+                doorbell: scheduler_doorbell.as_ref(),
                 reply_scope,
                 live_node,
                 directory: capture_directory,
@@ -688,6 +690,7 @@ impl ProcessKernel {
             eval_pending: _eval_pending,
             live_node: _live_node,
             external_ingress_notify: _external_ingress_notify,
+            scheduler_doorbell: _,
             reply_scope: _reply_scope,
             resource_owner_registry: _resource_owner_registry,
             gc_accounting: _gc_accounting,

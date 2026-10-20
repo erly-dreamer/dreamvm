@@ -111,6 +111,7 @@ pub mod cancel;
 pub mod connect_queue;
 pub mod cross_sched;
 pub mod dist_inbox;
+pub mod scheduler_doorbell;
 pub mod env_store;
 mod error;
 #[cfg(feature = "fault-inject")]

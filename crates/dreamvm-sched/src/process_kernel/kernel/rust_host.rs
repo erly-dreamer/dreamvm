@@ -83,6 +83,7 @@ impl ProcessKernel {
             eval_pending: _,
             live_node: _,
             external_ingress_notify: _,
+            scheduler_doorbell: _,
             reply_scope: _,
             resource_owner_registry: _,
             gc_accounting: _,

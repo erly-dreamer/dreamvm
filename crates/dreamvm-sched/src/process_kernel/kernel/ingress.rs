@@ -1260,6 +1260,7 @@ impl ProcessKernel {
         HostOpSenderCapture {
             tx: &self.host_op_tx,
             notify: &self.external_ingress_notify,
+            doorbell: self.scheduler_doorbell.as_ref(),
             reply_scope: &self.reply_scope,
             live_node: &self.live_node,
             directory: self.state().pid_directory_handle(),

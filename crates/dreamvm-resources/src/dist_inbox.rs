@@ -168,14 +168,25 @@ struct DistInboxInner {
     queue: Mutex<VecDeque<DistEvent>>,
     /// Current queued depth for the empty fast paths.
     queued: AtomicUsize,
+    doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
 }
 
 impl DistInboxInner {
-    fn new(identity_domain: VmIdentityDomain) -> Self {
+    fn new(
+        identity_domain: VmIdentityDomain,
+        doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+    ) -> Self {
         Self {
             identity_domain,
             queue: Mutex::new(VecDeque::new()),
             queued: AtomicUsize::new(0),
+            doorbell,
+        }
+    }
+
+    fn ring(&self) {
+        if let Some(doorbell) = &self.doorbell {
+            doorbell.ring(crate::scheduler_doorbell::SchedulerDoorbell::EXTERNAL);
         }
     }
 }
@@ -941,7 +952,24 @@ impl DistInbox {
     pub fn new_in_domain(
         identity_domain: VmIdentityDomain,
     ) -> (DistInboxSender, DistInboxReceiver) {
-        let inner: Inner = Arc::new(DistInboxInner::new(identity_domain));
+        Self::new_with_doorbell(identity_domain, None)
+    }
+
+    /// Create a scheduler-bound inbox whose accepted events ring that home's
+    /// slot-head doorbell.
+    #[must_use]
+    pub fn new_waking(
+        identity_domain: VmIdentityDomain,
+        doorbell: Arc<crate::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> (DistInboxSender, DistInboxReceiver) {
+        Self::new_with_doorbell(identity_domain, Some(doorbell))
+    }
+
+    fn new_with_doorbell(
+        identity_domain: VmIdentityDomain,
+        doorbell: Option<Arc<crate::scheduler_doorbell::SchedulerDoorbell>>,
+    ) -> (DistInboxSender, DistInboxReceiver) {
+        let inner: Inner = Arc::new(DistInboxInner::new(identity_domain, doorbell));
         (
             DistInboxSender {
                 inner: Arc::clone(&inner),
@@ -1008,6 +1036,7 @@ impl DistInboxSender {
             commit();
             queue.extend(events.drain(..));
             self.inner.queued.store(queue.len(), Ordering::Release);
+            self.inner.ring();
         }
         Ok(())
     }
@@ -1051,6 +1080,7 @@ impl DistInboxSender {
             queue.push_back(event);
         }
         self.inner.queued.store(queue.len(), Ordering::Release);
+        self.inner.ring();
         Ok(())
     }
 
@@ -1070,6 +1100,7 @@ impl DistInboxSender {
         }
         queue.push_back(event);
         self.inner.queued.store(queue.len(), Ordering::Release);
+        self.inner.ring();
         Ok(())
     }
 
@@ -1090,6 +1121,7 @@ impl DistInboxSender {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         q.push_back(event);
         self.inner.queued.store(q.len(), Ordering::Release);
+        self.inner.ring();
     }
 }
 

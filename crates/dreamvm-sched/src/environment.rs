@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock, RwLock,
+    Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
     atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
@@ -27,11 +27,46 @@ use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
+use dreamvm_resources::scheduler_doorbell::SchedulerDoorbell;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use erly_symbols::{Atom, Mfa};
 
 use crate::autoload::AutoloadCoordinator;
 use crate::module_registry::ModuleRegistry;
+
+/// Physical scheduler wake targets for VM-wide clock and lifecycle changes.
+#[derive(Debug, Default)]
+pub(crate) struct SchedulerDoorbells {
+    homes: Mutex<Vec<(Weak<SchedulerDoorbell>, Weak<tokio::sync::Notify>)>>,
+}
+
+impl SchedulerDoorbells {
+    pub(crate) fn register(
+        &self,
+        doorbell: &Arc<SchedulerDoorbell>,
+        notify: &Arc<tokio::sync::Notify>,
+    ) {
+        self.homes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((Arc::downgrade(doorbell), Arc::downgrade(notify)));
+    }
+
+    pub(crate) fn ring_all(&self) {
+        let mut homes = self
+            .homes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        homes.retain(|(doorbell, notify)| {
+            let (Some(doorbell), Some(notify)) = (doorbell.upgrade(), notify.upgrade()) else {
+                return false;
+            };
+            doorbell.ring(SchedulerDoorbell::EXTERNAL);
+            notify.notify_one();
+            true
+        });
+    }
+}
 
 // ---------------------------------------------------------------------------
 // AtomicBootMode -- atomic wrapper for BootMode
@@ -913,6 +948,9 @@ pub struct Environment {
     /// is a no-op until N>1.
     pub halt_cell: SharedHaltCell,
 
+    /// Wake every physical home for VM-wide time and lifecycle changes.
+    pub(crate) scheduler_doorbells: Arc<SchedulerDoorbells>,
+
     /// One reversible lifecycle exclusion owned by this VM's trace control.
     /// Publication callers borrow this same coordinator; it stores no process
     /// or port membership. Bulk mutation stays closed until its consumers join.
@@ -1046,12 +1084,7 @@ impl Environment {
     }
 
     /// Test native MFA availability without acquiring its activated module.
-    pub(crate) fn contains_native_entry(
-        &self,
-        module: &Atom,
-        function: &Atom,
-        arity: u32,
-    ) -> bool {
+    pub(crate) fn contains_native_entry(&self, module: &Atom, function: &Atom, arity: u32) -> bool {
         self.native_entries
             .get()
             .expect("the native-entry catalog is installed before VM use")
@@ -1120,8 +1153,13 @@ impl Environment {
     /// `SharedHaltCell::request` is private to this module so every halt writer
     /// must pass this seal before making the halt visible to sibling workers.
     pub(crate) fn request_global_halt(&self, code: i32, kind: HaltKind) -> bool {
-        self.halt_cell
-            .request_with_seal(code, kind, || self.begin_vm_shutdown())
+        let published = self
+            .halt_cell
+            .request_with_seal(code, kind, || self.begin_vm_shutdown());
+        if published {
+            self.scheduler_doorbells.ring_all();
+        }
+        published
     }
 
     /// Retain the selected init owner's validated action in the existing halt transaction.
@@ -1130,8 +1168,13 @@ impl Environment {
         init: dreamvm_term::Pid,
         publication: dreamvm_interp::SelectedInitStopPublication,
     ) -> bool {
-        self.halt_cell
-            .request_action(init, publication, HaltKind::Drain)
+        let published = self
+            .halt_cell
+            .request_action(init, publication, HaltKind::Drain);
+        if published {
+            self.scheduler_doorbells.ring_all();
+        }
+        published
     }
 
     pub(crate) fn pending_init_stop_heart(&self) -> Option<dreamvm_term::Pid> {
@@ -1243,7 +1286,8 @@ impl Environment {
             None => CodeServer::new(identity_domain.clone(), Arc::clone(&atom_table)),
         };
 
-        let code_server = code_server.with_callable_epoch(modules.code_load_epoch().shared_atomic());
+        let code_server =
+            code_server.with_callable_epoch(modules.code_load_epoch().shared_atomic());
 
         #[cfg(feature = "test-observability")]
         let code_service_observation =
@@ -1277,7 +1321,9 @@ impl Environment {
             code_operation_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-observability")]
             code_service_observation,
-            persistent_term_table: Arc::new(PtTable::new_runtime_in_domain(identity_domain.clone())),
+            persistent_term_table: Arc::new(PtTable::new_runtime_in_domain(
+                identity_domain.clone(),
+            )),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,
@@ -1300,6 +1346,7 @@ impl Environment {
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             halt_cell: SharedHaltCell::new(),
+            scheduler_doorbells: Arc::new(SchedulerDoorbells::default()),
             trace_lifecycle: Arc::new(
                 dreamvm_resources::trace_lifecycle::TraceLifecycleControl::new(1),
             ),
