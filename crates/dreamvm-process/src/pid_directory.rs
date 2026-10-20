@@ -777,16 +777,6 @@ impl ResidentCloseClaim {
     pub fn finish(self) -> bool {
         self.inner.finish()
     }
-
-    /// Carry an ungenerationed close authority as the terminal claim.
-    ///
-    /// The exit walk opens its close under the alias write lock, before it
-    /// knows which physical owner completes the cleanup. Wrapping the
-    /// authority here lets the owner-agnostic walk hand the same move-only
-    /// token to either owner's terminal step.
-    pub(crate) fn from_closing(inner: ClosingPid) -> Self {
-        Self { inner }
-    }
 }
 
 impl ClosingPid {
@@ -1943,6 +1933,7 @@ impl FreshPidReservation {
 
     /// Publish the prepared directory generation and transfer `+P` ownership
     /// to the live directory entry.
+    #[cfg(test)]
     pub(crate) fn publish(mut self) {
         let _ = self.try_publish();
     }

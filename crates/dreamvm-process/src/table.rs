@@ -13110,7 +13110,7 @@ impl crate::ResidentOwner for ProcessTable {
     ) -> Option<R> {
         let key = self.packed_local_pid_key(pid)?;
         let process = self.processes.get_mut_by_key(key)?;
-        Some(visit(&mut self.state, stored_process_mut(process)))
+        Some(visit(&mut self.state, process))
     }
 
     fn contains(&self, pid: &Pid) -> bool {
@@ -13353,7 +13353,6 @@ impl Drop for ProcessTable {
                 .expect("a listed resident remains seated until removal");
             process.transition_to_exiting(ExitStatusReason { is_normal: true });
             let generation = process
-                .process
                 .take_generation_claim()
                 .expect("a table resident owns its published generation");
             let closing = self
@@ -15378,7 +15377,6 @@ impl ProcessTable {
         );
         let activation = self.state.pid_directory.prepare_pending_spawn_activation(
             process
-                .process
                 .generation_claim_mut()
                 .expect("a published direct child owns its generation"),
             pid,
