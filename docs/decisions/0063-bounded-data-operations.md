@@ -150,6 +150,18 @@ retain owned output and the settled charge, without re-encoding or billing
 the invocation's whole budget again. The existing resume/result states and
 accounting owner carry this distinction, not a new protocol variant.
 
+Map sorting preserves pinned OTP's quicksort branch, cutoff and work traps.
+OTP includes allocation/comparator addresses in its pivot seed and adds
+scheduler randomness above 128 entries. Its reduction total is therefore
+runtime dependent, even for repeated equal inputs. DREAM uses the actual
+private temporary allocation/comparator address material through OTP's hash
+for the extra seed above that threshold; smaller inputs use one. This needs
+no new random generator, VM state or public counter. Addresses supply entropy
+only and confer no access authority. Preserve the seed and partial sorting
+progress across yields. Exact stable-case assertions remain; randomized
+sort evidence checks semantic bytes and actual selected work/trap rules,
+without asserting a fixed cross-VM reduction total.
+
 The heap policy owns exclusion. The existing resident yielding holder keeps
 its claim, including while its body is taken out. Reuse the holder's
 nonwrapping generation and qualify the exact weak heap publication; serial

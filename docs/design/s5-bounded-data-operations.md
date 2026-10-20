@@ -684,6 +684,18 @@ consumer. Where key sorting needs scratch, retain raw pairs off heap under
 the same fence, not a resident map snapshot or heap cons accumulator. Preserve
 the current documented canonical output and every encoding option.
 
+Map ordering follows pinned OTP's `utils.c` quicksort branch, cutoff and
+YCF work rules. Its pivot seed includes the temporary pair allocation and
+comparator addresses. Above 128 entries OTP adds scheduler randomness, so
+same-input reduction totals are runtime dependent, rather than a fixed
+cross-VM constant. DREAM uses private allocation/comparator address material
+through OTP's hash for that extra seed, without another random generator or
+public counter. At most 128 entries use OTP's extra seed of one. Addresses
+are entropy only, never ownership or projection identities. The selected
+seed, partition cursor and paid trap debit survive yields unchanged. Stable
+cases retain exact reduction assertions; randomized cases require equivalent
+bytes and source-correct selected work and trap rules.
+
 The writer is unchanged: `dreamvm_etf::SelectedEtfEncodeStream` writes off
 heap, so encoding never grows the heap. Large bignum limbs are copied into the
 stream directly from the descriptor. HAMT iteration holds an immutable store

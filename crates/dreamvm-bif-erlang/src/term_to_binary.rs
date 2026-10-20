@@ -54,12 +54,14 @@ use std::sync::Arc;
 // BIFs
 // ---------------------------------------------------------------------------
 
+mod encode;
+use encode::Frame as SelectedEtfEncodeFrame;
+
 const SELECTED_ETF_WORK_PER_SLICE: u32 = 256;
 
 #[derive(Clone, Copy)]
 enum SelectedEtfPurpose {
     Encode,
-    ExternalSize,
     Decode,
 }
 
@@ -106,7 +108,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
             runtime: SelectedEtfRuntime::New,
             billed_units: 0,
             unit_remainder: 0,
-            base_reduction_pending: true,
+            base_reduction_pending: matches!(self.purpose, SelectedEtfPurpose::Decode),
         }))
     }
 }
@@ -121,7 +123,7 @@ struct SelectedEtfContinuation {
     option_value: Option<YieldingRootId>,
     encode: YieldingEtfEncodeOptions,
     decode: YieldingEtfDecodeOptions,
-    iovec_sources: Vec<SelectedEtfIovecSource>,
+    iovec_sources: Vec<dreamvm_term::RetainedBinaryRange>,
     iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
     runtime: SelectedEtfRuntime,
     /// Work units the codec has walked and not yet converted to reductions.
@@ -129,12 +131,6 @@ struct SelectedEtfContinuation {
     /// Units left over from the last whole reduction.
     unit_remainder: usize,
     base_reduction_pending: bool,
-}
-
-struct SelectedEtfIovecSource {
-    source: dreamvm_term::PreparedResidentBinaryMatchSource,
-    root: YieldingRootId,
-    whole_binary: bool,
 }
 
 #[allow(
@@ -146,11 +142,11 @@ enum SelectedEtfRuntime {
     Encoding {
         stream: dreamvm_etf::SelectedEtfEncodeStream,
         frames: Vec<SelectedEtfEncodeFrame>,
+        output: Option<dreamvm_etf::SelectedEtfEncodeStream>,
+        entry_paid: bool,
+        simple: bool,
     },
     EncodeFinish(dreamvm_etf::SelectedEtfEncodeFinishSession),
-    ExternalSizeReady {
-        size: usize,
-    },
     EncodeBufferReady {
         bytes: Vec<u8>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
@@ -178,16 +174,12 @@ enum SelectedEtfRuntime {
     },
     EncodeIovecCopiedBuffer {
         bytes: Vec<u8>,
-        parts: YieldingRootId,
         copied: Vec<u8>,
         next_segment: usize,
         segment_offset: usize,
     },
     EncodeIovecBuild {
-        parts: YieldingRootId,
-        next_segment: usize,
         copied_source: dreamvm_term::PreparedResidentBinaryMatchSource,
-        remaining_copied: usize,
     },
     EncodeTerminalCopy {
         bytes: Vec<u8>,
@@ -216,88 +208,10 @@ enum SelectedEtfRuntime {
     },
 }
 
-enum SelectedEtfEncodeFrame {
-    Value {
-        root: YieldingRootId,
-        release: bool,
-    },
-    Tuple {
-        root: YieldingRootId,
-        arity: usize,
-        next: usize,
-        release: bool,
-        begun: bool,
-    },
-    Binary {
-        root: YieldingRootId,
-        bit_len: u64,
-        bit_offset: u64,
-        release: bool,
-        begun: bool,
-        retained_for_iovec: bool,
-    },
-    BigInt {
-        sign: dreamvm_term::FragmentBigIntSign,
-        limbs: Vec<u64>,
-        next: usize,
-        begun: bool,
-    },
-    Fun {
-        root: YieldingRootId,
-        env_len: usize,
-        next: usize,
-        release: bool,
-        begun: bool,
-    },
-    MapDrain {
-        snapshot: dreamvm_error::YieldingMapSnapshotId,
-        accumulator: YieldingRootId,
-        pair_count: usize,
-        source: YieldingRootId,
-        release: bool,
-    },
-    MapEmit {
-        cursor: YieldingRootId,
-        pair_count: usize,
-        source: YieldingRootId,
-        association: Option<YieldingRootId>,
-        key: Option<YieldingRootId>,
-        value: Option<YieldingRootId>,
-        release: bool,
-        begun: bool,
-    },
-    NativeRecord {
-        root: YieldingRootId,
-        field_names: Option<Box<[erly_symbols::Atom]>>,
-        field_next: usize,
-        value_next: usize,
-        value_root: Option<YieldingRootId>,
-        value_announced: bool,
-        release: bool,
-        begun: bool,
-    },
-    ListScan {
-        cursor: YieldingRootId,
-        values: Vec<YieldingRootId>,
-        byte_list: bool,
-    },
-    ListEmit {
-        values: Vec<YieldingRootId>,
-        next: usize,
-        tail: Option<YieldingRootId>,
-        byte_list: bool,
-        begun: bool,
-    },
-    End,
-    EndRoot {
-        root: YieldingRootId,
-        release: bool,
-    },
-}
-
 enum SelectedEtfEncodeAdvance {
-    Advanced(usize),
+    Advanced,
     Retry,
+    Trapped,
     Complete,
     Badarg,
     Badopt,
@@ -317,7 +231,7 @@ impl SelectedEtfContinuation {
         event: dreamvm_etf::SelectedEtfEncodeEvent,
     ) -> SelectedEtfEncodeAdvance {
         match stream.push(event) {
-            Ok(()) => SelectedEtfEncodeAdvance::Advanced(1),
+            Ok(()) => SelectedEtfEncodeAdvance::Advanced,
             Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => SelectedEtfEncodeAdvance::Retry,
             Err(
                 dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
@@ -327,990 +241,6 @@ impl SelectedEtfContinuation {
                 dreamvm_etf::SelectedEtfEncodeFailure::BadOption(_)
                 | dreamvm_etf::SelectedEtfEncodeFailure::Etf(_),
             ) => SelectedEtfEncodeAdvance::Badarg,
-        }
-    }
-
-    fn advance_encode_frame(
-        context: &mut YieldingResumeContext<'_>,
-        stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
-        frames: &mut Vec<SelectedEtfEncodeFrame>,
-        iovec_sources: &mut Vec<SelectedEtfIovecSource>,
-        size_only: bool,
-    ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
-        use dreamvm_etf::SelectedEtfEncodeEvent as Event;
-        use dreamvm_term::{LexicalTermClass as Class, RegionSetNumber};
-
-        let Some(frame) = frames.pop() else {
-            return Ok(SelectedEtfEncodeAdvance::Complete);
-        };
-        match frame {
-            SelectedEtfEncodeFrame::Value { root, release } => {
-                let class = context.etf_term_class(root)?;
-                let event = match class {
-                    Class::Integer => match context.number(root)? {
-                        Some(RegionSetNumber::Small(value)) => Some(Event::Small(value)),
-                        Some(RegionSetNumber::BigInt(value)) => {
-                            let (sign, limbs) = value.to_u64_digits();
-                            let sign = if sign == num_bigint::Sign::Minus {
-                                dreamvm_term::FragmentBigIntSign::Negative
-                            } else {
-                                dreamvm_term::FragmentBigIntSign::Positive
-                            };
-                            frames.push(SelectedEtfEncodeFrame::BigInt {
-                                sign,
-                                limbs,
-                                next: 0,
-                                begun: false,
-                            });
-                            if release {
-                                context.release_root(root)?;
-                            }
-                            return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                        }
-                        Some(RegionSetNumber::Float(_)) | None => {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        }
-                    },
-                    Class::Float => match context.number(root)? {
-                        Some(RegionSetNumber::Float(value)) => Some(Event::Float(value)),
-                        _ => return Ok(SelectedEtfEncodeAdvance::Badarg),
-                    },
-                    Class::Atom => context.atom_identity(root)?.map(Event::Atom),
-                    Class::Nil => Some(Event::Nil),
-                    Class::Reference | Class::Port | Class::Pid => {
-                        match context.etf_identity(root)? {
-                            Some(dreamvm_error::YieldingEtfIdentity::Reference(reference)) => {
-                                Some(Event::Reference(reference))
-                            }
-                            Some(dreamvm_error::YieldingEtfIdentity::MagicReference {
-                                reference,
-                                payload,
-                            }) => Some(Event::MagicReference { reference, payload }),
-                            Some(dreamvm_error::YieldingEtfIdentity::Port(port)) => {
-                                Some(Event::Port(port))
-                            }
-                            Some(dreamvm_error::YieldingEtfIdentity::Pid(pid)) => {
-                                Some(Event::Pid(pid))
-                            }
-                            None => return Ok(SelectedEtfEncodeAdvance::Badarg),
-                        }
-                    }
-                    Class::Tuple { arity } => {
-                        frames.push(SelectedEtfEncodeFrame::Tuple {
-                            root,
-                            arity,
-                            next: 0,
-                            release,
-                            begun: false,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::ListCell => {
-                        let cursor = match context.retain_root(root) {
-                            Ok(cursor) => cursor,
-                            Err(YieldingResumeFailure::Allocation) => {
-                                frames.push(SelectedEtfEncodeFrame::Value { root, release });
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        frames.push(SelectedEtfEncodeFrame::ListScan {
-                            cursor,
-                            values: Vec::new(),
-                            byte_list: true,
-                        });
-                        if release {
-                            context.release_root(root)?;
-                        }
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::Binary { bit_len } => {
-                        frames.push(SelectedEtfEncodeFrame::Binary {
-                            root,
-                            bit_len,
-                            bit_offset: 0,
-                            release,
-                            begun: false,
-                            retained_for_iovec: false,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::Function => {
-                        let header = match context.etf_fun_header(root)? {
-                            Some(header) => header,
-                            None => return Ok(SelectedEtfEncodeAdvance::Badarg),
-                        };
-                        frames.push(SelectedEtfEncodeFrame::Fun {
-                            root,
-                            env_len: header.env_len,
-                            next: 0,
-                            release,
-                            begun: false,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::Map { pairs } => {
-                        let snapshot_root = match context.retain_root(root) {
-                            Ok(snapshot_root) => snapshot_root,
-                            Err(YieldingResumeFailure::Allocation) => {
-                                frames.push(SelectedEtfEncodeFrame::Value { root, release });
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        let accumulator = match context.retain_etf_nil_root() {
-                            Ok(accumulator) => accumulator,
-                            Err(YieldingResumeFailure::Allocation) => {
-                                context.release_root(snapshot_root)?;
-                                frames.push(SelectedEtfEncodeFrame::Value { root, release });
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        let snapshot = match context.open_map_snapshot(
-                            snapshot_root,
-                            dreamvm_error::YieldingMapSnapshotDirection::Reverse,
-                            dreamvm_error::YieldingMapSnapshotRole::Association,
-                            dreamvm_error::YieldingMapSnapshotOrder::ExactKey,
-                        ) {
-                            Ok(Some(snapshot)) => snapshot,
-                            Ok(None) => {
-                                context.release_root(accumulator)?;
-                                context.release_root(snapshot_root)?;
-                                return Ok(SelectedEtfEncodeAdvance::Badarg);
-                            }
-                            Err(YieldingResumeFailure::Allocation) => {
-                                context.release_root(accumulator)?;
-                                context.release_root(snapshot_root)?;
-                                frames.push(SelectedEtfEncodeFrame::Value { root, release });
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
-                            }
-                            Err(error) => {
-                                context.release_root(accumulator)?;
-                                return Err(error);
-                            }
-                        };
-                        frames.push(SelectedEtfEncodeFrame::MapDrain {
-                            snapshot,
-                            accumulator,
-                            pair_count: pairs,
-                            source: root,
-                            release,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::NativeRecord { .. } => {
-                        frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                            root,
-                            field_names: None,
-                            field_next: 0,
-                            value_next: 0,
-                            value_root: None,
-                            value_announced: false,
-                            release,
-                            begun: false,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    Class::Resource => {
-                        return Ok(SelectedEtfEncodeAdvance::Badarg);
-                    }
-                };
-                let Some(event) = event else {
-                    return Ok(SelectedEtfEncodeAdvance::Badarg);
-                };
-                let result = Self::push_encode_event(stream, event);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::Value { root, release });
-                } else if release {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::Tuple {
-                root,
-                arity,
-                next,
-                release,
-                begun,
-            } => {
-                if !begun {
-                    let result = Self::push_encode_event(stream, Event::BeginTuple { arity });
-                    frames.push(SelectedEtfEncodeFrame::Tuple {
-                        root,
-                        arity,
-                        next,
-                        release,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                    });
-                    return Ok(result);
-                }
-                if next < arity {
-                    let child = match context.retain_tuple_element(root, next) {
-                        Ok(child) => child,
-                        Err(YieldingResumeFailure::Allocation) => {
-                            frames.push(SelectedEtfEncodeFrame::Tuple {
-                                root,
-                                arity,
-                                next,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    frames.push(SelectedEtfEncodeFrame::Tuple {
-                        root,
-                        arity,
-                        next: next + 1,
-                        release,
-                        begun,
-                    });
-                    frames.push(SelectedEtfEncodeFrame::Value {
-                        root: child,
-                        release: true,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                }
-                let result = Self::push_encode_event(stream, Event::End);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::Tuple {
-                        root,
-                        arity,
-                        next,
-                        release,
-                        begun,
-                    });
-                } else if release {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::Binary {
-                root,
-                bit_len,
-                bit_offset,
-                release,
-                begun,
-                retained_for_iovec,
-            } => {
-                if !begun {
-                    let iovec_scatter = if stream.uses_iovec_layout() {
-                        let Some(scatter) = context.etf_iovec_scattered_payload(root)? else {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        };
-                        scatter
-                    } else {
-                        false
-                    };
-                    let source = if iovec_scatter {
-                        if iovec_sources.try_reserve(1).is_err() {
-                            frames.push(SelectedEtfEncodeFrame::Binary {
-                                root,
-                                bit_len,
-                                bit_offset,
-                                release,
-                                begun,
-                                retained_for_iovec,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        let Some(source) = context.etf_iovec_binary_source(root)? else {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        };
-                        if !source.etf_iovec_scattered_payload() {
-                            return Err(YieldingResumeFailure::BackendInvariant);
-                        }
-                        Some(source)
-                    } else {
-                        None
-                    };
-                    let result = Self::push_encode_event(
-                        stream,
-                        Event::BeginBinary {
-                            bit_len,
-                            iovec_scatter,
-                        },
-                    );
-                    frames.push(SelectedEtfEncodeFrame::Binary {
-                        root,
-                        bit_len,
-                        bit_offset,
-                        release,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                        retained_for_iovec: matches!(result, SelectedEtfEncodeAdvance::Advanced(_))
-                            && iovec_scatter,
-                    });
-                    if matches!(result, SelectedEtfEncodeAdvance::Advanced(_))
-                        && let Some(source) = source
-                    {
-                        iovec_sources.push(SelectedEtfIovecSource {
-                            source,
-                            root,
-                            whole_binary: bit_len.is_multiple_of(8),
-                        });
-                    }
-                    return Ok(result);
-                }
-                if bit_offset < bit_len {
-                    let width = u8::try_from((bit_len - bit_offset).min(64))
-                        .expect("bounded ETF chunk fits u8");
-                    let bits = if size_only {
-                        0
-                    } else {
-                        let Some(bits) = context.etf_bitstring_chunk(root, bit_offset, width)?
-                        else {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        };
-                        // Integer extraction is right-aligned; ETF chunks carry
-                        // their significant bits at the high end of the word.
-                        bits << (64 - u32::from(width))
-                    };
-                    let result =
-                        Self::push_encode_event(stream, Event::BinaryChunk { bits, width });
-                    frames.push(SelectedEtfEncodeFrame::Binary {
-                        root,
-                        bit_len,
-                        bit_offset: if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                            bit_offset
-                        } else {
-                            bit_offset + u64::from(width)
-                        },
-                        release,
-                        begun,
-                        retained_for_iovec,
-                    });
-                    return Ok(result);
-                }
-                let result = Self::push_encode_event(stream, Event::EndBinary);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::Binary {
-                        root,
-                        bit_len,
-                        bit_offset,
-                        release,
-                        begun,
-                        retained_for_iovec,
-                    });
-                } else if release && !retained_for_iovec {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::BigInt {
-                sign,
-                limbs,
-                next,
-                begun,
-            } => {
-                if !begun {
-                    let result = Self::push_encode_event(
-                        stream,
-                        Event::BeginBigInt {
-                            sign,
-                            limb_count: limbs.len(),
-                        },
-                    );
-                    frames.push(SelectedEtfEncodeFrame::BigInt {
-                        sign,
-                        limbs,
-                        next,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                    });
-                    return Ok(result);
-                }
-                if let Some(limb) = limbs.get(next).copied() {
-                    let result = Self::push_encode_event(stream, Event::BigIntLimb(limb));
-                    frames.push(SelectedEtfEncodeFrame::BigInt {
-                        sign,
-                        limbs,
-                        next: if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                            next
-                        } else {
-                            next + 1
-                        },
-                        begun,
-                    });
-                    return Ok(result);
-                }
-                let result = Self::push_encode_event(stream, Event::EndBigInt);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::BigInt {
-                        sign,
-                        limbs,
-                        next,
-                        begun,
-                    });
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::Fun {
-                root,
-                env_len,
-                next,
-                release,
-                begun,
-            } => {
-                if !begun {
-                    let event = Event::BeginFun(
-                        context
-                            .etf_fun_header(root)?
-                            .ok_or(YieldingResumeFailure::Projection)?,
-                    );
-                    let result = Self::push_encode_event(stream, event);
-                    if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                        frames.push(SelectedEtfEncodeFrame::Fun {
-                            root,
-                            env_len,
-                            next,
-                            release,
-                            begun,
-                        });
-                        return Ok(result);
-                    }
-                    frames.push(SelectedEtfEncodeFrame::Fun {
-                        root,
-                        env_len,
-                        next,
-                        release,
-                        begun: true,
-                    });
-                    return Ok(result);
-                }
-                if next < env_len {
-                    let child = match context.retain_etf_fun_environment(root, next) {
-                        Ok(child) => child,
-                        Err(YieldingResumeFailure::Allocation) => {
-                            frames.push(SelectedEtfEncodeFrame::Fun {
-                                root,
-                                env_len,
-                                next,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    frames.push(SelectedEtfEncodeFrame::Fun {
-                        root,
-                        env_len,
-                        next: next + 1,
-                        release,
-                        begun,
-                    });
-                    frames.push(SelectedEtfEncodeFrame::Value {
-                        root: child,
-                        release: true,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                }
-                let result = Self::push_encode_event(stream, Event::End);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::Fun {
-                        root,
-                        env_len,
-                        next,
-                        release,
-                        begun,
-                    });
-                } else if release {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::MapDrain {
-                snapshot,
-                accumulator,
-                pair_count,
-                source,
-                release,
-            } => match context.advance_map_snapshot(snapshot, accumulator)? {
-                dreamvm_error::YieldingMapSnapshotStep::Pending { reductions } => {
-                    frames.push(SelectedEtfEncodeFrame::MapDrain {
-                        snapshot,
-                        accumulator,
-                        pair_count,
-                        source,
-                        release,
-                    });
-                    Ok(SelectedEtfEncodeAdvance::Advanced(reductions.max(1)))
-                }
-                dreamvm_error::YieldingMapSnapshotStep::End => {
-                    frames.push(SelectedEtfEncodeFrame::MapEmit {
-                        cursor: accumulator,
-                        pair_count,
-                        source,
-                        association: None,
-                        key: None,
-                        value: None,
-                        release,
-                        begun: false,
-                    });
-                    Ok(SelectedEtfEncodeAdvance::Advanced(1))
-                }
-                dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more } => {
-                    if has_more {
-                        frames.push(SelectedEtfEncodeFrame::MapDrain {
-                            snapshot,
-                            accumulator,
-                            pair_count,
-                            source,
-                            release,
-                        });
-                    } else {
-                        frames.push(SelectedEtfEncodeFrame::MapEmit {
-                            cursor: accumulator,
-                            pair_count,
-                            source,
-                            association: None,
-                            key: None,
-                            value: None,
-                            release,
-                            begun: false,
-                        });
-                    }
-                    Ok(SelectedEtfEncodeAdvance::Advanced(1))
-                }
-            },
-            SelectedEtfEncodeFrame::MapEmit {
-                cursor,
-                pair_count,
-                source,
-                association,
-                key,
-                value,
-                release,
-                begun,
-            } => {
-                if !begun {
-                    let result = Self::push_encode_event(stream, Event::BeginMap { pair_count });
-                    frames.push(SelectedEtfEncodeFrame::MapEmit {
-                        cursor,
-                        pair_count,
-                        source,
-                        association,
-                        key,
-                        value,
-                        release,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                    });
-                    return Ok(result);
-                }
-                let association = if let Some(association) = association {
-                    association
-                } else {
-                    match context.pop_list_root(cursor)? {
-                        YieldingListCell::Nil => {
-                            context.release_root(cursor)?;
-                            frames.push(SelectedEtfEncodeFrame::EndRoot {
-                                root: source,
-                                release,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                        }
-                        YieldingListCell::Improper => {
-                            return Ok(SelectedEtfEncodeAdvance::Badarg);
-                        }
-                        YieldingListCell::Cons { head } => {
-                            if context.tuple_arity(head)? != Some(2) {
-                                context.release_root(head)?;
-                                return Ok(SelectedEtfEncodeAdvance::Badarg);
-                            }
-                            frames.push(SelectedEtfEncodeFrame::MapEmit {
-                                cursor,
-                                pair_count,
-                                source,
-                                association: Some(head),
-                                key,
-                                value,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                        }
-                    }
-                };
-                let key = if let Some(key) = key {
-                    key
-                } else {
-                    match context.retain_tuple_element(association, 0) {
-                        Ok(key) => {
-                            frames.push(SelectedEtfEncodeFrame::MapEmit {
-                                cursor,
-                                pair_count,
-                                source,
-                                association: Some(association),
-                                key: Some(key),
-                                value,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                        }
-                        Err(YieldingResumeFailure::Allocation) => {
-                            frames.push(SelectedEtfEncodeFrame::MapEmit {
-                                cursor,
-                                pair_count,
-                                source,
-                                association: Some(association),
-                                key: None,
-                                value,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                let value = if let Some(value) = value {
-                    value
-                } else {
-                    match context.retain_tuple_element(association, 1) {
-                        Ok(value) => value,
-                        Err(YieldingResumeFailure::Allocation) => {
-                            frames.push(SelectedEtfEncodeFrame::MapEmit {
-                                cursor,
-                                pair_count,
-                                source,
-                                association: Some(association),
-                                key: Some(key),
-                                value: None,
-                                release,
-                                begun,
-                            });
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                context.release_root(association)?;
-                frames.push(SelectedEtfEncodeFrame::MapEmit {
-                    cursor,
-                    pair_count,
-                    source,
-                    association: None,
-                    key: None,
-                    value: None,
-                    release,
-                    begun,
-                });
-                frames.push(SelectedEtfEncodeFrame::Value {
-                    root: value,
-                    release: true,
-                });
-                frames.push(SelectedEtfEncodeFrame::Value {
-                    root: key,
-                    release: true,
-                });
-                Ok(SelectedEtfEncodeAdvance::Advanced(1))
-            }
-            SelectedEtfEncodeFrame::NativeRecord {
-                root,
-                field_names,
-                field_next,
-                value_next,
-                value_root,
-                value_announced,
-                release,
-                begun,
-            } => {
-                if !begun {
-                    let header = context
-                        .etf_native_record_header(root)?
-                        .ok_or(YieldingResumeFailure::Projection)?;
-                    let event = Event::BeginNativeRecord {
-                        module: header.module,
-                        name: header.name,
-                        is_exported: header.is_exported,
-                        field_count: header.field_names.len(),
-                    };
-                    let names = header.field_names;
-                    let result = Self::push_encode_event(stream, event);
-                    frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                        root,
-                        field_names: if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                            None
-                        } else {
-                            Some(names)
-                        },
-                        field_next,
-                        value_next,
-                        value_root,
-                        value_announced,
-                        release,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                    });
-                    return Ok(result);
-                }
-                let names = field_names
-                    .as_ref()
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                if let Some(field) = names.get(field_next) {
-                    let result = Self::push_encode_event(
-                        stream,
-                        Event::NativeRecordField {
-                            atom: field.clone(),
-                        },
-                    );
-                    frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                        root,
-                        field_names,
-                        field_next: if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                            field_next
-                        } else {
-                            field_next + 1
-                        },
-                        value_next,
-                        value_root,
-                        value_announced,
-                        release,
-                        begun,
-                    });
-                    return Ok(result);
-                }
-                if value_next < names.len() {
-                    let child = if let Some(value_root) = value_root {
-                        value_root
-                    } else {
-                        match context.retain_etf_native_record_value_at(root, value_next) {
-                            Ok(value_root) => value_root,
-                            Err(YieldingResumeFailure::Allocation) => {
-                                frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                                    root,
-                                    field_names,
-                                    field_next,
-                                    value_next,
-                                    value_root: None,
-                                    value_announced,
-                                    release,
-                                    begun,
-                                });
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    if !value_announced {
-                        let result = Self::push_encode_event(stream, Event::NativeRecordValue);
-                        frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                            root,
-                            field_names,
-                            field_next,
-                            value_next,
-                            value_root: Some(child),
-                            value_announced: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                            release,
-                            begun,
-                        });
-                        return Ok(result);
-                    }
-                    frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                        root,
-                        field_names,
-                        field_next,
-                        value_next: value_next + 1,
-                        value_root: None,
-                        value_announced: false,
-                        release,
-                        begun,
-                    });
-                    frames.push(SelectedEtfEncodeFrame::Value {
-                        root: child,
-                        release: true,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                }
-                let result = Self::push_encode_event(stream, Event::End);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::NativeRecord {
-                        root,
-                        field_names,
-                        field_next,
-                        value_next,
-                        value_root,
-                        value_announced,
-                        release,
-                        begun,
-                    });
-                } else if release {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
-            SelectedEtfEncodeFrame::ListScan {
-                cursor,
-                mut values,
-                mut byte_list,
-            } => {
-                if values.try_reserve(1).is_err() {
-                    frames.push(SelectedEtfEncodeFrame::ListScan {
-                        cursor,
-                        values,
-                        byte_list,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Retry);
-                }
-                match context.pop_list_root(cursor)? {
-                    YieldingListCell::Cons { head } => {
-                        byte_list = byte_list
-                            && context
-                                .small_integer(head)?
-                                .is_some_and(|value| (0..=255).contains(&value));
-                        values.push(head);
-                        frames.push(SelectedEtfEncodeFrame::ListScan {
-                            cursor,
-                            values,
-                            byte_list,
-                        });
-                        Ok(SelectedEtfEncodeAdvance::Advanced(1))
-                    }
-                    YieldingListCell::Nil => {
-                        context.release_root(cursor)?;
-                        let string = byte_list && values.len() <= u16::MAX as usize;
-                        frames.push(SelectedEtfEncodeFrame::ListEmit {
-                            values,
-                            next: 0,
-                            tail: None,
-                            byte_list: string,
-                            begun: false,
-                        });
-                        Ok(SelectedEtfEncodeAdvance::Advanced(1))
-                    }
-                    YieldingListCell::Improper => {
-                        frames.push(SelectedEtfEncodeFrame::ListEmit {
-                            values,
-                            next: 0,
-                            tail: Some(cursor),
-                            byte_list: false,
-                            begun: false,
-                        });
-                        Ok(SelectedEtfEncodeAdvance::Advanced(1))
-                    }
-                }
-            }
-            SelectedEtfEncodeFrame::ListEmit {
-                values,
-                next,
-                tail,
-                byte_list,
-                begun,
-            } => {
-                if !begun {
-                    let event = if byte_list {
-                        Event::BeginString {
-                            byte_len: values.len(),
-                        }
-                    } else {
-                        Event::BeginList {
-                            length: values.len(),
-                        }
-                    };
-                    let result = Self::push_encode_event(stream, event);
-                    frames.push(SelectedEtfEncodeFrame::ListEmit {
-                        values,
-                        next,
-                        tail,
-                        byte_list,
-                        begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
-                    });
-                    return Ok(result);
-                }
-                if byte_list && next < values.len() {
-                    let end = (next + 256).min(values.len());
-                    let mut bytes = Vec::new();
-                    if bytes.try_reserve_exact(end - next).is_err() {
-                        frames.push(SelectedEtfEncodeFrame::ListEmit {
-                            values,
-                            next,
-                            tail,
-                            byte_list,
-                            begun,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Retry);
-                    }
-                    for root in &values[next..end] {
-                        let value = context
-                            .small_integer(*root)?
-                            .ok_or(YieldingResumeFailure::Projection)?;
-                        bytes.push(
-                            u8::try_from(value).map_err(|_| YieldingResumeFailure::Projection)?,
-                        );
-                    }
-                    let result = Self::push_encode_event(
-                        stream,
-                        Event::StringChunk(bytes.into_boxed_slice()),
-                    );
-                    if !matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                        for root in &values[next..end] {
-                            context.release_root(*root)?;
-                        }
-                    }
-                    frames.push(SelectedEtfEncodeFrame::ListEmit {
-                        values,
-                        next: if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                            next
-                        } else {
-                            end
-                        },
-                        tail,
-                        byte_list,
-                        begun,
-                    });
-                    return Ok(result);
-                }
-                if !byte_list && next < values.len() {
-                    let root = values[next];
-                    frames.push(SelectedEtfEncodeFrame::ListEmit {
-                        values,
-                        next: next + 1,
-                        tail,
-                        byte_list,
-                        begun,
-                    });
-                    frames.push(SelectedEtfEncodeFrame::Value {
-                        root,
-                        release: true,
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                }
-                if !byte_list {
-                    if let Some(tail) = tail {
-                        frames.push(SelectedEtfEncodeFrame::End);
-                        frames.push(SelectedEtfEncodeFrame::Value {
-                            root: tail,
-                            release: true,
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Advanced(1));
-                    }
-                    let result = Self::push_encode_event(stream, Event::Nil);
-                    if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                        frames.push(SelectedEtfEncodeFrame::ListEmit {
-                            values,
-                            next,
-                            tail,
-                            byte_list,
-                            begun,
-                        });
-                    } else {
-                        frames.push(SelectedEtfEncodeFrame::End);
-                    }
-                    return Ok(result);
-                }
-                Ok(Self::push_encode_event(stream, Event::EndString))
-            }
-            SelectedEtfEncodeFrame::End => Ok(Self::push_encode_event(stream, Event::End)),
-            SelectedEtfEncodeFrame::EndRoot { root, release } => {
-                let result = Self::push_encode_event(stream, Event::End);
-                if matches!(result, SelectedEtfEncodeAdvance::Retry) {
-                    frames.push(SelectedEtfEncodeFrame::EndRoot { root, release });
-                } else if release {
-                    context.release_root(root)?;
-                }
-                Ok(result)
-            }
         }
     }
 
@@ -1461,9 +391,7 @@ impl SelectedEtfContinuation {
         }
         let option = self.option.ok_or(YieldingResumeFailure::InvalidRoot)?;
         let step = match self.purpose {
-            SelectedEtfPurpose::Encode | SelectedEtfPurpose::ExternalSize => {
-                self.parse_encode_option(context, option)?
-            }
+            SelectedEtfPurpose::Encode => self.parse_encode_option(context, option)?,
             SelectedEtfPurpose::Decode => self.parse_decode_option(context, option)?,
         };
         if step == SelectedEtfOptionStep::Ready {
@@ -1491,7 +419,7 @@ impl SelectedEtfContinuation {
     fn take_billed_reductions(&mut self) -> u32 {
         let per_reduction = match self.purpose {
             SelectedEtfPurpose::Decode => 128,
-            SelectedEtfPurpose::Encode | SelectedEtfPurpose::ExternalSize => 32,
+            SelectedEtfPurpose::Encode => 32,
         };
         let total = self.unit_remainder.saturating_add(self.billed_units);
         self.billed_units = 0;
@@ -1510,15 +438,15 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<(), YieldingResumeFailure> {
         match self.purpose {
-            SelectedEtfPurpose::Encode | SelectedEtfPurpose::ExternalSize => context.raise_badarg(),
+            SelectedEtfPurpose::Encode => context.raise_badarg(),
             SelectedEtfPurpose::Decode => context.raise_badopt(),
         }
     }
 
-    fn start_encode(
+    fn encode_options(
         &self,
         context: &mut YieldingResumeContext<'_>,
-    ) -> Result<SelectedEtfRuntime, SelectedEtfEncodeAdvance> {
+    ) -> Result<dreamvm_etf::SelectedEtfEncodeOptions, SelectedEtfEncodeAdvance> {
         let minor = match self.encode.minor_version {
             YieldingEtfMinorVersion::V0 => dreamvm_etf::MinorVersion::V0,
             YieldingEtfMinorVersion::V1 => dreamvm_etf::MinorVersion::V1,
@@ -1537,7 +465,7 @@ impl SelectedEtfContinuation {
         } else {
             None
         };
-        let options = dreamvm_etf::SelectedEtfEncodeOptions::new(
+        dreamvm_etf::SelectedEtfEncodeOptions::new(
             minor,
             self.encode.deterministic,
             local,
@@ -1551,24 +479,26 @@ impl SelectedEtfContinuation {
             }
             dreamvm_etf::SelectedEtfEncodeFailure::BadOption(_) => SelectedEtfEncodeAdvance::Badopt,
             dreamvm_etf::SelectedEtfEncodeFailure::Etf(_) => SelectedEtfEncodeAdvance::Badarg,
-        })?;
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(1)
-            .map_err(|_| SelectedEtfEncodeAdvance::Retry)?;
-        frames.push(SelectedEtfEncodeFrame::Value {
-            root: self.source,
-            release: false,
-        });
+        })
+    }
+
+    fn start_encode(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<SelectedEtfRuntime, SelectedEtfEncodeAdvance> {
+        let size_options = self.encode_options(context)?;
+        let options = self.encode_options(context)?;
+        let output = if self.iovec {
+            dreamvm_etf::SelectedEtfEncodeStream::new_iovec(options, u32::MAX as usize)
+        } else {
+            dreamvm_etf::SelectedEtfEncodeStream::new(options, u32::MAX as usize)
+        };
         Ok(SelectedEtfRuntime::Encoding {
-            stream: if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
-                dreamvm_etf::SelectedEtfEncodeStream::new_external_size(options)
-            } else if self.iovec {
-                dreamvm_etf::SelectedEtfEncodeStream::new_iovec(options, u32::MAX as usize)
-            } else {
-                dreamvm_etf::SelectedEtfEncodeStream::new(options, u32::MAX as usize)
-            },
-            frames,
+            stream: dreamvm_etf::SelectedEtfEncodeStream::new_external_size(size_options),
+            frames: Vec::new(),
+            output: Some(output),
+            entry_paid: false,
+            simple: false,
         })
     }
 
@@ -1579,34 +509,33 @@ impl SelectedEtfContinuation {
         let runtime = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New);
         match runtime {
             SelectedEtfRuntime::New => match self.purpose {
-                SelectedEtfPurpose::Encode | SelectedEtfPurpose::ExternalSize => {
-                    match self.start_encode(context) {
-                        Ok(runtime) => {
-                            self.runtime = runtime;
-                            Ok(YieldingBifStep::Yielded { reductions: 0 })
-                        }
-                        Err(SelectedEtfEncodeAdvance::Retry) => {
-                            self.runtime = SelectedEtfRuntime::New;
-                            Ok(YieldingBifStep::Yielded { reductions: 0 })
-                        }
-                        Err(SelectedEtfEncodeAdvance::Badarg) => {
-                            context.raise_badarg()?;
-                            Ok(YieldingBifStep::Complete { reductions: 1 })
-                        }
-                        Err(SelectedEtfEncodeAdvance::Badopt) => {
-                            self.raise_bad_option(context)?;
-                            Ok(YieldingBifStep::Complete { reductions: 1 })
-                        }
-                        Err(SelectedEtfEncodeAdvance::SystemLimit) => {
-                            Self::raise_system_limit(context)?;
-                            Ok(YieldingBifStep::Complete { reductions: 1 })
-                        }
-                        Err(
-                            SelectedEtfEncodeAdvance::Advanced(_)
-                            | SelectedEtfEncodeAdvance::Complete,
-                        ) => Err(YieldingResumeFailure::BackendInvariant),
+                SelectedEtfPurpose::Encode => match self.start_encode(context) {
+                    Ok(runtime) => {
+                        self.runtime = runtime;
+                        Ok(YieldingBifStep::Yielded { reductions: 0 })
                     }
-                }
+                    Err(SelectedEtfEncodeAdvance::Retry) => {
+                        self.runtime = SelectedEtfRuntime::New;
+                        Ok(YieldingBifStep::Yielded { reductions: 0 })
+                    }
+                    Err(SelectedEtfEncodeAdvance::Badarg) => {
+                        context.raise_badarg()?;
+                        Ok(YieldingBifStep::Complete { reductions: 1 })
+                    }
+                    Err(SelectedEtfEncodeAdvance::Badopt) => {
+                        self.raise_bad_option(context)?;
+                        Ok(YieldingBifStep::Complete { reductions: 1 })
+                    }
+                    Err(SelectedEtfEncodeAdvance::SystemLimit) => {
+                        Self::raise_system_limit(context)?;
+                        Ok(YieldingBifStep::Complete { reductions: 1 })
+                    }
+                    Err(
+                        SelectedEtfEncodeAdvance::Advanced
+                        | SelectedEtfEncodeAdvance::Trapped
+                        | SelectedEtfEncodeAdvance::Complete,
+                    ) => Err(YieldingResumeFailure::BackendInvariant),
+                },
                 SelectedEtfPurpose::Decode => {
                     let Some(len) = context.binary_len(self.source)? else {
                         context.raise_badarg()?;
@@ -1628,97 +557,158 @@ impl SelectedEtfContinuation {
                 }
             },
             SelectedEtfRuntime::Encoding {
-                mut stream,
+                stream,
                 mut frames,
+                mut output,
+                mut entry_paid,
+                mut simple,
             } => {
-                let mut work = 0usize;
-                // A term is visited when its value frame is popped. Each is two
-                // units in OTP's loop (the size pass and the encode pass), and
-                // one for the size-only `erlang:external_size/1`.
-                let units_per_term = if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
-                    1
-                } else {
-                    2
-                };
-                while work < SELECTED_ETF_WORK_PER_SLICE as usize {
-                    match frames.last() {
-                        Some(SelectedEtfEncodeFrame::Value { .. }) => self.bill(units_per_term),
-                        // OTP sizes a bignum a second time on top of its term.
-                        Some(SelectedEtfEncodeFrame::BigInt { begun: false, .. }) => {
-                            self.bill(units_per_term / 2);
-                        }
-                        // A byte list is one term to the loop, but OTP's size
-                        // pass scans its elements and the encode pass copies
-                        // them: about a unit and a half per character.
-                        Some(SelectedEtfEncodeFrame::ListEmit {
-                            values,
-                            next,
-                            byte_list: true,
-                            begun: true,
-                            ..
-                        }) => {
-                            let chunk = (values.len() - next).min(256);
-                            self.bill(chunk * 3 * units_per_term / 4);
-                        }
-                        _ => {}
+                let mut stream = Some(stream);
+                let mut completed = None;
+                let mut failure = None;
+                let mut reductions = 0;
+                let source = self.source;
+                context.with_etf_encode_reader(source, &mut |reader, word, remaining| {
+                    let initial = i64::from(remaining) * 32;
+                    let mut units = initial;
+                    if remaining == 0 {
+                        return Ok(!frames.is_empty());
                     }
-                    let advance = Self::advance_encode_frame(
-                        context,
-                        &mut stream,
-                        &mut frames,
-                        &mut self.iovec_sources,
-                        matches!(self.purpose, SelectedEtfPurpose::ExternalSize),
-                    );
-                    match advance? {
-                        SelectedEtfEncodeAdvance::Advanced(charged) => {
-                            work = work.saturating_add(charged);
+                    if frames.is_empty() {
+                        if frames.try_reserve(1).is_err() {
+                            failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
+                            return Ok(false);
                         }
-                        SelectedEtfEncodeAdvance::Retry => {
-                            self.runtime = SelectedEtfRuntime::Encoding { stream, frames };
-                            // A refused allocation costs a reduction, so the
-                            // retry cannot spin inside one resume.
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                        }
-                        SelectedEtfEncodeAdvance::Complete => {
-                            let completed =
-                                if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
-                                    stream
-                                        .finish_external_size()
-                                        .map(|size| SelectedEtfRuntime::ExternalSizeReady { size })
-                                } else {
-                                    stream.finish().map(SelectedEtfRuntime::EncodeFinish)
-                                };
-                            match completed {
-                                Ok(runtime) => {
-                                    self.runtime = runtime;
-                                    let reductions = 0;
-                                    return Ok(YieldingBifStep::Yielded { reductions });
+                        frames.push(SelectedEtfEncodeFrame::Value(
+                            reader
+                                .etf_encode_source(word)
+                                .map_err(|_| YieldingResumeFailure::Projection)?,
+                        ));
+                    }
+                    loop {
+                        let sizing = output.is_some();
+                        if matches!(frames.last(), Some(SelectedEtfEncodeFrame::Value(_))) {
+                            if sizing || !entry_paid {
+                                units -= 1;
+                                if units <= 0 {
+                                    // Size resumes retry its entry check. Encoding resumes
+                                    // after the entry debit saved by enc_term_int.
+                                    entry_paid = !sizing;
+                                    reductions = remaining;
+                                    return Ok(true);
                                 }
-                                Err(
-                                    dreamvm_etf::SelectedEtfEncodeFailure::Capacity
-                                    | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
-                                    | dreamvm_etf::SelectedEtfEncodeFailure::Compression,
-                                ) => Self::raise_system_limit(context)?,
-                                Err(_) => context.raise_badarg()?,
                             }
-                            return Ok(YieldingBifStep::Complete { reductions: 0 });
+                            entry_paid = false;
                         }
-                        SelectedEtfEncodeAdvance::Badarg => {
-                            context.raise_badarg()?;
-                            return Ok(YieldingBifStep::Complete { reductions: 0 });
-                        }
-                        SelectedEtfEncodeAdvance::Badopt => {
-                            self.raise_bad_option(context)?;
-                            return Ok(YieldingBifStep::Complete { reductions: 0 });
-                        }
-                        SelectedEtfEncodeAdvance::SystemLimit => {
-                            Self::raise_system_limit(context)?;
-                            return Ok(YieldingBifStep::Complete { reductions: 0 });
+                        match encode::advance(
+                            reader,
+                            stream
+                                .as_mut()
+                                .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                            &mut frames,
+                            &mut self.iovec_sources,
+                            sizing,
+                            &mut units,
+                        ) {
+                            Ok(SelectedEtfEncodeAdvance::Advanced) => {}
+                            Ok(SelectedEtfEncodeAdvance::Trapped) => {
+                                reductions = remaining;
+                                return Ok(true);
+                            }
+                            Ok(SelectedEtfEncodeAdvance::Complete) if sizing => {
+                                let counted = stream
+                                    .take()
+                                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                                match counted.finish_external_size() {
+                                    Ok(size) => {
+                                        simple = size <= 64
+                                            && (!self.iovec
+                                                || self
+                                                    .encode
+                                                    .compression
+                                                    .is_some_and(|level| level > 0))
+                                    }
+                                    Err(_) => {
+                                        failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
+                                        return Ok(false);
+                                    }
+                                }
+                                stream = output.take();
+                                frames.push(SelectedEtfEncodeFrame::Value(
+                                    reader
+                                        .etf_encode_source(word)
+                                        .map_err(|_| YieldingResumeFailure::Projection)?,
+                                ));
+                                units = units.max(0);
+                                entry_paid = true;
+                            }
+                            Ok(SelectedEtfEncodeAdvance::Complete) => {
+                                completed = Some(
+                                    stream
+                                        .take()
+                                        .ok_or(YieldingResumeFailure::BackendInvariant)?
+                                        .finish()
+                                        .map(SelectedEtfRuntime::EncodeFinish),
+                                );
+                                reductions = if simple {
+                                    1
+                                } else {
+                                    u32::try_from((initial - units).max(0) / 32).unwrap_or(u32::MAX)
+                                };
+                                return Ok(false);
+                            }
+                            Ok(error) => {
+                                frames.clear();
+                                failure = Some(error);
+                                return Ok(false);
+                            }
+                            Err(error) => {
+                                frames.clear();
+                                failure = Some(match error {
+                                    YieldingResumeFailure::Allocation => {
+                                        SelectedEtfEncodeAdvance::SystemLimit
+                                    }
+                                    _ => SelectedEtfEncodeAdvance::Badarg,
+                                });
+                                return Ok(false);
+                            }
                         }
                     }
+                })?;
+                if let Some(result) = completed {
+                    match result {
+                        Ok(runtime) => {
+                            self.runtime = runtime;
+                            return Ok(YieldingBifStep::Yielded { reductions });
+                        }
+                        Err(
+                            dreamvm_etf::SelectedEtfEncodeFailure::Capacity
+                            | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
+                            | dreamvm_etf::SelectedEtfEncodeFailure::Compression,
+                        ) => Self::raise_system_limit(context)?,
+                        Err(_) => context.raise_badarg()?,
+                    }
+                    return Ok(YieldingBifStep::Complete { reductions });
                 }
-                self.runtime = SelectedEtfRuntime::Encoding { stream, frames };
-                Ok(YieldingBifStep::Yielded { reductions: 0 })
+                if let Some(error) = failure {
+                    match error {
+                        SelectedEtfEncodeAdvance::Badarg => context.raise_badarg()?,
+                        SelectedEtfEncodeAdvance::Badopt => self.raise_bad_option(context)?,
+                        SelectedEtfEncodeAdvance::Retry | SelectedEtfEncodeAdvance::SystemLimit => {
+                            Self::raise_system_limit(context)?
+                        }
+                        _ => return Err(YieldingResumeFailure::BackendInvariant),
+                    }
+                    return Ok(YieldingBifStep::Complete { reductions });
+                }
+                self.runtime = SelectedEtfRuntime::Encoding {
+                    stream: stream.ok_or(YieldingResumeFailure::BackendInvariant)?,
+                    frames,
+                    output,
+                    entry_paid,
+                    simple,
+                };
+                Ok(YieldingBifStep::Yielded { reductions })
             }
             SelectedEtfRuntime::EncodeFinish(session) => {
                 match session.resume(SELECTED_ETF_WORK_PER_SLICE as usize * 8) {
@@ -1768,39 +758,6 @@ impl SelectedEtfContinuation {
                         Ok(YieldingBifStep::Complete { reductions: 0 })
                     }
                 }
-            }
-            SelectedEtfRuntime::ExternalSizeReady { size } => {
-                // Counted traversal is complete. Retain only its scalar across
-                // destination refusal, without encoding or recharging it.
-                self.runtime = SelectedEtfRuntime::ExternalSizeReady { size };
-                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.integer_from_magnitude(false, &[size as u64])?;
-                    builder.select_result(value)
-                });
-                let plan = match plan {
-                    Ok(plan) => plan,
-                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
-                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                    }
-                    Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
-                        Self::raise_system_limit(context)?;
-                        return Ok(YieldingBifStep::Complete { reductions: 1 });
-                    }
-                    Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
-                };
-                if let Err(error) = context.return_prepared_term_plan(plan) {
-                    if matches!(
-                        error,
-                        YieldingResumeFailure::Allocation
-                            | YieldingResumeFailure::Build
-                            | YieldingResumeFailure::RootInventory
-                    ) {
-                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                    }
-                    return Err(error);
-                }
-                Ok(YieldingBifStep::Complete { reductions: 1 })
             }
             SelectedEtfRuntime::EncodeBufferReady { bytes, magic } => {
                 // The lower stage has already admitted and filled this buffer.
@@ -1942,21 +899,8 @@ impl SelectedEtfContinuation {
                     }
                 }
                 if self.iovec && !self.iovec_segments.is_empty() {
-                    let parts = match context.retain_etf_nil_root() {
-                        Ok(parts) => parts,
-                        Err(
-                            YieldingResumeFailure::Allocation
-                            | YieldingResumeFailure::Build
-                            | YieldingResumeFailure::RootInventory,
-                        ) => {
-                            self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                        }
-                        Err(error) => return Err(error),
-                    };
                     self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                         bytes,
-                        parts,
                         copied: Vec::new(),
                         next_segment: 0,
                         segment_offset: 0,
@@ -1981,28 +925,20 @@ impl SelectedEtfContinuation {
             }
             SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                 bytes,
-                parts,
                 mut copied,
                 mut next_segment,
                 mut segment_offset,
             } => {
                 if next_segment == self.iovec_segments.len() {
-                    let remaining_copied = copied.len();
                     return match dreamvm_term::PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes(copied) {
                         Ok(copied_source) => {
-                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                parts,
-                                next_segment,
-                                copied_source,
-                                remaining_copied,
-                            };
+                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild { copied_source };
                             Ok(YieldingBifStep::Yielded { reductions: 1 })
                         }
                         Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                                 bytes,
-                                parts,
-                                copied: Vec::new(),
+                                                copied: Vec::new(),
                                 next_segment: 0,
                                 segment_offset: 0,
                             };
@@ -2011,8 +947,7 @@ impl SelectedEtfContinuation {
                         Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                                 bytes,
-                                parts,
-                                copied: Vec::new(),
+                                                copied: Vec::new(),
                                 next_segment: 0,
                                 segment_offset: 0,
                             };
@@ -2053,7 +988,6 @@ impl SelectedEtfContinuation {
                         {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                                 bytes,
-                                parts,
                                 copied,
                                 next_segment,
                                 segment_offset,
@@ -2073,175 +1007,70 @@ impl SelectedEtfContinuation {
                 }
                 self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                     bytes,
-                    parts,
                     copied,
                     next_segment,
                     segment_offset,
                 };
                 Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
-            SelectedEtfRuntime::EncodeIovecBuild {
-                parts,
-                next_segment,
-                copied_source,
-                remaining_copied,
-            } => {
-                if next_segment == 0 {
-                    if remaining_copied != 0 {
-                        return Err(YieldingResumeFailure::BackendInvariant);
-                    }
-                    return match context.return_root(parts) {
-                        Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
-                        Err(
-                            YieldingResumeFailure::Allocation
-                            | YieldingResumeFailure::Build
-                            | YieldingResumeFailure::RootInventory,
-                        ) => {
-                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                parts,
-                                next_segment,
-                                copied_source,
-                                remaining_copied,
-                            };
-                            Ok(YieldingBifStep::Yielded { reductions: 1 })
-                        }
-                        Err(error) => Err(error),
-                    };
-                }
-                let segment = *self
+            SelectedEtfRuntime::EncodeIovecBuild { copied_source } => {
+                let copied_len = self
                     .iovec_segments
-                    .get(next_segment - 1)
+                    .iter()
+                    .try_fold(0usize, |total, segment| match segment {
+                        dreamvm_etf::SelectedEtfIovecSegment::Copied { len, .. } => {
+                            total.checked_add(*len)
+                        }
+                        dreamvm_etf::SelectedEtfIovecSegment::Scattered { .. } => Some(total),
+                    })
                     .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                match segment {
-                    dreamvm_etf::SelectedEtfIovecSegment::Copied { len, .. } => {
-                        let offset = remaining_copied
-                            .checked_sub(len)
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                        let result = context.replace_root(parts, &[parts], |builder, roots| {
-                            let tail = builder.existing(roots.first().ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let head =
-                                builder.etf_iovec_copied_window(&copied_source, offset, len)?;
-                            let list = builder.cons(head, tail)?;
-                            builder.select_result(list)
-                        });
-                        match result {
-                            Ok(()) => {
-                                self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    parts,
-                                    next_segment: next_segment - 1,
-                                    copied_source,
-                                    remaining_copied: offset,
-                                };
-                                Ok(YieldingBifStep::Yielded { reductions: 1 })
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let mut tail = builder.nil()?;
+                    let mut copied_end = copied_len;
+                    for segment in self.iovec_segments.iter().rev() {
+                        let head = match *segment {
+                            dreamvm_etf::SelectedEtfIovecSegment::Copied { len, .. } => {
+                                copied_end = copied_end.checked_sub(len).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?;
+                                builder.etf_iovec_copied_window(&copied_source, copied_end, len)?
                             }
-                            Err(
-                                YieldingResumeFailure::Allocation
-                                | YieldingResumeFailure::Build
-                                | YieldingResumeFailure::RootInventory,
-                            ) => {
-                                self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    parts,
-                                    next_segment,
-                                    copied_source,
-                                    remaining_copied,
-                                };
-                                Ok(YieldingBifStep::Yielded { reductions: 1 })
+                            dreamvm_etf::SelectedEtfIovecSegment::Scattered {
+                                len,
+                                source_index,
+                                ..
+                            } => {
+                                let source = self.iovec_sources.get(source_index).ok_or(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                )?;
+                                let range = source.checked_driver_byte_subrange(0, len)?;
+                                builder.retained_binary_range(&range)?
                             }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    dreamvm_etf::SelectedEtfIovecSegment::Scattered {
-                        len, source_index, ..
-                    } => {
-                        let scattered = self
-                            .iovec_sources
-                            .get(source_index)
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                        if scattered.whole_binary {
-                            let result = context.replace_root(
-                                parts,
-                                &[parts, scattered.root],
-                                |builder, roots| {
-                                    let tail = builder.existing(roots.get(0).ok_or(
-                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                    )?)?;
-                                    let head = builder.existing(roots.get(1).ok_or(
-                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                    )?)?;
-                                    let list = builder.cons(head, tail)?;
-                                    builder.select_result(list)
-                                },
-                            );
-                            return match result {
-                                Ok(()) => {
-                                    self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                        parts,
-                                        next_segment: next_segment - 1,
-                                        copied_source,
-                                        remaining_copied,
-                                    };
-                                    Ok(YieldingBifStep::Yielded { reductions: 1 })
-                                }
-                                Err(
-                                    YieldingResumeFailure::Allocation
-                                    | YieldingResumeFailure::Build
-                                    | YieldingResumeFailure::RootInventory,
-                                ) => {
-                                    self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                        parts,
-                                        next_segment,
-                                        copied_source,
-                                        remaining_copied,
-                                    };
-                                    Ok(YieldingBifStep::Yielded { reductions: 1 })
-                                }
-                                Err(error) => Err(error),
-                            };
-                        }
-                        let bit_len = u64::try_from(len)
-                            .ok()
-                            .and_then(|len| len.checked_mul(8))
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                        let value = dreamvm_term::PreparedResidentBinaryMatchValue::Binary {
-                            bit_start: scattered.source.bit_position(),
-                            bit_len,
                         };
-                        let result = context.replace_root(parts, &[parts], |builder, roots| {
-                            let tail = builder.existing(roots.first().ok_or(
-                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                            )?)?;
-                            let head = builder.binary_match_value(&scattered.source, &value)?;
-                            let list = builder.cons(head, tail)?;
-                            builder.select_result(list)
-                        });
-                        match result {
-                            Ok(()) => {
-                                self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    parts,
-                                    next_segment: next_segment - 1,
-                                    copied_source,
-                                    remaining_copied,
-                                };
-                                Ok(YieldingBifStep::Yielded { reductions: 1 })
-                            }
-                            Err(
-                                YieldingResumeFailure::Allocation
-                                | YieldingResumeFailure::Build
-                                | YieldingResumeFailure::RootInventory,
-                            ) => {
-                                self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    parts,
-                                    next_segment,
-                                    copied_source,
-                                    remaining_copied,
-                                };
-                                Ok(YieldingBifStep::Yielded { reductions: 1 })
-                            }
-                            Err(error) => Err(error),
-                        }
+                        tail = builder.cons(head, tail)?;
                     }
+                    builder.select_result(tail)
+                });
+                self.runtime = SelectedEtfRuntime::EncodeIovecBuild { copied_source };
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                    }
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
+                        Self::raise_system_limit(context)?;
+                        return Ok(YieldingBifStep::Complete { reductions: 0 });
+                    }
+                    Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
+                };
+                match context.return_prepared_term_plan(plan) {
+                    Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
+                    Err(
+                        YieldingResumeFailure::Allocation
+                        | YieldingResumeFailure::Build
+                        | YieldingResumeFailure::RootInventory,
+                    ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
+                    Err(error) => Err(error),
                 }
             }
             SelectedEtfRuntime::EncodeTerminalCopy {
@@ -2602,6 +1431,12 @@ impl SelectedEtfContinuation {
 }
 
 impl YieldingBifContinuation for SelectedEtfContinuation {
+    fn clear_etf_encode_traversal(&mut self) {
+        if let SelectedEtfRuntime::Encoding { frames, .. } = &mut self.runtime {
+            frames.clear();
+        }
+    }
+
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -2684,25 +1519,158 @@ fn start_selected_iovec(has_options: bool) -> YieldingBifStart {
     })
 }
 
-/// Size the uncompressed ETF encoding through the same rooted stream used by
-/// `term_to_binary/1`. The continuation retains no completed binary and does
-/// not publish magic-reference state.
+fn synchronous_size_options(
+    args: BifArgs<'_>,
+    has_options: bool,
+) -> Result<YieldingEtfEncodeOptions, ()> {
+    let mut options = YieldingEtfEncodeOptions::default();
+    if !has_options {
+        return Ok(options);
+    }
+    let mut valid = true;
+    let visited = args.with_term_ref(1, |list| {
+        list.visit_list(usize::MAX, |item| {
+            let dreamvm_bif_traits::TermRefListItem::Element(option) = item else {
+                valid = false;
+                return false;
+            };
+            if let Some(atom) = option.as_atom().ok().flatten() {
+                match atom.as_str() {
+                    "compressed" => options.compression = Some(6),
+                    "deterministic" => options.deterministic = true,
+                    "local" => options.local = true,
+                    _ => valid = false,
+                }
+            } else if option.tuple_arity().ok().flatten() == Some(2) {
+                let key = option
+                    .with_tuple_element(0, |key| key.as_atom().ok().flatten())
+                    .ok()
+                    .flatten()
+                    .flatten();
+                let value = option
+                    .with_tuple_element(1, |value| value.as_small())
+                    .ok()
+                    .flatten()
+                    .flatten();
+                match (key.as_ref().map(erly_symbols::Atom::as_str), value) {
+                    (Some("compressed"), Some(level @ 0..=9)) => {
+                        options.compression = Some(level as u8)
+                    }
+                    (Some("minor_version"), Some(0)) => {
+                        options.minor_version = YieldingEtfMinorVersion::V0
+                    }
+                    (Some("minor_version"), Some(1)) => {
+                        options.minor_version = YieldingEtfMinorVersion::V1
+                    }
+                    (Some("minor_version"), Some(2)) => {
+                        options.minor_version = YieldingEtfMinorVersion::V2
+                    }
+                    _ => valid = false,
+                }
+            } else {
+                valid = false;
+            }
+            valid
+        })
+    });
+    if valid
+        && matches!(
+            visited,
+            Ok(Ok(dreamvm_term::RegionSetListVisit::Proper { .. }))
+        )
+        && !(options.local && options.deterministic)
+    {
+        Ok(options)
+    } else {
+        Err(())
+    }
+}
+
+fn synchronous_external_size<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    let options = match synchronous_size_options(args, has_options) {
+        Ok(options) => options,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("size option refusal leaves its exception terminal available");
+        }
+    };
+    let size = args.with_term_ref(0, |term| {
+        term.with_etf_encode_reader(|reader, source| {
+            let minor = match options.minor_version {
+                YieldingEtfMinorVersion::V0 => dreamvm_etf::MinorVersion::V0,
+                YieldingEtfMinorVersion::V1 => dreamvm_etf::MinorVersion::V1,
+                YieldingEtfMinorVersion::V2 => dreamvm_etf::MinorVersion::V2,
+            };
+            let local = if options.local {
+                Some(
+                    reader
+                        .etf_encode_identity_domain()
+                        .map_err(|_| SelectedEtfEncodeAdvance::Badarg)?,
+                )
+            } else {
+                None
+            };
+            let normalized = dreamvm_etf::SelectedEtfEncodeOptions::new(
+                minor,
+                options.deterministic,
+                local,
+                options.compression.map_or(
+                    dreamvm_etf::SelectedEtfCompression::Disabled,
+                    dreamvm_etf::SelectedEtfCompression::Level,
+                ),
+            )
+            .map_err(|_| SelectedEtfEncodeAdvance::Badopt)?;
+            encode::external_size(reader, source, normalized)
+        })
+    });
+    let size = match size {
+        Ok(Ok(Ok(size))) => size,
+        Ok(Ok(Err(SelectedEtfEncodeAdvance::Badarg | SelectedEtfEncodeAdvance::Badopt))) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("size failure retains its exception terminal");
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("size refusal retains its exception terminal");
+        }
+    };
+    let result = if let Ok(size) = i64::try_from(size) {
+        call.return_small(args, size)
+    } else {
+        call.return_built(args, &[], |builder| {
+            let size = builder.unsigned_integer(size as u64)?;
+            builder.select(size)
+        })
+    };
+    result.unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("size result refusal leaves its exception terminal available")
+    })
+}
+
+/// Size the uncompressed ETF representation synchronously without retaining
+/// encoded output, trapping, or charging traversal reductions.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "external_size",
     arity = 1,
     cost = 0,
-    charge_owner = "continuation"
+    charge_owner = "descriptor"
 )]
 pub fn bif_external_size_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::ExternalSize,
-        false,
-    ))
+    synchronous_external_size(call, args, false)
 }
 
 /// Validate term-to-binary options, then size the uncompressed ETF form.
@@ -2712,16 +1680,13 @@ pub fn bif_external_size_1_selected<'call>(
     name = "external_size",
     arity = 2,
     cost = 0,
-    charge_owner = "continuation"
+    charge_owner = "descriptor"
 )]
 pub fn bif_external_size_2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::ExternalSize,
-        true,
-    ))
+    synchronous_external_size(call, args, true)
 }
 
 /// Selected `erlang:term_to_binary/1` through the resident yielding owner.

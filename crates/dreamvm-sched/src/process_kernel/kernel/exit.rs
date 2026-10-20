@@ -1243,7 +1243,7 @@ impl ProcessKernel {
             cleanup_hint = Some(cleanup);
         }
         let Self {
-            state: _,
+            state,
             residents,
             host_attachments,
             fibers,
@@ -1418,7 +1418,12 @@ impl ProcessKernel {
             let reproject =
                 reproject || lease.execution_kind() == ResidentExecutionKind::PendingSpawn;
             if reproject {
-                prepared.reproject_selected_holder(&mut lease, host_attachments, fibers)?;
+                prepared.reproject_selected_holder(
+                    &mut lease,
+                    state.term_domain_lease(),
+                    host_attachments,
+                    fibers,
+                )?;
             }
             prepared.force_immediate = false;
             lease
@@ -1532,6 +1537,7 @@ impl ProcessKernel {
         pid: &DreamPid,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let Self {
+            state,
             residents,
             host_attachments,
             fibers,
@@ -1558,9 +1564,12 @@ impl ProcessKernel {
             prepared
                 .prepared
                 .refresh_selected_host_phase(host_attachments)?;
-            prepared
-                .prepared
-                .reproject_selected_holder(lease, host_attachments, fibers)?;
+            prepared.prepared.reproject_selected_holder(
+                lease,
+                state.term_domain_lease(),
+                host_attachments,
+                fibers,
+            )?;
         }
         let (lease, mut prepared) = claim.into_parts();
         let attempt = prepared.retry_attempt();
@@ -2110,6 +2119,7 @@ impl ProcessKernel {
                     .prepared
                     .reproject_selected_holder(
                         &mut lease,
+                        self.state.term_domain_lease(),
                         &mut self.host_attachments,
                         &mut self.fibers,
                     )
@@ -2311,7 +2321,12 @@ impl ProcessKernel {
             ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn
         ) && selected
             .prepared
-            .reproject_selected_holder(&mut lease, host_attachments, fibers)
+            .reproject_selected_holder(
+                &mut lease,
+                state.term_domain_lease(),
+                host_attachments,
+                fibers,
+            )
             .is_err()
         {
             lease.finish_parked();
@@ -2432,7 +2447,12 @@ impl ProcessKernel {
         }
         if terminal
             .prepared
-            .reproject_selected_holder(&mut lease, host_attachments, fibers)
+            .reproject_selected_holder(
+                &mut lease,
+                state.term_domain_lease(),
+                host_attachments,
+                fibers,
+            )
             .is_err()
         {
             terminal.mark_contained_after_claim();
@@ -2858,7 +2878,7 @@ impl ProcessKernel {
         if lease.execution_kind() == ResidentExecutionKind::PendingSpawn
             && selected
                 .prepared
-                .reproject_selected_holder(lease, hosts, fibers)
+                .reproject_selected_holder(lease, state.term_domain_lease(), hosts, fibers)
                 .is_err()
         {
             return PendingWorkOverflowReasonBuild::Retry;
@@ -3080,7 +3100,12 @@ impl ProcessKernel {
                 selected.prepared.birth_seq_trace_installed = true;
                 selected
                     .prepared
-                    .reproject_selected_holder(lease, &mut self.host_attachments, &mut self.fibers)
+                    .reproject_selected_holder(
+                        lease,
+                        self.state.term_domain_lease(),
+                        &mut self.host_attachments,
+                        &mut self.fibers,
+                    )
                     .expect("the qualified birth holder withdraws into its admitted cleanup");
             }
             // Restore the same owner-exit claim before prefix folding leases

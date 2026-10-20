@@ -180,6 +180,7 @@ pub struct ResidentTraceRetirement {
     pub(crate) meta_tracer: Option<dreamvm_trace::registry::MetaTracer>,
     pub(crate) owned_trace_pattern: Option<OwnedTracePatternStateRetirement>,
     pub(crate) owned_build_recipe: Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>,
+    pub(crate) yielding_continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     pub(crate) permission: Option<dreamvm_code_server::CodePermission>,
     pub(crate) attempt: Option<(
         dreamvm_code_server::ModuleNifLoadAttempt,
@@ -217,6 +218,7 @@ impl ResidentTraceRetirement {
             meta_tracer: None,
             owned_trace_pattern: None,
             owned_build_recipe: None,
+            yielding_continuation: None,
             permission: None,
             attempt: None,
         }
@@ -321,6 +323,14 @@ impl ResidentTraceRetirement {
                 self.attempt = Some((attempt, rollback));
             }
             ResidentCodeMutationRetirement::TraceCleanup(other) => {
+                if let Some(body) = other.yielding_continuation {
+                    assert!(
+                        self.yielding_continuation.is_none(),
+                        "one yielding body retires after its lease"
+                    );
+                    self.yielding_continuation = Some(body);
+                }
+
                 if let Some(owner) = other.stateless {
                     self.absorb(ResidentCodeMutationRetirement::Stateless(owner));
                 }
@@ -382,6 +392,18 @@ impl ResidentTraceRetirement {
 
     fn retire(self) -> std::thread::Result<()> {
         let mut first = self.incident;
+        if let Some(body) = self.yielding_continuation {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(body)))
+            {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    contain_inline_owned_drop(incident);
+                }
+            }
+        }
+
         // The request independently pins the same permission. Release caller
         // references first, then retire its sources and acknowledge last.
         for result in self

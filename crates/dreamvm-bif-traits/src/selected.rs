@@ -350,6 +350,22 @@ impl<'view> TermRef<'view> {
         self.joined.class()
     }
 
+    /// Run synchronous external-size traversal under the argument's original
+    /// immutable owner reader. No projection borrow survives the callback.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage before traversal.
+    #[doc(hidden)]
+    pub fn with_etf_encode_reader<R>(
+        self,
+        read: impl for<'loan> FnOnce(
+            &dreamvm_term::RegionSetTermReadLoan<'loan>,
+            dreamvm_term::RegionSetEtfEncodeValue,
+        ) -> R,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        self.joined.with_etf_encode_reader(read)
+    }
+
     /// Project one exact atom-keyed map value as an atom or small integer.
     ///
     /// The nested option distinguishes a missing key from a present value

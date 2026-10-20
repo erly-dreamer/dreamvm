@@ -1371,6 +1371,17 @@ impl PublicationTargetMarker {
             .with_wire_identity(|wire| (wire.atom().clone(), wire.creation())))
     }
 
+    /// The immutable encode reader needs the original identity domain for
+    /// local ETF validation and hashing, including synchronous size queries.
+    pub(super) fn current_encode_identity_domain(
+        &self,
+    ) -> Result<VmIdentityDomain, TermDomainClockRejection> {
+        self.domain
+            .upgrade()
+            .map(|state| state.vm.clone())
+            .ok_or(TermDomainClockRejection::Terminal)
+    }
+
     pub(super) fn fragment_heap_copy_binding(
         &self,
         lease: &SchedulerTermLease,

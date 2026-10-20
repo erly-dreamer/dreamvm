@@ -343,6 +343,21 @@ fn nested_store(
 }
 
 impl RegionSetTermReadLoan<'_> {
+    /// Read the original VM identity domain for local encoding options.
+    ///
+    /// # Errors
+    /// Rejects a terminal source domain or malformed owner storage.
+    #[doc(hidden)]
+    pub fn etf_encode_identity_domain(
+        &self,
+    ) -> Result<VmIdentityDomain, RegionSetTermProjectionRejection> {
+        let source = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| invalid())?;
+        source
+            .marker()
+            .current_encode_identity_domain()
+            .map_err(|_| invalid())
+    }
+
     /// Copy serialization-complete callable metadata without its environment.
     ///
     /// # Errors
@@ -1000,6 +1015,26 @@ impl RegionSetTermReadLoan<'_> {
                 }
             }
             Ok(pairs)
+        })
+    }
+}
+
+impl RegionSetTermRef<'_> {
+    /// Run synchronous ETF sizing through the original immutable owner.
+    ///
+    /// The callback receives no heap mutation authority. Its source coordinate
+    /// is inert and must not be retained after this synchronous read.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage before the callback begins.
+    #[doc(hidden)]
+    pub fn with_etf_encode_reader<R>(
+        &self,
+        read: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>, RegionSetEtfEncodeValue) -> R,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        self.owner.with_owner_term_read_loan(|reader| {
+            let source = reader.etf_encode_source(self.word)?;
+            Ok(read(reader, source))
         })
     }
 }

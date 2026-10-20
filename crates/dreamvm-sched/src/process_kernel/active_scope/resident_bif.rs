@@ -13,7 +13,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         environment: &crate::Environment,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
-        let (step, terminal) = {
+        let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut destination = RunningYieldingResumeDestination {
                 resident: self,
                 task,
@@ -63,15 +63,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let step = continuation.resume(&mut context);
                 (step, context.into_terminal())
             }
+        }));
+        let (step, terminal) = match resumed {
+            Ok(result) => result,
+            Err(incident) => {
+                let retired = task.interp.retire_resident_yielding_body(
+                    heap_scope,
+                    self.context.state.term_domain_lease(),
+                    continuation,
+                );
+                assert!(
+                    retired.is_ok(),
+                    "panic cleanup retains the original encode heap claim"
+                );
+                std::panic::resume_unwind(incident);
+            }
         };
+        let mut continuation = Some(continuation);
+        if !matches!(
+            (&step, &terminal),
+            (
+                Ok(dreamvm_error::YieldingBifStep::Yielded { .. }),
+                dreamvm_error::YieldingResumeTerminal::Active
+            )
+        ) {
+            task.interp.retire_resident_yielding_body(
+                heap_scope,
+                self.context.state.term_domain_lease(),
+                continuation.take().expect("one resumed yielding body"),
+            )?;
+        }
         match (step, terminal) {
             (
                 Ok(dreamvm_error::YieldingBifStep::Yielded { reductions }),
                 dreamvm_error::YieldingResumeTerminal::Active,
             ) => {
                 task.interp.charge_resident_yielding_reductions(reductions);
-                task.interp
-                    .restore_resident_yielding_continuation(continuation)?;
+                task.interp.restore_resident_yielding_continuation(
+                    continuation.take().expect("active yielding body"),
+                )?;
                 if let Some(retry) = task.interp.take_resident_yielding_trace_admission_retry() {
                     task.interp.park_resident_trace_admission()?;
                     let future: dreamvm_error::TrapFuture = Box::pin(async move {

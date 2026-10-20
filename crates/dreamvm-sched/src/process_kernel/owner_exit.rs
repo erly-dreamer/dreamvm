@@ -2305,7 +2305,12 @@ pub(crate) fn advance_claimed_selected_owner_exit(
         if lease.execution_kind() == ResidentExecutionKind::PendingSpawn
             && selected
                 .prepared
-                .reproject_selected_holder(lease, host_attachments, fibers)
+                .reproject_selected_holder(
+                    lease,
+                    state.term_domain_lease(),
+                    host_attachments,
+                    fibers,
+                )
                 .is_err()
         {
             return ClaimedSelectedOwnerExitAdvance::Rejected(
@@ -2692,7 +2697,12 @@ pub(crate) fn advance_claimed_selected_owner_exit(
         } else {
             prepared
                 .prepared
-                .reproject_selected_holder(lease, host_attachments, fibers)
+                .reproject_selected_holder(
+                    lease,
+                    state.term_domain_lease(),
+                    host_attachments,
+                    fibers,
+                )
                 .map_err(|_| ())
         }
     };
@@ -2776,7 +2786,7 @@ pub(crate) fn advance_deferred_owner_exit_override(
         }
         prepared
             .prepared
-            .reproject_selected_holder(lease, host_attachments, fibers)
+            .reproject_selected_holder(lease, state.term_domain_lease(), host_attachments, fibers)
             .map_err(|_| DeferredOwnerExitOverrideFailure::Invariant)?;
     }
     debug_assert!(!host_attachments.contains(&pid));
@@ -5734,13 +5744,20 @@ impl SelectedResidentHalt {
 
 impl PreparedResidentTerminal {
     #[cfg(feature = "beam")]
-    fn withdraw_nif_init_retirement(&mut self, lease: &mut RunLease<'_>) {
+    fn withdraw_nif_init_retirement(
+        &mut self,
+        lease: &mut RunLease<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+    ) {
         if lease.execution_kind() != ResidentExecutionKind::Beam {
             return;
         }
         let retirement = lease
             .with_active_beam(|scope| {
-                let (task, _heap, _store_roots, _resident) = scope.into_parts();
+                let (task, mut heap, _store_roots, _resident) = scope.into_parts();
+                task.interp
+                    .cancel_resident_yielding_body(&mut heap, term_lease)
+                    .expect("terminal cancellation rejoins its original encode claim");
                 if matches!(
                     task.pending_resident_materialization.as_ref(),
                     Some(
@@ -5830,9 +5847,11 @@ impl PreparedResidentTerminal {
     pub(crate) fn reproject_selected_holder(
         &mut self,
         lease: &mut RunLease<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
         hosts: &mut HostAttachmentStore,
         fibers: &mut NativeFiberRegistry,
     ) -> Result<(), ResidentTerminalPrepareError> {
+        let _ = term_lease;
         let expected = match &self.attachment {
             PreparedTerminalAttachment::None => ResidentTerminalAttachment::None,
             PreparedTerminalAttachment::RustHost(_) => lease.terminal_attachment(),
@@ -5862,7 +5881,7 @@ impl PreparedResidentTerminal {
             PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => None,
         };
         #[cfg(feature = "beam")]
-        self.withdraw_nif_init_retirement(lease);
+        self.withdraw_nif_init_retirement(lease, term_lease);
         #[cfg(feature = "beam")]
         let birth_plan = lease
             .body()

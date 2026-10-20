@@ -947,6 +947,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    /// Revoke raw coordinates under the original joined owners, then retain
+    /// the same body for destruction after the scheduler lease ends.
+    #[doc(hidden)]
+    pub fn retire_resident_yielding_body(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        mut body: Box<dyn dreamvm_error::YieldingBifContinuation>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        body.clear_etf_encode_traversal();
+        let released = self.release_resident_encode_fence(scope, lease);
+        let mut retirement = super::nif_init::ResidentTraceRetirement::empty();
+        retirement.yielding_continuation = Some(body);
+        self.retain_resident_code_mutation_retirement(
+            ResidentCodeMutationRetirement::TraceCleanup(retirement),
+        );
+        released
+    }
+
+    /// Withdraw the original resumable body during selected owner exit.
+    #[doc(hidden)]
+    pub fn cancel_resident_yielding_body(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let body = self
+            .yielding_bif
+            .as_mut()
+            .and_then(|holder| holder.continuation.take());
+        if let Some(body) = body {
+            self.retire_resident_yielding_body(scope, lease, body)?;
+        } else if scope.is_encode_fenced() {
+            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+        }
+        Ok(())
+    }
+
     /// Arm the original holder only when its codec retains raw traversal.
     #[doc(hidden)]
     pub fn arm_resident_encode_fence(

@@ -2938,6 +2938,13 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// cannot cross that owner boundary. Shared concurrent access is not required.
 #[doc(hidden)]
 pub trait YieldingBifContinuation: Send + 'static {
+    /// Retire inert encode coordinates before the joined heap fence releases.
+    ///
+    /// Owning output and backing resources stay in this original body until
+    /// its scheduler-owned post-lease retirement. Other consumers retain no
+    /// encode coordinates and use the empty default.
+    fn clear_etf_encode_traversal(&mut self) {}
+
     /// Run one bounded selected slice under the exact resident destination.
     fn resume(
         &mut self,
