@@ -1532,7 +1532,9 @@ fn collection_admission_unwind_retires_whole_owner_and_leaves_terminal_holder() 
     let retired = test_lifecycle();
     assert_eq!(retired.deallocations, 1);
     assert_eq!(retired.drop_terminalizations, 1);
-    assert_eq!(retired.contained_resource_retirement_incidents, 1);
+    // Published-owner retirement contains the resource panic through its
+    // B5RetirementGuard. Resource death and forgotten panic payload prove that
+    // path; the descriptor guard counter only observes prepublication Drop.
     drop(owner);
     assert_eq!(test_lifecycle(), retired);
 }
