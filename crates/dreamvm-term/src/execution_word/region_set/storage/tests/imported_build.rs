@@ -3149,7 +3149,9 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
-        roots = repeated.rewritten_existing_roots.into_vec();
+        if let Some(rewritten) = repeated.rewritten_existing_roots {
+            roots = rewritten.into_vec();
+        }
         assert_eq!(repeated.exported_roots.as_ref(), &[roots[0]]);
         first_owner
             .with_owner_term_ref(roots[0], |map| {
@@ -3158,7 +3160,7 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
                         match key.as_small() {
                             Some(0) => {
                                 assert_eq!(value.word, roots[1]);
-                                assert!(value.is_map().unwrap());
+                                assert_eq!(value.visit_map_entries(|_, _| true).unwrap(), Some(33));
                             }
                             Some(1) => {
                                 assert_eq!(value.word, roots[2]);
