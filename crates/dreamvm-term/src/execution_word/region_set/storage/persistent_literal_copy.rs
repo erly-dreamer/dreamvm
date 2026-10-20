@@ -231,6 +231,15 @@ pub(super) fn prepare(
         let fields = match node.shape {
             FragmentObjectShape::Cons => node.source_span,
             FragmentObjectShape::Tuple => node.source_span - 1,
+            FragmentObjectShape::FlatMap => {
+                let slot_index = match node.coordinate {
+                    RegionSetDetachCoordinate::Descriptor { slot_index, .. } => slot_index,
+                    RegionSetDetachCoordinate::Direct { .. } => {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    }
+                };
+                source.flat_map_descriptor_children(slot_index)?.len()
+            }
             _ => 0,
         };
         reserve_detach_vec(
@@ -240,15 +249,31 @@ pub(super) fn prepare(
             RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
         )?;
         if fields != 0 {
-            let (space, index) = node.direct_coordinate()?;
-            let first = index + usize::from(node.shape == FragmentObjectShape::Tuple);
-            for field in first..first + fields {
-                let word = source
-                    .word(space, field)
-                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                    .decode_execution()
-                    .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
-                original_children.push(ordinal(source, &traversal.index, word)?);
+            if node.shape == FragmentObjectShape::FlatMap {
+                let slot_index = match node.coordinate {
+                    RegionSetDetachCoordinate::Descriptor { slot_index, .. } => slot_index,
+                    RegionSetDetachCoordinate::Direct { .. } => {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    }
+                };
+                for child in source
+                    .flat_map_descriptor_children(slot_index)?
+                    .iter()
+                    .copied()
+                {
+                    original_children.push(ordinal(source, &traversal.index, child)?);
+                }
+            } else {
+                let (space, index) = node.direct_coordinate()?;
+                let first = index + usize::from(node.shape == FragmentObjectShape::Tuple);
+                for field in first..first + fields {
+                    let word = source
+                        .word(space, field)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        .decode_execution()
+                        .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?;
+                    original_children.push(ordinal(source, &traversal.index, word)?);
+                }
             }
         }
         ranges.push(start..original_children.len());

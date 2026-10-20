@@ -62,19 +62,19 @@ and table handles preserve physical storage without prolonging runtime work.
 
 Borrowing is selected once from the complete sealed key/value graph before a
 new binding publishes. Supported graphs contain only nonempty tuples, cons
-cells, numeric values, ordinary references, PIDs, Ports, binary windows and
-immediates. Internal PID and Port records retain their zero-word immediate
+cells, numeric values, ordinary references, PIDs, Ports, binary windows, maps
+and immediates. Internal PID and Port records retain their zero-word immediate
 semantics and acquire no literal origin. The cached area includes the actual
 pair and source-qualified objects; shared binary windows count each original
-BinRef carrier once, independently of shared payload bytes.
+BinRef carrier once, independently of shared payload bytes; map entries and
+nested stores are traversed once with duplicate stores deduped.
 
-A map, native record, empty tuple, fun, resource or magic reference anywhere
+A native record, empty tuple, fun, resource or magic reference anywhere
 in either key or value selects ordinary owning copies for the whole binding.
 These values remain accepted with the existing global identity/accounting
 gap. They emit no borrow origins or literal-release task, and no partial or
 zero area authorizes OLD reservation. Direct table-value qualification masks
 older inherited origins even when the binding is copied-only or retired.
-The original map regressions remain in the [parity register](../reference/otp-parity-gaps.md).
 
 For eligible bindings, repeated point lookups retain the original value.
 `get/0` allocates fresh list/pair containers and copies keys while retaining

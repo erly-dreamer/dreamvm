@@ -1097,13 +1097,7 @@ impl FragmentCopyPlan {
         let module_literal_hamt_report = ModuleLiteralHamtPlanningReport::default();
 
         let mut origin_results = plan_map(&allocator);
-        if reuse.is_some()
-            && source.borrowed_literal_source_origin().is_some()
-            && matches!(
-                map_mode,
-                FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
-            )
-        {
+        if reuse.is_some() && source.borrowed_literal_source_origin().is_some() {
             origin_results
                 .try_reserve(root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -1215,10 +1209,6 @@ impl FragmentCopyPlan {
             // collection rewrites or removes that origin with the object.
             // Detached sources still take the complete discovery path below.
             if source.borrowed_literal_source_origin().is_some()
-                && matches!(
-                    map_mode,
-                    FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly
-                )
                 && let Some((resident, vm, previous)) = reuse
             {
                 let resident_coordinate = if resident_miss == Some(frame.root) {

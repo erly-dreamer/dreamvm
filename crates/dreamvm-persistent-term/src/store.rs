@@ -891,19 +891,15 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (_fragment_owner, fragments) = FragmentVmOwner::new(vm.clone(), manifest).unwrap();
-        let map = || {
+        let copy_only = || {
             let proof = execution_word_proof();
             let id = SegmentId::new(1).unwrap();
             let offset = WordOffset::new(0).unwrap();
             let segment = proof.structural_fragment_segment(
                 id,
-                WordCount::new(3).unwrap(),
-                vec![
-                    proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
-                    proof.fragment_small(1).unwrap(),
-                    proof.fragment_small(7).unwrap(),
-                ],
-                vec![proof.fragment_object_start(offset, FragmentObjectShape::FlatMap)],
+                WordCount::new(1).unwrap(),
+                vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                vec![proof.fragment_object_start(offset, FragmentObjectShape::Tuple)],
             );
             let candidate = proof.fragment_storage_seal_candidate(
                 vec![segment],
@@ -922,11 +918,11 @@ mod tests {
                 .unwrap()
         };
         let table = PersistentTermTable::new_runtime_in_domain(vm);
-        table.put(small(1), map()).unwrap();
+        table.put(small(1), copy_only()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
-        table.put(small(1), map()).unwrap();
+        table.put(small(1), copy_only()).unwrap();
         assert_eq!(retained.persistent_value_is_published(), Some(true));
-        table.put(small(2), map()).unwrap();
+        table.put(small(2), copy_only()).unwrap();
         assert!(table.erase(small(1)).unwrap());
         assert_eq!(retained.persistent_value_is_published(), Some(false));
         assert!(table.take_retired_value().is_none());

@@ -154,7 +154,6 @@ fn copied_map_binary_shells_retain_distinct_source_identities() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_map_lookup_retains_global_identity_without_binary_charge() {
     compare_entry(
         "persistent_map_binary_origin",
@@ -171,7 +170,6 @@ fn remote_max_heap_kill_refuses_before_collection_completion() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_snapshot_copies_keys_and_borrows_values() {
     compare_entry(
         "persistent_snapshot_binary_origin",
@@ -180,7 +178,6 @@ fn persistent_snapshot_copies_keys_and_borrows_values() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_value_retains_identity_and_survives_binding_retirement() {
     compare_entry(
         "persistent_retained_value_origin",
@@ -350,7 +347,6 @@ fn independently_produced_internal_identities_remain_immediate() {
 }
 
 #[test]
-#[ignore = "known parity gap in docs/reference/otp-parity-gaps.md: compound persistent_term lookups"]
 fn persistent_writes_copy_global_inputs_and_preserve_equal_put_identity() {
     compare_entry(
         "persistent_mutation_origins",

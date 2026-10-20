@@ -6206,14 +6206,14 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
             .into_terms()
             .next()
             .unwrap();
-        let key_store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(1), persistent_small(7))],
-        )
-        .unwrap();
-        let key_edge = PersistentNestedStoreEdge::from_shared(Arc::new(key_store));
-        let (key, _) = seal_nested_store_owned_fragment(&domain.lease, &key_edge).unwrap();
-        let key = key.into_owned_roots().unwrap().into_terms().next().unwrap();
+        let key = fragments
+            .sealed_tuple(&[])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
         let binding = ResidentPersistentTermStoreVersion::new(domain.vm.clone())
             .put(key, value)
             .unwrap()
@@ -6265,7 +6265,6 @@ fn copied_store_map_reuses_its_original_binary_shell() {
 }
 
 #[test]
-#[ignore = "known persistent map global-origin gap in docs/reference/otp-parity-gaps.md"]
 fn persistent_store_map_borrows_its_original_binary_shell() {
     imported_store_map_reuses_its_original_binary_shell(true, true);
 }

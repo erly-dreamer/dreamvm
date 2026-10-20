@@ -29,7 +29,9 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
         | FragmentObjectShape::Pid
         | FragmentObjectShape::Port
         | FragmentObjectShape::Binary
-        | FragmentObjectShape::BitBinary => true,
+        | FragmentObjectShape::BitBinary
+        | FragmentObjectShape::FlatMap
+        | FragmentObjectShape::HamtMap => true,
         _ => false,
     }
 }
@@ -55,6 +57,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
     pending.extend([Work::Root(value), Work::Root(key)]);
     let mut visits = HashMap::new();
     let mut binary_carriers = HashSet::new();
+    let mut visited_hamt_stores = HashSet::new();
     while let Some(work) = pending.pop() {
         let (root, resolved) = match work {
             Work::Complete(identity, resolved) => {
@@ -65,7 +68,39 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
             }
             Work::Root(root) => match root.project()? {
                 PersistentRootProjection::Inline(_) => continue,
-                PersistentRootProjection::NestedMap => return Ok(None),
+                PersistentRootProjection::NestedMap => {
+                    let edge = root
+                        .nested_store_edge()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let store = edge.store();
+                    visited_hamt_stores.try_reserve(1).map_err(|_| {
+                        PersistentMapRejection::Storage {
+                            stage: "persistent literal store identities",
+                        }
+                    })?;
+                    if visited_hamt_stores.insert(edge.identity()) {
+                        let store_words = store.flat_copy_hamt_words(std::iter::empty())?;
+                        words = words
+                            .checked_add(store_words)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        pending
+                            .try_reserve(
+                                store
+                                    .map
+                                    .len()
+                                    .checked_mul(2)
+                                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+                            )
+                            .map_err(|_| PersistentMapRejection::Storage {
+                                stage: "persistent literal store children",
+                            })?;
+                        for entry in store.map.iter() {
+                            pending.push(Work::Root(entry.value()));
+                            pending.push(Work::Root(entry.key()));
+                        }
+                    }
+                    continue;
+                }
                 PersistentRootProjection::Fragment { resolved, .. } => (root, resolved),
             },
             Work::Object(root, resolved) => (root, resolved),
@@ -88,6 +123,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
         if !super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields) {
             return Ok(None);
         }
+        let mut hamt_entries_to_push = None;
         let (own_words, fields) = if matches!(
             resolved.shape(),
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
@@ -114,6 +150,36 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
                     (5 + if first { 3 } else { 0 }, 0)
                 }
             }
+        } else if resolved.shape() == FragmentObjectShape::FlatMap {
+            let map = backing.structural_map_projection(resolved)?;
+            let pair_count = map.pair_count();
+            if pair_count > 32 {
+                return Ok(None);
+            }
+            let own_words = (pair_count as u64)
+                .checked_mul(2)
+                .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 }))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            (own_words, map.fields().len())
+        } else if resolved.shape() == FragmentObjectShape::HamtMap {
+            let store = root
+                .borrow_joined_persistent_map_for_lexical(resolved)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            visited_hamt_stores
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent literal store identities",
+                })?;
+            let store_words =
+                if visited_hamt_stores.insert(PersistentNestedStoreIdentity::from_store(store)) {
+                    let w = store.flat_copy_hamt_words(std::iter::empty())?;
+                    hamt_entries_to_push = Some(store);
+                    w
+                } else {
+                    0
+                };
+            (store_words, 0)
         } else {
             match source.fragment_value(resolved)? {
                 SemanticValue::Scalar(scalar) => (semantic_scalar_flat_copy_words(scalar)?, 0),
@@ -146,6 +212,23 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
                 stage: "persistent literal size children",
             })?;
         pending.push(Work::Complete(identity, resolved));
+        if let Some(store) = hamt_entries_to_push {
+            pending
+                .try_reserve(
+                    store
+                        .map
+                        .len()
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent literal store children",
+                })?;
+            for entry in store.map.iter() {
+                pending.push(Work::Root(entry.value()));
+                pending.push(Work::Root(entry.key()));
+            }
+        }
         let backing = source.backing()?;
         for index in (0..fields).rev() {
             let field = *backing

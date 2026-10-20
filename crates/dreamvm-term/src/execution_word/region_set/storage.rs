@@ -8304,6 +8304,25 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
+    pub(super) fn flat_map_descriptor_children(
+        &self,
+        slot_index: usize,
+    ) -> Result<&[ExecutionWord], RegionSetFragmentDetachRejection> {
+        let (_, plan, record) = self
+            .record_pointer(slot_index)
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        if plan.kind != DescriptorRecordKind::ResidentFlatMap {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        // SAFETY: the qualified slot and exact record kind select one
+        // initialized FlatMap descriptor for the lifetime of `self`.
+        let descriptor = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+        descriptor
+            .validate()
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        Ok(&descriptor.children.slots)
+    }
+
     fn direct_coordinate(
         &self,
         reference: DirectReference,
@@ -21115,7 +21134,7 @@ fn seal_region_set_detach_traversal(
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {
-                            words.push(encode_detached_execution_word(
+                            words.push(encode_detached_execution_word_with_occurrence(
                                 &source,
                                 &nodes,
                                 &index,
@@ -21125,6 +21144,9 @@ fn seal_region_set_detach_traversal(
                                     one_based_slot,
                                     index: child_index,
                                 },
+                                literal_bindings
+                                    .as_ref()
+                                    .and_then(|bindings| bindings.child(node_ordinal, child_index)),
                             )?);
                         }
                     }
