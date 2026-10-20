@@ -10512,7 +10512,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process
                             .park_stateless_bif_prebody(request)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;
-                        *self.process.gates.paid_call_source_mut() = None;
+                        self.process.gates.clear_paid_call_source();
                         self.save_dispatch_module();
                         return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
                     }
@@ -10533,9 +10533,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.fcalls = fcalls;
                             // The direct terminal completes this original call,
                             // including any admission debit retained on retry.
-                            if self.process.gates.paid_call_source().is_some() {
-                                *self.process.gates.paid_call_source_mut() = None;
-                            }
+                            self.process.gates.clear_paid_call_source();
 
                             self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                             continue;
@@ -10647,7 +10645,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(e @ InterpError::ProcessBifSettlementReady)) => {
                     // The completed original call owns its destination and
                     // continuation; it never re-executes this source opcode.
-                    *self.process.gates.paid_call_source_mut() = None;
+                    self.process.gates.clear_paid_call_source();
                     self.save_dispatch_module();
                     return Err(e);
                 }
@@ -15006,7 +15004,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let stop_before_hooks = self.call_prebody_stop_due();
         // Committing the target consumes this invocation's source receipt even
         // when a recursive tail call keeps the same generation and coordinate.
-        *self.process.gates.paid_call_source_mut() = None;
+        self.process.gates.clear_paid_call_source();
         if stop_before_hooks {
             let arity = self
                 .cur_module
@@ -15045,7 +15043,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .or(self.process.dispatch_module.as_ref())
                 .expect("call admission retains its actual active or saved owner");
             if !source.matches(owner, self.process.ip) {
-                *self.process.gates.paid_call_source_mut() = None;
+                self.process.gates.clear_paid_call_source();
             }
         }
     }
@@ -18431,7 +18429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());
-            *self.process.gates.paid_call_source_mut() = None;
+            self.process.gates.clear_paid_call_source();
             self.process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
                 call: retained.take().expect("validated original prebody call"),
                 stage: ParkedResidentProcessBifTrapStage::BeforeBody,
@@ -18804,7 +18802,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
             // The original call is complete, as at ProcessBifSettlementReady.
             // Reentry must neither reuse its opcode payment nor invoke it again.
-            *self.process.gates.paid_call_source_mut() = None;
+            self.process.gates.clear_paid_call_source();
         }
         match outcome {
             dreamvm_process::FittingOwnerLocalEffectResult::Miss => None,
@@ -20272,7 +20270,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && semantic.semantic_root_admission.is_none()
             && semantic.semantics.is_clear()
             && self.proc_ctx.as_deref().is_some_and(|context| {
-                context.lexical_semantics.as_ref().is_some_and(|context| {
+                context.lexical_semantics.as_ref().is_none_or(|context| {
                     context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
                 }) && self
                     .cur_module

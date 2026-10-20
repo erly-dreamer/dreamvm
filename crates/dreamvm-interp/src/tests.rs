@@ -8096,6 +8096,11 @@ fn committed_beam_entry_consumes_same_coordinate_paid_source() {
     assert_eq!(dispatcher.process.ip, original_ip);
     assert_eq!(dispatcher.process.fcalls, 17);
     assert!(dispatcher.process.gates.paid_call_source().is_none());
+    assert_eq!(
+        dispatcher.process.gates.bits() & dispatch_gates::PAID_CALL_SOURCE,
+        0,
+        "committing the target retires its paid-source obligation"
+    );
 }
 
 #[test]

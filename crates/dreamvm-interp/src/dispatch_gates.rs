@@ -127,6 +127,13 @@ impl DispatchGates {
         self.bits
     }
 
+    /// Consume the original call receipt without raising an empty obligation.
+    #[inline]
+    pub(crate) fn clear_paid_call_source(&mut self) {
+        self.paid_call_source = None;
+        self.bits &= !PAID_CALL_SOURCE;
+    }
+
     #[inline]
     pub(crate) fn saved_call_refresh_pending(&self) -> bool {
         self.saved_call_refresh_pending

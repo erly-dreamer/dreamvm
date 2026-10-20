@@ -7348,7 +7348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ip = next_ip;
         // The original call is complete even when settlement bypasses the
         // dispatcher's canonical-state bridge. Retry paths retain its debit.
-        *self.gates.paid_call_source_mut() = None;
+        self.gates.clear_paid_call_source();
         self.resident_map_update = None;
         // The next interpreter entry consumes the ordinary tail-return path.
         // Arm it only after publication, never while a point retry is pending.

@@ -2749,7 +2749,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // This actual terminal supersedes the admitted callee before any
         // handler register/IP publication. Unfinished entry hooks must not run.
         *self.gates.admitted_beam_call_entry_mut() = None;
-        *self.gates.paid_call_source_mut() = None;
+        self.gates.clear_paid_call_source();
         if self
             .gates
             .resident_stateless_bif()

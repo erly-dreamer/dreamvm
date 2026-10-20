@@ -159,6 +159,13 @@ system-task yield before self-signal drain, leaving later requests pending.
 Nonpreemptible execution retains both yield requests. Ordinary and inline
 stateless completion use the same postlude; no shadow flag or queue is added.
 
+Fitting Small arithmetic opcodes run directly when their resident semantic
+holder is empty and the slot has no lexical workspace or an idle one. A
+missing optional workspace carries no operation or instruction barrier and
+does not require preparing a stateless BIF holder. Committing a paid call
+clears that receipt's dispatch gate along with its owner; it does not raise
+an empty obligation for the next instruction.
+
 The native reader keeps one borrowed scalar match context/window for its exact
 inert word. Reusing that word avoids repeated directory and window validation;
 another word replaces the borrow. The term owner refreshes the original cursor
