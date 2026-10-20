@@ -309,6 +309,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Complete ETF-BIF differential, including counters identity and yielding.
     // See `sources/counters_magic_ref_etf.erl`.
     "counters_magic_ref_etf",
+    // Fenced ETF traversal, scalar sizing and receiver-local identity laws.
+    "fenced_etf_encode",
     // Allocation-pressure GC trigger: builds a large list in one
     // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
     // so the oracle can assert a GC fired during the build, not only

@@ -3,8 +3,8 @@
 -export([size/1, size/2, encode/1, encode/2, iovec/1, iovec/2,
          retained_self_message/1]).
 
-size(Term) -> external_size(Term).
-size(Term, Options) -> external_size(Term, Options).
+size(Term) -> erlang:external_size(Term).
+size(Term, Options) -> erlang:external_size(Term, Options).
 encode(Term) -> term_to_binary(Term).
 encode(Term, Options) -> term_to_binary(Term, Options).
 iovec(Term) -> term_to_iovec(Term).
