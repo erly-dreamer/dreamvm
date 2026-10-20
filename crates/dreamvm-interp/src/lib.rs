@@ -16972,6 +16972,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | "net_kernel"
                 | "gen_server"
                 | "erl_prim_loader"
+                | "inet_gethost_native"
                 // file access, including the embedded-OTP virtual root.
                 | "file"
                 | "prim_file"
@@ -17102,6 +17103,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(res) =
             self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, arity, is_tail)
         {
+            return Some(Handled(res));
+        }
+        if let Some(res) = self.try_intercept_inet_gethost_native(
+            module_name,
+            func_name,
+            dest_arity,
+            arity,
+            is_tail,
+        ) {
             return Some(Handled(res));
         }
         // Embedded-OTP read paths (`file`/`prim_file` read_file/open over the

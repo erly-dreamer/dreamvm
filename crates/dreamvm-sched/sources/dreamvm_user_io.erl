@@ -56,6 +56,12 @@
          start_user_drv/0,
          ensure_init_relay/0,
          start_init_sink/0,
+         ensure_preloaded_processes/0,
+         start_erl_prim_loader_sink/0, erl_prim_loader_loop/0,
+         start_erts_code_purger_sink/0, erts_code_purger_loop/0,
+         start_inet_gethost_native_sink/0, inet_gethost_native_loop/0,
+         start_inet_gethost_native_sup_sink/0, inet_gethost_native_sup_loop/0,
+         standard_error_sup_loop/0, standard_error_writer_loop/0,
          loop/2, user_drv_loop/1, init_sink_loop/0, request_stop/2, request_reboot/0,
          host_write/2, project_init_argument/1, project_init_arguments/0,
          project_plain_init_arguments/0]).
@@ -123,10 +129,7 @@ default_opts() ->
 %% `register/2` `badarg`.
 -spec ensure_kernel_io() -> ok.
 ensure_kernel_io() ->
-    case whereis(standard_error) of
-        undefined -> _ = start_standard_error(), ok;
-        _SerrPid -> ok
-    end,
+    ensure_standard_error_tree(),
     case whereis(user) of
         undefined -> _ = start_standard_io(default_opts()), ok;
         _UserPid -> ok
@@ -139,7 +142,7 @@ ensure_kernel_io() ->
         undefined -> _ = start_init_sink(), ok;
         _InitPid -> ok
     end,
-    ok.
+    ensure_preloaded_processes().
 
 %% --- boot entry: honour OTP's `-user <Mod>` -------------------------------
 %%
@@ -159,10 +162,7 @@ ensure_kernel_io() ->
 %% (lib/stdlib/src/peer.erl:109).
 -spec ensure_kernel_io_no_user() -> ok.
 ensure_kernel_io_no_user() ->
-    case whereis(standard_error) of
-        undefined -> _ = start_standard_error(), ok;
-        _SerrPid -> ok
-    end,
+    ensure_standard_error_tree(),
     case whereis(user_drv) of
         undefined -> _ = start_user_drv(), ok;
         _DrvPid -> ok
@@ -171,7 +171,37 @@ ensure_kernel_io_no_user() ->
         undefined -> _ = start_init_sink(), ok;
         _InitPid -> ok
     end,
+    ensure_preloaded_processes().
+
+-spec ensure_standard_error_tree() -> ok.
+ensure_standard_error_tree() ->
+    case whereis(standard_error) of
+        undefined -> _ = start_standard_error(), ok;
+        _SerrPid -> ok
+    end,
+    case whereis(standard_error_sup) of
+        undefined ->
+            Sup = spawn(?MODULE, standard_error_sup_loop, []),
+            register(standard_error_sup, Sup),
+            ok;
+        _ -> ok
+    end,
+    case whereis(standard_error_writer) of
+        undefined ->
+            Writer = spawn(?MODULE, standard_error_writer_loop, []),
+            register(standard_error_writer, Writer),
+            ok;
+        _ -> ok
+    end,
     ok.
+
+-spec standard_error_sup_loop() -> no_return().
+standard_error_sup_loop() ->
+    receive _ -> standard_error_sup_loop() end.
+
+-spec standard_error_writer_loop() -> no_return().
+standard_error_writer_loop() ->
+    receive _ -> standard_error_writer_loop() end.
 
 %% Boot-driver entry for a custom `-user <Mod>` user process: apply
 %% `Mod:start()` (OTP's `user_sup:start_user/3` -> `apply(Mod, start, [])`,
@@ -344,7 +374,143 @@ ensure_init_relay() ->
     case whereis(init) of
         undefined -> _ = start_init_sink(), ok;
         _InitPid -> ok
+    end,
+    ensure_preloaded_processes().
+
+-spec ensure_preloaded_processes() -> ok.
+ensure_preloaded_processes() ->
+    case whereis(erl_prim_loader) of
+        undefined -> _ = start_erl_prim_loader_sink(), ok;
+        _ -> ok
+    end,
+    case whereis(erts_code_purger) of
+        undefined -> _ = start_erts_code_purger_sink(), ok;
+        _ -> ok
+    end,
+    case whereis(inet_gethost_native) of
+        undefined -> _ = start_inet_gethost_native_sink(), ok;
+        _ -> ok
+    end,
+    case whereis(inet_gethost_native_sup) of
+        undefined -> _ = start_inet_gethost_native_sup_sink(), ok;
+        _ -> ok
+    end,
+    ok.
+
+-spec start_erl_prim_loader_sink() -> pid().
+start_erl_prim_loader_sink() ->
+    Pid = spawn(?MODULE, erl_prim_loader_loop, []),
+    register(erl_prim_loader, Pid),
+    Pid.
+
+-spec erl_prim_loader_loop() -> no_return().
+erl_prim_loader_loop() ->
+    receive
+        {From, {set_path, Paths}} when is_pid(From) ->
+            Res = try erl_prim_loader:set_path(Paths) catch _:_ -> ok end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, get_path} when is_pid(From) ->
+            Res = try erl_prim_loader:get_path() catch _:_ -> {ok, []} end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {get_path, _}} when is_pid(From) ->
+            Res = try erl_prim_loader:get_path() catch _:_ -> {ok, []} end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {get_file, F}} when is_pid(From) ->
+            Res = try erl_prim_loader:get_file(F) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {read_file, F}} when is_pid(From) ->
+            Res = try prim_file:read_file(F) catch _:_ -> {error, enoent} end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {list_dir, D}} when is_pid(From) ->
+            Res = try erl_prim_loader:list_dir(D) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {read_file_info, F}} when is_pid(From) ->
+            Res = try prim_file:read_file_info(F) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {read_link_info, F}} when is_pid(From) ->
+            Res = try prim_file:read_link_info(F) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {read_file_info, F, true}} when is_pid(From) ->
+            Res = try prim_file:read_file_info(F) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {read_file_info, F, false}} when is_pid(From) ->
+            Res = try prim_file:read_link_info(F) catch _:_ -> error end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {get_cwd, []}} when is_pid(From) ->
+            Res = try file:get_cwd() catch _:_ -> {error, einval} end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, {get_cwd, [D]}} when is_pid(From) ->
+            Res = try file:get_cwd(D) catch _:_ -> {error, einval} end,
+            From ! {self(), Res},
+            erl_prim_loader_loop();
+        {From, purge_archive_cache} when is_pid(From) ->
+            From ! {self(), ok},
+            erl_prim_loader_loop();
+        {From, release_archives} when is_pid(From) ->
+            From ! {self(), ok},
+            erl_prim_loader_loop();
+        _ ->
+            erl_prim_loader_loop()
     end.
+
+-spec start_erts_code_purger_sink() -> pid().
+start_erts_code_purger_sink() ->
+    Pid = spawn(?MODULE, erts_code_purger_loop, []),
+    register(erts_code_purger, Pid),
+    Pid.
+
+-spec erts_code_purger_loop() -> no_return().
+erts_code_purger_loop() ->
+    receive
+        {purge, Mod, From, Ref} when is_pid(From) ->
+            Res = erts_code_purger:purge(Mod),
+            From ! {reply, purge, Res, Ref},
+            erts_code_purger_loop();
+        {soft_purge, Mod, From, Ref} when is_pid(From) ->
+            Res = erts_code_purger:soft_purge(Mod),
+            From ! {reply, soft_purge, Res, Ref},
+            erts_code_purger_loop();
+        {finish_after_on_load, {Mod, Keep}, From, Ref} when is_pid(From) ->
+            _ = try erlang:finish_after_on_load(Mod, Keep) catch _:_ -> ok end,
+            From ! {reply, finish_after_on_load, ok, Ref},
+            erts_code_purger_loop();
+        {change_code, From, Ref} when is_pid(From) ->
+            From ! {change_code, erts_code_purger, ok, Ref},
+            erts_code_purger_loop();
+        _ ->
+            erts_code_purger_loop()
+    end.
+
+-spec start_inet_gethost_native_sink() -> pid().
+start_inet_gethost_native_sink() ->
+    Pid = spawn(?MODULE, inet_gethost_native_loop, []),
+    register(inet_gethost_native, Pid),
+    Pid.
+
+-spec inet_gethost_native_loop() -> no_return().
+inet_gethost_native_loop() ->
+    receive _ -> inet_gethost_native_loop() end.
+
+-spec start_inet_gethost_native_sup_sink() -> pid().
+start_inet_gethost_native_sup_sink() ->
+    Pid = spawn(?MODULE, inet_gethost_native_sup_loop, []),
+    register(inet_gethost_native_sup, Pid),
+    Pid.
+
+-spec inet_gethost_native_sup_loop() -> no_return().
+inet_gethost_native_sup_loop() ->
+    receive _ -> inet_gethost_native_sup_loop() end.
 
 -spec start_init_sink() -> pid().
 start_init_sink() ->

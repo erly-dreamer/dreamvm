@@ -207,31 +207,6 @@ fn registered_probe_src(uname: &str, cookie: &str) -> String {
     )
 }
 
-/// Names OTP's peer registers that a DREAM peer does not, each because DREAM
-/// owns that facility somewhere other than an OTP-registered process.
-///
-/// This list is the difference the test tolerates; everything else OTP's peer
-/// registers, DREAM's peer must register too. Each entry is a boundary DREAM
-/// has already decided, not a deferral:
-///
-/// - `erl_prim_loader`, `erts_code_purger` -- ERTS-preloaded processes. DREAM
-///   loads and purges through its own code server and never starts them; the
-///   loader config `erl_prim_loader` would own is seeded directly
-///   (`dreamvm_sched::ensure_prim_loader_config`).
-/// - `inet_gethost_native`, `inet_gethost_native_sup` -- the `inet_gethost`
-///   port program's supervision pair. DREAM resolves names natively.
-/// - `standard_error_sup`, `standard_error_writer` -- OTP's `standard_error` is
-///   a `supervisor_bridge` over a separate writer process. DREAM registers one
-///   native `standard_error` io server, which IS required below.
-const DREAM_PEER_ABSENT: &[&str] = &[
-    "erl_prim_loader",
-    "erts_code_purger",
-    "inet_gethost_native",
-    "inet_gethost_native_sup",
-    "standard_error_sup",
-    "standard_error_writer",
-];
-
 fn probe_field(out: &str, key: &str) -> Vec<String> {
     out.lines()
         .filter_map(|line| line.trim().strip_prefix("PEERREG="))
@@ -256,7 +231,7 @@ fn probe_field(out: &str, key: &str) -> Vec<String> {
 ///
 /// The assertion is derived from the pinned OTP at run time (ADR 0008): it
 /// takes OTP's own answer for the same peer and requires DREAM's peer to carry
-/// every name in it, minus the documented [`DREAM_PEER_ABSENT`] boundaries.
+/// every name in it, with zero exclusions.
 /// The original distribution subtree, including `net_sup`, `auth` and
 /// `erl_epmd`, is required alongside the native `net_kernel` child.
 ///
@@ -304,22 +279,6 @@ fn peer_registers_the_same_kernel_processes_as_otp() {
         "OTP sanity: a `peer:start_link/1` child runs the whole kernel \
          application.\n--- OTP ---\n{otp_names:#?}\n(full: {otp_out:?})"
     );
-    // An exclusion for a name OTP no longer registers is dead weight that hides
-    // the next regression, so hold the list to OTP's own answer. The
-    // `inet_gethost_native` pair is exempt from this check alone: it is started
-    // on demand by the first native host lookup rather than by a supervisor, so
-    // its absence from a given OTP run is not evidence about the list.
-    for name in DREAM_PEER_ABSENT
-        .iter()
-        .filter(|name| !name.starts_with("inet_gethost_native"))
-    {
-        assert!(
-            otp_names.contains(&(*name).to_owned()),
-            "`{name}` is in DREAM_PEER_ABSENT but the pinned OTP's peer does not \
-             register it -- the exclusion has gone stale and must be \
-             deleted.\n--- OTP ---\n{otp_names:#?}"
-        );
-    }
 
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
@@ -363,7 +322,6 @@ fn peer_registers_the_same_kernel_processes_as_otp() {
 
     let missing: Vec<&String> = otp_names
         .iter()
-        .filter(|name| !DREAM_PEER_ABSENT.contains(&name.as_str()))
         .filter(|name| !dream_names.contains(name))
         .collect();
     assert!(

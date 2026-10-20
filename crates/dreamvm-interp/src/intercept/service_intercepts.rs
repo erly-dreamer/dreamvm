@@ -2086,6 +2086,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     replacement: Some(replacement),
                 })
             }
+            ("set_path", 1) => Some(ResidentCompatibilityBuildAnswer::Atom(
+                erly_symbols::Atom::known("ok"),
+            )),
             _ => None,
         };
         if let Some(answer) = answer {
@@ -2112,6 +2115,135 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
                 .and_then(|()| self.finish_resident_stateless_bif_replay()),
         )
+    }
+
+    pub(crate) fn try_intercept_inet_gethost_native(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "inet_gethost_native" {
+            return None;
+        }
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_compatibility_build_replay_ready(site, is_tail, &owner.0)
+        {
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .replay_selected_compatibility_build(site, is_tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        if func_name == "control" && arity == 1 {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let valid = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                if value.atom_name_is("soft_restart").unwrap_or(false) {
+                    return Ok(true);
+                }
+                if value.tuple_arity().ok().flatten() == Some(2) {
+                    let is_debug = value
+                        .with_tuple_element(0, |tag| {
+                            tag.atom_name_is("debug_level").unwrap_or(false)
+                        })
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                    let is_int = value
+                        .with_tuple_element(1, |lvl| {
+                            matches!(
+                                lvl.as_number(),
+                                Ok(Some(
+                                    dreamvm_term::RegionSetNumber::Small(_)
+                                        | dreamvm_term::RegionSetNumber::BigInt(_)
+                                ))
+                            )
+                        })
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                    if is_debug && is_int {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap_or(false);
+
+            let answer = if valid {
+                ResidentCompatibilityBuildAnswer::Atom(erly_symbols::Atom::known("ok"))
+            } else {
+                ResidentCompatibilityBuildAnswer::Tuple2Atoms(
+                    erly_symbols::Atom::known("error"),
+                    erly_symbols::Atom::known("formerr"),
+                )
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_compatibility_build(site, is_tail, owner, answer)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        if func_name == "gethostbyaddr" && arity == 1 {
+            let bif = self.bif_table.lookup("inet", "gethostbyaddr", 1)?;
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_resident_stateless_bif_x_prefix(
+                        bif,
+                        site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        is_tail,
+                        owner,
+                        1,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        if func_name == "gethostbyname" && (arity == 1 || arity == 2) {
+            let bif = self.bif_table.lookup("inet", "gethostbyname_tm", 3)?;
+            let proof = dreamvm_term::execution_word_proof();
+            if arity == 1 {
+                let inet_idx = dreamvm_term::atom_registry::intern("inet").index();
+                let inet_word = proof.atom(inet_idx).ok()?;
+                self.process.x_regs[1] = inet_word;
+            }
+            let false_idx = dreamvm_term::atom_registry::intern("false").index();
+            let false_word = proof.atom(false_idx).ok()?;
+            self.process.x_regs[2] = false_word;
+
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_resident_stateless_bif_x_prefix(
+                        bif,
+                        site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        is_tail,
+                        owner,
+                        3,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+
+        None
     }
 
     /// Refresh `os_mon`'s VM-local configuration before selected native
