@@ -609,6 +609,17 @@ fn try_dispatcher_relationship(
             flush: false,
             ..
         } => {
+            // A custom tag may retire arbitrary user-owned values. Leave that
+            // retirement to owning settlement, after the source loan ends.
+            if reference.as_ref().is_some_and(|reference| {
+                context
+                    .residents
+                    .current_process()
+                    .and_then(|process| process.rare_opt())
+                    .is_some_and(|rare| rare.selected_monitor_tags.contains_key(reference))
+            }) {
+                return Outcome::Miss;
+            }
             match reference.as_ref().and_then(|reference| {
                 context
                     .residents
