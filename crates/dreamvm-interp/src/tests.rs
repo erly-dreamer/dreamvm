@@ -9723,7 +9723,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             .unwrap_or_else(|_| panic!("exact lender retires the plain cohort"));
         let vacant_identity = vacant.allocation_identity();
         let vacant_capacities = vacant.capacities();
-        let request = {
+        let mut request = {
             let mut dispatcher =
                 test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
             let mut ip = dispatcher.process.ip;
@@ -9758,6 +9758,11 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             dispatcher.save_dispatch_module();
             request.expect("real append admits its original stateless call")
         };
+        // CallExt first lends its unpublished cohort to the inline consumer.
+        // Follow the dispatcher fallback's original publication boundary.
+        process
+            .publish_resident_stateless_bif_inline_admission(&mut request)
+            .unwrap();
         let target = process.prepare_resident_stateless_bif(&request).unwrap();
         let invocation = heap.with_term_scope(|mut scope| {
             process
