@@ -403,13 +403,13 @@ pub(crate) fn try_dispatcher_owner_local_send(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
-    retained: &mut Option<PreparedRunningProcessBifContainment>,
+    retained: &mut Option<DispatcherEffectContainment>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
-    if retained
-        .as_ref()
-        .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
-    {
+    if matches!(
+        retained,
+        Some(DispatcherEffectContainment::TerminalRequired(_))
+    ) {
         return Outcome::Miss;
     }
     let ResidentAccess::Current(resident) = &context.residents else {
@@ -466,19 +466,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
     // owner-exit membership. Reuse its prepared terminal only until dispatch
     // returns, where the slot driver retires clean preparation before settling
     // any outcome that can change those authorities.
-    if retained.is_none() {
-        let Ok(containment) =
-            prepare_send_postpublication_containment(context, sender, hosts, fibers)
-        else {
-            return Outcome::Miss;
-        };
-        *retained = Some(containment);
-        #[cfg(feature = "test-observability")]
-        crate::effect_counters::record_fitting_send_containment_preparation();
-    }
-    let containment = retained
-        .as_mut()
-        .expect("the dispatcher prepared containment");
+    let Some(containment) =
+        prepare_dispatcher_effect_containment(context, sender, hosts, fibers, retained)
+    else {
+        return Outcome::Miss;
+    };
     let outcome = if let Some(alias) = alias {
         commit_owner_local_alias_copy(
             context,
@@ -518,8 +510,243 @@ pub(crate) fn try_dispatcher_owner_local_send(
             }
             Outcome::Published
         }
-        Err(()) => Outcome::PublishedStop,
+        Err(()) => {
+            DispatcherEffectContainment::require_terminal(retained);
+            Outcome::PublishedStop
+        }
     }
+}
+
+#[cfg(feature = "beam")]
+fn prepare_dispatcher_effect_containment<'receipt>(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    sender: &DreamPid,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    retained: &'receipt mut Option<DispatcherEffectContainment>,
+) -> Option<&'receipt mut PreparedRunningProcessBifContainment> {
+    if retained.is_none() {
+        let receipt =
+            prepare_send_postpublication_containment(context, sender, hosts, fibers).ok()?;
+        *retained = Some(DispatcherEffectContainment::Prepared(receipt));
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_effect_containment_preparation();
+    }
+    match retained.as_mut()? {
+        DispatcherEffectContainment::Prepared(receipt) => Some(receipt),
+        DispatcherEffectContainment::TerminalRequired(_) => None,
+    }
+}
+
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_dispatcher_owner_local_effect(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    sender: &DreamPid,
+    effect: dreamvm_process::FittingOwnerLocalEffect<'_>,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    retained: &mut Option<DispatcherEffectContainment>,
+) -> dreamvm_process::FittingOwnerLocalEffectResult {
+    match effect {
+        dreamvm_process::FittingOwnerLocalEffect::Send {
+            target,
+            message,
+            priority,
+        } => try_dispatcher_owner_local_send(
+            context, source, sender, target, message, priority, hosts, fibers, vm, retained,
+        ),
+        dreamvm_process::FittingOwnerLocalEffect::Relationship { effect, install } => {
+            try_dispatcher_relationship(
+                context, source, sender, effect, install, hosts, fibers, vm, retained,
+            )
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)]
+fn try_dispatcher_relationship(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    sender: &DreamPid,
+    effect: &dreamvm_process::SelectedProcessBifEffect,
+    install: &mut dreamvm_process::FittingProcessBifTerminal<'_>,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    retained: &mut Option<DispatcherEffectContainment>,
+) -> dreamvm_process::FittingOwnerLocalEffectResult {
+    use dreamvm_process::{
+        FittingOwnerLocalEffectResult as Outcome, SelectedProcessBifEffect as Effect,
+    };
+    if matches!(
+        retained,
+        Some(DispatcherEffectContainment::TerminalRequired(_))
+    ) {
+        return Outcome::Miss;
+    }
+    let ResidentAccess::Current(current) = &context.residents else {
+        return Outcome::Miss;
+    };
+    if current.has_current_pending_action() || current.process().has_selected_seq_trace_token() {
+        return Outcome::Miss;
+    }
+    if context.residents.take_self_signal_drain() {
+        context.residents.request_self_signal_drain();
+        return Outcome::Miss;
+    }
+    let target = match effect {
+        Effect::Monitor {
+            target: dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target),
+            options,
+            ..
+        } if options.tag_option_index.is_none() => Some(target.clone()),
+        Effect::Demonitor {
+            reference,
+            flush: false,
+            ..
+        } => {
+            match reference.as_ref().and_then(|reference| {
+                context
+                    .residents
+                    .current_process()
+                    .and_then(|process| process.rare_opt())
+                    .and_then(|rare| rare.monitors_out.get(reference))
+            }) {
+                Some(OutgoingMonitorTarget::Pid(target)) => Some(target.clone()),
+                None => None,
+                _ => return Outcome::Miss,
+            }
+        }
+        _ => return Outcome::Miss,
+    };
+    if let Some(target) = &target {
+        if target == sender
+            || target
+                .local_parts(context.state.identity_domain())
+                .is_none()
+            || !dreamvm_process::ResidentOwner::home_is_local(context, target)
+        {
+            return Outcome::Miss;
+        }
+        let quiet = context.write_process(target, |peer| {
+            peer.is_some_and(|peer| {
+                !peer.has_pending_signals()
+                    && !peer.flags.is_fiber
+                    && !peer.trap_wants_mailbox
+                    && matches!(
+                        peer.status,
+                        ProcessStatus::Waiting | ProcessStatus::Runnable
+                    )
+                    && peer
+                        .with_empty_owner_local_arrival_frontier(|_| Some(true))
+                        .unwrap_or(false)
+            })
+        });
+        if !quiet {
+            return Outcome::Miss;
+        }
+    }
+    let prepared = match effect {
+        Effect::Monitor {
+            reference, options, ..
+        } => {
+            let target = target.expect("a fitting monitor retains its local PID");
+            let setup = match context.prepare_selected_process_monitor(
+                reference,
+                dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target),
+                vm,
+            ) {
+                Ok(setup @ PreparedSelectedProcessMonitor::Local { monitor: None, .. }) => setup,
+                _ => return Outcome::Miss,
+            };
+            let options = match context
+                .prepare_selected_process_monitor_options(reference, *options, None, false)
+            {
+                Ok(options) => options,
+                Err(_) => return Outcome::Miss,
+            };
+            PreparedSelectedProcessBifRelationship::Monitor {
+                reference: reference.clone(),
+                setup,
+                options,
+            }
+        }
+        Effect::Demonitor { reference, .. } => {
+            match context.prepare_selected_process_demonitor(reference.clone(), false) {
+                Ok(
+                    prepared @ PreparedSelectedProcessBifRelationship::Demonitor {
+                        delivery: None,
+                        distribution: None,
+                        ..
+                    },
+                ) => prepared,
+                _ => return Outcome::Miss,
+            }
+        }
+        _ => unreachable!("the fitting envelope selects a monitor relationship"),
+    };
+    let Some(containment) =
+        prepare_dispatcher_effect_containment(context, sender, hosts, fibers, retained)
+    else {
+        return Outcome::Miss;
+    };
+    // The receipt contains no relationship snapshot: the exit cohort is empty
+    // until the original close consumer reads the then-current process. Only
+    // identity/attachment and OwnerExit index reservation are retained here.
+    #[cfg(feature = "test-observability")]
+    let monitor = matches!(
+        &prepared,
+        PreparedSelectedProcessBifRelationship::Monitor { .. }
+    );
+    let mut installed = false;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !install(source, context.state.term_domain_lease()) {
+            return Ok(false);
+        }
+        installed = true;
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_relationship_terminal();
+        #[cfg(feature = "test-observability")]
+        if take_fitting_relationship_commit_refusal() {
+            return Err(());
+        }
+        context.commit_selected_process_relationship(prepared, None)?;
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_relationship_commit(monitor);
+        Ok(true)
+    }));
+    match outcome {
+        Ok(Ok(false)) => Outcome::Miss,
+        Ok(Ok(true)) => Outcome::Published,
+        Ok(Err(())) => {
+            assert!(
+                installed,
+                "typed relationship refusal follows result installation"
+            );
+            DispatcherEffectContainment::require_terminal(retained);
+            Outcome::PublishedStop
+        }
+        Err(incident) => {
+            containment.terminal.holder_drop_panic = Some(incident);
+            DispatcherEffectContainment::require_terminal(retained);
+            Outcome::PublishedStop
+        }
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+thread_local! { static REFUSE_FITTING_RELATIONSHIP_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+pub(crate) fn refuse_next_fitting_relationship_commit() {
+    REFUSE_FITTING_RELATIONSHIP_COMMIT.with(|flag| flag.set(true));
+}
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+fn take_fitting_relationship_commit_refusal() -> bool {
+    REFUSE_FITTING_RELATIONSHIP_COMMIT.with(|flag| flag.replace(false))
 }
 
 // Publish the original AliasMsg through the same guarded peer transaction

@@ -23,7 +23,11 @@ impl<'a> ResidentOps<'a> {
             result = self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
-                FittingOwnerLocalEffect::Send { target, message, priority },
+                FittingOwnerLocalEffect::Send {
+                    target,
+                    message,
+                    priority,
+                },
             );
         });
         result
@@ -43,8 +47,12 @@ impl<'a> ResidentOps<'a> {
         let mut result = FittingOwnerLocalEffectResult::Miss;
         source.with_fitting_send_source(&mut |scope| {
             result = self.backend.try_fitting_owner_local_effect(
-                scope, current.pid,
-                FittingOwnerLocalEffect::Relationship { effect, install: &mut *install },
+                scope,
+                current.pid,
+                FittingOwnerLocalEffect::Relationship {
+                    effect,
+                    install: &mut *install,
+                },
             );
         });
         result

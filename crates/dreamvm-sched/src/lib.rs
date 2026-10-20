@@ -257,12 +257,20 @@ pub mod effect_counters {
         /// Dispatcher entries. A slot is entered once and re-entered once per
         /// settlement or same-slot resumption.
         pub dispatcher_runs: u64,
-        /// Fresh terminal cleanup preparations for fitting Dispatcher sends.
-        pub fitting_send_containment_preparations: u64,
+        /// Fresh terminal cleanup preparations for fitting Dispatcher effects.
+        pub fitting_effect_containment_preparations: u64,
         /// Fitting Dispatcher sends that publish without a caught incident.
         pub fitting_sends_published: u64,
         /// Alias publications through the fitting Dispatcher consumer.
         pub fitting_alias_sends_published: u64,
+        /// Original synchronous relationship results installed in dispatch.
+        pub fitting_relationship_terminals: u64,
+        /// Selected monitor/demonitor relationships committed in dispatch.
+        pub fitting_relationship_commits: u64,
+        /// Fitting local process monitors committed in dispatch.
+        pub fitting_monitor_commits: u64,
+        /// Fitting local process demonitors committed in dispatch.
+        pub fitting_demonitor_commits: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -299,12 +307,34 @@ pub mod effect_counters {
         COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
     }
 
-    pub(crate) fn record_fitting_send_containment_preparation() {
-        COUNTS.with(|counts| counts.borrow_mut().fitting_send_containment_preparations += 1);
+    pub(crate) fn record_fitting_effect_containment_preparation() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_effect_containment_preparations += 1);
     }
 
     pub(crate) fn record_fitting_alias_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_alias_sends_published += 1);
+    }
+
+    pub(crate) fn record_fitting_relationship_terminal() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_relationship_terminals += 1);
+    }
+
+    pub(crate) fn record_fitting_relationship_commit(monitor: bool) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            counts.fitting_relationship_commits += 1;
+            if monitor {
+                counts.fitting_monitor_commits += 1;
+            } else {
+                counts.fitting_demonitor_commits += 1;
+            }
+        });
+    }
+
+    /// Refuse the next fitting relationship after its original result installs.
+    /// This test-only checkpoint exercises typed terminal containment.
+    pub fn refuse_next_fitting_relationship_commit() {
+        crate::process_kernel::refuse_next_fitting_relationship_commit();
     }
 
     pub(crate) fn record_fitting_send_publication() {

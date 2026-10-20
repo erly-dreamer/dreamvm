@@ -141,6 +141,26 @@ pub(crate) struct PreparedRunningProcessBifContainment {
     pub(crate) terminal: PreparedResidentTerminal,
 }
 
+/// Sole Dispatcher-local cleanup receipt, prepared or required by a completed terminal.
+#[cfg(feature = "beam")]
+pub(crate) enum DispatcherEffectContainment {
+    Prepared(PreparedRunningProcessBifContainment),
+    TerminalRequired(PreparedRunningProcessBifContainment),
+}
+
+#[cfg(feature = "beam")]
+impl DispatcherEffectContainment {
+    pub(crate) fn require_terminal(slot: &mut Option<Self>) {
+        let receipt = match slot
+            .take()
+            .expect("a published effect preadmits containment")
+        {
+            Self::Prepared(receipt) | Self::TerminalRequired(receipt) => receipt,
+        };
+        *slot = Some(Self::TerminalRequired(receipt));
+    }
+}
+
 // Event loans return their original owner on refusal so retirement occurs
 // after the exact resident lease, without allocating on the failure path.
 #[cfg(feature = "beam")]

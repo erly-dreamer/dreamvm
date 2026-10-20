@@ -7243,6 +7243,25 @@ allocation or callback into halt occurs under that mutex. The controller
 is attached only together with the complete physical-owner drain and ordinary
 offline execution gate.
 
+## Fitting selected monitor relationships
+
+The original Dispatcher callback also lends selected local PID monitor and
+ordinary demonitor effects. Non-tail synchronous results fit through the
+original rootless term-tail builder or atom installer before any relationship
+becomes visible. A capacity miss retains the original invocation and its exact
+prepared build for owning settlement. Tag detachment, flush continuations,
+self, name, clock and nonlocal monitor targets retain their original consumer.
+Eligible alias and priority monitor options use the same selected reservation
+and commit functions as owning settlement, with no direct SignalDispatch peer.
+
+Both consumers call the original ResidentCallbackContext preparation and commit
+methods. The same Dispatcher-local cleanup receipt is either Prepared or
+TerminalRequired. It captures identity and attachment qualification, not a
+relationship snapshot; actual exit preparation reads current relationships.
+After result installation, a typed refusal or panic requires the original
+rootless terminal consumer and cannot re-invoke the provider. Clean preparation
+retires before the slot driver performs any owning settlement.
+
 ## Dispatcher OwnerLocal send custody
 
 The slot callback borrows its original resident context, heap lender, host and

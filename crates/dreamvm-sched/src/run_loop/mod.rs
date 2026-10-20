@@ -7995,14 +7995,14 @@ impl Scheduler {
                                         // escape its one scheduler slot.
                                         let (resident_context, hosts, fibers, send_vm) =
                                             active_kernel.fitting_send_callback_parts();
-                                        let mut fitting_send = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, target: dreamvm_process::FittingOwnerLocalSendTarget<'_>, message: dreamvm_term::ExecutionWord, priority: bool| {
-                                            crate::process_kernel::try_dispatcher_owner_local_send(
-                                                context, source, sender, target, message, priority,
+                                        let mut fitting_effect = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, effect: dreamvm_process::FittingOwnerLocalEffect<'_>| {
+                                            crate::process_kernel::try_dispatcher_owner_local_effect(
+                                                context, source, sender, effect,
                                                 hosts, fibers, send_vm, &mut fitting_send_containment,
                                             )
                                         };
-                                        let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_send(
-                                            resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_send,
+                                        let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
+                                            resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
                                         );
                                         let term_context = dreamvm_process::ProcessTermContext::new(
                                             &mut heap_scope,
@@ -8292,17 +8292,25 @@ impl Scheduler {
                             }
                         };
 
-                        // Clean preparation is reusable only within the completed
-                        // Dispatcher loan. Incidents retain the original terminal
-                        // consumer; ordinary return simply retires its empty owner.
-                        if let Some(containment) = fitting_send_containment
-                            .take()
-                            .filter(|containment| containment.terminal.holder_drop_panic.is_some())
+                        // Retire clean preparation before owning settlement can
+                        // change attachments. A completed terminal's typed refusal
+                        // or panic consumes the same receipt without replay.
+                        if let Some(
+                            crate::process_kernel::DispatcherEffectContainment::TerminalRequired(
+                                containment,
+                            ),
+                        ) = fitting_send_containment.take()
                         {
-                            let _ = active_kernel.finish_selected_beam_send_postpublication(
+                            let completion = PendingActiveBeamCompletion::new(
+                                erl_pid.clone(),
+                                OwnedTerm::portable_small(0).expect("zero is a portable small"),
+                                PostBeamSlotEffect::None,
+                            );
+                            active_kernel.contain_running_process_bif_postpublication(
                                 task,
                                 &mut heap_scope,
                                 containment,
+                                completion,
                             );
                         }
 
@@ -10905,7 +10913,9 @@ impl Scheduler {
                     );
                     let predicted_heap_full = geometry.should_collect_minor(0)
                         || gc_snapshot.received_fragment_words
-                            > gc_snapshot.young_limit.saturating_sub(geometry.young_occupancy())
+                            > gc_snapshot
+                                .young_limit
+                                .saturating_sub(geometry.young_occupancy())
                         || (gc_snapshot.max_heap_size.is_some()
                             && gc_snapshot.received_fragment_words > 0
                             && geometry

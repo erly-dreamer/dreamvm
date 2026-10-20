@@ -2788,7 +2788,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 target,
                 options,
             } => {
-                let setup = self.context.prepare_selected_process_monitor(&reference, target, self.vm_registries)?;
+                let setup = self.context.prepare_selected_process_monitor(
+                    &reference,
+                    target,
+                    self.vm_registries,
+                )?;
                 let self_target = matches!(&setup, PreparedSelectedProcessMonitor::SelfTarget);
                 let tag =
                     if let Some(option_index) = options.tag_option_index.filter(|_| !self_target) {
@@ -2823,7 +2827,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         None
                     };
                 let options = self.context.prepare_selected_process_monitor_options(
-                    &reference, options, tag, self_target,
+                    &reference,
+                    options,
+                    tag,
+                    self_target,
                 )?;
                 Ok(PreparedSelectedProcessBifEffect {
                     request: None,
@@ -2837,11 +2844,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }),
                 })
             }
-            dreamvm_process::SelectedProcessBifEffect::Demonitor { reference, flush, .. } => {
-                let relationship = self.context.prepare_selected_process_demonitor(reference, flush)?;
+            dreamvm_process::SelectedProcessBifEffect::Demonitor {
+                reference, flush, ..
+            } => {
+                let relationship = self
+                    .context
+                    .prepare_selected_process_demonitor(reference, flush)?;
                 Ok(PreparedSelectedProcessBifEffect {
-                    request: None, failure_reply: None, pg_request: None,
-                    trace_delivered: None, relationship: Some(relationship),
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(relationship),
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::MonitorNode {
@@ -3657,8 +3671,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 relationship @ (PreparedSelectedProcessBifRelationship::Monitor { .. }
-                    | PreparedSelectedProcessBifRelationship::Demonitor { .. }) => {
-                    self.context.commit_selected_process_relationship(relationship, clock_cohort)?;
+                | PreparedSelectedProcessBifRelationship::Demonitor { .. }) => {
+                    self.context
+                        .commit_selected_process_relationship(relationship, clock_cohort)?;
                 }
                 PreparedSelectedProcessBifRelationship::RemoteTimerAccess {
                     requester,

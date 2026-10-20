@@ -70,15 +70,15 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
             assert!(finished, "the receiver finishes its FIFO and count checks");
             let counts = effect_counters::take();
             assert!(
-                counts.fitting_send_containment_preparations > 0,
+                counts.fitting_effect_containment_preparations > 0,
                 "{counts:?}"
             );
             assert!(
-                counts.fitting_sends_published > counts.fitting_send_containment_preparations,
+                counts.fitting_sends_published > counts.fitting_effect_containment_preparations,
                 "a burst reuses its prepared cleanup allocation: {counts:?}"
             );
             assert!(
-                counts.fitting_send_containment_preparations <= counts.dispatcher_runs,
+                counts.fitting_effect_containment_preparations <= counts.dispatcher_runs,
                 "each dispatcher prepares containment at most once: {counts:?}"
             );
         })

@@ -3879,6 +3879,21 @@ through the original AliasMsg transaction and retains receiver signal ordering.
 Dead, channel, external and self aliases, tail sends, sequential tokens and trace
 routes retain their original owning continuation.
 
+## Fitting synchronous monitor completion
+
+A non-tail local PID monitor or ordinary local demonitor may use the original
+slot's relationship callback after its provider has produced the synchronous
+invocation. The callback preadmits the relationship before lending the current
+heap to the original result installer. A fitting rootless reference or atom
+result uses the same destination writer and continuation consumer as owning
+settlement, qualified against the Dispatcher's current module owner.
+
+Capacity refusal keeps the original plan or prepared inventory receipt with
+that same invocation. It does not invoke the provider again. Result publication
+precedes relationship commit; subsequent typed refusal or panic stops dispatch
+and selects the original rootless terminal containment. Custom tags, flush,
+tail calls and targets outside the local PID envelope retain owning settlement.
+
 ## Lexical tokenless receive completion
 
 Ordinary untimed tokenless `remove_message` completes inside its original

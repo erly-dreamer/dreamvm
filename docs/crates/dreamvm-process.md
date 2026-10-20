@@ -3014,6 +3014,12 @@ Refusal leaves the original selected send available for owning settlement.
 External same-wire PIDs, off-heap message queues, and aliases addressed to self
 continue through that ordinary consumer.
 
+The same stack callback accepts selected relationship work with a borrowed
+result installer. It prepares the existing monitor transaction, invokes the
+installer on the original current heap, then commits the relationship. A miss
+retains the original invocation; a post-terminal refusal requires terminal
+containment. The callback retains no new process, heap or result authority.
+
 ## Borrowed tokenless receive removal
 
 The exact current ResidentOps borrower may remove a tokenless receive candidate

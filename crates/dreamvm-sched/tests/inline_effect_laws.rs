@@ -60,6 +60,16 @@ fn run_checked_probe(
     args: &[i64],
     expected: erly_etf::Term,
 ) -> Run {
+    run_checked_probe_with_refusal(module_name, entry, args, expected, false)
+}
+
+fn run_checked_probe_with_refusal(
+    module_name: &str,
+    entry: &str,
+    args: &[i64],
+    expected: erly_etf::Term,
+    refuse_relationship_commit: bool,
+) -> Run {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
@@ -93,6 +103,9 @@ fn run_checked_probe(
         .collect();
     drop(effect_counters::take());
     let before = dreamvm_alloc::thread_allocations();
+    if refuse_relationship_commit {
+        effect_counters::refuse_next_fitting_relationship_commit();
+    }
     let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint { function, args },
@@ -107,9 +120,19 @@ fn run_checked_probe(
             trail.push(format!("{step:?}").chars().take(160).collect::<String>());
         }
         match step {
-            RunResult::Exited(exited, _, value) if exited == pid => {
-                let value = dreamvm_etf::owned_to_etf(value).expect("probe result exports");
-                assert_eq!(value, expected);
+            RunResult::Exited(exited, reason, value) if exited == pid => {
+                if refuse_relationship_commit {
+                    let dreamvm_sched::SchedulerExitReason::Abnormal(reason) = reason else {
+                        panic!("a typed post-terminal refusal must terminate the original caller");
+                    };
+                    assert_eq!(
+                        reason.as_portable_atom(),
+                        Some(&erly_symbols::Atom::known("system_limit"))
+                    );
+                } else {
+                    let value = dreamvm_etf::owned_to_etf(value).expect("probe result exports");
+                    assert_eq!(value, expected);
+                }
                 finished = true;
                 break;
             }
@@ -456,6 +479,67 @@ fn fitting_alias_signals_preserve_receiver_priority_and_fifo() {
             assert_eq!(
                 run.counts.fitting_alias_sends_published, 1,
                 "only the initially quiet alias frontier fits: {:?}",
+                run.counts
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn local_monitor_relationships_commit_without_owning_settlement() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            for entry in ["monitor_cycles", "monitor_alias_cycles"] {
+                let run = run_probe(entry, &[40]);
+                assert!(
+                    run.counts.fitting_monitor_commits > 0,
+                    "{entry}: {:?}",
+                    run.counts
+                );
+                assert_eq!(
+                    run.counts.fitting_demonitor_commits, 40,
+                    "each ordinary local demonitor fits its atom terminal: {:?}",
+                    run.counts
+                );
+                assert_eq!(
+                    run.counts.fitting_relationship_terminals,
+                    run.counts.fitting_relationship_commits
+                );
+                assert!(
+                    run.counts.stops_of("ProcessBifSettlementReady") < 80,
+                    "fitting relationships do not reenter owning settlement: {:?}",
+                    run.counts
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn typed_relationship_refusal_after_terminal_exits_without_replay() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let run = run_checked_probe_with_refusal(
+                "inline_effect_probes",
+                "monitor_cycles",
+                &[40],
+                erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+                true,
+            );
+            assert_eq!(
+                run.counts.fitting_relationship_terminals, 1,
+                "the original synchronous terminal installs once: {:?}",
+                run.counts
+            );
+            assert_eq!(
+                run.counts.fitting_relationship_commits, 0,
+                "typed refusal cannot replay its provider or commit another relationship: {:?}",
                 run.counts
             );
         })

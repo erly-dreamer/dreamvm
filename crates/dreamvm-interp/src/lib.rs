@@ -18515,17 +18515,178 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         route.into_capability(),
                     )?;
                 }
+                let mut invocation = Some(invocation);
+                if let Some(effect) = effect.as_ref()
+                    && let Some(step) =
+                        self.try_fitting_process_bif_relationship(retained, &mut invocation, effect)
+                {
+                    return Ok(step);
+                }
                 Err(self
                     .process
                     .publish_process_bif_completion(ResidentProcessBifCompletion {
                         call: retained
                             .take()
                             .expect("the completed process call retains its owner"),
-                        invocation,
+                        invocation: invocation
+                            .expect("a fitting miss retains its original invocation"),
                         effect,
                     }))
             }
             Err(failure) => Err(InterpError::ProcessBifPrepublicationFailed { failure }),
+        }
+    }
+
+    fn try_fitting_process_bif_relationship(
+        &mut self,
+        retained: &mut Option<ResidentProcessBifCall>,
+        invocation: &mut Option<ResidentStatelessBifInvocation>,
+        effect: &dreamvm_process::SelectedProcessBifEffect,
+    ) -> Option<DispatchStep> {
+        if !matches!(
+            effect,
+            dreamvm_process::SelectedProcessBifEffect::Monitor { .. }
+                | dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: false, .. }
+        ) {
+            return None;
+        }
+        let call = retained.as_ref()?;
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .prepare_fitting_direct_process_bif_return(call, &owner)
+            .is_err()
+        {
+            return None;
+        }
+        let eligible = match invocation.as_ref()? {
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal,
+                retained_pins,
+            } if retained_pins.is_empty() => match terminal {
+                ResidentStatelessBifStagedTerminal::ReturnAtom(_) => true,
+                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments, pins, ..
+                } => arguments.iter().next().is_none() && pins.is_empty(),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !eligible {
+            return None;
+        }
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let atoms = ctx.atom_table;
+        let process = &mut *self.process;
+        let mut install = |scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                           lease: &SchedulerTermLease| {
+            let original = invocation
+                .take()
+                .expect("one original synchronous invocation");
+            let ResidentStatelessBifInvocation::Synchronous {
+                terminal,
+                retained_pins,
+            } = original
+            else {
+                unreachable!("the fitting envelope retains a synchronous invocation");
+            };
+            let restore = |invocation: &mut Option<_>, terminal, retained_pins| {
+                *invocation = Some(ResidentStatelessBifInvocation::Synchronous {
+                    terminal,
+                    retained_pins,
+                });
+                false
+            };
+            match terminal {
+                ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
+                    let word = atoms
+                        .intern(atom.as_str())
+                        .ok()
+                        .and_then(|index| scope.atom(&index).ok());
+                    let Some(word) = word else {
+                        return restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                            retained_pins,
+                        );
+                    };
+                    let call = retained
+                        .take()
+                        .expect("the prevalidated call publishes once");
+                    process
+                        .publish_validated_direct_process_bif_word(&call, word)
+                        .expect("the original fitting destination is prevalidated");
+                    process
+                        .advance_validated_direct_process_bif_call(&call)
+                        .expect("the original non-tail continuation is prevalidated");
+                    true
+                }
+                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments,
+                    pins,
+                    plan,
+                } => {
+                    match scope.try_term_tail_build(
+                        lease,
+                        plan,
+                        Vec::new(),
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    ) {
+                        Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built)) => {
+                            let call = retained
+                                .take()
+                                .expect("the prevalidated call publishes once");
+                            process.finish_validated_direct_process_bif_return_build(call, built)
+                                .expect("the original fitting destination and continuation are prevalidated");
+                            true
+                        }
+                        Ok(dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(
+                            pending,
+                        ))
+                        | Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                            pending,
+                            ..
+                        }) => restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending),
+                            retained_pins,
+                        ),
+                        Err(dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                            plan,
+                            ..
+                        }) => restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                arguments,
+                                pins,
+                                plan,
+                            },
+                            retained_pins,
+                        ),
+                    }
+                }
+                _ => unreachable!("only rootless fitting terminals enter the installer"),
+            }
+        };
+        let outcome = ctx
+            .resident_ops
+            .try_fitting_process_bif_relationship(effect, &mut install);
+        drop(install);
+        if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
+            // The original call is complete, as at ProcessBifSettlementReady.
+            // Reentry must neither reuse its opcode payment nor invoke it again.
+            *self.process.gates.paid_call_source_mut() = None;
+        }
+        match outcome {
+            dreamvm_process::FittingOwnerLocalEffectResult::Miss => None,
+            dreamvm_process::FittingOwnerLocalEffectResult::Published => {
+                Some(DispatchStep::Continue)
+            }
+            dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop => {
+                Some(DispatchStep::Yield {
+                    resume_ip: self.process.ip,
+                })
+            }
         }
     }
 

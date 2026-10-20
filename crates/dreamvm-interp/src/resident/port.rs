@@ -1167,6 +1167,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         call: &ResidentProcessBifCall,
     ) -> Result<usize, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
+        self.advance_validated_direct_process_bif_call(call)
+    }
+
+    pub(crate) fn advance_validated_direct_process_bif_call(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<usize, ResidentStatelessBifFailure> {
         match call.site {
             ResidentStatelessBifSite::CallExt
             | ResidentStatelessBifSite::Bif

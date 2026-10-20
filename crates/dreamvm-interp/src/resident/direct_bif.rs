@@ -307,6 +307,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         value: ProcessWord,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
+        self.publish_validated_direct_process_bif_word(call, value)
+    }
+
+    pub(crate) fn publish_validated_direct_process_bif_word(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        value: ProcessWord,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         match call.prepared_destination {
             ResidentOperandDestination::X {
                 index,
@@ -1043,6 +1051,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(&call)?;
+        self.finish_validated_direct_process_bif_return_build(call, result)
+    }
+
+    pub(crate) fn finish_validated_direct_process_bif_return_build(
+        &mut self,
+        call: ResidentProcessBifCall,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         match call.prepared_destination {
             ResidentOperandDestination::X {
                 index,
@@ -1066,8 +1082,40 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 result.publish_into(slot);
             }
         }
-        self.advance_direct_process_bif_call(&call)?;
+        self.advance_validated_direct_process_bif_call(&call)?;
         Ok(())
+    }
+
+    pub(crate) fn prepare_fitting_direct_process_bif_return(
+        &self,
+        call: &ResidentProcessBifCall,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_invocation(call, owner)?;
+        if call.tail
+            || call.continuation_ip.is_none()
+            || !matches!(
+                call.site,
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::Bif
+                    | ResidentStatelessBifSite::GcBif
+            )
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match call.prepared_destination {
+            ResidentOperandDestination::X { required_len, .. }
+                if self.x_regs.capacity() < required_len =>
+            {
+                Err(ResidentStatelessBifFailure::TerminalInstall)
+            }
+            ResidentOperandDestination::Y { physical_index }
+                if physical_index >= self.y_stack.len() =>
+            {
+                Err(ResidentStatelessBifFailure::TerminalInstall)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Validate a rootless atom terminal before an irreversible process effect.

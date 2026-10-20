@@ -292,7 +292,7 @@ impl<C> ResidentCallbacks<C> {
 pub enum FittingOwnerLocalEffectResult {
     /// No publication occurred; preserve the original owning request.
     Miss,
-    /// The original receiver owns the message and dispatch can continue.
+    /// The original effect is committed and dispatch can continue.
     Published,
     /// Publication or containment requires the original slot terminal.
     PublishedStop,
@@ -311,7 +311,7 @@ pub enum FittingOwnerLocalSendTarget<'a> {
 /// One stack-local result installer, called before a selected effect commits.
 #[doc(hidden)]
 pub type FittingProcessBifTerminal<'call> =
-    dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>) -> bool + 'call;
+    dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>, &SchedulerTermLease) -> bool + 'call;
 
 /// Borrowed work for the original slot's owner-local effect consumer.
 #[doc(hidden)]
@@ -341,7 +341,7 @@ pub type FittingOwnerLocalEffectCallback<'call, C> = dyn FnMut(
 pub(super) struct CallbackBackend<'context, 'callbacks, C> {
     pub(super) context: &'context mut C,
     pub(super) callbacks: &'callbacks ResidentCallbacks<C>,
-    pub(super) fitting_send: Option<&'context mut FittingOwnerLocalEffectCallback<'context, C>>,
+    pub(super) fitting_effect: Option<&'context mut FittingOwnerLocalEffectCallback<'context, C>>,
 }
 
 /// One caller-held callback backend, for a consumer that needs a
@@ -365,18 +365,18 @@ pub struct ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
-    /// Bind the original slot's send consumer beside its existing callbacks.
+    /// Bind the original slot's send and relationship consumer beside its callbacks.
     #[doc(hidden)]
     pub fn with_fitting_effects(
         context: &'context mut C,
         callbacks: &'callbacks ResidentCallbacks<C>,
-        send: &'context mut FittingOwnerLocalEffectCallback<'context, C>,
+        consume: &'context mut FittingOwnerLocalEffectCallback<'context, C>,
     ) -> Self {
         Self {
             inner: CallbackBackend {
                 context,
                 callbacks,
-                fitting_send: Some(send),
+                fitting_effect: Some(consume),
             },
         }
     }
@@ -390,7 +390,7 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
             inner: CallbackBackend {
                 context,
                 callbacks,
-                fitting_send: None,
+                fitting_effect: None,
             },
         }
     }
@@ -403,7 +403,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         sender: &Pid,
         effect: FittingOwnerLocalEffect<'_>,
     ) -> FittingOwnerLocalEffectResult {
-        match self.fitting_send.as_deref_mut() {
+        match self.fitting_effect.as_deref_mut() {
             Some(consume) => consume(self.context, source, sender, effect),
             None => FittingOwnerLocalEffectResult::Miss,
         }
