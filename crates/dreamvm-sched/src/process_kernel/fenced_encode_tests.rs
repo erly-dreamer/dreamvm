@@ -621,8 +621,8 @@ fn real_fenced_encoder_preserves_original_custody_through_suspend_and_resume() {
             assert!(
                 Instant::now() < deadline,
                 "actual suspension control deadline: target={:?}, controller={:?}",
-                scheduler.test_with_resident(&pid, |process| process.status),
-                scheduler.test_with_resident(&controller, |process| process.status),
+                scheduler.test_with_resident(&pid, |process| process.status.clone()),
+                scheduler.test_with_resident(&controller, |process| process.status.clone()),
             );
             match scheduler.run_one() {
                 crate::RunResult::Exception(exited, error)
