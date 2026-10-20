@@ -6404,12 +6404,49 @@ struct PreparedB5Relocation {
     retirement: B5RetirementPlan,
 }
 
+// These keys name immutable Stores retained by the original, quiescent
+// collection owner. Relocation copies the same Store Arc into the candidate;
+// deferred resumption requires that original owner generation and roots.
+// The receipts retain no Store and expire with this preparation.
+#[derive(Default)]
+struct B5CollectionLeaseTotals {
+    #[cfg(feature = "collection-lease-census")]
+    successful: HashMap<usize, PersistentMapExternalLeaseObservation>,
+}
+
+impl B5CollectionLeaseTotals {
+    fn observe(
+        &mut self,
+        store: &PersistentMapStore,
+    ) -> Result<PersistentMapExternalLeaseObservation, B5RelocationRejection> {
+        #[cfg(feature = "collection-lease-census")]
+        let identity = std::ptr::from_ref(store).addr();
+        #[cfg(feature = "collection-lease-census")]
+        if let Some(observation) = self.successful.get(&identity) {
+            return Ok(*observation);
+        }
+        let observation = store
+            .external_lease_census()
+            .map_err(B5RelocationRejection::PersistentMap)?
+            .observation;
+        #[cfg(feature = "collection-lease-census")]
+        {
+            self.successful
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            self.successful.insert(identity, observation);
+        }
+        Ok(observation)
+    }
+}
+
 struct PreparedB5CollectionTrace {
     generation: RegionOwnerGeneration,
     descriptor: CanonicalDescriptor,
     mode: B5CollectionMode,
     minor_roots: Vec<ExecutionWord>,
     reachability: B5Reachability,
+    lease_totals: B5CollectionLeaseTotals,
     excluded: RegionSetCollectionExcludedReachability,
     // Final original totals already computed for Full/Hibernate exclusion.
     // Keep the fallible generation conversion after admission. No graph or
@@ -10563,7 +10600,7 @@ impl RegionSetOwner {
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
-        let trace = match self
+        let mut trace = match self
             .prepare_stopped_collection_with_admission(
                 Some(lease),
                 roots,
@@ -10583,7 +10620,7 @@ impl RegionSetOwner {
                 Some(lease),
                 roots,
                 source,
-                &trace,
+                &mut trace,
                 0,
                 Some(release.source()),
                 faults,
@@ -10796,7 +10833,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
-        deferred: RegionSetDeferredCollection,
+        mut deferred: RegionSetDeferredCollection,
     ) -> Result<
         RegionSetCollectionCommit,
         (RegionSetDeferredCollection, RegionSetCollectionRejection),
@@ -10833,7 +10870,7 @@ impl RegionSetOwner {
                 RegionSetCollectionRejection::DeferredSourceChanged,
             ));
         }
-        let prepared = if let Some(trace) = deferred.trace.as_ref() {
+        let prepared = if let Some(trace) = deferred.trace.as_mut() {
             let source = match LiveB5Source::open(self) {
                 Ok(source) => source,
                 Err(error) => return Err((deferred, map_production_collection_rejection(error))),
@@ -21847,6 +21884,10 @@ type PreparedB5ReachabilityTrace = (
     usize,
 );
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the checked trace retains one collection-local lease receipt table across phases"
+)]
 fn extend_b5_reachability(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
@@ -21855,6 +21896,7 @@ fn extend_b5_reachability(
     origin_allocations: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
+    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     for (word, location) in roots {
         push_b5_trace_work(pending, traversal_bound, (word, location))?;
@@ -22140,11 +22182,16 @@ fn extend_b5_reachability(
                         // The caller retains settled prefix charges. Full
                         // traces and newly imported Stores still census here.
                         if index >= reachability.binary_charge_descriptor_start {
-                            let observation = descriptor
-                                .store
-                                .external_lease_census()
-                                .map_err(B5RelocationRejection::PersistentMap)?
-                                .observation;
+                            let observation = match lease_totals.as_deref_mut() {
+                                Some(totals) => totals.observe(&descriptor.store)?,
+                                None => {
+                                    descriptor
+                                        .store
+                                        .external_lease_census()
+                                        .map_err(B5RelocationRejection::PersistentMap)?
+                                        .observation
+                                }
+                            };
                             fold_binary_lease_charge(
                                 descriptor.generation,
                                 observation.retained_words,

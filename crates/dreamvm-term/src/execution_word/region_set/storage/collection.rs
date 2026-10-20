@@ -509,9 +509,10 @@ impl RegionSetOwner {
         };
         let mut existing_literals = None;
         let mut existing_totals = None;
+        let mut lease_totals = B5CollectionLeaseTotals::default();
         let (reachability, excluded) = match excluded_range {
             None => (
-                trace_b5_collection_reachability(&source, traced_roots, mode)?,
+                trace_b5_collection_reachability(&source, traced_roots, mode, &mut lease_totals)?,
                 RegionSetCollectionExcludedReachability::default(),
             ),
             Some(range) => {
@@ -552,6 +553,7 @@ impl RegionSetOwner {
                                 (word, RelocationWordLocation::Root(excluded_end + index))
                             },
                         )),
+                    Some(&mut lease_totals),
                 )?;
                 let ordinary =
                     b5_reachability_totals(&source, &reachability, literal_marks.as_ref(), mode)?;
@@ -573,6 +575,7 @@ impl RegionSetOwner {
                         .map(|(index, word)| {
                             (word, RelocationWordLocation::Root(range.start + index))
                         }),
+                    Some(&mut lease_totals),
                 )?;
                 let with_excluded =
                     b5_reachability_totals(&source, &reachability, literal_marks.as_ref(), mode)?;
@@ -594,6 +597,7 @@ impl RegionSetOwner {
                                 (word, RelocationWordLocation::Root(roots.len() + index))
                             },
                         ),
+                        Some(&mut lease_totals),
                     )?;
                     extend_implicit_old_cold_reachability(
                         &source,
@@ -602,6 +606,7 @@ impl RegionSetOwner {
                         &mut cursor,
                         &mut origins,
                         traversal_bound,
+                        Some(&mut lease_totals),
                     )?;
                 }
                 if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
@@ -614,12 +619,13 @@ impl RegionSetOwner {
                 )
             }
         };
-        let trace = PreparedB5CollectionTrace {
+        let mut trace = PreparedB5CollectionTrace {
             generation: source.marker().generation(),
             descriptor: source.descriptor,
             mode,
             minor_roots,
             reachability,
+            lease_totals,
             excluded,
             marked_geometry: existing_totals
                 .map(|totals| (totals.heap_words, totals.destination_young_words)),
@@ -644,7 +650,7 @@ impl RegionSetOwner {
             heap_words_after: totals.heap_words.after_collection(mode)?,
             destination_young_words: totals.destination_young_words,
         });
-        self.finish_stopped_collection_trace(lease, roots, source, &trace, floor, None, faults)
+        self.finish_stopped_collection_trace(lease, roots, source, &mut trace, floor, None, faults)
             .map(PreparedB5CollectionAttempt::Ready)
     }
 
@@ -682,7 +688,7 @@ impl RegionSetOwner {
         lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],
         source: LiveB5Source<'_>,
-        trace: &PreparedB5CollectionTrace,
+        trace: &mut PreparedB5CollectionTrace,
         young_capacity_floor: usize,
         released_source: Option<
             &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
@@ -794,8 +800,12 @@ impl RegionSetOwner {
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
         let candidate = draft.publish();
         let candidate_source = LiveB5Source::open(&candidate)?;
-        let candidate_reachability =
-            trace_b5_collection_reachability(&candidate_source, &rewritten_all_roots, mode)?;
+        let candidate_reachability = trace_b5_collection_reachability(
+            &candidate_source,
+            &rewritten_all_roots,
+            mode,
+            &mut trace.lease_totals,
+        )?;
         if !candidate_reachability.is_complete(&candidate_source)?
             || candidate_reachability.binary_vheap != expected_binary_vheap
         {
@@ -921,6 +931,7 @@ pub(super) fn trace_b5_reachability_charging_descriptor_suffix(
         roots,
         first_charged_descriptor,
         B5CollectionMode::Preserve,
+        None,
     )
 }
 
@@ -928,8 +939,9 @@ fn trace_b5_collection_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     mode: B5CollectionMode,
+    lease_totals: &mut B5CollectionLeaseTotals,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    trace_b5_reachability_inner(source, roots, 0, mode)
+    trace_b5_reachability_inner(source, roots, 0, mode, Some(lease_totals))
 }
 
 fn trace_b5_reachability_inner(
@@ -937,6 +949,7 @@ fn trace_b5_reachability_inner(
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
     mode: B5CollectionMode,
+    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<B5Reachability, B5RelocationRejection> {
     let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
         new_b5_reachability_trace(
@@ -963,6 +976,7 @@ fn trace_b5_reachability_inner(
             .copied()
             .enumerate()
             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+        lease_totals.as_deref_mut(),
     )?;
     if mode == B5CollectionMode::Minor {
         extend_implicit_old_cold_reachability(
@@ -972,6 +986,7 @@ fn trace_b5_reachability_inner(
             &mut cursor,
             &mut origin_allocations,
             traversal_bound,
+            lease_totals.as_deref_mut(),
         )?;
     }
     Ok(reachability)
@@ -984,6 +999,7 @@ fn extend_implicit_old_cold_reachability(
     cursor: &mut usize,
     origins: &mut DetachSet<OtpHamtAllocationIdentity>,
     traversal_bound: usize,
+    mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
     for index in 0..source.descriptor.cold_len {
         if reachability.descriptors[index] != 0 {
@@ -1005,6 +1021,7 @@ fn extend_implicit_old_cold_reachability(
                 origins,
                 traversal_bound,
                 [(word, RelocationWordLocation::Root(0))],
+                lease_totals.as_deref_mut(),
             )?,
             ImplicitOldColdRoot::BinaryLease(lease) => mark_reachable_binary_lease(
                 lease,
@@ -1030,6 +1047,7 @@ fn extend_implicit_old_cold_reachability(
                             },
                         )
                     }),
+                    lease_totals.as_deref_mut(),
                 )?;
             }
         }
@@ -1877,6 +1895,7 @@ fn literal_reachability_marks(
             .iter()
             .enumerate()
             .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
+        None,
     )?;
     Ok(Some(marks))
 }
@@ -2231,6 +2250,7 @@ impl RegionSetOwner {
                         .enumerate()
                         .filter(|(index, _)| *index < range.start || *index >= end)
                         .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+                    None,
                 )?;
                 let (ordinary, ordinary_binary) =
                     semantic_heap_observation(self, Some(&marks), binary_placement, None)?;
@@ -2248,6 +2268,7 @@ impl RegionSetOwner {
                         .map(|(index, word)| {
                             (word, RelocationWordLocation::Root(range.start + index))
                         }),
+                    None,
                 )?;
                 let (combined, combined_binary) =
                     semantic_heap_observation(self, Some(&marks), binary_placement, None)?;

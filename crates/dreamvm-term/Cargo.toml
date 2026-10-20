@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM value storage and VM-level identity types for DREAM"
 
 [features]
+# Private collection lease-receipt experiment; no facade forwarding.
+collection-lease-census = []
 # Runs the observing allocator tests against the jemalloc origin-arena provider.
 jemalloc-provider = ["dreamvm-alloc/jemalloc", "dep:tikv-jemallocator"]
 # Root-free checkpoints for isolated collection allocation evidence.

@@ -2462,3 +2462,221 @@ fn b5_empty_owner_is_header_only_and_terminalizes_once() {
     assert_eq!(test_lifecycle().exhaustion_terminalizations, 1);
     assert_eq!(test_lifecycle().deallocations, 1);
 }
+
+#[cfg(feature = "collection-lease-census")]
+#[test]
+fn collection_lease_receipts_keep_store_identity_and_retry_refusal() {
+    let domain = Domain::new();
+    let make_store = || {
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(1), persistent_small(2))],
+        )
+        .unwrap()
+    };
+    let first = make_store();
+    let second = make_store();
+    let fault = PersistentMapFault::BeforeExternalLeaseObservation;
+    let mut totals = B5CollectionLeaseTotals::default();
+    let expected = totals.observe(&first).unwrap();
+    arm_persistent_map_fault(fault);
+    assert_eq!(totals.observe(&first).unwrap(), expected);
+    assert!(matches!(
+        totals.observe(&second),
+        Err(B5RelocationRejection::PersistentMap(PersistentMapRejection::FaultInjected(observed)))
+            if observed == fault
+    ));
+    // A refused census must run again, rather than becoming a receipt.
+    arm_persistent_map_fault(fault);
+    assert!(totals.observe(&second).is_err());
+    assert_eq!(totals.observe(&second).unwrap(), expected);
+}
+
+#[cfg(feature = "collection-lease-census")]
+#[test]
+fn collection_lease_receipts_reuse_source_totals_with_exact_generation_charges() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let binary = fragments.leased_binary_root(
+        BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+        ObjectKind::Binary,
+        520,
+        0,
+    );
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            vec![(persistent_small(1), binary)],
+        )
+        .unwrap(),
+    );
+    for mode in [B5CollectionMode::Minor, B5CollectionMode::Full] {
+        let input = FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: vec![
+                hamt_descriptor_for_store_generation(&store, 0, BinaryLeaseGeneration::Young),
+                hamt_descriptor_for_store_generation(&store, 1, BinaryLeaseGeneration::Old),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 3,
+        };
+        let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+        let roots = [external_word(1), external_word(2), external_word(1)];
+        let mut trace = match owner
+            .prepare_stopped_collection_with_admission(
+                Some(&domain.lease),
+                &roots,
+                mode,
+                Some(RegionSetCollectionRootRange { start: 1, len: 1 }),
+                &RelocationFaultSelector::default(),
+                |_| false,
+            )
+            .unwrap()
+        {
+            PreparedB5CollectionAttempt::Deferred(trace) => trace,
+            _ => panic!("admission must retain the source trace"),
+        };
+        assert_eq!(trace.reachability.binary_vheap.young_leases, 1);
+        assert_eq!(trace.reachability.binary_vheap.old_leases, 1);
+        assert_eq!(
+            trace.reachability.binary_vheap.young_words,
+            65 / BEAM_WORD_BYTES
+        );
+        assert_eq!(
+            trace.reachability.binary_vheap.old_words,
+            65 / BEAM_WORD_BYTES
+        );
+        let expected = trace
+            .reachability
+            .binary_vheap
+            .after_collection(mode, trace.reachability.young_binary_survivors)
+            .unwrap();
+        let before_roots = roots;
+        let source = LiveB5Source::open(&owner).unwrap();
+        arm_persistent_map_fault(PersistentMapFault::BeforeExternalLeaseObservation);
+        let prepared = owner
+            .finish_stopped_collection_trace(
+                Some(&domain.lease),
+                &roots,
+                source,
+                &mut trace,
+                None,
+                &RelocationFaultSelector::default(),
+            )
+            .unwrap();
+        assert_eq!(prepared.report.binary_vheap, expected);
+        assert_eq!(roots, before_roots);
+        // The armed fault survived candidate validation, proving that it used
+        // the successful source receipt. Consume it before the next case.
+        assert!(store.external_lease_census().is_err());
+        for slot in 1..=2 {
+            let reference = prepared
+                .candidate
+                .descriptor_reference(NonZeroU32::new(slot).unwrap())
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                &prepared
+                    .candidate
+                    .project_hamt_descriptor(reference)
+                    .unwrap()
+                    .store,
+                &store,
+            ));
+        }
+    }
+}
+
+#[test]
+#[ignore = "matched collection preparation workload for external fixed-counter runs"]
+fn measure_collection_lease_census() {
+    let parameter = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let entries = parameter("DREAMVM_COLLECTION_ENTRIES", 1024);
+    let descriptors = parameter("DREAMVM_COLLECTION_DESCRIPTORS", 1);
+    let repetitions = parameter("DREAMVM_COLLECTION_REPS", 100);
+    let binary = parameter("DREAMVM_COLLECTION_BINARY", 0) != 0;
+    let nested = parameter("DREAMVM_COLLECTION_NESTED", 0) != 0;
+    let versions = parameter("DREAMVM_COLLECTION_VERSIONS", 1);
+    assert!((1..=2).contains(&versions));
+    let mode = if parameter("DREAMVM_COLLECTION_MINOR", 0) == 0 {
+        B5CollectionMode::Full
+    } else {
+        B5CollectionMode::Minor
+    };
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let value = if binary {
+        fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+            ObjectKind::Binary,
+            520,
+            0,
+        )
+    } else {
+        persistent_small(7)
+    };
+    let make_store = |value: &PersistentRoot| {
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            (0..entries)
+                .map(|index| {
+                    (
+                        persistent_small(i64::try_from(index).unwrap()),
+                        value.clone(),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let store = if nested {
+        let inner = make_store(&value).into_nested_root(&domain.vm).unwrap();
+        Arc::new(make_store(&inner))
+    } else {
+        Arc::new(make_store(&value))
+    };
+    let version = if versions == 2 {
+        Some(Arc::new(store.persistent_term_put(
+            persistent_small(i64::try_from(entries).unwrap()), value.clone(),
+        ).unwrap().0))
+    } else {
+        None
+    };
+    let mut input = hamt_only_input(&store, descriptors, descriptors);
+    if let Some(version) = &version {
+        for (index, descriptor) in input.hamt_descriptors.iter_mut().enumerate() {
+            if index % 2 != 0 {
+                *descriptor = hamt_descriptor_for_store(version, index);
+            }
+        }
+    }
+    let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
+    let roots: Vec<_> = (1..=descriptors)
+        .map(|slot| external_word(u32::try_from(slot).unwrap()))
+        .collect();
+    let started = std::time::Instant::now();
+    let mut digest = 0usize;
+    for _ in 0..repetitions {
+        let prepared = owner
+            .prepare_stopped_collection(
+                Some(&domain.lease),
+                &roots,
+                mode,
+                None,
+                &RelocationFaultSelector::default(),
+            )
+            .unwrap();
+        digest = digest.wrapping_add(std::hint::black_box(prepared.report.reachable_descriptors));
+        std::hint::black_box(prepared);
+    }
+    eprintln!(
+        "collection_lease_census entries={entries} descriptors={descriptors} binary={binary} nested={nested} versions={versions} mode={mode:?} repetitions={repetitions} elapsed_ns={} digest={digest}",
+        started.elapsed().as_nanos()
+    );
+}
