@@ -1207,7 +1207,7 @@ impl<'a> ResidentOps<'a> {
         let mut backend = CallbackBackend {
             context,
             callbacks,
-            fitting_send: None,
+            fitting_effect: None,
         };
         Self::with_backend(&mut backend, current, run)
     }
@@ -1228,7 +1228,7 @@ impl<'a> ResidentOps<'a> {
         let mut backend = CallbackBackend {
             context,
             callbacks,
-            fitting_send: None,
+            fitting_effect: None,
         };
         Self::with_backend_and_current_heap(&mut backend, current, current_heap, run)
     }
