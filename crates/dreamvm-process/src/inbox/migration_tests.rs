@@ -2853,3 +2853,118 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
         assert_eq!(inbox.signal_len(), 0);
     }
 }
+
+#[test]
+fn fused_monitor_flush_preserves_selected_reply_token_and_other_fifo_positions() {
+    for priority in [false, true] {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let reference = monitor_ref(&domain, 401);
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_monitor_down(&mut inbox, reference, 20, priority, true);
+        for (generation, id) in [(1, 7), (2, 8)] {
+            let generation = core::num::NonZeroU64::new(generation).unwrap();
+            inbox.push_signal(Signal::ResidentSignalFold { generation });
+            let reservation = inbox
+                .reserve_resident_signal_fold_publication(generation, false, 1, None)
+                .unwrap();
+            inbox.defer_resident_signal_fold(
+                reservation,
+                id,
+                DeferredSignalToken::Resident(ResidentInboxMsgToken::Undefined),
+            );
+        }
+        publish_reserved_message(&mut inbox, 30, false);
+        if !priority {
+            inbox.advance_save();
+        }
+        let candidate = inbox.next_resident_receive_candidate().unwrap().unwrap();
+        let prepared = inbox
+            .prepare_deferred_monitor_flush(
+                |id| [7, 8].contains(&id),
+                Some(DeferredMonitorReceive::Fiber(candidate)),
+            )
+            .unwrap()
+            .unwrap();
+        let mut retired = Vec::with_capacity(2);
+        let token = inbox
+            .commit_deferred_monitor_flush(prepared, |id, signal| retired.push((id, signal)))
+            .unwrap();
+        let ResidentInboxMsgToken::Token(token) = token else {
+            panic!("the original selected reply keeps its trace label");
+        };
+        assert_eq!(token.label, proof.small(120).unwrap());
+        assert_eq!(
+            retired.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [8, 7]
+        );
+        assert_eq!(inbox.message_len(), 2);
+        assert_eq!(inbox.signal_len(), 0);
+        assert_eq!(inbox.deferred_message_count, 0);
+        assert_eq!(inbox.resident_root_counts(), (2, 0));
+        assert_eq!(
+            inbox
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    InboxEntry::Message { term, .. } => Some(*term),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [proof.small(10).unwrap(), proof.small(30).unwrap()]
+        );
+    }
+}
+
+#[test]
+fn fused_mailbox_await_without_canceled_sources_preserves_independent_cursors() {
+    for priority in [false, true] {
+        let mut inbox = Inbox::new();
+        for value in 1..=4 {
+            publish_reserved_message(&mut inbox, value, false);
+        }
+        if priority {
+            for value in 5..=6 {
+                publish_reserved_message(&mut inbox, value, true);
+            }
+        }
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+        let before = (inbox.save_ptr, inbox.priority_save_ptr);
+        let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
+        let candidate = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .unwrap()
+            .unwrap();
+        let original = inbox
+            .claim_resident_mailbox_await_candidate(&candidate)
+            .unwrap();
+        assert_eq!(
+            original,
+            dreamvm_term::execution_word_proof()
+                .small(if priority { 5 } else { 1 })
+                .unwrap()
+        );
+        let selected = inbox
+            .monitor_flush_mailbox_await_receive(&candidate)
+            .unwrap();
+        let prepared = inbox
+            .prepare_deferred_monitor_flush(|_| false, Some(selected))
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.len(), 0);
+        let token =
+            inbox.commit_deferred_monitor_flush(prepared, |_, _| panic!("no source was selected"));
+        assert!(token.is_some());
+        assert_eq!(
+            (inbox.save_ptr, inbox.priority_save_ptr),
+            if priority {
+                (before.0, before.1 - 1)
+            } else {
+                (before.0 - 1, before.1)
+            }
+        );
+        assert_eq!(inbox.message_len(), if priority { 5 } else { 3 });
+    }
+}

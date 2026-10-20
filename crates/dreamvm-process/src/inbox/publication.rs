@@ -55,6 +55,17 @@ impl DeferredMonitorReceive {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static REFUSE_DEFERRED_MONITOR_FLUSH_MATCH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn refuse_deferred_monitor_flush_match_for_test(ordinal: usize) {
+    assert!(ordinal != 0);
+    REFUSE_DEFERRED_MONITOR_FLUSH_MATCH.with(|selected| selected.set(Some(ordinal)));
+}
+
 /// Exact original deferred slots reserved for one monitor flush.
 /// The receipt contains no message roots or source owners.
 pub(crate) struct PreparedDeferredMonitorFlush {
@@ -2648,6 +2659,19 @@ impl Inbox {
                 continue;
             };
             if remove(*id) {
+                #[cfg(test)]
+                if REFUSE_DEFERRED_MONITOR_FLUSH_MATCH.with(|selected| {
+                    if selected.get() == Some(indices.len() + 1) {
+                        selected.set(None);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    // Exercise the actual typed capacity refusal after earlier
+                    // matching sources have been inspected but not withdrawn.
+                    indices.try_reserve_exact(usize::MAX).map_err(|_| ())?;
+                }
                 indices.try_reserve(1).map_err(|_| ())?;
                 indices.push(index);
             }

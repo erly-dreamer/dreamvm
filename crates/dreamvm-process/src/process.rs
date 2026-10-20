@@ -13870,6 +13870,275 @@ mod migration_tests {
         );
     }
 
+    fn defer_test_monitor_signal(process: &mut Process, reference: &DreamRef, change: bool) {
+        let proof = dreamvm_term::execution_word_proof();
+        let signal = if change {
+            Signal::TimeOffsetChange {
+                ref_id: reference.clone(),
+                offset: crate::ResidentSignalRoot::unpublished(proof.small(19).unwrap()),
+                tag: None,
+            }
+        } else {
+            Signal::Down {
+                ref_id: reference.clone(),
+                object: crate::MonitorObject::Pid(process.pid.clone()),
+                reason: crate::ResidentSignalRoot::unpublished(proof.small(23).unwrap()),
+                tag: None,
+            }
+        };
+        process.push_signal(signal);
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            process.admit_next_resident_signal_fold(true)
+        else {
+            panic!("the original monitor signal enters its real ordered fold");
+        };
+        process
+            .defer_resident_signal_fold_message(
+                request,
+                false,
+                (!change).then(|| reference.clone()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn deferred_monitor_flush_cohort_refusal_preserves_all_originals() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let first = process.identity_domain.mint_ref([201, 0, 0]).unwrap();
+        let later = process.identity_domain.mint_ref([202, 0, 0]).unwrap();
+        let timer = process.identity_domain.mint_ref([203, 0, 0]).unwrap();
+        let target = process.pid.clone();
+        for reference in [&first, &later] {
+            process.commit_selected_process_monitor_origin(reference.clone(), target.clone());
+            process
+                .rare_mut()
+                .alias_monitors_out
+                .insert(reference.clone(), AliasMonitorMode::Demonitor);
+            defer_test_monitor_signal(process, reference, false);
+        }
+        process.set_fiber_wake_timer(timer.clone());
+        let before = (
+            process.inbox.message_len(),
+            process.inbox.signal_len(),
+            process.inbox.entry_count(),
+            process.inbox.removals(),
+            process.inbox.resident_root_counts(),
+        );
+        let ids: Vec<_> = process
+            .rare_opt()
+            .unwrap()
+            .deferred_message_builders
+            .keys()
+            .copied()
+            .collect();
+        crate::inbox::refuse_deferred_monitor_flush_match_for_test(2);
+        assert!(
+            process
+                .prepare_deferred_monitor_flushes(&[first.clone(), later.clone()])
+                .is_err()
+        );
+        assert_eq!(
+            before,
+            (
+                process.inbox.message_len(),
+                process.inbox.signal_len(),
+                process.inbox.entry_count(),
+                process.inbox.removals(),
+                process.inbox.resident_root_counts()
+            )
+        );
+        let rare = process.rare_opt().unwrap();
+        assert_eq!(
+            ids,
+            rare.deferred_message_builders
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        );
+        for reference in [&first, &later] {
+            assert!(rare.monitors_out.contains_key(reference));
+            assert!(rare.alias_monitors_out.contains_key(reference));
+            assert!(process.has_deferred_monitor_down(reference));
+        }
+        assert_eq!(process.fiber_wake_timer(), Some(&timer));
+        // Releasing the refused reservation leaves the exact cohort retryable.
+        let (prepared, mut retirement) = process
+            .prepare_deferred_monitor_flushes(&[first.clone(), later.clone()])
+            .unwrap();
+        process.commit_deferred_monitor_flush(prepared, &mut retirement);
+        assert_eq!(retirement.retired.len(), 2);
+        assert_eq!(process.inbox.message_len(), 0);
+        assert_eq!(process.inbox.signal_len(), 0);
+        retirement.retire().unwrap();
+    }
+
+    #[test]
+    fn deferred_monitor_flush_duplicate_refs_withdraw_down_once_and_all_changes() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let down = process.identity_domain.mint_ref([211, 0, 0]).unwrap();
+        let change = process.identity_domain.mint_ref([212, 0, 0]).unwrap();
+        let unrelated = process.identity_domain.mint_ref([213, 0, 0]).unwrap();
+        defer_test_monitor_signal(process, &down, false);
+        defer_test_monitor_signal(process, &change, true);
+        defer_test_monitor_signal(process, &down, false);
+        defer_test_monitor_signal(process, &change, true);
+        defer_test_monitor_signal(process, &unrelated, false);
+        let (prepared, mut retirement) = process
+            .prepare_deferred_monitor_flushes(&[down.clone(), change, down.clone()])
+            .unwrap();
+        process.commit_deferred_monitor_flush(prepared, &mut retirement);
+        assert_eq!(retirement.retired.len(), 3);
+        assert_eq!(process.inbox.message_len(), 2);
+        assert_eq!(process.inbox.signal_len(), 2);
+        assert!(
+            process.has_deferred_monitor_down(&down),
+            "only the first one-shot DOWN is flushed"
+        );
+        assert!(process.has_deferred_monitor_down(&unrelated));
+        assert_eq!(
+            process.rare_opt().unwrap().deferred_message_builders.len(),
+            2
+        );
+        retirement.retire().unwrap();
+    }
+
+    #[test]
+    fn deferred_monitor_flush_owned_resources_retire_after_heap_loan_and_unwind() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Payload {
+            loaned: Arc<AtomicBool>,
+            drops: Arc<AtomicUsize>,
+            panic: bool,
+        }
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                assert!(
+                    !self.loaned.load(Ordering::SeqCst),
+                    "original resource retires after the actual heap scope"
+                );
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                assert!(!self.panic, "injected original source retirement panic");
+            }
+        }
+        impl dreamvm_term::ErasedResource for Payload {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        for unwind in [false, true] {
+            let (mut admission, lease, _owner, _runtime) = process_admission();
+            let loaned = Arc::new(AtomicBool::new(false));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut references = Vec::new();
+            for ordinal in 0..2 {
+                let resource = dreamvm_term::ResourceRef::from_erased(
+                    Arc::new(Payload {
+                        loaned: Arc::clone(&loaned),
+                        drops: Arc::clone(&drops),
+                        panic: ordinal == 0,
+                    }),
+                    "deferred_monitor_cancellation",
+                );
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let value = builder.resource(resource)?;
+                    builder.select_result(value)
+                })
+                .unwrap();
+                let (reason, incident) = ProcessHeap::build_off_vm_owned_plan(
+                    &lease,
+                    plan,
+                    |atom: erly_symbols::Atom| Ok::<_, Infallible>(AtomIndex::pack(atom, 0, 0)),
+                )
+                .unwrap();
+                assert!(!incident);
+                let reference = admission
+                    .process
+                    .identity_domain
+                    .mint_ref([220 + ordinal, 0, 0])
+                    .unwrap();
+                let recipe = crate::ResidentSignalPublicationRecipe::down(
+                    reference.clone(),
+                    crate::MonitorObject::Pid(admission.process.pid.clone()),
+                    OwnedTermCohort::new(vec![reason]).unwrap(),
+                )
+                .unwrap();
+                // Construct the exact admitted owned-fold unit state. The real
+                // producer and conversion retain one original recipe owner.
+                let generation = core::num::NonZeroU64::new(u64::from(ordinal) + 1).unwrap();
+                let request = ResidentSignalFoldRequest { generation };
+                admission
+                    .process
+                    .push_signal(Signal::ResidentSignalFold { generation });
+                let rare = admission.process.rare_mut();
+                rare.resident_signal_fold_generation = generation.get();
+                rare.resident_signal_fold = Some(ResidentSignalFoldHolder {
+                    request,
+                    signal: ResidentSignalFoldSource::Staged(recipe),
+                    timer_pauses: None,
+                });
+                admission
+                    .process
+                    .defer_resident_signal_fold_message(request, false, Some(reference.clone()))
+                    .unwrap();
+                references.push(reference);
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                admission.process.inbox.resident_root_counts(),
+                (0, 0),
+                "owned payloads are not resident roots"
+            );
+            let (prepared, mut retirement) = admission
+                .process
+                .prepare_deferred_monitor_flushes(&references)
+                .unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ProcessAdmission { process, heap } = &mut admission;
+                heap.with_term_scope(|_scope| {
+                    loaned.store(true, Ordering::SeqCst);
+                    process.commit_deferred_monitor_flush(prepared, &mut retirement);
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert_eq!(process.inbox.message_len(), 0);
+                    assert!(
+                        !unwind,
+                        "injected terminal unwind after original source withdrawal"
+                    );
+                });
+            }));
+            loaned.store(false, Ordering::SeqCst);
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "unwind retains the original outer carrier"
+            );
+            assert!(
+                retirement.retire().is_err(),
+                "the first source panic remains explicit"
+            );
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                2,
+                "later original owners retire despite the first panic"
+            );
+            assert_eq!(admission.process.inbox.message_len(), 0);
+            assert!(
+                admission
+                    .process
+                    .rare_opt()
+                    .unwrap()
+                    .deferred_message_builders
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn selected_process_demonitor_terminal_retires_origin_overlays_once() {
         let mut fixture = process_admission();
