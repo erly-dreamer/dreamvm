@@ -4412,6 +4412,10 @@ impl ResidentSignalFoldMessagePlan {
 /// generation marker.
 /// Original selected signal owner returned only after its inbox marker retires.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "retain the original preadmitted fold without another allocation or transfer"
+)]
 pub enum ResidentSignalFoldSource {
     Resident(Signal),
     Staged(ResidentSignalPublicationRecipe),
@@ -7825,6 +7829,10 @@ impl Process {
     }
 
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "capacity refusal retains the original fold"
+    )]
     pub fn defer_alias_signal_fold_message(
         &mut self,
         request: ResidentSignalFoldRequest,
