@@ -3678,11 +3678,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         references: &[DreamRef],
     ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
+        self.prepare_running_deferred_monitor_flush_on_interp(&mut task.interp, references)
+    }
+
+    pub(crate) fn prepare_running_deferred_monitor_flush_on_interp(
+        &mut self,
+        interp: &mut dreamvm_interp::InterpreterProcess,
+        references: &[DreamRef],
+    ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
         let (prepared, retirement) = self
             .process_mut()
             .prepare_deferred_monitor_flushes(references)?;
-        task.interp
-            .retain_deferred_monitor_flush_retirement(retirement);
+        interp.retain_deferred_monitor_flush_retirement(retirement);
         Ok(prepared)
     }
 
@@ -3691,11 +3698,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         prepared: dreamvm_process::PreparedDeferredMonitorFlush,
     ) {
-        task.interp
-            .with_deferred_monitor_flush_retirement(|retirement| {
-                self.process_mut()
-                    .commit_deferred_monitor_flush(prepared, retirement);
-            });
+        self.commit_running_deferred_monitor_flush_on_interp(&mut task.interp, prepared);
+    }
+
+    pub(crate) fn commit_running_deferred_monitor_flush_on_interp(
+        &mut self,
+        interp: &mut dreamvm_interp::InterpreterProcess,
+        prepared: dreamvm_process::PreparedDeferredMonitorFlush,
+    ) {
+        interp.with_deferred_monitor_flush_retirement(|retirement| {
+            self.process_mut()
+                .commit_deferred_monitor_flush(prepared, retirement);
+        });
     }
 
     pub(crate) fn cleanup_selected_fiber_gen_call_monitor(

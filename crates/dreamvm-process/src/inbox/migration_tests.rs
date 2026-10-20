@@ -2785,10 +2785,10 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
         inbox.defer_resident_signal_fold(
             reservation,
             7,
-            ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+            DeferredSignalToken::Resident(ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
                 label: proof.small(77).unwrap(),
                 metadata: trace_metadata(),
-            }),
+            })),
         );
         assert_eq!(inbox.message_len(), 2 + usize::from(priority));
         assert_eq!(inbox.deferred_message_count, 1);

@@ -1614,32 +1614,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         };
-        let Some(crate::task::PendingResidentMaterialization::Send(
-            PendingResidentSend::SourcesPrepared {
-                mut preflight,
-                sources,
-                retirement_incident,
-            },
-        )) = task.pending_resident_materialization.take()
-        else {
-            unreachable!("selected preparation retains the exact original source phase");
-        };
         let seq_trace = match seq_trace {
             Ok(trace) => trace,
             Err(failure) => {
-                let failure =
-                    self.abort_selected_send_completion(task, &mut preflight.completion, failure);
-                task.pending_resident_materialization.set(Some(
-                    crate::task::PendingResidentMaterialization::Send(
-                        PendingResidentSend::SourcesPrepared {
-                            preflight,
-                            sources,
-                            retirement_incident,
-                        },
-                    ),
-                ));
+                let (interp, original) =
+                    (&mut task.interp, &mut task.pending_resident_materialization);
+                let Some(crate::task::PendingResidentMaterialization::Send(
+                    PendingResidentSend::SourcesPrepared { preflight, .. },
+                )) = original.as_mut()
+                else {
+                    unreachable!("failed preparation retains its exact original Task owner");
+                };
+                let failure = self.abort_selected_send_completion_on_interp(
+                    interp,
+                    &mut preflight.completion,
+                    failure,
+                );
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }
+        };
+        let Some(crate::task::PendingResidentMaterialization::Send(
+            PendingResidentSend::SourcesPrepared {
+                preflight, sources, ..
+            },
+        )) = task.pending_resident_materialization.take()
+        else {
+            unreachable!("only successful preparation withdraws the original source phase");
         };
         let crate::task::PendingResidentSendPreflight {
             completion,
@@ -4708,16 +4708,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     fn rollback_nif_init_send_completion(
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::InterpreterProcess,
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) {
         let Some((request, code_server)) = completion.take_nif_init() else {
             return;
         };
-        let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(&request) else {
+        let Ok((attempt, _receipt)) = interp.abort_resident_nif_init(&request) else {
             return;
         };
-        Self::finalize_running_resident_nif_init(task, &code_server, attempt, None);
+        Self::finalize_running_resident_nif_init(interp, &code_server, attempt, None);
     }
 
     fn abort_pending_nif_init_send(
@@ -4741,13 +4741,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { .. }
             | crate::task::PendingResidentSend::RuntimeDebuggerPreparing { .. } => return failure,
         };
-        Self::rollback_nif_init_send_completion(task, completion);
+        Self::rollback_nif_init_send_completion(&mut task.interp, completion);
         failure
     }
 
     fn abort_selected_send_completion(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
+        completion: &mut crate::task::PendingResidentSendCompletion,
+        failure: dreamvm_interp::SelectedSendFailure,
+    ) -> dreamvm_interp::SelectedSendFailure {
+        self.abort_selected_send_completion_on_interp(&mut task.interp, completion, failure)
+    }
+
+    fn abort_selected_send_completion_on_interp(
+        &mut self,
+        interp: &mut dreamvm_interp::InterpreterProcess,
         completion: &mut crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {
@@ -4793,20 +4802,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             _ => None,
         };
         if let Some(cleanup_refs) = cleanup_refs {
-            let flush = match self.prepare_running_deferred_monitor_flush(task, cleanup_refs) {
-                Ok(prepared) => prepared,
-                Err(()) => return dreamvm_interp::SelectedSendFailure::Publication,
-            };
-            self.commit_running_deferred_monitor_flush(task, flush);
+            let flush =
+                match self.prepare_running_deferred_monitor_flush_on_interp(interp, cleanup_refs) {
+                    Ok(prepared) => prepared,
+                    Err(()) => return dreamvm_interp::SelectedSendFailure::Publication,
+                };
+            self.commit_running_deferred_monitor_flush_on_interp(interp, flush);
         }
         match completion {
-            crate::task::PendingResidentSendCompletion::Beam(request) => task
-                .interp
-                .abort_selected_send(request)
-                .err()
-                .unwrap_or(failure),
-            crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => task
-                .interp
+            crate::task::PendingResidentSendCompletion::Beam(request) => {
+                interp.abort_selected_send(request).err().unwrap_or(failure)
+            }
+            crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => interp
                 .abort_runtime_debugger_send(request)
                 .err()
                 .unwrap_or(failure),
@@ -4850,7 +4857,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 failure
             }
             crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
-                self.abort_selected_mailbox_await_send(task, completion);
+                self.abort_selected_mailbox_await_send(interp, completion);
                 failure
             }
             crate::task::PendingResidentSendCompletion::RustHost
@@ -4860,7 +4867,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 failure
             }
             crate::task::PendingResidentSendCompletion::NifInit { .. } => {
-                Self::rollback_nif_init_send_completion(task, completion);
+                Self::rollback_nif_init_send_completion(interp, completion);
                 failure
             }
         }

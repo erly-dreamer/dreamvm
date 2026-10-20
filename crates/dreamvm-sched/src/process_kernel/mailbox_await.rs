@@ -484,7 +484,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     pub(crate) fn abort_selected_mailbox_await_send(
         &mut self,
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::InterpreterProcess,
         completion: &mut crate::task::PendingResidentMailboxAwaitStart,
     ) {
         use crate::task::PendingResidentMailboxAwaitMonitor as Monitor;
@@ -545,7 +545,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.process_mut()
             .flush_selected_materialized_monitor_messages(&completion.monitor_ref);
         self.process_mut().trap_wants_mailbox = false;
-        let _ = task.interp.abort_parked_direct_process_bif_trap();
+        let _ = interp.abort_parked_direct_process_bif_trap();
     }
 
     fn prepare_selected_mailbox_await_demonitor(

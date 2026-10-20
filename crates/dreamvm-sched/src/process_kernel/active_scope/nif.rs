@@ -5,7 +5,7 @@ use crate::process_kernel::*;
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn finalize_running_resident_nif_init(
-        task: &mut crate::Task<crate::LatencyPolicy>,
+        interp: &mut dreamvm_interp::InterpreterProcess,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         attempt: dreamvm_code_server::ModuleNifLoadAttempt,
         resources: Option<dreamvm_resources::NativeResourceSet>,
@@ -17,7 +17,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             server.finalize_module_nif_load(attempt, resources)
         };
         let (result, attempt) = completion.into_parts();
-        task.interp.retain_resident_code_mutation_retirement(
+        interp.retain_resident_code_mutation_retirement(
             dreamvm_interp::ResidentCodeMutationRetirement::Attempt {
                 attempt,
                 rollback: None,
@@ -33,7 +33,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         failure: dreamvm_interp::ResidentNifInitFailure,
     ) -> RunningResidentNifInitSettlement {
         if let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(request) {
-            Self::finalize_running_resident_nif_init(task, code_server, attempt, None);
+            Self::finalize_running_resident_nif_init(&mut task.interp, code_server, attempt, None);
         }
         RunningResidentNifInitSettlement::Fatal(failure)
     }
@@ -358,8 +358,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Ok(aborted) => aborted,
                     Err(failure) => return RunningResidentNifInitSettlement::Fatal(failure),
                 };
-                let finalized =
-                    Self::finalize_running_resident_nif_init(task, code_server, attempt, None);
+                let finalized = Self::finalize_running_resident_nif_init(
+                    &mut task.interp,
+                    code_server,
+                    attempt,
+                    None,
+                );
                 match task
                     .interp
                     .install_resident_nif_init_result(receipt, false, finalized)
@@ -420,7 +424,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (attempt, transaction, receipt) = terminal.into_parts();
                 let initialized = transaction.is_some();
                 let finalized = Self::finalize_running_resident_nif_init(
-                    task,
+                    &mut task.interp,
                     code_server,
                     attempt,
                     transaction.map(dreamvm_resources::NativeResourceTransaction::finish),
