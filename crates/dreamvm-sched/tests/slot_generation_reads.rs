@@ -122,7 +122,10 @@ fn assert_zero_per_operation(module: &'static str) {
             // same final read/stop protocol. Only loop operations increase.
             assert_eq!(long, short,
                 "{module}: extra operations reread directory generations (short {short}, long {long})");
-            if module == "ping_pong_bench" {
+            // Debug custody assertions deliberately qualify identities again.
+            // The production cost bound uses the optimized release profile;
+            // directory-generation laws above apply in both profiles.
+            if !cfg!(debug_assertions) && module == "ping_pong_bench" {
                 // Both runs use the same birth, final get_count and stop
                 // protocol. Each extra round performs one increment call.
                 let calls = long_local_parts.checked_sub(short_local_parts)

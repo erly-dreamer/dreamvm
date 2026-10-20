@@ -241,8 +241,12 @@ Each item names what a missed revalidation would look like.
    siblings).** Route resolutions per `erlang:yield/0` round trip: 0.
    Per generated external call from a native caller: 0. Directory
    generation reads per gen_server call and per ring hop: 0. `Pid::local_parts`
-   per gen_server call: at most 70. Each law tightens in the commit that
-   earns it.
+   per gen_server call: at most 70 in the release profile. Debug invariant
+   checks intentionally perform additional PID qualification; the actual
+   wrapper counter includes them. Generation and route laws run in both
+   profiles. Run the production identity-work law with
+   `cargo nextest run --release -p dreamvm-sched --features test-observability --test slot_generation_reads`.
+   Each law tightens in the commit that earns it.
 5. **Fault.** Panic in a peer visit, a projection, and a close preparation:
    assert claim conservation (live generations equals seated claims) and a
    clean `RecoveryPending` restore. Allocation failure during close
