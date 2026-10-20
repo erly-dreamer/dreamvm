@@ -356,7 +356,7 @@ pub(crate) fn do_hibernate3<P: SchedulingPolicy>(
     {
         *process.gates.selected_completed_call_trace_entry_mut() = None;
     }
-    process.call_stack.clear();
+    process.truncate_return_frames(0);
     process.y_stack.clear();
     process.y_top = 0;
     process.restore_stack_words(0);

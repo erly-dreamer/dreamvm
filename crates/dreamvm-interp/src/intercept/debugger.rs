@@ -140,8 +140,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .x_regs
             .try_reserve(extent.saturating_sub(self.process.x_regs.len()))
             .is_err()
-            || self.process.y_stack.try_reserve(live).is_err()
-            || self.process.call_stack.try_reserve(1).is_err()
+            || self.process.try_reserve_y_words(live).is_err()
+            || self.process.try_reserve_return_frames(1).is_err()
         {
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,

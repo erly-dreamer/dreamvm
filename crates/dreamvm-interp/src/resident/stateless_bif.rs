@@ -2528,7 +2528,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !holder.tail {
             self.ip += 1;
         } else {
-            match self.call_stack.pop() {
+            match self.pop_return_frame() {
                 Some(frame)
                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
                         || frame.return_trace.is_some() =>

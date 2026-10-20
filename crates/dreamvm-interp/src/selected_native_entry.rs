@@ -308,6 +308,8 @@ pub(super) struct NativeLocalCallControl {
     bank: Option<NativeIntegerBank>,
     pending_external: Option<NativeExternalCallerAttachmentBox>,
     external_spare: Option<NativeExternalCallerAttachmentBox>,
+    pub(super) retained_y_words: usize,
+    pub(super) retained_call_frames: usize,
 }
 impl NativeLocalCallControl {
     pub(super) fn frozen_bank(&self) -> Option<(&NativeIntegerBank, usize)> {
@@ -403,6 +405,8 @@ impl NativeExternalCallerAttachmentBox {
         }
         exact.push(NativeExternalCallerAttachment {
             state: None,
+            bank: None,
+            continuation_live_y: 0,
             successor: None,
             retirement,
         });
@@ -415,8 +419,25 @@ impl NativeExternalCallerAttachmentBox {
 }
 pub(super) struct NativeExternalCallerAttachment {
     pub(super) state: Option<NativeLocalCallState>,
+    bank: Option<NativeIntegerBank>,
+    continuation_live_y: u8,
     pub(super) successor: Option<InstructionSource>,
     retirement: Option<Box<dyn NativeExternalCallerRetirement>>,
+}
+impl NativeExternalCallerAttachment {
+    pub(super) fn frozen_bank(&self) -> Option<(&NativeIntegerBank, usize)> {
+        let bank = self.bank.as_ref()?;
+        let parents = self.state.as_ref()?.parents;
+        assert!(bank.frozen && parents <= bank.parents.len());
+        Some((bank, parents))
+    }
+
+    pub(super) fn frozen_bank_mut(&mut self) -> Option<(&mut NativeIntegerBank, usize)> {
+        let parents = self.state.as_ref()?.parents;
+        let bank = self.bank.as_mut()?;
+        assert!(bank.frozen && parents <= bank.parents.len());
+        Some((bank, parents))
+    }
 }
 impl std::fmt::Debug for NativeExternalCallerAttachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2261,6 +2282,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_resume: true,
             slot_steps: 0,
         };
+        if let Some(mut bank) = attachment.bank.take() {
+            bank.x.fill(self.nil_word);
+            bank.x[0] = self.x_regs[0];
+            bank.live_x = 1;
+            self.x_regs.fill(self.nil_word);
+            self.native_local_call.bank = Some(bank);
+        }
         self.gates.note_native_state();
         self.native_local_call.active = Some(state);
         if let Some(mut retirement) = attachment.retirement.take() {
@@ -2296,7 +2324,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     at_source && owner.is_some_and(|owner| state.owner.same_owner(owner))
                 });
         if !retain {
-            drop(self.native_local_call.pending_external.take());
+            if let Some(attachment) = self.native_local_call.pending_external.take() {
+                self.release_native_caller_reservation(&attachment);
+                drop(attachment);
+            }
         }
     }
     pub(super) fn pending_native_external_call_matches(
@@ -2349,7 +2380,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches {
             return None;
         }
-        let attachment = self.native_local_call.pending_external.take();
+        let mut attachment = self.native_local_call.pending_external.take();
+        if let Some(attachment) = attachment.as_mut()
+            && let Some(bank) = attachment.bank.as_mut()
+        {
+            assert!(!tail, "retained external caller is non-tail");
+            bank.live_y = attachment.continuation_live_y;
+            for (index, word) in bank.y.iter_mut().enumerate() {
+                if bank.live_y & (1 << index) == 0 {
+                    *word = dreamvm_term::execution_word_proof().non_value();
+                }
+            }
+            let state = attachment.state.as_mut().expect("retained caller state");
+            state.source = attachment.successor.expect("non-tail successor");
+            state.paid = None;
+        }
         if tail {
             drop(attachment);
             None
@@ -2849,6 +2894,89 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
     }
 
+    /// Retain a warmed ordinary user caller without publishing its parents.
+    /// Cold, changed, intercepted and tail targets keep ordinary publication.
+    #[doc(hidden)]
+    pub fn retain_integer_external_caller(
+        &mut self,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        frame: NativeIntegerFrame,
+        site: &IntegerRecursionBeforeInstructionSite,
+        action: &ExecutionAction,
+    ) -> Result<bool, NativeLocalCallEntryRefusal> {
+        let module = self.request.owner.activated_module();
+        let Some(Instruction::CallExt { dest, arity }) =
+            module.module().instructions.get(frame.source.offset.index())
+        else {
+            return Ok(false);
+        };
+        let arity = *arity as usize;
+        let target_module = self.request.owner.atom(dest.module);
+        if frame.observed_epoch != self.process.code_load_epoch().load()
+            || Dispatcher::<P>::module_may_intercept(target_module.atom().as_str())
+            || !module.is_plain_user_site(frame.source.offset.index())
+            || module.cached_remote_target(
+                frame.source.offset.index(), self.process.code_load_epoch().load(),
+            ).is_none()
+            || self.process.native_local_call.pending_external.is_some()
+            || self.process.native_local_call.external_spare.is_none()
+        {
+            return Ok(false);
+        }
+        let successor = action.target.ok_or(NativeLocalCallEntryRefusal::Publication)?.source();
+        if !matches!(action.kind, dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. })
+            || successor.offset.index() != frame.source.offset.index() + 1
+            || action.source.source() != frame.source
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let continuation = packet.verify_current_frame(
+            successor, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS,
+        ).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let mut continuation_live_y = 0;
+        for root in continuation.roots() {
+            match root.location {
+                StatepointLocation::RunningXBank { index: 0 } => {}
+                StatepointLocation::ActivationWordSpill { word, .. }
+                    if (word as usize) < INTEGER_CURRENT_Y_WORDS => {
+                    continuation_live_y |= 1 << word;
+                }
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
+            }
+        }
+        let missing_y = frame.parent_count + usize::from(frame.frame_words);
+        if self.process.try_reserve_y_words(missing_y).is_err()
+            || self.process.try_reserve_return_frames(frame.parent_count + 1).is_err()
+        {
+            return Ok(false);
+        }
+        let capacity = self.process.native_local_call.bank.as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?.parents.len();
+        // The nested activation's bank is admitted before the caller moves.
+        let Some(replacement) = NativeIntegerBank::try_new(capacity, self.heap.nil(), self.heap.non_value()) else {
+            return Ok(false);
+        };
+        self.freeze_integer_bank_before_instruction(packet, frame, site)?;
+        let mut attachment = self.process.native_local_call.external_spare.take()
+            .expect("caller attachment admitted before freeze");
+        let mut bank = self.process.native_local_call.bank.replace(replacement)
+            .expect("sealed original caller bank");
+        self.process.x_regs[..arity].copy_from_slice(&bank.x[..arity]);
+        self.process.record_gc_live(arity as u32);
+        bank.x.fill(self.heap.nil());
+        bank.live_x = 0;
+        attachment.bank = Some(bank);
+        attachment.state = self.process.native_local_call.active.take();
+        attachment.successor = Some(successor);
+        attachment.continuation_live_y = continuation_live_y;
+        self.process.native_local_call.retained_y_words += missing_y;
+        self.process.native_local_call.retained_call_frames += frame.parent_count;
+        self.process.native_local_call.pending_external = Some(attachment);
+        self.process.gates.note_native_state();
+        self.published = true;
+        Ok(true)
+    }
+
     /// Park control after exact ordinary before-instruction publication.
     ///
     /// # Errors
@@ -3161,12 +3289,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .checked_add(capacity)
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
         self.process
-            .y_stack
-            .try_reserve(y.saturating_sub(self.process.y_stack.len()))
+            .try_reserve_y_words(y.saturating_sub(self.process.y_stack.len()))
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
         self.process
-            .call_stack
-            .try_reserve(calls.saturating_sub(self.process.call_stack.len()))
+            .try_reserve_return_frames(calls.saturating_sub(self.process.call_stack.len()))
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
         self.process
             .x_regs
@@ -3457,7 +3583,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 *word = non_value;
             }
         }
-        self.process.call_stack.truncate(base_calls);
+        self.process.truncate_return_frames(base_calls);
         self.process.y_top = base_y;
         self.process.scrub_unrestorable_y_tail();
         self.process.x_regs.fill(self.process.nil_word);
@@ -3554,6 +3680,18 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         actions: impl Iterator<Item = &'actions ExecutionAction>,
         debit: IntegerRecursionInstructionDebit,
         site: &IntegerRecursionBeforeInstructionSite,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        self.publish_before_instruction_impl(frame, parents, actions, debit, site, true)
+    }
+
+    fn publish_before_instruction_impl<'actions>(
+        &mut self,
+        frame: NativeIntegerFrame,
+        parents: &[dreamvm_native_statepoint::NativeIntegerParentWord],
+        actions: impl Iterator<Item = &'actions ExecutionAction>,
+        debit: IntegerRecursionInstructionDebit,
+        site: &IntegerRecursionBeforeInstructionSite,
+        publish_x: bool,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let state = self
             .process
@@ -3665,18 +3803,20 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             return Err(NativeLocalCallEntryRefusal::Allocation);
         }
         // All fallible checks and growth admission precede this publication.
-        self.process.x_regs.resize(
-            self.process.x_regs.len().max(INTEGER_RUNNING_X_WORDS),
-            self.process.nil_word,
-        );
-        self.process.x_regs[..INTEGER_RUNNING_X_WORDS].copy_from_slice(&x);
-        for word in self.process.x_regs.iter_mut().skip(INTEGER_RUNNING_X_WORDS) {
-            *word = self.process.nil_word;
+        if publish_x {
+            self.process.x_regs.resize(
+                self.process.x_regs.len().max(INTEGER_RUNNING_X_WORDS),
+                self.process.nil_word,
+            );
+            self.process.x_regs[..INTEGER_RUNNING_X_WORDS].copy_from_slice(&x);
+            for word in self.process.x_regs.iter_mut().skip(INTEGER_RUNNING_X_WORDS) {
+                *word = self.process.nil_word;
+            }
         }
         self.process
             .y_stack
             .resize(self.process.y_stack.len().max(top), self.process.nil_word);
-        self.process.call_stack.truncate(base_calls);
+        self.process.truncate_return_frames(base_calls);
         for (index, parent) in parents.iter().enumerate() {
             self.process.y_stack[base_y + index] = self
                 .word(native_integer_slot(parent.y0).expect("parent validated before publication"))
@@ -3725,11 +3865,13 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         // The original source and complete current bank now agree. Preserve
         // the same authored call/result prefix as an interpreted stop, without
         // treating the native transport bank or root inventory as an extent.
-        *self.process.gates.debugger_x_context_mut() = SavedDebuggerXContext::at_source(
-            &self.request.owner.0,
-            frame.source.offset.index(),
-            &module.instructions[frame.source.offset.index()],
-        );
+        if publish_x {
+            *self.process.gates.debugger_x_context_mut() = SavedDebuggerXContext::at_source(
+                &self.request.owner.0,
+                frame.source.offset.index(),
+                &module.instructions[frame.source.offset.index()],
+            );
+        }
         self.published = true;
         Ok(())
     }
@@ -3769,7 +3911,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
         self.process.y_top = base_y;
         self.process.stack_words = base_words;
-        self.process.call_stack.truncate(base_calls);
+        self.process.truncate_return_frames(base_calls);
         self.process.fcalls = reductions;
         self.process.direct_tail_return_pending = true;
         self.process.native_local_call.active = None;
@@ -5372,6 +5514,59 @@ pub use term_control::{
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    pub(super) fn release_native_caller_reservation(
+        &mut self,
+        attachment: &NativeExternalCallerAttachment,
+    ) {
+        if let Some((_, parents)) = attachment.frozen_bank() {
+            let state = attachment.state.as_ref().expect("retained bank has source state");
+            self.native_local_call.retained_y_words -=
+                parents + usize::from(state.frame_words);
+            self.native_local_call.retained_call_frames -= parents;
+        }
+    }
+
+    pub(super) fn visit_frozen_native_banks_mut(
+        &mut self,
+        mut visit: impl FnMut(&mut NativeIntegerBank, usize),
+    ) {
+        if let Some((bank, parents)) = self.native_local_call.frozen_bank_mut() {
+            visit(bank, parents);
+        }
+        if let Some(attachment) = self.native_local_call.pending_external.as_mut()
+            && let Some((bank, parents)) = attachment.frozen_bank_mut()
+        {
+            visit(bank, parents);
+        }
+        for frame in &mut self.call_stack {
+            if let Some(attachment) = frame.native_caller.as_mut()
+                && let Some((bank, parents)) = attachment.frozen_bank_mut()
+            {
+                visit(bank, parents);
+            }
+        }
+    }
+
+    pub(super) fn visit_frozen_native_banks(&self, mut visit: impl FnMut(&NativeIntegerBank, usize)) {
+        if let Some((bank, parents)) = self.native_local_call.frozen_bank() {
+            visit(bank, parents);
+        }
+        if let Some(attachment) = self.native_local_call.pending_external.as_ref()
+            && let Some((bank, parents)) = attachment.frozen_bank()
+        {
+            visit(bank, parents);
+        }
+        for frame in &self.call_stack {
+            if let Some(attachment) = frame.native_caller.as_ref()
+                && let Some((bank, parents)) = attachment.frozen_bank()
+            {
+                visit(bank, parents);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod call_ext_successor_tests {

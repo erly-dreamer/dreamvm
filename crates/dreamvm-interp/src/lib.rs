@@ -6295,6 +6295,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let new_top = self.y_top.saturating_add(need);
         let nil = self.nil_value();
         if self.y_stack.len() < new_top {
+            self.y_stack.reserve(
+                new_top.saturating_sub(self.y_stack.len())
+                    .saturating_add(self.native_local_call.retained_y_words),
+            );
             self.y_stack.resize(new_top, nil);
         } else {
             for slot in &mut self.y_stack[self.y_top..new_top] {
@@ -6398,6 +6402,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     fn push_return_frame(&mut self, mut frame: ReturnFrame) {
+        self.call_stack.reserve(
+            self.native_local_call.retained_call_frames.saturating_add(1),
+        );
         let previous = self
             .call_stack
             .last()
@@ -6407,6 +6414,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         });
         frame.retained_y_ceiling = previous.max(own);
         self.call_stack.push(frame);
+    }
+
+    fn pop_return_frame(&mut self) -> Option<ReturnFrame> {
+        let frame = self.call_stack.pop()?;
+        if let Some(attachment) = frame.native_caller.as_ref() {
+            self.release_native_caller_reservation(attachment);
+        }
+        Some(frame)
+    }
+
+    fn truncate_return_frames(&mut self, len: usize) {
+        while self.call_stack.len() > len {
+            drop(self.pop_return_frame());
+        }
+    }
+
+    fn try_reserve_return_frames(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.call_stack.try_reserve(
+            additional.saturating_add(self.native_local_call.retained_call_frames),
+        )
+    }
+
+    fn try_reserve_y_words(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.y_stack.try_reserve(
+            additional.saturating_add(self.native_local_call.retained_y_words),
+        )
     }
 
     fn nil_value(&self) -> ProcessWord {
@@ -7003,7 +7042,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for slot in &mut self.y_stack[..y_extent] {
             visit(InterpreterExecutionRootRole::YStack, slot);
         }
-        if let Some((bank, parents)) = self.native_local_call.frozen_bank_mut() {
+        self.visit_frozen_native_banks_mut(|bank, parents| {
             for (index, slot) in bank.x.iter_mut().enumerate() {
                 if bank.live_x & (1 << index) != 0 {
                     visit(InterpreterExecutionRootRole::NativeIntegerX, slot);
@@ -7020,7 +7059,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     &mut parent.y0,
                 );
             }
-        }
+        });
         for (key, value) in &mut self.pdict {
             visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
             visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
@@ -7596,13 +7635,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             count_registers(&self.x_regs[..x_extent]);
         counts[InterpreterExecutionRootRole::YStack as usize] =
             count_registers(&self.y_stack[..y_extent]);
-        if let Some((bank, parents)) = self.native_local_call.frozen_bank() {
-            counts[InterpreterExecutionRootRole::NativeIntegerX as usize] =
+        self.visit_frozen_native_banks(|bank, parents| {
+            counts[InterpreterExecutionRootRole::NativeIntegerX as usize] +=
                 bank.live_x.count_ones() as usize;
-            counts[InterpreterExecutionRootRole::NativeIntegerY as usize] =
+            counts[InterpreterExecutionRootRole::NativeIntegerY as usize] +=
                 bank.live_y.count_ones() as usize;
-            counts[InterpreterExecutionRootRole::NativeIntegerParent as usize] = parents;
-        }
+            counts[InterpreterExecutionRootRole::NativeIntegerParent as usize] += parents;
+        });
         counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
         counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
 
@@ -12939,7 +12978,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
         self.selected_return_trace_preflight()?;
-        match self.process.call_stack.pop() {
+        match self.process.pop_return_frame() {
             Some(mut frame) => {
                 if let Some(mark) = frame.return_trace.as_mut() {
                     if !mark.profile_returns.is_empty() {
@@ -13972,7 +14011,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     return Ok(None);
                 }
-                self.process.call_stack.try_reserve(1).map_err(|_| {
+                self.process.try_reserve_return_frames(1).map_err(|_| {
                     InterpError::SelectedTraceSemanticService {
                         resume_ip: self.process.ip,
                         allocation_retry: true,
@@ -14027,7 +14066,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
-            self.process.call_stack.try_reserve(1).map_err(|_| {
+            self.process.try_reserve_return_frames(1).map_err(|_| {
                 InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: true,
@@ -14479,7 +14518,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             // Meta breakpoints are independent of ordinary call flags. Reserve
             // the continuation before any expression or history effect.
-            self.process.call_stack.try_reserve(1).map_err(|_| {
+            self.process.try_reserve_return_frames(1).map_err(|_| {
                 InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: true,
@@ -16350,7 +16389,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }));
             }
         };
-        if !site.is_tail() && self.process.call_stack.try_reserve(1).is_err() {
+        if !site.is_tail() && self.process.try_reserve_return_frames(1).is_err() {
             return Some(Err(InterpError::SelectedTraceSemanticService {
                 resume_ip: self.process.ip,
                 allocation_retry: true,
@@ -19060,7 +19099,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if !holder.tail {
                         self.process.ip += 1;
                     } else {
-                        match self.process.call_stack.pop() {
+                        match self.process.pop_return_frame() {
                             Some(frame)
                                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
                                     || frame.return_trace.is_some() =>
@@ -19392,7 +19431,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 future: DebugFuture(future),
             });
         }
-        match self.process.call_stack.pop() {
+        match self.process.pop_return_frame() {
             Some(frame)
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL || frame.return_trace.is_some() =>
             {

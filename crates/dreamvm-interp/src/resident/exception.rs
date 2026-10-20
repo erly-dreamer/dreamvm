@@ -2847,7 +2847,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         marks: exception_trace_marks,
                     });
 
-                self.call_stack.truncate(target_call_depth);
+                self.truncate_return_frames(target_call_depth);
                 let retained_y_ceiling = self
                     .catch_stack
                     .iter()

@@ -1409,6 +1409,12 @@ fn execute(
             NativeExit::Quiet(quiet)
         });
     }
+    if status == 3
+        && let Some(action) = packet.external_call(site.source())
+        && loan.retain_integer_external_caller(packet, frame, site, action).map_err(|_| ())?
+    {
+        return Ok(NativeExit::External);
+    }
     loan.publish_integer_bank_before_instruction(packet, frame, site)
         .map_err(|_| ())?;
     // Interrupt deopts to ordinary bytecode, which processes changed code/trace
