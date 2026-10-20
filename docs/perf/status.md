@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [ready native call comparison](runs/native-ready-calls-2026-10-20.md)
+uses 26.0% fewer instructions and 35.9% less child CPU on 5,000 alternating
+recursive descents of depth 16, including startup and teardown. RSS ranges
+overlap. The original tiny-leaf external-call control does not exercise this
+admission path and costs 0.1% more instructions; its timing difference is not
+attributed to the change. This qualifies the scoped ready driver, without
+generated link cells, fenced codecs or historical basket recovery.
+
 The [structural runtime batch](runs/structural-runtime-batch-2026-10-20.md)
 uses 89.6% fewer instructions and 71.8% less child CPU on the same bounded
 30,000-call gen_server input, including startup and teardown. Peak RSS rises
