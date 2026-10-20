@@ -1130,8 +1130,8 @@ impl PidMigration {
     ///
     /// The destination must seat the resident privately before consuming the
     /// returned token. Dropping the token leaves this capability active and
-    /// the route in `Moving`; dropping the precursor restores the exact source
-    /// phase and retains process admission.
+    /// the route in `Moving`. Source restoration requires the joined body and
+    /// movement guard; dropping an unpaired guard leaves `Moving` fail-closed.
     ///
     /// # Errors
     ///

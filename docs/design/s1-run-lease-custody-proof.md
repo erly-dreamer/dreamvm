@@ -80,10 +80,10 @@ pub struct ResidentGenerationClaim {
 }
 ```
 
-- **Mint.** The reservation's publication returns it
-  (`PreparedProcessPublication::publish`, `live_set.rs:1868` to `:1913`, and the
-  `PidDirectory` wrappers). Pending-spawn activation and assembly route
-  seeding take `&mut ResidentGenerationClaim`.
+- **Mint.** `FreshPidReservation` publishes through a claim-handoff callback.
+  Runtime publication installs the minted claim in the concrete Process
+  before exposing other prepared effects. Pending-spawn activation and
+  assembly route seeding take `&mut ResidentGenerationClaim`.
 - **Close.** `PidDirectory::claim_resident_close(claim, pid)` and its admitted
   or VM-halt variants consume the exact claim and return a
   `ResidentCloseClaim`. The pid qualifies the claim's immutable cell identity;
@@ -98,8 +98,9 @@ pub struct ResidentGenerationClaim {
   entry points go. Observation-only directory entry points do not grant
   resident authority.
 
-Density: one `Arc` pointer plus 4 bytes per resident body. The directory entry
-already retains the cell, so this adds a strong count, not an allocation.
+The claim stores the existing cell `Arc`, route epoch and optional home.
+The directory already retains the cell; this adds a strong count without
+another allocation.
 
 ### The body owns the claim; the lease owns the body (dreamvm-sched)
 
