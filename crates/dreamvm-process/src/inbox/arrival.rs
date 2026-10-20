@@ -2016,7 +2016,10 @@ impl GuardedResidentStagedFront<'_> {
             .expect("an unfinished arrival drain retains its owner claim")
     }
 
-    pub(super) fn is_rootless_identity(&self) -> bool {
+    /// Whether the original front can publish without installing heap words.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_rootless_identity(&self) -> bool {
         matches!(
             self.entry.as_ref(),
             Some(StagedEntry::Signal(signal)) if !signal.is_resident_recipe()

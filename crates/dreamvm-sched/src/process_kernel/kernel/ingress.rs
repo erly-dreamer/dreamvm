@@ -355,14 +355,18 @@ impl ProcessKernel {
         // before a later TraceChange, even when RECEIVE is currently disabled.
         // Keep the established terminal/system-task intake exceptions; their
         // actual staged prefix must remain eligible behind a retained holder.
+        let encode_fenced = self.resident_encode_fenced(target) == Some(true);
         if matches!(intent, ResidentStagedDrainIntent::Service)
             && self
                 .with_resident(target, |process| {
-                    process.has_pending_signals()
-                        && !matches!(
-                            process.status,
-                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                        )
+                    (if encode_fenced {
+                        process.has_pending_control_signals()
+                    } else {
+                        process.has_pending_signals()
+                    }) && !matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    )
                 })
                 .unwrap_or(false)
             && !self.resident_has_staged_high_priority_signal(target)
@@ -441,7 +445,7 @@ impl ProcessKernel {
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
                                     );
-                                let front = if heap_scope.is_encode_fenced() {
+                                let front = if heap_scope.is_encode_fenced() && !front.is_rootless_identity() {
                                     let front = match resident.process_mut().admit_fenced_staged_signal_fold(front) {
                                         Ok(()) => break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident },
                                         Err(front) => front,
