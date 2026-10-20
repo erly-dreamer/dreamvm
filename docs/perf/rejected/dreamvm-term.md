@@ -216,10 +216,11 @@ candidate is
 `22a79c4532675426d8bef5a7913d0379d522f6c6f7b11cf957be34f722f3447b`.
 The [raw artifact](dreamvm-term-message-copy-refinement-2026-10-20.json.zst)
 retains the freeze manifest, fixture and wrapper hashes, commands, build
-and correctness logs, every sample and CPU snapshots. Full TERM default and
-scratch runs each pass 961 tests with one skipped. Both frozen CLI products
-execute the same `ping_pong_bench:run/1` input at 30,000 rounds and check
-exact stdout `30000` followed by a newline. All work digests agree.
+and correctness logs, every sample and CPU snapshots. Candidate-source full
+TERM default and scratch runs each pass 961 tests with one skipped. Both
+frozen CLI products execute the same `ping_pong_bench:run/1` input at 30,000
+rounds and check exact stdout `30000` followed by a newline. All work
+digests agree.
 
 The AMD RYZEN AI MAX+ 395 is pinned to CPU 8, with SMT sibling 24 and the
 powersave governor. Workers stop builds, tests, formatting and fixture
