@@ -10280,23 +10280,47 @@ impl Process {
         &mut self,
         monitor_ref: &DreamRef,
     ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
+        self.prepare_deferred_monitor_flushes(std::slice::from_ref(monitor_ref))
+    }
+
+    /// Reserve one original inbox rewrite for a complete terminal reference
+    /// cohort. Duplicate references select the same first DOWN only once.
+    /// The caller keeps this cohort and its relationships stable until commit.
+    #[doc(hidden)]
+    pub fn prepare_deferred_monitor_flushes(
+        &mut self,
+        monitor_refs: &[DreamRef],
+    ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
+        // Allocate all selection state before reserving the original inbox.
+        // One slot per supplied role avoids a second reference authority.
+        let mut terminal_selected = Vec::new();
+        terminal_selected
+            .try_reserve_exact(monitor_refs.len())
+            .map_err(|_| ())?;
+        terminal_selected.resize(monitor_refs.len(), false);
         let builders = self
             .rare
             .as_deref()
             .map(|rare| &rare.deferred_message_builders);
-        let mut terminal_selected = false;
         let inbox = self.inbox.prepare_deferred_monitor_flush(|id| {
             match builders
                 .and_then(|builders| builders.get(&id))
                 .and_then(|entry| entry.monitor_flush.as_ref())
             {
-                Some(DeferredMonitorMessagePurpose::Down(reference))
-                    if reference == monitor_ref && !terminal_selected =>
-                {
-                    terminal_selected = true;
+                Some(DeferredMonitorMessagePurpose::Down(reference)) => {
+                    let Some(index) = monitor_refs.iter().position(|candidate| candidate == reference)
+                    else {
+                        return false;
+                    };
+                    if terminal_selected[index] {
+                        return false;
+                    }
+                    terminal_selected[index] = true;
                     true
                 }
-                Some(DeferredMonitorMessagePurpose::Change(reference)) => reference == monitor_ref,
+                Some(DeferredMonitorMessagePurpose::Change(reference)) => {
+                    monitor_refs.iter().any(|candidate| candidate == reference)
+                }
                 _ => false,
             }
         })?;
