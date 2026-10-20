@@ -10376,28 +10376,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
 
                 Err(DispatchStop::Error(
-                    e @ (InterpError::SelectedTraceSemanticService { .. }
-                    | InterpError::SelectedCallTraceEmissionRequested { .. }),
+                    e @ InterpError::SelectedTraceSemanticService {
+                        resume_ip,
+                        allocation_retry: false,
+                    },
                 )) if native_trace_prebody
+                    && resume_ip == ip
                     && module_arc.same_owner(self.cur_module.owner())
-                    && self
-                        .process
-                        .selected_call_trace
-                        .as_ref()
-                        .is_some_and(|holder| {
-                            holder.resume_ip == ip
-                                && matches!(holder.purpose, SelectedCallTracePurpose::Entry)
-                        }) =>
+                    && self.process.has_retained_native_callers()
+                    && self.process.selected_call_trace.is_none()
+                    && self.process.gates.admitted_beam_call_entry().is_none() =>
                 {
-                    // Entry trace preparation precedes the local call effect.
-                    // Retained-parent materialization can retry this same
-                    // preflight before source settlement. Keep the generated
-                    // instruction's actual debit through that service.
+                    // Caller-frame capture precedes both the Entry holder and
+                    // the local call effect. Materialization adds an internal
+                    // retry; preserve only that retry's original native debit.
+                    // Ordinary source settlement and emission keep their costs.
                     assert!(
                         consumed_native_debit.is_none_or(|consumed| {
                             consumed.restore(self.process, ip, self.cur_module.owner())
                         }),
-                        "entry trace preparation retains its original native debit"
+                        "frame capture retains its original native debit"
                     );
                     self.process.ip = ip;
                     self.process.fcalls = fcalls;
