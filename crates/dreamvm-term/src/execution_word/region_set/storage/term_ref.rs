@@ -4350,6 +4350,20 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
     }
 
+    /// Return the 3-word identity of an internal ordinary reference, if this term is one.
+    ///
+    /// External references, magic references, and non-reference terms return `None`.
+    #[must_use]
+    pub fn internal_ref_words(&self) -> Option<[u32; 3]> {
+        let descriptor = self.external_descriptor().ok()??;
+        match descriptor {
+            ResidentDescriptorView::Ref(descriptor) if descriptor.identity.is_internal() => {
+                Some(descriptor.identity.words())
+            }
+            _ => None,
+        }
+    }
+
     /// Lend one payload-bearing reference shell inside this exact owner borrow.
     ///
     /// Ordinary references and every non-reference family return `Ok(None)`.

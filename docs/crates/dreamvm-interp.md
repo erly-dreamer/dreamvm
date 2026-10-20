@@ -2287,6 +2287,12 @@ past `remove_message` exactly once. Destination or detach capacity refusal leave
 the cursor, token, timer, current register state, and instruction pointer
 unchanged.
 
+Selective receive marker optimization instructions (`recv_marker_reserve`,
+`recv_marker_bind`, `recv_marker_use`, `recv_marker_clear`) record the current
+queue watermark before creating a reference (e.g. for `gen_server:call` or
+`monitor`), bind that watermark to the reference, and restore the save pointer
+to the watermark before receiving, skipping pre-existing messages in the mailbox.
+
 For `receive ... after T`, the interpreter is the execution authority for
 validating `T`: `infinity` and integer milliseconds through
 `dreamvm_ir::MAX_RECEIVE_TIMEOUT_MS` are accepted, while negative,

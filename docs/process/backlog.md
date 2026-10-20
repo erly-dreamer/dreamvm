@@ -778,21 +778,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
 
 ### Correctness and parity work
 
-- **Selective receive marker optimization (`recv_marker_reserve/bind/use/clear`).**
-  The BEAM compiler generates selective receive optimization instructions (`recv_marker_reserve`,
-  `recv_marker_bind`, `recv_marker_use`, `recv_marker_clear`) when creating references for calls such
-  as `gen_server:call/2,3`. These allow the runtime to record the current tail of the message queue
-  and skip scanning older messages when awaiting the reply matching that reference. In `dreamvm-interp`
-  (`src/lib.rs`), these instruction handlers (`op_recv_marker_reserve`, `op_recv_marker_bind`,
-  `op_recv_marker_clear`, `op_recv_marker_use`) are currently no-ops. While receive semantics remain correct,
-  processes with deep mailboxes suffer an O(N) traversal penalty.
-  Implementation plan (Option B):
-  1. Add a 4-slot marker cursor array to `dreamvm-process::Inbox` (`crates/dreamvm-process/src/inbox.rs`).
-  2. Implement `recv_marker_reserve` to allocate or mark a marker slot.
-  3. Implement `recv_marker_bind` to bind the reference term to the marker slot with the current mailbox tail.
-  4. Implement `recv_marker_use` to start the receive scan from the bound marker position rather than the head.
-  5. Implement `recv_marker_clear` to release the marker slot when the receive completes.
-
 
 - **jiffy `copy_strings` and sub-binary decoding.** jiffy returns decoded
   strings as sub-binaries of the input unless `copy_strings` is set, so a small

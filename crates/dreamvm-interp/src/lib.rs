@@ -12189,11 +12189,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::RecvMarkerReserve { dst } => self.op_recv_marker_reserve(dst, module),
 
-            Instruction::RecvMarkerBind { .. } => self.op_recv_marker_bind(module),
+            Instruction::RecvMarkerBind { marker, reference } => {
+                self.op_recv_marker_bind(marker, reference, module)
+            }
 
-            Instruction::RecvMarkerClear { .. } => self.op_recv_marker_clear(module),
+            Instruction::RecvMarkerClear { reference } => {
+                self.op_recv_marker_clear(reference, module)
+            }
 
-            Instruction::RecvMarkerUse { .. } => self.op_recv_marker_use(module),
+            Instruction::RecvMarkerUse { reference } => self.op_recv_marker_use(reference, module),
 
             Instruction::BsStartMatch3 { mode, src, dst, .. } => {
                 self.op_bs_start_match3(mode, src, dst, module)
@@ -22105,11 +22109,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
-        {
-            let ctx = self
-                .proc_ctx
-                .as_deref()
-                .expect("selected receive-marker reserve retains process context");
+        let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+            self.process
+                .write_process_word(*dst, self.process.nil_word)?;
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
+        };
+
+        drain_signals(ctx, &self.process.pid)?;
+
+        let token = ctx
+            .resident_ops
+            .reserve_exact_current_recv_marker(&self.process.pid);
+        let word = if let Some(token) = token {
+            dreamvm_term::execution_word_proof()
+                .small(token)
+                .expect("valid small for receive marker")
+        } else {
             let terms = ctx
                 .term_context
                 .expect("selected receive-marker reserve retains term context");
@@ -22117,41 +22133,91 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .atom_table
                 .existing("undefined")
                 .expect("the VM atom table retains the undefined atom");
-            let undefined = terms
+            terms
                 .atom_word(&undefined)
-                .expect("the exact process term context retains admitted atoms");
-            self.process.write_process_word(*dst, undefined)?;
-        }
+                .expect("the exact process term context retains admitted atoms")
+        };
+        self.process.write_process_word(*dst, word)?;
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
     /// recv_marker_bind {marker, reference} -- bind marker to reference.
-    ///
-    /// No-op at v0.4; the marker optimisation is not implemented.
     /// Opcode helper for [`Instruction::RecvMarkerBind`].
-    fn op_recv_marker_bind(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+    fn op_recv_marker_bind(
+        &mut self,
+        marker: &Register,
+        reference: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            let marker_word = self.process.resident_process_word(*marker)?;
+            if let Ok(dreamvm_term::DecodedExecutionWord::Small(token)) =
+                dreamvm_term::execution_word_proof().classify_public(marker_word)
+            {
+                let ref_word = self.process.resident_process_word(*reference)?;
+                let ref_words = ctx
+                    .term_context
+                    .and_then(|terms| terms.owner_lexical_internal_ref_words(ref_word));
+                ctx.resident_ops.bind_exact_current_recv_marker(
+                    &self.process.pid,
+                    token,
+                    ref_words,
+                );
+            }
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
     /// recv_marker_clear {reference} -- release a receive marker.
-    ///
-    /// No-op at v0.4.
     /// Opcode helper for [`Instruction::RecvMarkerClear`].
-    fn op_recv_marker_clear(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+    fn op_recv_marker_clear(
+        &mut self,
+        reference: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            let word = self.process.resident_process_word(*reference)?;
+            let (token, ref_words) =
+                match dreamvm_term::execution_word_proof().classify_public(word) {
+                    Ok(dreamvm_term::DecodedExecutionWord::Small(token)) => (Some(token), None),
+                    _ => {
+                        let ref_words = ctx
+                            .term_context
+                            .and_then(|terms| terms.owner_lexical_internal_ref_words(word));
+                        (None, ref_words)
+                    }
+                };
+            ctx.resident_ops
+                .clear_exact_current_recv_marker(&self.process.pid, ref_words, token);
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
     /// recv_marker_use {reference} -- activate a reserved marker.
-    ///
-    /// No-op at v0.4; every receive starts a full queue scan.
     /// Opcode helper for [`Instruction::RecvMarkerUse`].
-    fn op_recv_marker_use(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
+    fn op_recv_marker_use(
+        &mut self,
+        reference: &Register,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+
+        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            drain_signals(ctx, &self.process.pid)?;
+            let ref_word = self.process.resident_process_word(*reference)?;
+            let ref_words = ctx
+                .term_context
+                .and_then(|terms| terms.owner_lexical_internal_ref_words(ref_word));
+            ctx.resident_ops
+                .use_exact_current_recv_marker(&self.process.pid, ref_words);
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }

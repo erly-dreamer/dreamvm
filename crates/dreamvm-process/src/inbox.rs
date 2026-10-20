@@ -1289,6 +1289,55 @@ impl InboxFragmentRootAuthority {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Selective receive markers (OTP parity optimization)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of concurrent receive markers tracked per process (matches OTP).
+pub const RECV_MARKER_BLOCK_SIZE: usize = 4;
+
+/// State of one slot in the process receive marker table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecvMarkerState {
+    /// Slot is available for a new reservation.
+    #[default]
+    Free,
+    /// Marker is reserved with an opaque token, awaiting bind to a reference.
+    Reserved {
+        /// Opaque positive token identifying this reservation.
+        token: i64,
+    },
+    /// Marker is bound to an internal reference identity ([u32; 3] words).
+    Bound {
+        /// Internal reference words bound to this marker slot.
+        ref_words: [u32; 3],
+    },
+}
+
+/// One entry in the selective receive marker table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecvMarkerSlot {
+    /// State of this marker slot.
+    pub state: RecvMarkerState,
+    /// Message queue watermark in `entries` when reserved.
+    pub ordinary_watermark: usize,
+    /// Priority message queue watermark when reserved.
+    pub priority_watermark: usize,
+    /// Monotonic sequence number for LRU eviction when all slots are occupied.
+    pub alloc_order: u64,
+}
+
+/// Table of selective receive markers for one process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecvMarkerTable {
+    /// Fixed-size block of marker slots.
+    pub slots: [RecvMarkerSlot; RECV_MARKER_BLOCK_SIZE],
+    /// Generator for unique reservation tokens.
+    pub next_token: i64,
+    /// Monotonic counter for allocation ordering.
+    pub next_alloc_order: u64,
+}
+
+// ---------------------------------------------------------------------------
 // Inbox
 // ---------------------------------------------------------------------------
 
@@ -1376,6 +1425,8 @@ pub struct Inbox {
     /// collection: OTP's `mbuf_sz`, which `total_heap_size` includes and which
     /// asks for a collection once it exceeds the free heap.
     received_fragment_words: u32,
+    /// Selective receive marker table (OTP parity optimization).
+    recv_markers: RecvMarkerTable,
 }
 
 impl Inbox {
@@ -1470,6 +1521,7 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
             received_fragment_words: 0,
+            recv_markers: RecvMarkerTable::default(),
         }
     }
 
@@ -1478,6 +1530,33 @@ impl Inbox {
         &self,
     ) -> impl Copy + std::fmt::Debug + Eq + use<> {
         self.publication_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_message(&mut self, term: ExecutionWord) {
+        if let Some(counts) = self.message_counts.checked_add(1, 1) {
+            self.message_counts = counts;
+        }
+        self.entries.push_back(InboxEntry::Message {
+            term,
+            token: ResidentInboxMsgToken::Undefined,
+            publication_epoch: None,
+            fragment_words: 0,
+        });
+        self.signal_floor = self.entries.len();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_priority_message(&mut self, term: ExecutionWord) {
+        if let Some(counts) = self.message_counts.checked_add(1, 1) {
+            self.message_counts = counts;
+        }
+        self.priority_messages.push_back(InboxEntry::Message {
+            term,
+            token: ResidentInboxMsgToken::Undefined,
+            publication_epoch: None,
+            fragment_words: 0,
+        });
     }
 }
 
@@ -1601,6 +1680,7 @@ impl Inbox {
             if index < self.save_ptr {
                 self.save_ptr -= 1;
             }
+            self.adjust_markers_for_ordinary_removal(index);
         }
         self.signal_floor = self
             .entries
@@ -2120,6 +2200,7 @@ impl Inbox {
                 if candidate.index < self.priority_save_ptr {
                     self.priority_save_ptr -= 1;
                 }
+                self.adjust_markers_for_priority_removal(candidate.index);
                 removed
             }
             ResidentReceiveLane::Ordinary => {
@@ -2137,6 +2218,7 @@ impl Inbox {
                 if candidate.index < self.signal_floor {
                     self.signal_floor -= 1;
                 }
+                self.adjust_markers_for_ordinary_removal(candidate.index);
                 removed
             }
         };
@@ -2329,12 +2411,17 @@ impl Inbox {
                     unreachable!("the prevalidated priority candidate remains a message")
                 };
                 self.remove_message_counts(1, message_gc_root_count(token));
+                self.adjust_markers_for_priority_removal(candidate.index);
                 removed
             }
-            ResidentReceiveLane::Ordinary => self
-                .entries
-                .remove(candidate.index)
-                .expect("the prevalidated ordinary candidate remains installed"),
+            ResidentReceiveLane::Ordinary => {
+                let removed = self
+                    .entries
+                    .remove(candidate.index)
+                    .expect("the prevalidated ordinary candidate remains installed");
+                self.adjust_markers_for_ordinary_removal(candidate.index);
+                removed
+            }
         };
         if let InboxEntry::Message { token, .. } = &removed
             && matches!(candidate.lane, ResidentReceiveLane::Ordinary)
@@ -2405,6 +2492,141 @@ impl Inbox {
         self.save_ptr = 0;
     }
 
+    // -- selective receive marker optimization (OTP parity) ----------------
+
+    /// Reserve a receive marker slot at current queue watermarks.
+    ///
+    /// Fast path: returns `None` if both queues are currently empty, allowing
+    /// the caller to store `undefined` without allocating a slot.
+    /// Otherwise returns `Some(token)` identifying the reserved slot.
+    pub fn reserve_recv_marker(&mut self) -> Option<i64> {
+        if self.entries.is_empty() && self.priority_messages.is_empty() {
+            return None;
+        }
+
+        // Pick first free slot, or evict slot with minimum alloc_order (LRU reuse).
+        let slot_idx = if let Some(idx) = self
+            .recv_markers
+            .slots
+            .iter()
+            .position(|slot| slot.state == RecvMarkerState::Free)
+        {
+            idx
+        } else {
+            self.recv_markers
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.alloc_order)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+
+        self.recv_markers.next_token = self.recv_markers.next_token.wrapping_add(1);
+        if self.recv_markers.next_token <= 0 {
+            self.recv_markers.next_token = 1;
+        }
+        let token = self.recv_markers.next_token;
+
+        self.recv_markers.next_alloc_order = self.recv_markers.next_alloc_order.wrapping_add(1);
+        let alloc_order = self.recv_markers.next_alloc_order;
+
+        self.recv_markers.slots[slot_idx] = RecvMarkerSlot {
+            state: RecvMarkerState::Reserved { token },
+            ordinary_watermark: self.entries.len(),
+            priority_watermark: self.priority_messages.len(),
+            alloc_order,
+        };
+
+        Some(token)
+    }
+
+    /// Bind a reserved receive marker token to an internal reference identity.
+    ///
+    /// If `ref_words` is `Some(words)`, the slot transitions to `Bound`.
+    /// Any other slot bound to the same reference is cleared.
+    /// If `ref_words` is `None`, the matching reservation is cleared.
+    pub fn bind_recv_marker(&mut self, token: i64, ref_words: Option<[u32; 3]>) {
+        let Some(slot_idx) = self.recv_markers.slots.iter().position(
+            |slot| matches!(slot.state, RecvMarkerState::Reserved { token: t } if t == token),
+        ) else {
+            return;
+        };
+
+        if let Some(words) = ref_words {
+            for (idx, other) in self.recv_markers.slots.iter_mut().enumerate() {
+                if idx != slot_idx
+                    && matches!(other.state, RecvMarkerState::Bound { ref_words: w } if w == words)
+                {
+                    *other = RecvMarkerSlot::default();
+                }
+            }
+            self.recv_markers.slots[slot_idx].state = RecvMarkerState::Bound { ref_words: words };
+        } else {
+            self.recv_markers.slots[slot_idx] = RecvMarkerSlot::default();
+        }
+    }
+
+    /// Activate a bound receive marker, positioning save pointers to watermarks.
+    ///
+    /// Returns `true` if a matching bound marker was found and applied.
+    /// Otherwise resets save pointers to 0 and returns `false`.
+    pub fn use_recv_marker(&mut self, ref_words: Option<[u32; 3]>) -> bool {
+        if let Some(words) = ref_words
+            && let Some(slot) = self.recv_markers.slots.iter().find(
+                |slot| matches!(slot.state, RecvMarkerState::Bound { ref_words: w } if w == words),
+            )
+        {
+            self.save_ptr = slot.ordinary_watermark.min(self.entries.len());
+            self.priority_save_ptr = slot.priority_watermark.min(self.priority_messages.len());
+            return true;
+        }
+        self.reset_save();
+        false
+    }
+
+    /// Clear receive marker slots matching the given reference words or reserved token.
+    pub fn clear_recv_marker(&mut self, ref_words: Option<[u32; 3]>, token: Option<i64>) {
+        if let Some(words) = ref_words {
+            for slot in &mut self.recv_markers.slots {
+                if matches!(slot.state, RecvMarkerState::Bound { ref_words: w } if w == words) {
+                    *slot = RecvMarkerSlot::default();
+                }
+            }
+        }
+        if let Some(tok) = token {
+            for slot in &mut self.recv_markers.slots {
+                if matches!(slot.state, RecvMarkerState::Reserved { token: t } if t == tok) {
+                    *slot = RecvMarkerSlot::default();
+                }
+            }
+        }
+    }
+
+    fn adjust_markers_for_ordinary_removal(&mut self, index: usize) {
+        for slot in &mut self.recv_markers.slots {
+            if !matches!(slot.state, RecvMarkerState::Free) && index < slot.ordinary_watermark {
+                slot.ordinary_watermark -= 1;
+            }
+        }
+    }
+
+    fn adjust_markers_for_priority_removal(&mut self, index: usize) {
+        for slot in &mut self.recv_markers.slots {
+            if !matches!(slot.state, RecvMarkerState::Free) && index < slot.priority_watermark {
+                slot.priority_watermark -= 1;
+            }
+        }
+    }
+
+    fn adjust_markers_for_ordinary_insertion(&mut self, index: usize) {
+        for slot in &mut self.recv_markers.slots {
+            if !matches!(slot.state, RecvMarkerState::Free) && index <= slot.ordinary_watermark {
+                slot.ordinary_watermark += 1;
+            }
+        }
+    }
+
     /// Visit every resident message word and live sequential-trace label.
     ///
     /// Every visible or pending copied message contributes one payload slot;
@@ -2440,6 +2662,7 @@ impl Inbox {
             signal_floor,
             removals,
             received_fragment_words,
+            recv_markers,
         } = self;
         let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
         let _: &mut InboxPublicationIdentity = publication_identity;
@@ -2452,6 +2675,7 @@ impl Inbox {
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
         let _: &mut u32 = received_fragment_words;
+        let _: &mut RecvMarkerTable = recv_markers;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         let mut pending_roots = 0usize;
@@ -2534,6 +2758,7 @@ impl Inbox {
                 .expect("resident inbox receive generation exhausted");
             self.priority_save_ptr = 0;
             self.save_ptr = 0;
+            self.adjust_markers_for_priority_removal(index);
             return true;
         }
 
@@ -2649,6 +2874,7 @@ impl Inbox {
                     unreachable!("the selected priority lane contains only messages")
                 };
                 self.remove_message_counts(1, message_gc_root_count(&token));
+                self.adjust_markers_for_priority_removal(prepared.priority_kept.len());
                 removed += 1;
             } else {
                 prepared.priority_kept.push_back(entry);
@@ -2665,6 +2891,7 @@ impl Inbox {
                     unreachable!("a selected flush never removes a signal")
                 };
                 self.remove_message_counts(1, message_gc_root_count(&token));
+                self.adjust_markers_for_ordinary_removal(prepared.ordinary_kept.len());
                 removed += 1;
             } else {
                 if matches!(entry, InboxEntry::Signal(_)) {
@@ -2724,6 +2951,7 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
+        self.adjust_markers_for_ordinary_removal(i);
 
         entry
     }
@@ -3276,6 +3504,7 @@ impl Inbox {
         if index < self.save_ptr {
             self.save_ptr -= 1;
         }
+        self.adjust_markers_for_ordinary_removal(index);
     }
 
     /// Whether any signal is pending (either queue).
@@ -3525,3 +3754,5 @@ fn liveness_reply_slots(signal: &Signal) -> usize {
 
 #[cfg(test)]
 mod migration_tests;
+#[cfg(test)]
+mod recv_marker_tests;

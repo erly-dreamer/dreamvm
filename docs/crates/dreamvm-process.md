@@ -1071,7 +1071,11 @@ after a fatal `badsig`.
 The inbox also owns selective-receive cursor bookkeeping, removal accounting,
 and message roots needed by garbage collection. Sequence-trace intent travels
 with each message entry; there is no parallel token queue whose indices can
-drift from the messages it describes.
+drift from the messages it describes. Selective receive marker optimization
+tracks up to four concurrent markers (`RecvMarkerTable`), matching OTP's
+cursor array: reservation records queue watermarks, binding associates the marker
+with an internal reference identity, and activation positions the save pointer at
+the recorded watermark to skip pre-existing messages during selective receives.
 
 `Inbox::visit_roots_mut` is the mutable root seam for inbox storage. It
 exhaustively destructures the inbox and every entry, visiting each resident

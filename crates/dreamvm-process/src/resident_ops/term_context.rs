@@ -496,6 +496,27 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow_mut().owner_lexical_small(word)
     }
 
+    /// Project the 3-word identity of an internal ordinary reference for this resident word,
+    /// or None if the word is not an internal ordinary reference or cannot be projected.
+    #[doc(hidden)]
+    #[inline]
+    pub fn owner_lexical_internal_ref_words(&self, word: ExecutionWord) -> Option<[u32; 3]> {
+        if matches!(
+            dreamvm_term::execution_word_proof().classify_public(word),
+            Ok(dreamvm_term::DecodedExecutionWord::Small(_)
+                | dreamvm_term::DecodedExecutionWord::Atom(_)
+                | dreamvm_term::DecodedExecutionWord::Nil
+                | dreamvm_term::DecodedExecutionWord::NonValue)
+        ) {
+            return None;
+        }
+        let mut words = None;
+        let _ = self.with_term_ref(word, &mut |term| {
+            words = term.internal_ref_words();
+        });
+        words
+    }
+
     /// Complete the existing resident exact-equality scalar probe.
     #[doc(hidden)]
     #[inline]

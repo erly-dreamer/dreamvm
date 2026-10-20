@@ -575,4 +575,50 @@ impl<'a> ResidentOps<'a> {
             }
         });
     }
+
+    /// Reserve a receive marker slot at current watermarks on the current process.
+    pub fn reserve_exact_current_recv_marker(&mut self, pid: &Pid) -> Option<i64> {
+        self.write_process(pid, |process| {
+            process.and_then(|p| p.inbox.reserve_recv_marker())
+        })
+    }
+
+    /// Bind a reserved receive marker token to reference words on the current process.
+    pub fn bind_exact_current_recv_marker(
+        &mut self,
+        pid: &Pid,
+        token: i64,
+        ref_words: Option<[u32; 3]>,
+    ) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                process.inbox.bind_recv_marker(token, ref_words);
+            }
+        });
+    }
+
+    /// Activate a bound receive marker on the current process.
+    pub fn use_exact_current_recv_marker(
+        &mut self,
+        pid: &Pid,
+        ref_words: Option<[u32; 3]>,
+    ) -> bool {
+        self.write_process(pid, |process| {
+            process.is_some_and(|p| p.inbox.use_recv_marker(ref_words))
+        })
+    }
+
+    /// Clear receive marker slots on the current process.
+    pub fn clear_exact_current_recv_marker(
+        &mut self,
+        pid: &Pid,
+        ref_words: Option<[u32; 3]>,
+        token: Option<i64>,
+    ) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                process.inbox.clear_recv_marker(ref_words, token);
+            }
+        });
+    }
 }

@@ -2628,6 +2628,7 @@ impl Inbox {
                     fragment_words: 0,
                 },
             );
+            self.adjust_markers_for_ordinary_insertion(reservation.index + offset);
         }
         let final_state = reservation.final_state;
         reservation.reservation.finish();
@@ -2791,6 +2792,7 @@ impl Inbox {
                 .remove(reservation.index)
                 .expect("one signal-fold priority terminal retains its marker");
             assert!(matches!(removed, InboxEntry::Signal(_)));
+            self.adjust_markers_for_ordinary_removal(reservation.index);
             self.priority_messages.push_back(entry);
         } else {
             self.entries[reservation.index] = entry;
