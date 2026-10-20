@@ -90,8 +90,8 @@ CLI products. No memory saving or allocation-count claim is made.
 
 ## Structural evidence and limits
 
-Real BEAM tests exercise zero directory-generation reads per yield, ring hop
-and gen_server call. The release gen_server projection law stays below its
+Real BEAM tests exercise zero route resolutions per yield, and zero
+directory-generation reads per ring hop and gen_server call. The release gen_server projection law stays below its
 historical bound while counting actual `Pid::local_parts` entries; debug
 invariant checks remain counted separately. Concurrent publication, claim
 migration and lifecycle tests, foreign-PID rejection, receiver-side self-send
