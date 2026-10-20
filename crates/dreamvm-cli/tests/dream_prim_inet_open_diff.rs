@@ -57,17 +57,28 @@ main(_) ->
     Pr("u_ifget", prim_inet:ifget(P1, "lo", [flags])),
     Pr("u_ifset", prim_inet:ifset(P1, "lo", [{flags, [up]}])),
     Pr("u_unrecv", prim_inet:unrecv(P1, <<"test">>)),
+    Pr("u_tcp_getstatus", prim_inet:getstatus(P1)),
     catch erlang:port_close(P1),
 
     %% 2. Unopened UDP driver port
     P2 = open_port({spawn_driver, "udp_inet"}, [binary]),
     Pr("u_udp_unrecv", prim_inet:unrecv(P2, <<"test">>)),
+    Pr("u_udp_getstatus", prim_inet:getstatus(P2)),
     catch erlang:port_close(P2),
 
-    %% 3. Live TCP listener and connected client
+    %% 3. Open unpromoted driver ports via prim_inet:open/3
+    {ok, T1} = prim_inet:open(tcp, inet, stream),
+    Pr("open_tcp_getstatus", prim_inet:getstatus(T1)),
+    catch erlang:port_close(T1),
+    {ok, T2} = prim_inet:open(udp, inet, dgram),
+    Pr("open_udp_getstatus", prim_inet:getstatus(T2)),
+    catch erlang:port_close(T2),
+
+    %% 4. Live TCP listener and connected client
     {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
     {ok, LPort} = inet:port(L),
     Pr("l_getstat", prim_inet:getstat(L, [recv_cnt])),
+    Pr("l_getstatus", prim_inet:getstatus(L)),
     {ok, [{{127,0,0,1}, LPort2}]} = prim_inet:socknames(L),
     Pr("l_socknames_matches", LPort2 =:= LPort),
     Pr("l_peernames", prim_inet:peernames(L)),
@@ -81,6 +92,8 @@ main(_) ->
 
     {ok, C} = gen_tcp:connect({127,0,0,1}, LPort, []),
     {ok, S} = gen_tcp:accept(L),
+    Pr("c_getstatus", prim_inet:getstatus(C)),
+    Pr("s_getstatus", prim_inet:getstatus(S)),
     Pr("c_peernames_matches", prim_inet:peernames(C) =:= {ok, [{{127,0,0,1}, LPort}]}),
     {ok, [{{127,0,0,1}, CPort}]} = prim_inet:socknames(C),
     Pr("c_socknames_valid", is_integer(CPort) andalso CPort > 0),
@@ -97,6 +110,16 @@ main(_) ->
     gen_tcp:close(C),
     gen_tcp:close(S),
     gen_tcp:close(L),
+
+    %% 5. Live UDP sockets (unconnected and connected)
+    {ok, U1} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, U1Port} = inet:port(U1),
+    Pr("u_open_getstatus", prim_inet:getstatus(U1)),
+    {ok, U2} = gen_udp:open(0, [binary, {active, false}]),
+    ok = gen_udp:connect(U1, {127,0,0,1}, U1Port),
+    Pr("u_conn_getstatus", prim_inet:getstatus(U1)),
+    gen_udp:close(U1),
+    gen_udp:close(U2),
     halt(0).
 "#;
 
@@ -132,8 +155,8 @@ fn prim_inet_open_ctl_cmd_matches_otp() {
     let dream_run = run_dream(&otp_root, &script);
     assert!(
         !dream_run.timed_out,
-        "dreamvm escript timed out; stderr:\n{}",
-        dream_run.stderr
+        "dreamvm escript timed out; stderr:\n{}\nstdout:\n{}",
+        dream_run.stderr, dream_run.stdout
     );
     assert_eq!(
         dream_run.code(),

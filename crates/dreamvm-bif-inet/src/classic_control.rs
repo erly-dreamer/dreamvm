@@ -42,6 +42,7 @@ pub(crate) fn query(
         Some(12) => hostname(data),
         Some(14) => descriptor_fd(resource),
         Some(15) => descriptor_type(resource),
+        Some(16) => status(resource),
         Some(17) => servbyname(data),
         Some(18) => servbyport(data),
         Some(19) => set_name(resource, data),
@@ -481,6 +482,14 @@ fn descriptor_type(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicCon
     Ok(reply)
 }
 
+fn status(resource: &ClassicPortResource) -> Result<Vec<u8>, ClassicControlFailure> {
+    use ClassicControlFailure as Error;
+    let status = resource
+        .control_descriptor_status()
+        .ok_or(Error::Driver("einval"))?;
+    getstatus_bytes(status).map_err(Error::Driver)
+}
+
 impl crate::classic_port::ClassicPortResource {
     /// Prepare raw query bytes from this original canonical socket allocation.
     /// Unsupported control commands remain outside this query-only boundary.
@@ -497,17 +506,6 @@ impl crate::classic_port::ClassicPortResource {
         operation: u32,
         data: &[u8],
     ) -> Result<Option<PreparedClassicControlQuery>, ()> {
-        if operation == 0x03f1_a300 + 16 {
-            // inet_drv.c GETSTATUS ignores request data and returns the
-            // original descriptor state as four big-endian bytes.
-            let status = self.control_descriptor_status().ok_or(())?;
-            let mut reply = Vec::new();
-            reply.try_reserve_exact(5).map_err(|_| ())?;
-            reply.push(1);
-            reply.extend_from_slice(&status.to_be_bytes());
-            let activity = self.activity_source().ok_or(())?.reserve()?;
-            return Ok(Some(PreparedClassicControlQuery { reply, activity }));
-        }
         let reply = match query(self, operation, data, self.control_active_mode().ok_or(())?) {
             Ok(Some(reply)) => reply,
             Ok(None) => return Ok(None),
@@ -588,6 +586,19 @@ pub fn servbyport_bytes(data: &[u8]) -> Result<Vec<u8>, &'static str> {
         .map_err(|_| "einval")?;
     reply.push(1);
     reply.extend_from_slice(&name);
+    Ok(reply)
+}
+
+/// Encode `INET_REQ_GETSTATUS` reply with the descriptor status.
+///
+/// # Errors
+///
+/// Returns `"einval"` if allocation fails.
+pub fn getstatus_bytes(status: u32) -> Result<Vec<u8>, &'static str> {
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(5).map_err(|_| "einval")?;
+    reply.push(1);
+    reply.extend_from_slice(&status.to_be_bytes());
     Ok(reply)
 }
 
@@ -709,5 +720,309 @@ fn addrs(
             reply.extend_from_slice(&path);
             Ok(reply)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classic_port::ClassicPortResource;
+    use crate::resource::{AcceptedStream, ListenerState, SocketState};
+    use crate::udp::UdpSocketState;
+    use dreamvm_resources::Resource;
+    use dreamvm_term::Pid;
+    use std::sync::Arc;
+
+    struct LiveIndexInput;
+    impl dreamvm_resources::port_membership::SelectedPortMembership for LiveIndexInput {
+        fn is_live(&self, id: u64) -> bool {
+            id == 1 || id == 2
+        }
+        fn linked_ports(&self, _: &Pid) -> Result<Vec<dreamvm_term::Port>, ()> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn getstatus_bytes_encoding() {
+        assert_eq!(getstatus_bytes(0).unwrap(), vec![1, 0, 0, 0, 0]);
+        assert_eq!(getstatus_bytes(1).unwrap(), vec![1, 0, 0, 0, 1]);
+        assert_eq!(getstatus_bytes(5).unwrap(), vec![1, 0, 0, 0, 5]);
+        assert_eq!(getstatus_bytes(9).unwrap(), vec![1, 0, 0, 0, 9]);
+    }
+
+    #[test]
+    fn getstatus_listener_tcp() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let port = domain.mint_port(1).unwrap();
+        let owner = domain.mint_pid(1, 0).unwrap();
+        let route = Arc::new(crate::tcp::TcpRegistry::new());
+        route
+            .prepare_classic_locator(port.clone(), &domain)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let resource = Resource::new_unregistered(
+            ListenerState::new(
+                crate::resource::ListenerKind::Tcp(Arc::new(listener)),
+                crate::resource::Endpoint::Inet(address),
+                Some(owner),
+                crate::resource::SoftOpts::default(),
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .with_classic_activity(source),
+        );
+        let canonical = ClassicPortResource::from_resource_ref(
+            &resource.as_resource_ref(),
+            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
+            port,
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
+        )
+        .unwrap();
+
+        let reply = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply, Some(vec![1, 0, 0, 0, 9]));
+
+        let prepared = canonical.prepare_control_query(0x03f1_a310, &[]).unwrap();
+        assert_eq!(prepared.unwrap().into_parts().0, vec![1, 0, 0, 0, 9]);
+
+        let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        canonical.close_with_reason(&normal, &normal).unwrap();
+        let reply_closed = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_closed, Some(b"\0einval".to_vec()));
+        assert!(canonical.prepare_control_query(0x03f1_a310, &[]).is_err());
+    }
+
+    #[test]
+    fn getstatus_connected_tcp() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let port = domain.mint_port(1).unwrap();
+        let owner = domain.mint_pid(1, 0).unwrap();
+        let route = Arc::new(crate::tcp::TcpRegistry::new());
+        route
+            .prepare_classic_locator(port.clone(), &domain)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let client_tokio = tokio::net::TcpStream::from_std(client).unwrap();
+        let source = dreamvm_resources::port_profile::PortActivitySource::new(
+            port.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let state = SocketState::new(
+            AcceptedStream::Tcp(client_tokio),
+            Some(owner),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+        )
+        .unwrap()
+        .with_classic_activity(source);
+        let resource = Resource::new_unregistered(state);
+        let canonical = ClassicPortResource::from_resource_ref(
+            &resource.as_resource_ref(),
+            crate::ClassicBirthRegistry::Tcp(Arc::clone(&route)),
+            port,
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
+        )
+        .unwrap();
+
+        let reply = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply, Some(vec![1, 0, 0, 0, 5]));
+
+        let prepared = canonical.prepare_control_query(0x03f1_a310, &[]).unwrap();
+        assert_eq!(prepared.unwrap().into_parts().0, vec![1, 0, 0, 0, 5]);
+
+        resource
+            .with_value(|state| {
+                state
+                    .inner()
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .unwrap();
+        let reply_descriptor_closed = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_descriptor_closed, Some(vec![1, 0, 0, 0, 0]));
+
+        let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        canonical.close_with_reason(&normal, &normal).unwrap();
+        let reply_closed = query(
+            &canonical,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_closed, Some(b"\0einval".to_vec()));
+        assert!(canonical.prepare_control_query(0x03f1_a310, &[]).is_err());
+    }
+
+    #[test]
+    fn getstatus_open_and_connected_udp() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let _identity = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let port1 = domain.mint_port(1).unwrap();
+        let port2 = domain.mint_port(2).unwrap();
+
+        // 1. Open unconnected UDP
+        let descriptor1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        descriptor1.set_nonblocking(true).unwrap();
+        let peer_addr = descriptor1.local_addr().unwrap();
+        let source1 = dreamvm_resources::port_profile::PortActivitySource::new(
+            port1.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let resource1 = Resource::new_unregistered(
+            UdpSocketState::with_mode(
+                crate::resource::DatagramSocket::Inet(
+                    tokio::net::UdpSocket::from_std(descriptor1).unwrap(),
+                ),
+                None,
+                true,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .with_classic_activity(source1),
+        );
+        let canonical1 = ClassicPortResource::from_resource_ref(
+            &resource1.as_resource_ref(),
+            crate::ClassicBirthRegistry::Udp(Arc::new(crate::udp::UdpRegistry::new())),
+            port1,
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(
+                dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain.clone()),
+            ),
+        )
+        .unwrap();
+
+        let reply1 = query(
+            &canonical1,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply1, Some(vec![1, 0, 0, 0, 1]));
+
+        let prepared1 = canonical1.prepare_control_query(0x03f1_a310, &[]).unwrap();
+        assert_eq!(prepared1.unwrap().into_parts().0, vec![1, 0, 0, 0, 1]);
+
+        // 2. Connected UDP
+        let descriptor2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        descriptor2.connect(peer_addr).unwrap();
+        descriptor2.set_nonblocking(true).unwrap();
+        let source2 = dreamvm_resources::port_profile::PortActivitySource::new(
+            port2.clone(),
+            dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+                tokio::sync::Notify::new(),
+            )),
+        );
+        let resource2 = Resource::new_unregistered(
+            UdpSocketState::with_mode(
+                crate::resource::DatagramSocket::Inet(
+                    tokio::net::UdpSocket::from_std(descriptor2).unwrap(),
+                ),
+                None,
+                true,
+                Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
+            )
+            .with_classic_activity(source2),
+        );
+        let canonical2 = ClassicPortResource::from_resource_ref(
+            &resource2.as_resource_ref(),
+            crate::ClassicBirthRegistry::Udp(Arc::new(crate::udp::UdpRegistry::new())),
+            port2,
+            domain.clone(),
+            Arc::new(LiveIndexInput),
+            Arc::new(crate::InetMonitorRegistry::new_in_domain(domain.clone())),
+            Arc::new(dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(domain)),
+        )
+        .unwrap();
+
+        let reply2 = query(
+            &canonical2,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply2, Some(vec![1, 0, 0, 0, 5]));
+
+        let prepared2 = canonical2.prepare_control_query(0x03f1_a310, &[]).unwrap();
+        assert_eq!(prepared2.unwrap().into_parts().0, vec![1, 0, 0, 0, 5]);
+
+        let normal = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        canonical2.close_with_reason(&normal, &normal).unwrap();
+        let reply_closed = query(
+            &canonical2,
+            0x03f1_a310,
+            &[],
+            dreamvm_resources::socket_delivery::ActiveMode::Passive,
+        )
+        .unwrap();
+        assert_eq!(reply_closed, Some(b"\0einval".to_vec()));
+        assert!(canonical2.prepare_control_query(0x03f1_a310, &[]).is_err());
     }
 }
