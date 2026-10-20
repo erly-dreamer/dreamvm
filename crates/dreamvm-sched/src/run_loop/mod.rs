@@ -1432,15 +1432,12 @@ fn run_dispatcher_with_native_term_entry(
             Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
             result => return DispatcherSlotOutcome::Interpreter(result),
         };
-        let supported_entry = match request.entry_mode() {
-            dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
-            #[cfg(feature = "prepared-effect-loop-jit")]
-            dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
-            dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
-        };
-        if !supported_entry
-            || (request.is_return_resume()
-                && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
+        if request.is_return_resume()
+            && !matches!(
+                request.entry_mode(),
+                dreamvm_interp::NativeLocalCallEntryMode::TermControl
+                    | dreamvm_interp::NativeLocalCallEntryMode::Direct
+            )
         {
             return DispatcherSlotOutcome::Interpreter(Err(
                 InterpError::NativeLocalCallEntryRequested(request),
@@ -1493,19 +1490,45 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
         result => return DispatcherSlotOutcome::Interpreter(result),
     };
-    let supported_entry = match request.entry_mode() {
-        dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
-        dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
-    };
-    if !supported_entry
-        || (request.is_return_resume()
-            && request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl)
+    if request.is_return_resume()
+        && !matches!(
+            request.entry_mode(),
+            dreamvm_interp::NativeLocalCallEntryMode::TermControl
+                | dreamvm_interp::NativeLocalCallEntryMode::Direct
+        )
     {
         return DispatcherSlotOutcome::Interpreter(Err(
             InterpError::NativeLocalCallEntryRequested(request),
         ));
+    }
+
+    if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
+        let native_started = std::time::Instant::now();
+        let entered = dispatcher.with_native_term_entry(|dispatcher| {
+            executor.enter_in_scope(
+                crate::SelectedNativeRunScope::with_dispatcher(
+                    dispatcher,
+                    epoch,
+                    Some(identity_runtime_owner),
+                )
+                .with_trace_generation(trace_generation),
+                request,
+            )
+        });
+        return match entered {
+            Some(entered) => DispatcherSlotOutcome::Native(
+                entered,
+                native_started.elapsed(),
+                dispatcher.slot_steps(),
+            ),
+            None => run_dispatcher_with_native_term_entry(
+                dispatcher,
+                Some(executor),
+                epoch,
+                trace_generation,
+                identity_runtime_owner,
+            ),
+        };
     }
 
     #[cfg(feature = "prepared-effect-loop-jit")]

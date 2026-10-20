@@ -148,7 +148,7 @@ pub enum NativeLocalCallKind {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeLocalCallEntryMode {
-    /// Preserve the existing post-slot integer loan.
+    /// Retain the current dispatcher for the accepted integer entry.
     Direct,
     /// The accepted entry needs the current slot Dispatcher and BIF context.
     TermControl,
@@ -159,7 +159,7 @@ pub enum NativeLocalCallEntryMode {
 impl NativeLocalCallEntryMode {
     pub(crate) fn retains_dispatcher(&self) -> bool {
         match self {
-            Self::Direct => false,
+            Self::Direct => true,
             Self::TermControl => true,
             #[cfg(feature = "prepared-effect-loop-jit")]
             Self::PreparedEffectLoop => true,
@@ -2005,7 +2005,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .identity_domain()
                 .same_vm(identity_domain)
             || process_bif_ctx.term_context.is_none()
-            || process_bif_ctx.lexical_semantics.is_none()
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
@@ -4413,6 +4412,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             process_bif_ctx,
             None,
         )?;
+        if process_bif_ctx.lexical_semantics.is_none() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         if identity_runtime_owner
             .is_some_and(|owner| !owner.belongs_to_vm(process_bif_ctx.services.identity_domain()))
         {
@@ -4493,6 +4495,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             process_bif_ctx,
             identity_runtime_owner,
         )?;
+        if process_bif_ctx.lexical_semantics.is_none() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         Ok(operation(process, process_bif_ctx, request, published))
     }
 }

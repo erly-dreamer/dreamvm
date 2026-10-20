@@ -370,14 +370,29 @@ impl SelectedNativeExecutor for Executor {
 
     fn enter_in_scope(
         &self,
-        scope: SelectedNativeRunScope<'_, '_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
-        #[cfg(any(
-            feature = "prepared-effect-loop-jit",
-            feature = "scoped-term-control-jit"
-        ))]
-        let mut scope = scope;
+        if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
+            let service = self.service.upgrade()?;
+            let binding = scope.with_native_binding(|server, bifs| {
+                bind_requested_entry(&service, server, bifs, &request)
+            })??;
+            drop(service);
+            let scratch = Scratch::new(&binding)?;
+            return Some(
+                Box::new(Continuation {
+                    request,
+                    binding,
+                    #[cfg(test)]
+                    deep_entered: false,
+                    scratch: Some(scratch),
+                    external: None,
+                    scalar_calls: None,
+                })
+                .resume_in_scope(scope),
+            );
+        }
         #[cfg(feature = "prepared-effect-loop-jit")]
         if !request.is_return_resume()
             && request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop

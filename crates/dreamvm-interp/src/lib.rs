@@ -9488,10 +9488,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     pub fn run_for_native_term_entry(&mut self) -> Result<ProcessWord, InterpError> {
         let result = self.run_slot();
         let retain_dispatch_owner = match &result {
-            Err(InterpError::NativeLocalCallEntryRequested(request))
-                if !request.is_return_resume()
-                    || request.entry_mode() == NativeLocalCallEntryMode::TermControl =>
-            {
+            Err(InterpError::NativeLocalCallEntryRequested(request)) => {
                 request.entry_mode().retains_dispatcher()
             }
             _ => false,
@@ -10505,12 +10502,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
                     // A dispatcher-backed cold entry is completed by the scheduler while
                     // this exact Dispatcher and its ProcessBifCtx are still
-                    // live. Integer entries and returned callers retain the
-                    // ordinary post-slot owner-save path.
+                    // live. Declined entries resume ordinary dispatch with
+                    // the same owner and accepted call.
                     self.process.fcalls = fcalls;
                     let retains_dispatch = match &e {
-                        InterpError::NativeLocalCallEntryRequested(request)
-                            if !request.is_return_resume() =>
+                        InterpError::NativeLocalCallEntryRequested(request) =>
                         {
                             request.entry_mode().retains_dispatcher()
                         }
