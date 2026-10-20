@@ -578,6 +578,90 @@ fn synchronous_equivalent_preserves_numeric_precision_and_signed_zero() {
 }
 
 #[test]
+fn synchronous_equivalent_inherits_mode_through_fun_env_improper_lists_and_records() {
+    let domain = Domain::new();
+    let creator = domain.vm.mint_pid(0, 0).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let integer = builder.small(7)?;
+        let float = builder.float(7.0)?;
+        let first_fun = builder.local_fun(
+            Atom::known("equivalent_fun"),
+            creator.clone(),
+            0,
+            7,
+            5,
+            91,
+            [0x5a; 16],
+            &[integer],
+        )?;
+        let second_fun = builder.local_fun(
+            Atom::known("equivalent_fun"),
+            creator.clone(),
+            0,
+            7,
+            5,
+            91,
+            [0x5a; 16],
+            &[float],
+        )?;
+        let integer_tail = builder.small(3)?;
+        let float_tail = builder.float(3.0)?;
+        let first_list = builder.cons(integer, integer_tail)?;
+        let second_list = builder.cons(float, float_tail)?;
+        let module = builder.atom(Atom::known("equivalent_record_module"))?;
+        let name = builder.atom(Atom::known("equivalent_record"))?;
+        let field = builder.atom(Atom::known("value"))?;
+        let first_record = builder.native_record(module, name, true, &[(field, integer)])?;
+        let second_record = builder.native_record(module, name, true, &[(field, float)])?;
+        let result = builder.tuple(&[
+            first_fun,
+            second_fun,
+            first_list,
+            second_list,
+            first_record,
+            second_record,
+        ])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    owner
+        .with_owner_term_ref(root, |tuple| {
+            for (left_index, right_index) in [(0, 1), (2, 3), (4, 5)] {
+                tuple
+                    .with_tuple_element(left_index, |left| {
+                        tuple
+                            .with_tuple_element(right_index, |right| {
+                                assert!(left.equivalent_equal(&right).unwrap());
+                                assert!(right.equivalent_equal(&left).unwrap());
+                                assert!(!left.exact_equal(&right).unwrap());
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
 fn synchronous_equivalent_keeps_whole_map_keys_exact_and_restores_values() {
     use Shape::*;
     let map = |key, value| Map(vec![(key, value)]);

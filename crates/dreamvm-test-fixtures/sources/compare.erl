@@ -17,7 +17,14 @@
     min_numeric_first/0,
     max_nested_hybrid_first/0,
     min_nested_hybrid_first/0,
-    gc_requester/0
+    gc_requester/0,
+    capture/1,
+    capture_tuple/1,
+    capture_same_identity/0,
+    capture_numeric_equal/0,
+    capture_numeric_exact/0,
+    capture_unequal/0,
+    capture_distinct_identity/0
 ]).
 eq(A, B) -> A == B.
 neq(A, B) -> A /= B.
@@ -67,3 +74,14 @@ gc_requester() ->
     receive
         stop -> ok
     end.
+
+%% Exported factory calls retain the same compiled fun identity while each
+%% invocation captures the actual supplied value in its environment.
+capture(Value) -> fun() -> Value end.
+capture_tuple(Value) -> fun() -> {Value} end.
+
+capture_same_identity() -> ?MODULE:capture(7) =:= ?MODULE:capture(7).
+capture_numeric_equal() -> ?MODULE:capture(7) == ?MODULE:capture(7.0).
+capture_numeric_exact() -> ?MODULE:capture(7) =:= ?MODULE:capture(7.0).
+capture_unequal() -> ?MODULE:capture(7) == ?MODULE:capture(8.0).
+capture_distinct_identity() -> ?MODULE:capture(7) == ?MODULE:capture_tuple(7.0).

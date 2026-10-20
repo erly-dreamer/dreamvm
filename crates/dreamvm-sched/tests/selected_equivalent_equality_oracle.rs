@@ -212,6 +212,11 @@ fn cases() -> Vec<(&'static str, Vec<EtfTerm>, bool)> {
         ("min_numeric_first", vec![], true),
         ("max_nested_hybrid_first", vec![], true),
         ("min_nested_hybrid_first", vec![], true),
+        ("capture_same_identity", vec![], true),
+        ("capture_numeric_equal", vec![], true),
+        ("capture_numeric_exact", vec![], false),
+        ("capture_unequal", vec![], false),
+        ("capture_distinct_identity", vec![], false),
     ]
 }
 
@@ -454,6 +459,20 @@ fn selected_equivalent_sites_compare_numeric_children_past_the_old_bound() {
             ),
             negate,
             "{function}: numeric map keys remain exact"
+        );
+        let nested_key = |value| EtfTerm::Map(vec![(EtfTerm::Atom(Atom::known("a")), value)]);
+        assert_eq!(
+            run_selected_bool(
+                &mut scheduler,
+                &owner,
+                function,
+                vec![
+                    EtfTerm::Map(vec![(nested_key(EtfTerm::Integer(1)), EtfTerm::Integer(1))]),
+                    EtfTerm::Map(vec![(nested_key(etf_float(1.0)), etf_float(1.0))]),
+                ]
+            ),
+            negate,
+            "{function}: a map used as key retains exact values"
         );
     }
 }
@@ -879,7 +898,10 @@ fn run_pinned_otp() -> Option<String> {
           compare:apply_compare('==',1,1.0), compare:nested_hybrid_eq(), \
           compare:nested_hybrid_exact_eq(), compare:nested_hybrid_order(), \
           compare:max_numeric_first(), compare:min_numeric_first(), \
-          compare:max_nested_hybrid_first(), compare:min_nested_hybrid_first()]]), \
+          compare:max_nested_hybrid_first(), compare:min_nested_hybrid_first(), \
+          compare:capture_same_identity(), compare:capture_numeric_equal(), \
+          compare:capture_numeric_exact(), compare:capture_unequal(), \
+          compare:capture_distinct_identity()]]), \
          io:format(\"~0p~n\", [{{comparison_bif_sites:bif_eq(1,1.0), \
           comparison_bif_sites:gc_bif_eq(1,1.0), \
           comparison_bif_sites:call_ext_eq(1,1.0)}}]), \
@@ -898,7 +920,25 @@ fn run_pinned_otp() -> Option<String> {
          L={{literal_marker,maps:from_list([{{I,#{{inner=>I}}}} || I<-lists:seq(0,39)])}}, \
          io:format(\"~0p~n\", [{{comparison_bif_sites:literal_right_exact_guard(L), \
           comparison_bif_sites:literal_left_exact_guard(L), \
-          comparison_bif_sites:literal_right_exact_guard([])}}]), halt().",
+          comparison_bif_sites:literal_right_exact_guard([])}}]), \
+         C=list_to_tuple(A), D=list_to_tuple(lists:duplicate(8192,1.0)), \
+         io:format(\"~0p~n\", [[ \
+          comparison_bif_sites:bif_eq(C,D), comparison_bif_sites:gc_bif_eq(C,D), \
+          comparison_bif_sites:call_ext_eq(C,D), comparison_bif_sites:bif_ne(C,D), \
+          comparison_bif_sites:gc_bif_ne(C,D), comparison_bif_sites:call_ext_ne(C,D), \
+          comparison_bif_sites:equivalent_guard(C,D), comparison_bif_sites:equivalent_ne_guard(C,D), \
+          compare:apply_compare('==',C,D), compare:apply_compare('/=',C,D), \
+          compare:apply_compare_nontail('==',C,D), compare:apply_compare_nontail('/=',C,D)]]), \
+         LF={{literal_marker,maps:from_list([{{I,#{{inner=>float(I)}}}} || I<-lists:seq(0,39)])}}, \
+         io:format(\"~0p~n\", [[ \
+          comparison_bif_sites:literal_right_equivalent_guard(LF), \
+          comparison_bif_sites:literal_left_equivalent_guard(LF), \
+          comparison_bif_sites:literal_right_equivalent_ne_guard(LF), \
+          comparison_bif_sites:literal_left_equivalent_ne_guard(LF), \
+          comparison_bif_sites:literal_right_equivalent_guard([]), \
+          comparison_bif_sites:literal_left_equivalent_ne_guard([])]]), \
+         io:format(\"~0p~n\", [comparison_bif_sites:equivalent_guard( \
+          #{{#{{a=>1}}=>1}},#{{#{{a=>1.0}}=>1.0}})]), halt().",
         fixture_stem.display(),
         site_fixture_stem.display(),
     );
@@ -923,7 +963,7 @@ fn compare_cases_match_pinned_otp() {
     };
     assert_eq!(
         output,
-        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n[true,true,true,false,false,false,true,false,true,{true,continued}]\n{true,true,false}\n"
+        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true,true,true,false,false,false]\n{true,true,true}\n[true,true,true,false,false,false,true,false,true,{true,continued}]\n{true,true,false}\n[true,true,true,false,false,false,true,false,true,false,{true,continued},{false,continued}]\n[true,true,false,false,false,true]\nfalse\n"
     );
 }
 
