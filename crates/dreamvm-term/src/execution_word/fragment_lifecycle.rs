@@ -5873,6 +5873,22 @@ pub(super) enum FragmentHeapCopyTransferRejection {
 }
 
 impl FragmentHeapCopySource {
+    pub(super) fn matches_shared_import_source(
+        &self,
+        root: &SharedFragmentRoot,
+        persistent: Option<&Arc<PersistentTermValueSource>>,
+    ) -> bool {
+        match self.backing.as_ref() {
+            Some(FragmentHeapCopyBacking::Shared(fragment)) => same_shared_import_binding(
+                fragment,
+                self.persistent_value_source(),
+                &root.fragment,
+                persistent,
+            ),
+            Some(FragmentHeapCopyBacking::Unique(_)) | None => false,
+        }
+    }
+
     fn backing(&self) -> &SealedFragmentBacking {
         self.backing
             .as_ref()

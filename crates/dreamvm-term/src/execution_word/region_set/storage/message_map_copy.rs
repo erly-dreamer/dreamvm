@@ -68,10 +68,34 @@ impl RegionSetOwner {
         sources: &mut Vec<FragmentHeapCopySource>,
         persistent_value: Option<&Arc<PersistentTermValueSource>>,
     ) -> Result<Vec<PreparedFragmentDescriptor>, FragmentHeapCopyRejection> {
-        const FLAT_MAP_LIMIT: usize = 32;
         let rows = store
             .materialize_resident_copy_rows()
             .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(rows.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for (hash, key, value) in rows {
+            let key =
+                self.prepare_copied_map_field(lease, destination, key, sources, persistent_value)?;
+            let value = self.prepare_copied_map_field(
+                lease,
+                destination,
+                value,
+                sources,
+                persistent_value,
+            )?;
+            prepared.push((hash, key, value));
+        }
+        Self::prepare_copied_map_records_from_rows(lease, map_slot, prepared)
+    }
+
+    pub(super) fn prepare_copied_map_records_from_rows(
+        lease: &SchedulerTermLease,
+        map_slot: usize,
+        rows: PreparedCopiedMapRows,
+    ) -> Result<Vec<PreparedFragmentDescriptor>, FragmentHeapCopyRejection> {
+        const FLAT_MAP_LIMIT: usize = 32;
         let count = rows.len();
         let large = count > FLAT_MAP_LIMIT;
         let record_count = if large { count.checked_add(1) } else { Some(1) }
@@ -104,23 +128,8 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         }
         for (pair, (hash, key, value)) in rows.into_iter().enumerate() {
-            // Message occurrences remain independent. A persistent value
-            // instead qualifies every child by its original binding and
-            // actual Fragment coordinate in this same source transaction.
-            fields.push(self.prepare_copied_map_field(
-                lease,
-                destination,
-                key,
-                sources,
-                persistent_value,
-            )?);
-            fields.push(self.prepare_copied_map_field(
-                lease,
-                destination,
-                value,
-                sources,
-                persistent_value,
-            )?);
+            fields.push(key);
+            fields.push(value);
             if large {
                 let origin_slot = map_slot
                     .checked_add(pair)
@@ -191,7 +200,7 @@ impl RegionSetOwner {
         Ok(records)
     }
 
-    fn prepare_copied_map_field(
+    pub(super) fn prepare_copied_map_field(
         &self,
         lease: &SchedulerTermLease,
         destination: &FragmentHeapCopyDestination,

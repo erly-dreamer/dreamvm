@@ -6261,15 +6261,24 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
 
 #[test]
 fn copied_store_map_reuses_its_original_binary_shell() {
-    imported_store_map_reuses_its_original_binary_shell(false, false);
+    imported_store_map_reuses_its_original_binary_shell(false, false, true);
 }
 
 #[test]
 fn persistent_store_map_borrows_its_original_binary_shell() {
-    imported_store_map_reuses_its_original_binary_shell(true, true);
+    imported_store_map_reuses_its_original_binary_shell(true, true, false);
 }
 
-fn imported_store_map_reuses_its_original_binary_shell(persistent: bool, borrowed: bool) {
+#[test]
+fn generic_store_map_reuses_its_original_binary_shell() {
+    imported_store_map_reuses_its_original_binary_shell(false, false, false);
+}
+
+fn imported_store_map_reuses_its_original_binary_shell(
+    persistent: bool,
+    borrowed: bool,
+    message: bool,
+) {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let binary = fragments.leased_binary_root(
@@ -6309,7 +6318,7 @@ fn imported_store_map_reuses_its_original_binary_shell(persistent: bool, borrowe
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
     .unwrap();
-    let prepared = if persistent {
+    let prepared = if !message {
         prepared
     } else {
         prepared
@@ -6818,5 +6827,116 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
         );
         receiver.close();
         sender.close();
+    }
+}
+
+#[test]
+fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
+    for external_first in [false, true] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let binary = fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![7; 1024])),
+            ObjectKind::Binary,
+            8192,
+            0,
+        );
+        let distinct = fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![7; 1024])),
+            ObjectKind::Binary,
+            8192,
+            0,
+        );
+        let mut pairs = vec![
+            (persistent_small(0), binary.clone()),
+            (persistent_small(1), binary.clone()),
+            (persistent_small(2), distinct),
+        ];
+        pairs.extend((3..40).map(|value| (persistent_small(value), persistent_small(value))));
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let edge = PersistentNestedStoreEdge::from_shared(store);
+        let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+        let map = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let PersistentMapPairRoot::Fragment(external) = binary.into_map_pair_root() else {
+            panic!("the leased fixture retains one original Fragment root");
+        };
+        let external = OwnedTerm::from_persistent_map_pair_fragment(external);
+        let inputs = if external_first {
+            vec![external, map]
+        } else {
+            vec![map, external]
+        };
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            inputs,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            installed.exported_roots.len(),
+            2,
+            "map fields are discovery roots, never caller outputs"
+        );
+        let mut roots = installed.exported_roots.into_vec();
+        let map_index = usize::from(external_first);
+        let external_index = 1 - map_index;
+        for kind in [
+            None,
+            Some(RegionSetCollectionKind::Minor),
+            Some(RegionSetCollectionKind::Full),
+        ] {
+            if let Some(kind) = kind {
+                owner
+                    .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                    .unwrap();
+            }
+            let mut seen = 0;
+            let count = owner
+                .with_owner_term_ref(roots[map_index], |map| {
+                    map.visit_map_entries(|key, value| {
+                        match key.as_small() {
+                            Some(0 | 1) => {
+                                assert_eq!(
+                                    value.word, roots[external_index],
+                                    "the original shared locus owns one binary shell"
+                                );
+                                seen += 1;
+                            }
+                            Some(2) => {
+                                assert_ne!(
+                                    value.word, roots[external_index],
+                                    "equal payload bytes do not merge distinct original loci"
+                                );
+                                assert_eq!(value.as_binary_bytes().unwrap(), Some(vec![7; 1024]));
+                                seen += 1;
+                            }
+                            _ => {}
+                        }
+                        true
+                    })
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, Some(40));
+            assert_eq!(seen, 3);
+            let binaries = owner.scan_binary_vheap(&roots).unwrap();
+            assert_eq!(binaries.young_leases + binaries.old_leases, 2);
+        }
+        owner.close();
     }
 }

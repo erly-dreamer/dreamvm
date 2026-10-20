@@ -1787,12 +1787,6 @@ impl RegionSetOwner {
         let source_count = original_source_count;
         let mut imported_allocation_words = 0usize;
         let mut plans = Vec::new();
-        plans
-            .try_reserve_exact(source_count)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        if !has_exact_capacity(&plans, source_count) {
-            return Err(FragmentHeapCopyRejection::Allocation);
-        }
         let mut root_counts = Vec::new();
         root_counts
             .try_reserve_exact(source_count)
@@ -1819,93 +1813,127 @@ impl RegionSetOwner {
             _ => None,
         };
         let mut message_copy_complete = true;
-        let mut source_index = 0;
-        while source_index < fragments.len() {
-            plans
-                .try_reserve(1)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            root_counts
-                .try_reserve(1)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let fragment = &fragments[source_index];
-            if source_index == 0
-                && selected_literal_state.is_some()
-                && fragment.module_literal_hamt_states().is_none()
+        if incoming_message_copy.is_none() {
+            if selected_literal_state.is_some()
+                && fragments
+                    .first()
+                    .is_some_and(|fragment| fragment.module_literal_hamt_states().is_none())
             {
                 return Err(FragmentHeapCopyRejection::InvalidRoot);
             }
-
-            let persistent_value = fragment.persistent_value_source().map(Arc::clone);
-            let mut plan = FragmentCopyPlan::prepare_qualified(
-                fragment,
+            plans = self.prepare_alias_preserving_fragment_plans(
+                lease,
+                destination_stamp,
+                fragments,
+                &source,
                 next_direct,
                 next_descriptor,
                 copy_faults,
-                &source,
-                &lease.vm_identity_domain(),
-                fragment.module_literal_hamt_states().is_some(),
-                Some((&fragments[..source_index], &plans)),
+                import_faults,
             )?;
-            if let Some(message) = incoming_message_copy {
-                let payload_root = message
-                    .payload
-                    .and_then(|(source, root)| (source == source_index).then_some(root));
-                let expanded = plan.expand_direct_message_occurrences(
+            for (index, plan) in plans.iter().enumerate() {
+                let count = if index < original_source_count {
+                    plan.exported().len()
+                } else {
+                    0
+                };
+                root_counts
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                root_counts.push(count);
+                exported_root_count = exported_root_count
+                    .checked_add(count)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                imported_allocation_words = imported_allocation_words
+                    .checked_add(plan.imported_allocation_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_direct = next_direct
+                    .checked_add(plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_descriptor = next_descriptor
+                    .checked_add(plan.descriptor_inputs.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            }
+        } else {
+            plans
+                .try_reserve_exact(source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut source_index = 0;
+            while source_index < fragments.len() {
+                plans
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                root_counts
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let fragment = &fragments[source_index];
+                if source_index == 0
+                    && selected_literal_state.is_some()
+                    && fragment.module_literal_hamt_states().is_none()
+                {
+                    return Err(FragmentHeapCopyRejection::InvalidRoot);
+                }
+
+                let mut plan = FragmentCopyPlan::prepare_qualified(
                     fragment,
                     next_direct,
                     next_descriptor,
-                    payload_root,
+                    copy_faults,
+                    &source,
+                    &lease.vm_identity_domain(),
+                    fragment.module_literal_hamt_states().is_some(),
+                    Some((&fragments[..source_index], &plans)),
                 )?;
-                message_copy_complete &= expanded;
-                if expanded {
-                    plan.prepare_copied_map_records(next_descriptor, |store, slot| {
-                        self.prepare_copied_map_records(
-                            lease,
-                            destination_stamp,
-                            store,
-                            slot,
-                            fragments,
-                            None,
-                        )
-                    })?;
+                if let Some(message) = incoming_message_copy {
+                    let payload_root = message
+                        .payload
+                        .and_then(|(source, root)| (source == source_index).then_some(root));
+                    let expanded = plan.expand_direct_message_occurrences(
+                        fragment,
+                        next_direct,
+                        next_descriptor,
+                        payload_root,
+                    )?;
+                    message_copy_complete &= expanded;
+                    if expanded {
+                        plan.prepare_copied_map_records(next_descriptor, |store, slot| {
+                            self.prepare_copied_map_records(
+                                lease,
+                                destination_stamp,
+                                store,
+                                slot,
+                                fragments,
+                                None,
+                            )
+                        })?;
+                    }
                 }
-            } else if let Some(value) = persistent_value {
-                plan.prepare_copied_map_records(next_descriptor, |store, slot| {
-                    self.prepare_copied_map_records(
-                        lease,
-                        destination_stamp,
-                        store,
-                        slot,
-                        fragments,
-                        Some(&value),
-                    )
-                })?;
+                imported_allocation_words = imported_allocation_words
+                    .checked_add(plan.imported_allocation_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let root_count = if source_index < original_source_count {
+                    plan.exported().len()
+                } else {
+                    0
+                };
+                exported_root_count = exported_root_count
+                    .checked_add(root_count)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_direct = next_direct
+                    .checked_add(plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_descriptor = next_descriptor
+                    .checked_add(plan.descriptor_inputs.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                root_counts.push(root_count);
+                plans.push(plan);
+                import_faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(
+                    source_index
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                ))?;
+                source_index += 1;
             }
-            imported_allocation_words = imported_allocation_words
-                .checked_add(plan.imported_allocation_words)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let root_count = if source_index < original_source_count {
-                plan.exported().len()
-            } else {
-                0
-            };
-            exported_root_count = exported_root_count
-                .checked_add(root_count)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            next_direct = next_direct
-                .checked_add(plan.direct_words)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            next_descriptor = next_descriptor
-                .checked_add(plan.descriptor_inputs.len())
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            root_counts.push(root_count);
-            plans.push(plan);
-            import_faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(
-                source_index
-                    .checked_add(1)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            ))?;
-            source_index += 1;
         }
         // All source layouts are sealed before scalar child bindings are
         // installed. A child can therefore name an earlier, same, or later

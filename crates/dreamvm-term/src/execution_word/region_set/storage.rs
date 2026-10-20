@@ -167,7 +167,7 @@ use super::{
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
-    PlannedFragmentObject, PreparedCopiedFlatMap, PreparedCopiedMapField,
+    PlannedFragmentObject, PreparedCopiedFlatMap, PreparedCopiedMapField, PreparedCopiedMapRows,
     PreparedFragmentDescriptor, PreparedFragmentFlatMap,
 };
 #[cfg(test)]
