@@ -34,6 +34,7 @@ mod message_flat_map;
 pub use direct_copy::RegionSetGraphCopyCommitLoan;
 mod flat_copy_size;
 mod fragment_copy;
+mod shared_copy_size;
 mod term_build;
 #[cfg(test)]
 use term_build::{SelectedTermBuildMapPhase, SelectedTermBuildMapSort, SelectedTermBuildPending};

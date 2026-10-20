@@ -5,6 +5,8 @@
 //! `flat_size/1` counts copied logical BEAM words, including repeated graph
 //! edges and literals. HAMT container geometry follows the current VM
 //! representation and binary shells retain their storage provenance.
+//! `size_shared/1` counts unique logical BEAM words, counting shared subterms
+//! once and excluding literals.
 //! `same/2` compares exact tagged-word identity under the process's lexical
 //! resident authority. Internal-state queries expose the supported emulator
 //! test capabilities; unavailable keys raise `badarg` with the diagnostic
@@ -46,6 +48,40 @@ pub fn bif_erts_debug_flat_size_1_selected<'call>(
     .unwrap_or_else(|error| {
         call.raise(crate::arith::selected_install_exception(error))
             .expect("a rejected copied-size result retains its exception terminal")
+    })
+}
+
+/// Count unique words used by a term, counting shared subterms once and excluding literals.
+///
+/// This observes the borrowed value without copying it. The count uses
+/// logical BEAM word units, not Rust or process-heap allocation bytes.
+#[dreamvm_bif_macro::bif(module = "erts_debug", name = "size_shared", arity = 1, cost = 0)]
+pub fn bif_erts_debug_size_shared_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let words = match args.with_term_ref(0, |value| {
+        value.with_joined(|value| value.shared_copy_words())
+    }) {
+        Ok(Ok(words)) => words,
+        Ok(Err(error)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(error))
+                .expect("a rejected shared-size projection retains its exception terminal");
+        }
+        Err(error) => {
+            return call
+                .raise(crate::arith::selected_access_exception(error))
+                .expect("a rejected shared-size argument retains its exception terminal");
+        }
+    };
+    call.return_built(args, &[], |builder| {
+        let result = builder.unsigned_integer(words)?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|error| {
+        call.raise(crate::arith::selected_install_exception(error))
+            .expect("a rejected shared-size result retains its exception terminal")
     })
 }
 

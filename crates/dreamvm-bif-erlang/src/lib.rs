@@ -358,6 +358,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         prim_buffer::bif_prim_buffer_skip_selected_shim as *const (),
         prim_buffer::bif_prim_buffer_write_selected_shim as *const (),
         erts_debug::bif_erts_debug_same_2_selected_shim as *const (),
+        erts_debug::bif_erts_debug_flat_size_1_selected_shim as *const (),
+        erts_debug::bif_erts_debug_size_shared_1_selected_shim as *const (),
         erts_debug::bif_erts_debug_get_internal_state_1_selected_shim as *const (),
         erts_debug::bif_erts_debug_set_internal_state_2_selected_shim as *const (),
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),

@@ -13,6 +13,7 @@ mod map_semantic;
 mod map_update;
 mod pins;
 mod portable_hash;
+mod shared_copy_size;
 mod term_builder;
 #[cfg(miri)]
 use fragment_heap_copy::{

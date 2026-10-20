@@ -1345,7 +1345,7 @@ impl SemanticLocalIdentity {
         }
     }
 
-    fn from_validated(payload: ValidatedLocalIdentityPayload) -> Self {
+    pub(super) fn from_validated(payload: ValidatedLocalIdentityPayload) -> Self {
         match payload {
             ValidatedLocalIdentityPayload::Reference { words, len } => Self::Ref { words, len },
             ValidatedLocalIdentityPayload::Port { id } => Self::Port { id },
@@ -16795,7 +16795,7 @@ impl PersistentNestedStoreEdge {
         Self(store)
     }
 
-    fn store(&self) -> &PersistentMapStore {
+    pub(super) fn store(&self) -> &PersistentMapStore {
         &self.0
     }
 
@@ -17059,6 +17059,12 @@ impl PersistentMapStore {
             return Ok(pairs * 2 + if pairs == 0 { 3 } else { 4 });
         }
         crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(map_cursor_error)
+    }
+
+    pub(super) fn physical_events(
+        &self,
+    ) -> crate::otp_hamt::OtpHamtPhysicalEvents<'_, PersistentRoot, PersistentRoot> {
+        self.map.physical_events()
     }
 
     pub(super) fn persistent_term_new(vm: VmIdentityDomain) -> Self {

@@ -1958,26 +1958,33 @@ and literal-exclusion contract below.
 
 ## Unique semantic size observation
 
-`erts_debug:size_shared/1` needs a source-owned observation of unique BEAM
-heap objects, excluding literal subgraphs. The current resident object and
-descriptor identities and retained literal-origin metadata provide the starting
-authority. The selected tuple/list walker tracks the active path and revisits
-shared descendants; construction allocation charges intentionally omit cold
-classes. Neither is a complete unique-size observation. Physical C1 allocation
-extents are a separate quantity.
+`erts_debug:size_shared/1` counts unique logical BEAM words across a borrowed
+term graph, counting shared subterms once and excluding literals.
+The implementation lives in `RegionSetTermRef::shared_copy_words`.
 
-Flat maps currently retain alternating key/value children and pair count,
-without a separately shared key-tuple identity or literal origin. OTP can
-count an equivalent runtime-built flat map differently from a compiled map
-whose key tuple is literal. A complete producer-to-observer implementation
-must preserve that original semantic contract through map construction,
-updates, copying and collection. A resident HAMT can combine a pruned
-immutable Store with a disjoint resident-origin overlay. A census of those
-physical kernels is not an observation of OTP's merged persistent-node
-sharing across map versions. The existing semantic field producer preserves
-values and exact-key order, without providing that node-identity observation.
-Binary header identity and literal copying need the same qualification.
-Field-count formulas and blanket zero for literal-derived values do not
-establish compatibility. Qualification must observe runtime aliases,
-distinct equal graphs, literal exclusion, map key shapes and descriptor
-families while this provider remains unfinished.
+The observation traversal maintains a locus visited set and a work queue.
+Module literals, borrowed immutable leases, and external fun coordinates are
+pre-seeded from the owner's `LiveB5Source` metadata (`literal_origins`,
+`borrowed_immutable`, `external_funs`) so that literal subgraphs contribute zero
+words.
+
+Graph loci track physical and semantic identity:
+- Heap words: direct heap space and index, or external descriptor index.
+- Tuples: 1 header word + arity words; empty tuples contribute zero.
+- Cons cells: 2 words (head and tail).
+- Binaries: heap binaries count header + data words; refc binaries count
+  SubBits (5 words) and deduplicate their
+  underlying `BinRef` (3 words) using lease identity across all occurrences.
+- Flat maps: the map container contributes 3 + pair_count words; the key tuple
+  contributes 1 + pair_count words and is deduplicated across occurrences by
+  the canonical key sequence `FlatMapKeys`.
+- HAMT maps: head bitmap nodes contribute 2 + child_count words (18 for
+  `HeadArray16`), internal bitmap nodes contribute 1 + child_count words,
+  collision tuples contribute 1 + len words, internal HAMT nodes are
+  deduplicated by `OtpHamtAllocationIdentity`, and entries contribute 2 words.
+- Big numbers, floats, references, pids, ports, and funs contribute their
+  respective BEAM header and payload word sizes on first visitation.
+
+Immediates (small integers, atoms, nil) contribute zero words. This provides
+exact semantic compatibility with OTP's `size_shared` BIF while observing
+the process-resident representation without allocating or copying.

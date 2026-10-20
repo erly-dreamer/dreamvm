@@ -1584,8 +1584,10 @@ OTP's file layout exactly:
   Selected `erts_debug:flat_size/1` borrows the original graph and counts
   copied logical BEAM words through the term owner's observer. Repeated edges
   and literals remain included; binary shells preserve provenance and map
-  containers follow their canonical routes. The observer does not supply
-  unique sizing with literal exclusion for `size_shared/1`. Other raw
+  containers follow their canonical routes. Selected `erts_debug:size_shared/1`
+  counts unique logical BEAM words through `RegionSetTermRef::shared_copy_words`,
+  deduplicating shared DAG nodes (tuples, cons cells, flat-map key tuples, HAMT
+  nodes, and refc binary BinRefs) and excluding module literals. Other raw
   `erts_debug` BIF bodies remain inverse-only pending lexical replacements.
   Selected `erl_debugger:supported/0` reads the VM's exact `+D` boot mode and
   installs its boolean through the lexical destination. With debugger support
