@@ -34,6 +34,55 @@ pub fn with_native_scoped_caller_admission_refusal<R>(
     (result, refused)
 }
 
+#[cfg(feature = "test-observability")]
+type CallTraceFrontier = (InstructionSource, Option<Box<dyn FnOnce()>>);
+#[cfg(feature = "test-observability")]
+std::thread_local! {
+    static CALL_TRACE_FRONTIER: std::cell::RefCell<Option<CallTraceFrontier>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Publish a real observer once after one exact call's empty trace admission.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn with_native_call_trace_frontier<R>(
+    source: InstructionSource,
+    publish: impl FnOnce() + 'static,
+    run: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Restore(Option<CallTraceFrontier>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALL_TRACE_FRONTIER.with(|frontier| {
+                frontier.replace(self.0.take());
+            });
+        }
+    }
+    let _restore = Restore(
+        CALL_TRACE_FRONTIER
+            .with(|frontier| frontier.replace(Some((source, Some(Box::new(publish)))))),
+    );
+    let result = run();
+    let fired = CALL_TRACE_FRONTIER.with_borrow(|frontier| {
+        frontier
+            .as_ref()
+            .is_some_and(|(_, publish)| publish.is_none())
+    });
+    (result, fired)
+}
+
+#[cfg(feature = "test-observability")]
+pub(super) fn observe_native_call_trace_frontier(source: InstructionSource) {
+    let publish = CALL_TRACE_FRONTIER.with_borrow_mut(|frontier| {
+        frontier
+            .as_mut()
+            .filter(|(selected, _)| *selected == source)
+            .and_then(|(_, publish)| publish.take())
+    });
+    if let Some(publish) = publish {
+        publish();
+    }
+}
+
 /// Readiness observation by the original VM's selected execution consumer.
 #[doc(hidden)]
 pub trait NativeLocalCallEntryProbe: Send + Sync {
@@ -2855,6 +2904,17 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         {
             return false;
         }
+        // This is ordinary preflight's existing empty observation frontier.
+        // A later publication applies to later admissions; do not rerun a
+        // fallible preflight after the original source debit.
+        if self.process.code_load_epoch().load() != permit.commit.observed
+            || !self.selected_call_trace_is_idle()
+        {
+            return false;
+        }
+        let return_trace = None;
+        #[cfg(feature = "test-observability")]
+        observe_native_call_trace_frontier(current.caller_source);
         let owner = self.cur_module.owner().dispatch_borrow();
         let instruction = &owner.instructions[self.process.ip];
         let cost = self.selected_instruction_cost(instruction, &owner, self.process.ip);
@@ -2871,7 +2931,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             request.entry_ip,
             request.arity,
             Some(NativeLocalCallKind::Call),
-            Some((request, permit.commit)),
+            Some((request, permit.commit, return_trace)),
         );
         assert!(
             matches!(result, Ok(DispatchStep::Continue)),
@@ -3095,17 +3155,11 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         if callable.module().is_coverage_instrumented() {
             return None;
         }
-        let Some(ctx) = self.proc_ctx.as_deref() else {
-            return None;
-        };
-        let Some(probe) = ctx.native_local_entry_probe else {
-            return None;
-        };
+        let ctx = self.proc_ctx.as_deref()?;
+        let probe = ctx.native_local_entry_probe?;
         #[cfg(feature = "prepared-effect-loop-jit")]
         let prepared_effect_ready = {
-            let Some(function) = owner.function_at_ip(target_ip) else {
-                return None;
-            };
+            let function = owner.function_at_ip(target_ip)?;
             if function.arity != arity {
                 return None;
             }
@@ -3124,9 +3178,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let term_ready = if prepared_effect_ready {
             false
         } else {
-            let Some(function) = owner.function_at_ip(target_ip) else {
-                return None;
-            };
+            let function = owner.function_at_ip(target_ip)?;
             if function.arity != arity {
                 return None;
             }
@@ -3147,9 +3199,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             if !(1..=2).contains(&arity) {
                 return None;
             }
-            if ctx.term_context.is_none() {
-                return None;
-            }
+            ctx.term_context?;
             let proof = dreamvm_term::execution_word_proof();
             for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
@@ -3166,9 +3216,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         } else if ctx.term_context.is_none() {
             return None;
         }
-        let Some(function) = owner.function_at_ip(target_ip) else {
-            return None;
-        };
+        let function = owner.function_at_ip(target_ip)?;
         if function.arity != arity
             || (!context_ready
                 && !match selection {
@@ -3207,9 +3255,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         // Observe the epoch before the canonical rows. A later publication
         // either appears under this read guard or invalidates the observed epoch.
         let observed = self.process.code_load_epoch().load();
-        let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
-            return None;
-        };
+        let vm = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries)?;
         let has_process_call_flag =
             (self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS) != 0;
         let has_independent_patterns = vm
@@ -3236,13 +3282,10 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             .native_local_call
             .next
             .unwrap_or(core::num::NonZeroU64::MIN);
-        let Some(next) = generation
+        let next = generation
             .get()
             .checked_add(1)
-            .and_then(core::num::NonZeroU64::new)
-        else {
-            return None;
-        };
+            .and_then(core::num::NonZeroU64::new)?;
         let source = InstructionSource {
             function: FunctionSourceIdentity {
                 module: owner.semantic_identity(),

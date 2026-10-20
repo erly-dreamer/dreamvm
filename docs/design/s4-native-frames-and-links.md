@@ -373,6 +373,14 @@ The transient entry permit retains only the original source, epoch and next
 invocation proof. The candidate owns the singular entry request and binding. Shared private
 qualification returns only the current callable and proof; its final recheck
 constructs neither another request nor another dispatch-owner wrapper.
+Ready admission uses ordinary preflight's existing empty-trace observation
+frontier before the source debit. It passes that qualified outcome into the
+shared call commit, while ordinary callers still run fresh fallible preflight.
+A concurrent pattern publication after the frontier applies to subsequent
+admissions; it cannot retroactively replace the admitted call with a deferred
+trace service after its debit. The publisher's original code epoch barrier
+still invalidates native execution and preserves later trace/profile hooks.
+
 Bank, frame, attachment and Task-vector reservations precede the original
 unpaid call debit and shared user-call commit. Its local continuation uses the
 existing `Box::new` abort-on-allocation-failure contract before effects; this

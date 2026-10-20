@@ -6823,6 +6823,7 @@ mod tests {
         QuietReturn,
         PendingEpoch,
         CandidateEpoch,
+        TraceFrontier,
         MajorGc,
         MinorGc,
         Observe,
@@ -6849,6 +6850,8 @@ mod tests {
         refused_candidate_entries: usize,
         refused_candidate_retirements: usize,
         ready_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
+        trace_publications: usize,
+        traced_callee_calls: u64,
         retained_parents: usize,
         published_external_parents: usize,
         recollected_parents: usize,
@@ -6983,6 +6986,17 @@ mod tests {
         let candidate_caller_entry = caller
             .resolve_exported_function(&erly_symbols::Atom::known(head), 2)
             .unwrap();
+        let trace_frontier = ready_selector.as_ref().map(|selector| {
+            let dreamvm_native_code::NativeSourceLocation::BeamInstruction { offset } =
+                selector.callsite();
+            dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: caller.semantic_identity(),
+                    entry: caller.function_at_ip(candidate_caller_entry).unwrap().entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(offset as usize),
+            }
+        });
         let put_selector = (head == "hold_retire").then(|| {
             let entry = target
                 .resolve_exported_function(&erly_symbols::Atom::known("retire_nested"), 1)
@@ -7125,6 +7139,8 @@ mod tests {
             refused_candidate_entries: 0,
             refused_candidate_retirements: 0,
             ready_boundary: None,
+            trace_publications: 0,
+            traced_callee_calls: 0,
             retained_parents: 0,
             published_external_parents: 0,
             recollected_parents: 0,
@@ -7220,7 +7236,62 @@ mod tests {
             }
             dreamvm_gc::reset_gc_observation();
             for _ in 0..20000 {
-                let step = scheduler.run_one();
+                let step = if measured_run
+                    && action == RetainedCallerAction::TraceFrontier
+                    && result.trace_publications == 0
+                {
+                    let environment = scheduler.arc_environment();
+                    let vm = Arc::clone(&environment.vm_registries);
+                    let epoch = Arc::clone(&environment.code_load_epoch);
+                    let tracer = pid.to_erly();
+                    let (step, published) = dreamvm_interp::with_native_call_trace_frontier(
+                        trace_frontier.unwrap(),
+                        move || {
+                            use dreamvm_bif_erlang::trace::*;
+                            let module = erly_symbols::Atom::known("jit_retained_recursive_callee");
+                            let function = erly_symbols::Atom::known("hold");
+                            let mut preparation = SelectedTraceCallPatternPreparation::default();
+                            assert!(
+                                preparation
+                                    .resume(&[(module, function, 2)], usize::MAX, |_| {})
+                                    .unwrap()
+                            );
+                            let key = dreamvm_trace::registry::MfaKey {
+                                module: "jit_retained_recursive_callee".into(),
+                                function: "hold".into(),
+                                arity: 2,
+                            };
+                            let tracer = dreamvm_trace::registry::MetaTracer::Process(tracer);
+                            assert!(
+                                publish_selected_call_pattern_options_if_generation(
+                                    &vm,
+                                    selected_trace_pattern_generation(&vm),
+                                    dreamvm_trace::registry::SESSION_DEFAULT,
+                                    (
+                                        key,
+                                        SelectedTraceCallPatternOptions {
+                                            meta: true,
+                                            call_count: Some(SelectedCallCountOperation::Enable),
+                                            ..Default::default()
+                                        },
+                                        Some(&tracer)
+                                    ),
+                                    &mut preparation,
+                                    SelectedTracePatternPublication::Enable,
+                                    |_| {},
+                                )
+                                .is_ok()
+                            );
+                            // Use the original post-publication code barrier.
+                            epoch.bump();
+                        },
+                        || scheduler.run_one(),
+                    );
+                    result.trace_publications += usize::from(published);
+                    step
+                } else {
+                    scheduler.run_one()
+                };
                 let collections = dreamvm_gc::take_gc_observation();
                 if measured_run
                     && collections.minor_passes + collections.major_full_sweep_passes != 0
@@ -7448,6 +7519,20 @@ mod tests {
                 result.refused_candidate_entries = counts.refused_candidate_entries;
                 result.refused_candidate_retirements = counts.refused_candidate_retirements;
                 result.ready_boundary = ready_probe.as_ref().map(|probe| probe.snapshot());
+                if action == RetainedCallerAction::TraceFrontier {
+                    let sessions = scheduler.vm_registries().trace.read().unwrap();
+                    result.traced_callee_calls = sessions
+                        .get(dreamvm_trace::registry::SESSION_DEFAULT)
+                        .and_then(|registry| {
+                            registry.call_counts.get(&dreamvm_trace::registry::MfaKey {
+                                module: "jit_retained_recursive_callee".into(),
+                                function: "hold".into(),
+                                arity: 2,
+                            })
+                        })
+                        .copied()
+                        .unwrap_or(0);
+                }
                 result.retained_parents = counts.retained_parents;
                 result.published_external_parents = counts.published_external_parents;
                 result.recollected_parents = counts.recollected_parents;
@@ -7781,6 +7866,52 @@ mod tests {
             native.max_owned_controls > 0 && native.max_owned_controls <= 4,
             "{native:?}"
         );
+        native.assert_same_semantic_reductions(&control);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_ready_trace_publication_frontier() {
+        let native = real_scheduler_retained_external_from(
+            true,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::TraceFrontier,
+        );
+        let control = real_scheduler_retained_external_from(
+            false,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::TraceFrontier,
+        );
+        assert_eq!(native.trace_publications, 1, "{native:?}");
+        assert_eq!(control.trace_publications, 1, "{control:?}");
+        assert_eq!(
+            native.ready_transfers, 1,
+            "the admitted ready edge commits: {native:?}"
+        );
+        assert_eq!(native.ready_refusals, 0, "{native:?}");
+        assert_eq!(native.ready_boundary.unwrap().interpreter_callsite_hits, 0);
+        assert_eq!(control.ready_boundary.unwrap().interpreter_callsite_hits, 1);
+        assert_eq!(
+            native.traced_callee_calls, 8,
+            "subsequent admissions observe publication"
+        );
+        assert_eq!(native.traced_callee_calls, control.traced_callee_calls);
+        assert_eq!(native.outcome, control.outcome);
+        assert_eq!(native.observation, control.observation);
+        let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
+            panic!("real stack: {native:?}");
+        };
+        assert!(matches!(
+            observed[0],
+            erly_etf::Term::SmallInteger(53) | erly_etf::Term::Integer(53)
+        ));
         native.assert_same_semantic_reductions(&control);
     }
 

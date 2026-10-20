@@ -372,9 +372,6 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-pub use selected_native_entry::with_native_scoped_caller_admission_refusal;
 pub use selected_native_entry::{
     NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume,
     NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan,
@@ -390,6 +387,11 @@ pub use selected_native_entry::{
     NativePreparedEffectLoopCalloutKind, NativePreparedEffectLoopCalloutOutcome,
     NativePreparedEffectLoopEntryReceipt, NativePreparedEffectLoopLoan,
     NativePreparedEffectLoopSourceReceipt, with_native_prepared_counters_add_scope,
+};
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    with_native_call_trace_frontier, with_native_scoped_caller_admission_refusal,
 };
 
 mod selected_atomic_load;
@@ -19639,12 +19641,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         prepared: Option<(
             &NativeLocalCallEntryRequest,
             selected_native_entry::NativeLocalCallEntryCommit,
+            Option<Box<ReturnTraceMark>>,
         )>,
     ) -> Result<DispatchStep, InterpError> {
         // Consume the named preflight's synthetic frame before installing the
         // ordinary continuation, retaining its exact return/exception mark.
-        let return_trace =
-            self.selected_call_trace_preflight(&target_owner.dispatch_borrow(), entry_ip, false)?;
+        let (return_trace, prepared) = match prepared {
+            Some((request, commit, return_trace)) => (return_trace, Some((request, commit))),
+            None => {
+                let return_trace = self.selected_call_trace_preflight(
+                    &target_owner.dispatch_borrow(),
+                    entry_ip,
+                    false,
+                )?;
+                #[cfg(feature = "test-observability")]
+                if return_trace.is_none() {
+                    let owner = self.cur_module.owner().dispatch_borrow();
+                    if let Some(function) = owner.function_at_ip(self.process.ip) {
+                        selected_native_entry::observe_native_call_trace_frontier(
+                            dreamvm_ir::InstructionSource {
+                                function: dreamvm_ir::FunctionSourceIdentity {
+                                    module: owner.module().semantic_identity(),
+                                    entry: function.entry,
+                                },
+                                offset: dreamvm_ir::InstructionOffset::new(self.process.ip),
+                            },
+                        );
+                    }
+                }
+                (return_trace, None)
+            }
+        };
         let native_caller = native.and_then(|_| {
             self.process.commit_native_external_caller(
                 self.cur_module.owner(),
