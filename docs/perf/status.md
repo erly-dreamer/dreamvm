@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [scoped published-source consumers](runs/local-published-opener-2026-10-20.md)
+avoid repeated unrelated cold-directory scans. Extended small-owner tests use
+6% less child CPU for bounded map projection, 12% less for referenced byte size
+and 3% less for writer detachment; gains increase with cold occupancy. The
+unchanged control is flat within noise. These are direct-crate unit-test
+measurements, with no socket-throughput, allocation or recovery claim.
+
 The selected [shifted-byte binary copier](runs/binary-copy-shifted-2026-10-20.md)
 uses 76% to 98% fewer instructions on unaligned direct copies and fitting,
 growing and copy-on-write appends. Extended aligned controls show unchanged

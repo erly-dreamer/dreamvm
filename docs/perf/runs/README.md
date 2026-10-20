@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Scoped published-source opening, 2026-10-20](local-published-opener-2026-10-20.md)
+
 - [Shifted-byte binary copying, 2026-10-20](binary-copy-shifted-2026-10-20.md)
 
 - [Inbound monitor reference index, 2026-10-19](inbound-monitor-reference-index-2026-10-19.md)
