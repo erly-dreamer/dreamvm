@@ -370,8 +370,8 @@ final refusal in their existing cold-entry rows; unobserved and warming
 products still use the original probe. No generated link-cell ABI is added.
 
 The transient entry permit retains only the original source, epoch and next
-invocation proof. The candidate owns the singular entry request and binding. Shared private
-qualification returns only the current callable and proof; its final recheck
+invocation proof. The candidate owns the singular entry request and binding.
+Shared private qualification returns only the current callable and proof; its final recheck
 constructs neither another request nor another dispatch-owner wrapper.
 Ready admission uses ordinary preflight's existing empty-trace observation
 frontier before the source debit. It passes that qualified outcome into the
@@ -380,6 +380,13 @@ A concurrent pattern publication after the frontier applies to subsequent
 admissions; it cannot retroactively replace the admitted call with a deferred
 trace service after its debit. The publisher's original code epoch barrier
 still invalidates native execution and preserves later trace/profile hooks.
+If that interruption publishes a paid local call, its existing move-only
+receipt survives the extra retained-frame materialization attempt before
+trace source settlement. This applies both to frame capture before an entry
+holder exists and to an entry holder still building its source. Once the
+frames are canonical, ordinary source settlement and emission keep their
+existing charges; committed-entry and return services do not restore the
+original call receipt.
 
 Bank, frame, attachment and Task-vector reservations precede the original
 unpaid call debit and shared user-call commit. Its local continuation uses the

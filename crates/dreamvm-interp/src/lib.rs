@@ -10394,8 +10394,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         })
                     && self.process.gates.admitted_beam_call_entry().is_none() =>
                 {
-                    // The scheduler materializes retained callers before
-                    // settling this entry trace source. That internal retry
+                    // Frame capture or an Entry source-building holder can
+                    // request this service. The scheduler materializes retained
+                    // callers before settling the source. That internal retry
                     // precedes the local call effect and preserves its native
                     // debit. Later source settlement keeps its ordinary costs.
                     assert!(

@@ -548,7 +548,8 @@ pub(super) struct NativeLocalCallState {
     returned_x_clobber: bool,
 }
 // One instruction's move-only debit retirement, retained only across a
-// deferred pre-body scheduling checkpoint. It owns no resident word roots.
+// pre-body scheduling or retained-frame trace checkpoint. It owns no resident
+// word roots.
 pub(super) struct ConsumedNativeInstructionDebit {
     active: Option<NativeLocalCallState>,
     pending_external: Option<(core::num::NonZeroU64, u32)>,
