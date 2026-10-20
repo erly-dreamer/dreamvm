@@ -1012,10 +1012,12 @@ prepare (fallible, no mutation):
     trace ordinary roots, then exclusive off-heap unread roots
     validate every young field and prepare rewritten roots and cold children
     assign promoted objects to the old tail and fresh objects to new young
+    prepare a chunk retaining each promoted owned HAMT node once
     place exclusive unread objects after the new young high-water mark
 commit (infallible):
     initialize only the prepared old tail and its start bytes
     install prepared young cold-child rewrites and slot-age changes
+    publish prepared HAMT ages and prepend its retained-Arc chunk
     extract dead young payloads into the admitted retirement cohort
     publish new young storage, roots, initialized extents and geometry once
     retire replaced young storage and dead payloads through normal retirement
@@ -1053,8 +1055,10 @@ commit (infallible):
   Old prefixes retain their allocations, addresses and contents. Normal
   allocation failure cannot select a different collection kind.
 
-The work bound is the supplied root inventory plus live young storage. The
-current `RegionSetRootAdmissionView::admit` does not provide the proposed
+Graph tracing is bounded by the supplied root inventory plus live young
+storage. Enumerating the young cold index and reclaiming dead young payloads
+is separate young retirement work; neither phase traverses Old payloads or
+censuses the Old directory. The current `RegionSetRootAdmissionView::admit` does not provide the proposed
 metadata-only boundary. It calls `LiveB5Source::open_region_set_detach`, whose
 `records: None` construction checks geometry without a cold-directory scan.
 The separate `LiveB5Source::open` allocates and reconstructs every cold record.
@@ -1242,150 +1246,122 @@ Every producer and consumer must satisfy the following transaction contract:
   reference. Whole-owner transfer carries stocks and young indices unchanged;
   close discards them only with that owner's terminal retirement.
 
-Shared map ownership remains an explicit design blocker. The current
-`shared_copy_size::traverse_hamt_map` and `traverse_hamt_store` deduplicate
-`OtpHamtAllocationIdentity` through a complete walk, but those immutable nodes
-carry no process-qualified generation. A young updated map can share an old
-subtree; neither its descriptor age nor a whole-Store size classifies that
-subtree without an old walk. Flat-map `FlatMapKeys` sequence equality likewise
-does not prove original keys-tuple allocation identity. The actual map
-producer/update/copy/retirement boundary must establish original process-owned
-extent and age metadata before this proposal can supply exact bounded geometry.
+Shared maps use one logical HAMT root in the existing private `otp_hamt.rs`
+kernel. Process-owned paths retain original literal subtree handles; owned
+entries refer to the actual resident origin pair. A pruned Store plus overlay
+cannot supply this authority: it has two physical container trees where OTP
+shares one original tree and creates one changed path. Summing both trees or
+marking the whole pruned Store literal gives the wrong occupancy.
 
-For HAMTs, `HamtDescriptor` combines a detached Store with a resident origin
-overlay. Updating one literal key can create a pruned Store and an overlay,
-where OTP creates one changed path with original off-path literal children.
-Counting both DREAM tries overcounts containers; declaring the whole pruned
-Store literal misses the changed path. The required boundary is one logical
-root whose owned paths retain original literal subtree handles, rather than
-another accounting trie alongside the union. `otp_hamt.rs` already owns the
-actual immutable `Arc` topology and path-copy preparation. A typed projection
-there can borrow original Store entries and clone their existing node handles
-while owned entries use the actual owner-qualified origin slots. It must
-cover heads, bitmap children, entries and collision sequences. A replacement
-collision shell path-copies its Rust rope; untouched rope branches can cover
-arbitrarily many old entries. Those zero-charge owned rope nodes need the
-same shallow age stopping rule as charged nodes. Literal handles retain their
-original immutable backing and the source-qualified head/interior identity
-law of 3.5.1, not a rebuilt graph or an address registry.
+Every owned head, bitmap, collision, Entry and collision-rope node has shallow
+owner-qualified `Fresh`/`Survivor`/`Old` metadata. Mutations occur only under
+exclusive owner access; an atomic age field is needed only to retain the
+existing `Arc` Send/Sync properties. New construction/import is Fresh,
+ordinary Minor survivors advance normally, exclusive unread nodes remain
+Fresh, Full survivors are Survivor, and literal copies into Old initialize
+Old. Existing shared nodes retain their age. Original immutable literal Store
+nodes remain unstamped and zero-charge. A birth-clock cutoff alone is
+insufficient: post-Major literal copies enter Old while older ordinary nodes
+remain Young. Zero-charge rope branches need the same Old stopping rule as
+charged nodes, because one branch can hide arbitrarily many old entries.
 
-Age metadata alone does not close ownership. A fresh map head may be the only
-parent of a mature interior node. Minor can promote that interior while the
-head stays young; retiring the dead young head at the next Minor must not
-free or traverse its now-old child. Old descriptor roots alone do not retain
-this case. The actual owner must keep promoted node custody until Full.
-One concrete option reuses the existing typed cold directory: every committed
-owned node gets its private, root-ineligible owner record at construction,
-which retains its actual `Arc` through the node's collecting generation.
-The existing origin record can own an Entry and its actual pair extent;
-non-entry nodes, including zero-charge rope nodes, need corresponding private
-custody. The young index then supplies age, generation, marking and retirement
-without a new address registry or an old-vector growth during promotion.
-This option still needs its complete constructor/reader/copy cut, slot-bound
-and density evidence; it is not selected by this source audit. A node-birth
-alternative must provide equally bounded custody, not just a stop predicate.
-The straightforward per-node cold option has a concrete blocking bound:
-`B5LayoutPlan::for_input` and published-geometry validation cap the entire cold
-directory at `MAX_EXECUTION_EXTERNAL_OWNER_SLOT`. Private origin records
-already share that budget. Root-ineligible node records would consume more
-slots and reduce the current admitted map limit; excluding them from root
-admission does not avoid this capacity loss. No existing non-packed private
-record namespace supplies the missing ownership. Embedding a node-owner
-vector in an existing map record is not yet a solution: individual nodes can
-have different reachability or ordinary/unread placement, so a single record
-age cannot classify them, and copying old members during Minor is forbidden.
-A compatible reuse must prove unchanged public capacity and young-only
-reclamation without a new node arena or address registry. That representation
-decision remains unresolved.
-Young-directory reclamation also visits dead young slot metadata; that work
-must be stated and counted separately from root/live-young graph traversal,
-with no Old payload or directory census hidden in retirement.
+The stable boxed core retains one private chain of promoted-node chunks.
+During fallible preparation, the existing young traversal/mark memo selects
+each newly promoted original owned `Arc` once, including zero-charge rope
+nodes. An initialized allocator-aware member slice and chunk header are
+prepared with the existing safe `BuildVec`/exact-box primitives and
+`allocator_api2::Box::try_new_in`, retaining the process allocation origin.
+The prepared chunk has no previous link.
+Commit prepends it by moving the former head into that link in O(1), before
+any source young topology can retire. Previous chunks are never traversed,
+grown, copied or replaced during Minor. Empty promotion needs no chunk.
+Refusal drops only prepared clones and leaves ages, old custody and geometry
+unchanged. This is retention, not an allocator, lookup index, root inventory
+or second topology; it consumes no packed cold slots. A private cold record
+per node is rejected because the current cold-directory cap includes private
+records and would reduce admitted map limits.
 
-This is a complete producer/consumer change, not a descriptor-age field.
-Every `HamtDescriptor::fresh`/`activated` fallback, point update, complete copy,
-semantic/physical reader and detach must use the one root. Cross-owner copies
-establish destination-owned nodes and origin slots; retained literal edges
-establish the destination area's release-qualified anchor. A same-VM carrier
-needs a typed closed-payload rewrite of that same kernel: copy the owned paths
-and field owners while retaining qualified original literal node handles.
-It must not flatten the whole map, retain sender execution words or carry a
-sender's cohort anchor past release. Receiver import creates its own origin
-slots and anchors. Public egress and persistent-put copy purposes instead
-copy the literal nodes through the same qualified memo. Existing Store-backed
-carrier manifests, detach/import and staged literal release must consume this
-actual mixed topology; another importer or hidden area holder is insufficient.
-Full and literal release must share one original-source forwarding authority
-with direct literal roots, including roots and grafted subtrees reached by
-different map versions. The existing topology rewrite memo only rewrites same-payload
-overlays. Contained consuming visitors must retire original and owned edges
-without leaving hidden area holders. These boundaries are not yet proved.
+This custody closes the case where a fresh head is the sole parent of a
+promoted interior: a later young-head drop cannot become that Old node's last
+owner. Every promoted node kind has its own retained handle, so dropping a
+young rope cannot cascade through an Old rope. Old origin slots retain their
+existing cold-owner custody. Semantic occupancy still follows actual node
+allocation and collection, never chunk membership or Rust last-drop events.
+Physical accounting includes the chain and its allocator attribution without
+an Old census. It needs fresh density evidence, including auxiliary rope
+retention; zero semantic charge does not imply zero retained bytes.
 
-Routing must converge with those actual producers. The kernel currently uses
-`MapKeyHasher64` over DREAM's semantic stream, not ERTS hash bits.
-`PersistentMapStore::materialize_resident_copy_rows` keeps those routes, while
-`flat_copy_hamt_words` separately rehashes keys with `otp_internal_hash`.
-Summing current node extents with exact ages would still not reconcile those
-two topologies. The proposed cut uses the existing `otp_internal_hash`
-projection as the starting authority for one pinned-algorithm route over
-canonical local identities. Original literal and detached Store construction,
-resident construction, point probes/updates, inline equality probes and
-bounded lexical hash sessions must all produce or consume those same stored
-entry routes. Relocation retains routes; cross-VM decoding constructs routes
-using destination identities. The `MapKeyHasher64` routing path and sizing's
-alternative rehash disappear together. Portable `phash` algorithms retain
-their separate specified purposes. No second accounting trie is selected.
-All actual map builders must publish the same logical representation rule,
-Flat through the pinned small-map limit and HAMT above it, including today's
-large Flat-descriptor cases. Otherwise equal map-valued keys could hash
-differently by representation. Original physical head coordinates remain
-original coordinates; their logical topology is the qualified source's.
+The chain lives inside the same core moved by every owner transaction.
+Current `storage.rs`, `owner_import.rs`, `owner_fragment.rs` and
+`owner_term_build.rs` repeatedly withdraw and restore only `.handle`; those
+paths must move the complete owner (3.4.7). Ordinary growth, refusal and
+transfer carry the chain unchanged. Full, Hibernate, literal release and exit
+detach it in O(1) only at successful publication/terminal retirement. An
+iterative contained drain takes each next link and advances its member cursor
+before destruction, after source loans end. It reuses the kernel's consuming
+visitor and the existing contained retirement policy; recursive linked-box
+Drop is insufficient. Refused Full/release retains the old chain and pending
+request. The current full-directory retirement prevalidation cannot be used
+by Minor. Young-directory reclamation separately visits dead young slots and
+retires their payloads; it is not survivor-only graph work.
 
-The existing helper is not proof that this cut is complete. In particular,
-its generic `SemanticObjectHeader::Map` branch hashes every map as a Flat map;
-pinned `make_internal_hash` has separate array-head, bitmap-head and internal
-node markers and visits the actual HAMT children. Map-valued keys therefore
-need the original typed topology projection, including collision tuple order,
-in that same hash state. This is a real producer/reader conversion, not merely
-changing a hash function call. Scalar and representation-neutral traversal
-code can be reused where it matches pinned source; construction and bounded
-continuations must publish the same digest on every supported key family.
+Each literal handle in an owned node carries its receiver-qualified area
+cohort anchor. Young marking keeps/ages the complete cohort without entering
+literal payloads, establishing Old node implies Old cohort. Holder lookup
+therefore sees areas retained by chunks. Full/release drains detached custody
+after loans and before release acknowledgement; no hidden area owner remains.
+Point publication and carrier commit retain the release-epoch gate. Full and
+literal release share one qualified topology/root forwarding authority across
+direct literal roots, grafted subtrees and all reachable map versions (3.5.1).
 
-Exact geometry means the exact occupied graph of this runtime, with pinned
-OTP's node extents and collection arithmetic. Pinned `erts_internal_hash`
-hashes an immediate atom's tagged table index via `ihash_mix64(term)`;
-nested atoms use the same bits through `IHASH_MIX_IMMEDIATE`. It does not use
-the atom table's stable name hash. DREAM's `otp_immediate_word` already uses
-`(atom_index << 6) | 0x0b` over the canonical registry. OTP explicitly says
-internal hashes are not portable between VM instances; external-node pointers
-are another instance-local input. Different startup atom tables need not have
-the same trie shape, heap occupancy or GC timing. The existing term scope's
-portable-key copied-size contract and parity register's private map-path
-distinction apply here. Keep canonical erly identities, one stable local
-projection per identity and literal-zero accounting. Do not mirror another
-VM's startup identities or require equality of its private hash bits. Compare
-portable-key topology directly with pinned OTP and test local-identity route
-consistency, exact sharing and geometry transitions against the runtime's
-actual graph. This resolves instance variability; the actual routing cut and
-its key-family proof still need implementation evidence.
+All actual `HamtDescriptor::fresh`/`activated` producers, point updates,
+copy/import, semantic/physical readers and detach must consume this root.
+Cross-owner copies create destination-owned paths, origin slots and anchors.
+Same-VM carriers rewrite owned paths/fields into closed carrier payloads while
+retaining original literal handles and their area. They neither flatten
+untouched literal subtrees nor retain sender words/anchors. Public egress and
+persistent-put copy purposes instead copy literals through the same memo.
+Store-backed carrier manifests and staged release consume that mixed topology;
+contained retirement covers every original and owned edge.
 
-Flat maps have a simpler existing object authority to reuse: a canonical
-keys-tuple execution word and the map's values. Today's interleaved
-`ResidentFlatMapDescriptor` has no separate keys owner; replacing update
-receipts assume shared keys while the census charges a fresh tuple. The
-future actual descriptor and Fragment producers must own/reference the real
-tuple before sealing. Replacement shares that word; insertion/removal creates
-the actual new tuple. Ordinary tuple marking, forwarding and original-source
-copy then preserve its sharing without a keys cache. Readers, order/hash,
-ETF, copy, detach and literal release must consume that same tuple and values,
-rather than retain duplicate interleaved keys as another authority. Equal-key
-sequences are not an allocation identity. OTP's literal-key merge mutation is
-also part of this cut (3.4.5), including an old target and literal release.
+One routing producer starts from `otp_internal_hash`, replacing current
+`MapKeyHasher64` routes and sizing's separate OTP rehash together. Literal and
+detached Store construction, resident builders, point probes, inline equality
+and bounded lexical sessions use the same digest and stored Entry routes.
+Relocation retains routes; cross-VM decoding uses destination identities.
+Every builder publishes Flat maps through the pinned small-map limit and HAMTs
+above it, including today's large Flat-descriptor cases. Equal map-valued keys
+must hash alike. The helper's current generic Map branch emits Flat markers;
+it must instead project actual HAMT head/node/collision order in the same
+state. This is a concrete key-family conversion, not a function-call swap or
+an accounting trie. Portable `phash` algorithms keep their specified purposes.
 
-This source audit does not declare the typed map cut selected or preserving
-Minor implementation-ready. Acceptance remains blocked until these actual
-boundaries establish exact ownership, routing, identity and bounded stopping
-without an old census, false double counting or a new address registry.
-Extending the current partial census is insufficient.
+Exact occupancy and transitions follow this runtime's actual canonical graph,
+using pinned OTP node extents and GC arithmetic. OTP hashes tagged atom table
+indexes, not stable name hashes: immediate `ihash_mix64(term)` and nested
+`IHASH_MIX_IMMEDIATE` use the same bits. DREAM's `otp_immediate_word` matches
+`(atom_index << 6) | 0x0b`. OTP explicitly declares internal hashes instance
+local; external-node pointers are another local input. Follow the existing
+term scope's portable-key geometry and parity register's private map-path
+contract. Compare portable-key topology with OTP; check one canonical local
+projection, sharing and exact transitions for local identities. Startup-table
+mirroring and canonical erly identity forks are unnecessary. Literals remain
+zero-charge.
+
+Flat maps own an actual keys-tuple execution word and their values. Today's
+interleaved descriptor has no keys owner: replacing-update receipts assume
+shared keys while the census charges a fresh tuple, and equal `FlatMapKeys`
+sequences do not establish allocation identity. Original resident/Fragment
+producers create or reference the real tuple before publication. Replacement
+shares it; insertion/removal creates a new tuple. Tuple marking, forwarding,
+copy, order/hash, ETF, detach and literal release consume this same authority.
+The literal-key merge mutation retains the target map identity (3.4.5).
+
+These representation choices are proposed; implementation acceptance requires
+the complete producer/consumer conversion, source identity, resource, fault,
+density and bounded-work evidence. The current partial census and two-tree
+map owner cannot supply complete geometry. The cut introduces no identity
+namespace, address registry or accounting graph.
 
 Once that complete input authority exists, subtract exclusive off-heap unread
 occupancy through its actual root/placement contract; Part E supplies zero
@@ -1426,6 +1402,40 @@ falls through to a refused Full" case in the
 OTP's predicate.
 
 #### 3.4.7 What is deleted
+
+The first production cut replaces today's handle-only transaction wrappers,
+without adding a core allocation or future metadata. One private API moves the
+existing `RegionSetOwner` wholesale:
+
+```rust
+fn with_owned<R>(
+    &mut self,
+    operation: impl FnOnce(Self) -> (Self, R),
+) -> R;
+```
+
+Its implementation uses `mem::replace(self, Self::withdrawn())`, invokes the
+operation, restores the returned owner with `*self = owner`, then returns the
+result. `withdrawn()` is the private terminal `handle: None` constructor; its
+Drop is a no-op. No allocation or public phase/guard type is needed. Every
+success, refusal and typed failure returns the complete owner alongside its
+existing result; validation/reservation before withdrawal stays before it.
+Deferred collection returns the trace while restoring the source owner.
+An unwind drops the moved owner through existing contained retirement and
+leaves the caller's owner terminal. It cannot restore a partially edited
+graph or promise rollback after panic; callers must not resume that owner.
+
+The complete initial file fence is term `region_set/storage.rs` (literal copy,
+ordinary/deferred collection), `storage/owner_import.rs` (all import outputs),
+`storage/owner_fragment.rs` and `storage/owner_term_build.rs` (snapshot import
+and both growth paths). Delete their temporary `Self { handle: ... }` owners
+and `.owner.handle.take()` restorations together. Keep legitimate handle
+publication swaps in `storage/collection.rs`, draft publication and terminal
+retirement. Existing refusal/root/resource lifecycle coverage plus an unwind
+case must prove owner restoration or terminal state and contained single
+retirement. This is the current ownership boundary, not a precursor Box for
+the later physical layout. The later safe-owner cut moves its complete boxed
+core through this same API, including the sole node-retention chain.
 
 The direct cutover covers every constructor, append/build/import writer,
 lexical reader, segment, stopped relocation, root holder, collector, transfer,
@@ -2011,8 +2021,8 @@ pinned `erlc`, committed with `git add -f`:
 Exact semantic geometry must cover every family in 3.4.6, shared/unshared Flat
 keys, branching HAMT versions across collection generations, cross-owner map
 copies and partially dead versions. Compare actual occupancy after each
-transition; cumulative construction words are not the oracle. The shared-map
-ownership blocker must be resolved before these acceptance laws can pass.
+transition; cumulative construction words are not the oracle. The complete
+map producer/consumer cut is required for these laws.
 
 Map cases retain a literal base and changed versions sharing off-path nodes,
 including full-hash collisions with old rope branches. Preserve distinct
@@ -2037,8 +2047,14 @@ slot satisfies 3.4.3. Retain a real old-to-old graph while forcing young
 growth, post-peak shrink and repeated Minor with the same nonempty old block.
 Assert unchanged old allocations and zero old object-word and cold-child
 visits across preparation, commit and accounting. Count shallow start and
-slot-metadata checks separately, bounded by roots and young fields. Reject
-interior, vacant and wrong-kind old roots without mutation. Reject mismatched
+slot-metadata checks separately, bounded by roots and young fields. Separately
+count young-index reclamation, prepared promoted-Arc retention and contained
+young retirement. Previous chunk links and members stay untouched by Minor;
+only the core's chain head changes in O(1). Retain a mature interior with only
+a fresh head, then kill that head. Cover
+zero-charge old rope branches, Full/refusal, owner transfer, literal release
+and exit, including chunk-allocation refusal and contained destructor panic.
+Reject interior, vacant and wrong-kind old roots without mutation. Reject mismatched
 expected generations on binary-window and overlay coordinates that actually
 carry them; ordinary external root words carry no generation. Include
 off-heap unread growth, shared roots, both queue-mode transitions and receive
@@ -2147,6 +2163,10 @@ commit 6)
    10. Files: as S4 commit 5's helper module, by range. After S4 commit 5.
 
 **S5b: OTP heap geometry** (after S2 commit 2)
+
+First assign the allocation-free whole-owner transaction cut of 3.4.7 to its
+complete current file fence. It removes existing handle-only duplication
+without landing the future physical representation or unused metadata.
 
 10. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
     every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and

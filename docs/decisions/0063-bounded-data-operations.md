@@ -353,58 +353,56 @@ owner's committed stocks must change atomically with actual construction,
 copy, update, promotion, collection, placement and retirement. Cumulative
 allocation receipts and whole-Store sizes cannot stand in for those stocks.
 
-The shared-map extent/age authority is not yet selected. Existing shared-size
-walkers deduplicate HAMT allocation identities but carry no process generation;
-a young version may share old subtrees. A pruned Store plus overlay also does
-not represent OTP's single changed path with original literal subtrees.
-The complete cut needs one logical root retaining those original handles,
-owned path/entry ages and bounded stopping even in zero-charge collision-rope
-nodes. Original-source forwarding must preserve aliases across direct literal
-roots, grafted children, copies and release. Source-qualified Fragment heads
-remain distinct from semantic Store overrides; only module lineage or an
-original manifest owner proves that Store entries project the original
-children. Interior sharing uses the actual original node within one binding,
-not equal payloads or an arbitrary semantic Entry. Raw persistent literal maps
-need the existing postorder Store preparation generalized before original
-area publication, without copying/resealing their child graph. Design 3.5.1
-specifies the producer and head/interior identity law; the kernel conversion
-and complete copy/release proof remain unaccepted. Same-VM carrier maps must
-copy owned paths into closed carrier payloads while retaining original literal
-handles and area ownership. They cannot flatten those subtrees or retain
-sender execution words/anchors; receiver import establishes its own anchors,
-and staged release consumes the same typed topology.
-Node age alone also leaves a retirement gap: a young head can be the only
-parent of a promoted old interior. Dropping that head must not free or walk
-the old child. Actual owner custody through Full is necessary. Reusing private
-typed cold records and their existing age/retirement authority is a concrete
-option, subject to the full producer cut, slot bounds and density evidence;
-today's single cold-directory cap includes private records, so a record per
-node would lower the admitted map limit. A compatible ownership shape has not
-yet been proved; this audit selects neither that capacity loss nor a separate
-node arena or per-node registry. Young dead-slot
-reclamation work must remain explicit, never conceal an Old census.
+Shared maps converge on one logical root in the existing private HAMT
+kernel, with original literal subtrees and owned changed paths. Every owned
+node kind, including zero-charge collision-rope nodes, carries shallow
+owner-qualified Fresh/Survivor/Old metadata. Original literal nodes stay
+unstamped. A birth cutoff cannot classify new literal copies into Old after
+Major while older ordinary survivors remain Young.
 
-One routing producer starts from the existing `otp_internal_hash` projection,
-using pinned algorithms over canonical local identities. The current
-DREAM-local routing and sizing's separate rehash disappear together. The
-helper still needs actual HAMT topology traversal for map-valued keys and
-agreement with bounded lexical/inline producers on every supported family.
-Pinned OTP hashes tagged atom indexes, not stable atom-name hashes, and
-explicitly declares its internal hash instance-local. Exact occupancy and GC
-transitions follow the runtime's actual canonical graph; portable-key topology
-is compared directly with OTP. Neither startup atom-table mirroring nor
-canonical identity forks are required. No second accounting trie is selected.
+The stable core owns one retention chain of original promoted-node Arcs.
+Fallible preparation builds a new initialized chunk from the already visited
+young promotions. Commit prepends it in O(1) before young source retirement;
+Minor never scans, grows or copies earlier chunks. Refusal retains the source
+chain and ages. This prevents a dead young head or rope from last-dropping an
+Old interior. It consumes no packed slots, unlike a record per node, and is
+neither roots nor lookup/topology authority. Whole-owner transactions carry
+it on growth/refusal/transfer. Full, release and exit detach it in O(1) and
+drain it iteratively under contained retirement after loans, before release
+acknowledgement. Literal anchors keep each referenced area cohort Old with
+its Old node. Young dead-slot reclamation is separate, explicit work; hidden
+all-cold retirement prevalidation is forbidden during Minor.
 
-Flat maps must own the actual keys tuple rather than deduplicate equal key
-sequences. Ordinary tuple ownership can supply that authority when resident
-and Fragment producers create/reference it before publication. Replacement
-shares it; insertion/removal creates a new tuple. The actual literal-key
-`flatmap_merge` mutation retains map2's identity, including when map2 is old,
-and must establish an appropriately aged literal cohort before the write.
-All original producer/update/copy/GC/read/detach/retirement consumers must
-converge together. These are explicit unresolved design blockers; independent
-buffers alone do not make the proposal implementation-ready. Design 3.4.6
-records the concrete boundaries. Current partial censuses cannot supply them.
+Source-qualified Fragment heads stay distinct from semantic Store overrides.
+Module exact-pair/lineage construction and original manifest ownership prove
+which Store fields project original children. Interior sharing uses the actual
+original Arc within one area/binding. Raw maps receive their one original
+postorder topology before area publication, without child-graph copying or
+resealing for offsets. Same-VM carriers rewrite owned paths into closed
+payloads and retain original literal handles/areas; receiver import supplies
+its own anchors. Direct literal roots, grafted children and nested payloads
+share the Full/release forwarding authority. Design 3.5.1 states this binding.
+
+One pinned-algorithm route starts from `otp_internal_hash`, replacing current
+DREAM-local routes and sizing's separate rehash together. Map-valued keys need
+actual HAMT topology traversal and agreement with lexical/inline producers.
+OTP hashes tagged atom indexes and declares internal hashes instance-local.
+Exact occupancy/transitions use the runtime's actual canonical graph;
+portable-key topology is compared with OTP. Startup-table mirroring and
+canonical identity forks are unnecessary. No accounting trie is added.
+
+Flat maps own their actual keys tuple and values. Replacement shares that
+tuple; insertion/removal creates it. Original resident/Fragment producers and
+all readers, copy, GC and retirement consume that same ownership. Literal-key
+`flatmap_merge` retains map2's identity, including with an Old target, and
+establishes the appropriately aged literal cohort before the write.
+
+These proposed choices still require the complete implementation cut and
+identity, fault, resource, density and bounded-work evidence. Independent
+buffers alone do not establish acceptance; current partial censuses and the
+Store/overlay union cannot supply complete occupancy. The first bounded
+production change moves the current owner wholesale through its existing
+transactions (design 3.4.7), without a future-only allocation or metadata.
 
 Heap sizes, collection kind, escalation, `fullsweep_after`, `max_heap_size`
 checks and collection reductions come from one model of OTP's
