@@ -950,6 +950,7 @@ impl ProcessPublication {
         })
     }
 
+    #[cfg(test)]
     fn begin_route_migration(
         &self,
         pid: &Pid,
@@ -960,6 +961,7 @@ impl ProcessPublication {
         let (phase, home) = match expected.phase {
             ResolvedRoutePhase::PendingSpawn { home } => (PublicationPhase::PendingSpawn, home),
             ResolvedRoutePhase::Active { home } => (PublicationPhase::Active, home),
+            #[cfg(test)]
             ResolvedRoutePhase::Moving { .. } => return Err(PidMigrationError::NotActive),
         };
         self.begin_route_migration_source(
@@ -996,7 +998,10 @@ impl ProcessPublication {
         Ok(migration)
     }
 
-    #[allow(clippy::too_many_arguments, reason = "source coordinates come from one claim or observation")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "source coordinates come from one claim or observation"
+    )]
     fn begin_route_migration_source(
         &self,
         pid: &Pid,
@@ -1045,8 +1050,8 @@ impl ProcessPublication {
         let decoded = cell
             .decode(&state)
             .map_err(|_| PidMigrationError::CorruptState)?;
-        let source_phase = PublicationPhase::from_arrival(decoded.phase)
-            .ok_or(PidMigrationError::NotActive)?;
+        let source_phase =
+            PublicationPhase::from_arrival(decoded.phase).ok_or(PidMigrationError::NotActive)?;
         if expected_phase.is_some_and(|phase| phase != source_phase) {
             return Err(PidMigrationError::NotActive);
         }
@@ -1151,45 +1156,6 @@ impl ProcessPublication {
             cell,
             expected: migration.clone(),
         })
-    }
-
-    fn abandon_route_migration(
-        &self,
-        pid: &Pid,
-        migration: &StartedRouteMigration,
-    ) -> RouteMigrationAbandonment {
-        let Some(key) = self.local_key(pid) else {
-            return RouteMigrationAbandonment::Inconclusive;
-        };
-        let guard = self.shards[shard_of_key(key)]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cell) = guard
-            .entries
-            .get(&key)
-            .and_then(PublicationEntry::live)
-            .cloned()
-        else {
-            return RouteMigrationAbandonment::AlreadySettled;
-        };
-        if cell.generation != migration.generation {
-            return RouteMigrationAbandonment::AlreadySettled;
-        }
-        match validate_moving_state(&cell, migration) {
-            Ok(()) => {
-                let mut state = cell
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.finish_movement(migration.source, migration.source_phase);
-            }
-            Err(PidMigrationError::NotActive | PidMigrationError::NotLive) => {
-                return RouteMigrationAbandonment::AlreadySettled;
-            }
-            Err(_) => return RouteMigrationAbandonment::Inconclusive,
-        }
-        drop(guard);
-        RouteMigrationAbandonment::RestoredSource
     }
 
     fn prepare_initial_route(
@@ -1536,6 +1502,7 @@ pub(crate) enum ResolvedRoutePhase {
     Active {
         home: u16,
     },
+    #[cfg(test)]
     Moving {
         source: u16,
         destination: u16,
@@ -1692,13 +1659,6 @@ pub(crate) struct StartedRouteMigration {
     pub(crate) destination: u16,
     pub(crate) source_phase: PublicationPhase,
     cell: Arc<ArrivalCell>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteMigrationAbandonment {
-    RestoredSource,
-    AlreadySettled,
-    Inconclusive,
 }
 
 /// A declined route movement, activation, or restoration.
@@ -1903,22 +1863,41 @@ impl GenerationCellClaim {
         self.home = Some(u16::try_from(home).expect("a prepared route has a bounded home"));
     }
 
-    pub(crate) fn matches_route(&self, route: &ResolvedRoute) -> bool {
-        let home = match route.phase {
-            ResolvedRoutePhase::PendingSpawn { home } | ResolvedRoutePhase::Active { home } => {
-                Some(home)
-            }
-            ResolvedRoutePhase::Moving { .. } => return false,
-        };
-        Arc::ptr_eq(&self.cell, &route.cell)
-            && self.cell.generation == route.generation
-            && self.epoch == route.epoch
-            && self.home == home
-    }
-
     pub(crate) fn restamp(&mut self, epoch: RouteEpoch, home: usize) {
         self.epoch = epoch;
         self.home = Some(u16::try_from(home).expect("a prepared route has a bounded home"));
+    }
+
+    #[cfg(feature = "test-observability")]
+    pub(crate) fn exhaust_route_epoch_for_test(&mut self) {
+        let owner = self
+            .cell
+            .owner
+            .upgrade()
+            .expect("an observed owner claim retains its directory");
+        let guard = owner.shards[shard_of_key(self.cell.key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&self.cell.key)
+            .and_then(PublicationEntry::live)
+            .expect("an observed owner claim retains its published generation");
+        assert!(Arc::ptr_eq(cell, &self.cell));
+        let mut state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = self
+            .cell
+            .decode(&state)
+            .expect("the observed generation has a valid arrival state");
+        assert_eq!(decoded.epoch, self.epoch);
+        assert_eq!(decoded.home, self.home);
+        assert!(PublicationPhase::from_arrival(decoded.phase).is_some());
+        state.control = state.control.with_epoch(RouteEpoch(u32::MAX));
+        self.epoch = RouteEpoch(u32::MAX);
     }
 }
 
@@ -2323,6 +2302,7 @@ impl LiveSet {
         self.publication.resolve_route(pid)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_route_migration(
         &self,
         pid: &Pid,
@@ -2361,14 +2341,6 @@ impl LiveSet {
     ) -> Result<PreparedRouteMigrationRestoration<'_>, PidMigrationError> {
         self.publication
             .prepare_route_migration_restoration(pid, migration)
-    }
-
-    pub(crate) fn abandon_route_migration(
-        &self,
-        pid: &Pid,
-        migration: &StartedRouteMigration,
-    ) -> RouteMigrationAbandonment {
-        self.publication.abandon_route_migration(pid, migration)
     }
 
     pub(crate) fn prepare_initial_route(

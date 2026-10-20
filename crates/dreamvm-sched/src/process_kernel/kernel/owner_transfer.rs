@@ -23,6 +23,40 @@ impl ProcessKernel {
             return Ok(false);
         }
         if self
+            .with_resident(&pid, |process| {
+                process
+                    .generation_claim()
+                    .expect("a published migration source retains its claim")
+                    .route_epoch()
+                    .get()
+                    == u32::MAX
+            })
+            .ok_or(())?
+        {
+            // Exhaustion seals Closing. Select the existing terminal while
+            // its complete body is still seated so ordinary owner-exit
+            // cleanup can publish Dead and release its admission.
+            match self.select_resident_exit(&pid, ExitReason::SystemLimit) {
+                Ok(ResidentTerminalStart::Ready(selected)) => {
+                    self.finish_selected_resident_terminal(selected);
+                }
+                Ok(ResidentTerminalStart::Prepared(prepared)) => {
+                    self.finish_prepared_selected_resident_terminal(prepared);
+                }
+                Ok(ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing) => {}
+                Err(
+                    ResidentTerminalPrepareError::CleanupAllocation
+                    | ResidentTerminalPrepareError::Resident(
+                        ResidentSeatError::Allocation | ResidentSeatError::RecoveryPending,
+                    ),
+                ) => return Err(()),
+                Err(error) => {
+                    panic!("exhausted migration source lost terminal authority: {error:?}")
+                }
+            }
+            return Ok(true);
+        }
+        if self
             .with_resident(
                 &pid,
                 dreamvm_process::Process::has_selected_receive_trace_holder,
@@ -131,7 +165,12 @@ impl ProcessKernel {
                 fence.take().expect("the original fence is admitted once"),
             ) {
                 Ok(migration) => migration,
-                Err((_error, retained)) => {
+                Err((error, retained)) => {
+                    assert_ne!(
+                        error,
+                        dreamvm_process::PidMigrationError::RouteEpochExhausted,
+                        "the seated source claim is checked before withdrawal"
+                    );
                     fence = Some(retained);
                     return false;
                 }

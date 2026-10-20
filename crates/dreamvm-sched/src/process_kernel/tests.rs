@@ -24,6 +24,24 @@ use super::*;
 #[cfg(not(feature = "beam"))]
 use super::owner_exit::PreparedResidentTerminal;
 
+#[cfg(feature = "beam")]
+fn drive_original_terminal(scheduler: &mut crate::Scheduler) {
+    if let Some(due) = scheduler.kernel.pending_owner_exit_retry_deadline() {
+        match scheduler.kernel.drive_due_pending_owner_exit(due) {
+            Some(
+                PendingSelectedOwnerExitDrive::Prepared(terminal)
+                | PendingSelectedOwnerExitDrive::Contained(terminal),
+            ) => {
+                let _ = scheduler.finish_prepared_selected_process_immediately(terminal);
+            }
+            Some(
+                PendingSelectedOwnerExitDrive::Deferred | PendingSelectedOwnerExitDrive::Reparked,
+            )
+            | None => {}
+        }
+    }
+}
+
 /// This is a custody control: the peer owns actual routed frames but does
 /// not execute a driver. The CLI oracle separately executes file output.
 #[cfg(feature = "beam")]
@@ -33,23 +51,6 @@ fn committed_name_trace_suffix_survives_original_caller_exit() {
         PendingResidentMaterialization as Purpose, PendingResidentNameRegistry as Name,
         PendingResidentNameRegistryTrace as Event,
     };
-    fn drive_original_terminal(scheduler: &mut crate::Scheduler) {
-        if let Some(due) = scheduler.kernel.pending_owner_exit_retry_deadline() {
-            match scheduler.kernel.drive_due_pending_owner_exit(due) {
-                Some(
-                    PendingSelectedOwnerExitDrive::Prepared(terminal)
-                    | PendingSelectedOwnerExitDrive::Contained(terminal),
-                ) => {
-                    let _ = scheduler.finish_prepared_selected_process_immediately(terminal);
-                }
-                Some(
-                    PendingSelectedOwnerExitDrive::Deferred
-                    | PendingSelectedOwnerExitDrive::Reparked,
-                )
-                | None => {}
-            }
-        }
-    }
     let mut bifs = dreamvm_bif_erlang::BifTable::new();
     bifs.extend_process_bif_resolver();
     let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -1411,6 +1412,98 @@ impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
     }
 }
 
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
+fn exhausted_owner_route_selects_terminal_before_withdrawal() {
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let primary = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+    let mut schedulers = crate::SchedulerSet::build_with_online(primary, 2, 2).into_schedulers();
+    let scheduler = &mut schedulers[1];
+    let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .unwrap();
+    let portable =
+        dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = scheduler
+        .activate_portable_module(Arc::new(portable))
+        .unwrap();
+    let pid = scheduler.spawn_activated_module(
+        module,
+        crate::EntryPoint {
+            function: scheduler.atom_table().intern("receive_two").unwrap(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    assert!(
+        (0..32).any(
+            |_| matches!(scheduler.run_one(), crate::RunResult::Waiting(ref seen) if seen == &pid)
+        ),
+        "the real BEAM receiver parks before its bound transfer"
+    );
+    let peer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+    assert!(
+        scheduler
+            .kernel
+            .with_resident_ops(|ops| ops.link(&pid, &peer))
+    );
+    let directory = scheduler.kernel.state.pid_directory_handle();
+    let admitted = directory.lifecycle_observation().admitted_processes();
+    scheduler
+        .kernel
+        .residents
+        .exhaust_route_epoch_for_test(&pid);
+    scheduler
+        .kernel
+        .with_resident_mut(&pid, |process| process.set_scheduler_binding(1))
+        .expect("the receiver remains resident");
+    assert_eq!(
+        scheduler
+            .kernel
+            .residents
+            .binding_migration_destination(&pid)
+            .unwrap(),
+        Some(0)
+    );
+    scheduler
+        .kernel
+        .migration_home
+        .as_mut()
+        .expect("a scheduler set installs owner-transfer custody")
+        .binding_nominations
+        .push_back(pid.clone());
+    let environment = scheduler.arc_environment();
+    scheduler
+        .kernel
+        .service_offline_owner_transfers(true, &environment.halt_cell);
+    assert!(
+        scheduler
+            .kernel
+            .migration_home
+            .as_ref()
+            .unwrap()
+            .source
+            .is_none(),
+        "exhaustion cannot withdraw a body into a migration placeholder"
+    );
+    for _ in 0..64 {
+        if !scheduler.kernel.contains_resident(&pid) {
+            break;
+        }
+        drive_original_terminal(scheduler);
+    }
+    assert!(!scheduler.kernel.contains_resident(&pid));
+    assert_eq!(
+        directory.lifecycle_observation().admitted_processes(),
+        admitted - 1,
+        "the original terminal releases the exact +P admission"
+    );
+    assert!(directory.resolve_route(&pid).is_err());
+    assert!(scheduler.kernel.contains_resident(&peer));
+}
+
 #[cfg(feature = "beam")]
 #[test]
 fn receive_trace_batch_settles_before_bound_owner_migration() {
@@ -1522,11 +1615,6 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
             .binding_migration_destination(&receiver)
             .is_err()
     );
-    let route = kernel
-        .state
-        .pid_directory_handle()
-        .resolve_route(&receiver)
-        .unwrap();
     assert!(kernel.residents.withdraw_migration(&receiver).is_err());
 
     // Evacuation must retain the original local service frontier even

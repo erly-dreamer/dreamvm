@@ -13164,7 +13164,6 @@ mod tests {
         let mut schedulers =
             SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2).into_schedulers();
         let sched = &mut schedulers[0];
-        let directory = sched.kernel.state().pid_directory_handle();
         let original = spawn_waiting_dist_beam(sched);
         let replacement = spawn_waiting_dist_beam(sched);
         sched
@@ -13172,7 +13171,6 @@ mod tests {
                 residents.register_name(name.clone(), original.clone())
             })
             .unwrap();
-        let route = directory.resolve_route(&original).unwrap();
         let (source, body) = sched.kernel.residents.withdraw_migration(&original).unwrap();
         sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "retry_service".to_string(),

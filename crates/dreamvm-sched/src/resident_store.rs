@@ -5356,6 +5356,24 @@ impl ResidentStore {
         }
     }
 
+    #[cfg(all(test, feature = "test-observability"))]
+    pub(crate) fn exhaust_route_epoch_for_test(&mut self, pid: &Pid) {
+        let address = self
+            .observe(pid)
+            .expect("the paused fixture has local resident authority")
+            .expect("the paused fixture retains its exact resident");
+        let slot = &mut self.arena[address.slot.index()];
+        let process = &mut slot.body.as_mut().expect("the seat owns its body").process;
+        assert_eq!(&process.pid, pid);
+        let claim = process
+            .generation_claim_mut()
+            .expect("the seated process owns its live generation");
+        assert_eq!(claim.generation(), address.directory);
+        assert_eq!(Some(claim.route_epoch()), address.route);
+        claim.exhaust_route_epoch_for_test();
+        slot.route_epoch = Some(claim.route_epoch());
+    }
+
     fn current_address(&self, slot_id: SlotId) -> Result<ResidentAddress, ResidentSeatError> {
         #[cfg(test)]
         self.dequeue_validation_visits
@@ -5435,13 +5453,12 @@ impl ResidentStore {
         else {
             return Ok(None);
         };
-        self.writable_address_by_resident_key_with_runtime(key, runtime_owner)
+        self.writable_address_by_resident_key(key)
     }
 
-    fn writable_address_by_resident_key_with_runtime(
+    fn writable_address_by_resident_key(
         &self,
         key: ResidentKey,
-        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
@@ -13583,7 +13600,7 @@ mod tests {
             .with_resident_mut(&moving, |process| process.set_scheduler_binding(2))
             .unwrap();
         let (neighbor, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let directory = route_fixture_residents(&mut fixture);
+        route_fixture_residents(&mut fixture);
         assert_eq!(
             fixture.store.migration_candidate().unwrap(),
             Some(neighbor.clone())
@@ -13595,13 +13612,13 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        let route = directory.resolve_route(&moving).unwrap();
         let original = fixture.store.observe(&moving).unwrap().unwrap();
         let (source, body) = fixture.store.withdraw_migration(&moving).unwrap();
         fixture
             .store
             .abort_prepared_migration(source, body)
             .unwrap_or_else(|_| panic!("unpublished movement retains its exact source"));
+        fixture.store.audit_directory_mirror();
         assert_eq!(fixture.store.observe(&moving).unwrap(), Some(original));
         assert_eq!(
             fixture
@@ -13753,6 +13770,7 @@ mod tests {
             .store
             .finish_installed_arrival_claim(restored, &mut migration)
             .unwrap();
+        fixture.store.audit_directory_mirror();
         assert_eq!(restored.slot, address.slot);
         assert_eq!(
             &**fixture.store.arena[restored.slot.index()]
@@ -13768,6 +13786,43 @@ mod tests {
         let lease = fixture.store.dequeue().unwrap().unwrap();
         assert_eq!(lease.process().pid, moving);
         lease.finish_parked();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn unpaired_movement_guard_keeps_surviving_flight_claim_fail_closed() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let directory = route_fixture_residents(&mut fixture);
+        let ingress = directory
+            .resolve_route(&pid)
+            .unwrap()
+            .open_arrival_ingress()
+            .unwrap();
+        let fence = ingress.prepare_owner_transfer(None).unwrap();
+        let (source, mut body) = fixture.store.withdraw_migration(&pid).unwrap();
+        let original = body.process.generation_claim().unwrap().route_epoch();
+        let migration = directory
+            .begin_owner_migration(body.process.generation_claim_mut().unwrap(), &pid, 1, fence)
+            .unwrap_or_else(|_| panic!("the exact flight begins movement"));
+        let advanced = body.process.generation_claim().unwrap().route_epoch();
+        assert_ne!(advanced, original);
+        drop(migration);
+
+        assert_eq!(
+            body.process.generation_claim().unwrap().route_epoch(),
+            advanced,
+            "dropping a separate guard cannot take the body's unique claim"
+        );
+        assert_eq!(body.process.generation_claim().unwrap().home(), Some(0));
+        assert!(fixture.store.observe(&pid).unwrap().is_none());
+        assert_eq!(
+            directory.resolve_route(&pid).unwrap_err(),
+            PidMigrationError::NotActive,
+            "an ownerless Active route would admit cross-owner effects"
+        );
+        assert!(fixture.store.migration_origin(&source).is_ok());
+        fixture.store.audit_directory_mirror();
     }
 
     #[cfg(feature = "beam")]
@@ -13840,6 +13895,7 @@ mod tests {
         target
             .finish_installed_arrival_claim(address, &mut migration)
             .unwrap();
+        target.audit_directory_mirror();
         target.commit_prepared_pending(target_retry);
         target.commit_prepared_pending(target_trap);
         assert_eq!(
@@ -13854,6 +13910,8 @@ mod tests {
             .store
             .commit_migration(source, ack)
             .unwrap_or_else(|_| panic!("actual target installation retires the placeholder"));
+        fixture.store.audit_directory_mirror();
+        target.audit_directory_mirror();
         assert!(fixture.store.observe(&moving).unwrap().is_none());
         assert!(fixture.store.dequeue().unwrap().is_none());
         let address = target.observe(&moving).unwrap().unwrap();

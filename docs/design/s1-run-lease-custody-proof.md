@@ -135,9 +135,7 @@ to change for the invariants to hold.
 /// Minted once, when the directory publishes the generation for its first
 /// seated owner. Not `Clone`. `Send`, so owner transfer can carry it.
 pub struct ResidentGenerationClaim {
-    cell: Arc<ArrivalCell>,   // private type; pins the generation's cell
-    home: u16,
-    epoch: RouteEpoch,
+    cell: GenerationCellClaim, // private cell pin plus home and epoch
 }
 ```
 
@@ -145,31 +143,43 @@ pub struct ResidentGenerationClaim {
   (`PreparedProcessPublication::publish`, `live_set.rs:1868` to `:1913`, and the
   `PidDirectory` wrappers). Pending-spawn activation and assembly route
   seeding take `&mut ResidentGenerationClaim`.
-- **Consume.** `ResidentGenerationClaim::close(self, lifecycle) ->
-  ResidentCloseClaim` and `close_for_vm_halt(self)` replace the pid-keyed
-  `claim_resident_close*` and `begin_close_for_vm_halt`.
-  `begin_owner_migration(self, destination, fence) -> PidMigration` replaces
-  the `ResolvedPidRoute` argument; destination installation returns a new
-  claim at `epoch + 1`, and abandonment returns the original.
-- **Read.** `home()`, `epoch()`, `generation()` are plain fields: only the
-  holder changes them. `has_staged_arrival()` reads the cell's ingress
-  without revalidating the phase.
-- **Delete.** `claim_resident_close`, `claim_resident_close_with_lifecycle`,
-  `claim_resident_close_for_vm_halt`, `begin_close_for_vm_halt`, and the
-  test-only pid-keyed `begin_close` go. Tests mint a claim through the same
-  publication path.
+- **Close.** `PidDirectory::claim_resident_close(claim, pid)` and its admitted
+  or VM-halt variants consume the exact claim and return a
+  `ResidentCloseClaim`. The pid qualifies the claim's immutable cell identity;
+  it cannot select another generation.
+- **Move.** `begin_owner_migration(&mut claim, pid, destination, fence)`
+  replaces the fresh `ResolvedPidRoute` argument. The claim stays inside the
+  whole resident flight, and the source or destination restamps it in place.
+- **Read.** `home()`, `route_epoch()`, and `generation()` read the held claim;
+  only its owner changes home and epoch. `has_staged_arrival()` reads its
+  ingress without a route lookup.
+- **Delete.** Production pid-only close, halt-close, and movement mutation
+  entry points go. Observation-only directory entry points do not grant
+  resident authority.
 
 Density: one `Arc` pointer plus 4 bytes per resident body. The directory entry
 already retains the cell, so this adds a strong count, not an allocation.
 
 ### The body owns the claim; the lease owns the body (dreamvm-sched)
 
-`ResidentBodyContents` gains `generation: ResidentGenerationClaim`. Every place
-that holds a body (arena slot, `RunLease`, `PeerWithdrawal`, `CloseTransaction`,
-`FlightOwner`, recovery) therefore holds exactly one claim. `RunLease::route`
+`Process` holds the optional live claim while seated; a prepared terminal
+instead holds its `ResidentCloseClaim`. Every place that holds a body (arena
+slot, `RunLease`, peer withdrawal, flight owner, recovery) therefore holds
+its exact live or closing authority. `RunLease::route`
 (the retained `ResolvedPidRoute`) is deleted; the claim answers
 `has_current_staged_arrival` (`process_kernel.rs:1698`,
 `run_loop/mod.rs:6286`).
+
+During owner transfer, `ResidentBodyOwnerTransfer` keeps the claim inside its
+whole flight. `begin_owner_migration` borrows that claim and restamps its
+source epoch after the directory enters `Moving`. The destination installs
+the original body before restamping the same claim's home at activation;
+refusal returns the joined flight and movement guard for source restoration.
+The guard's standalone `Drop` leaves `Moving` fail-closed because it cannot
+reseat a claim still held by a separate surviving flight. Queue closure,
+refusal, and halt drain all retain joined custody and use explicit restore or
+terminal retirement. An exhausted source epoch selects ordinary
+`system_limit` owner exit while the body is still seated, before withdrawal.
 
 - **Acquisition.** `dequeue`, `lease`, `lease_pid`, `lease_exact`: index,
   slot generation, membership and gap (local), then extraction. The body's
@@ -181,21 +191,21 @@ that holds a body (arena slot, `RunLease`, `PeerWithdrawal`, `CloseTransaction`,
   becomes `debug_assert_local()`. Restore and finish keep their fallible
   local prevalidation of neighbours and allocation (ADR 0043's
   prevalidate-then-commit law) and drop the directory read.
-- **Close.** `RunLease::begin_close(self, lifecycle)` takes the claim out of
-  the body and calls `claim.close(lifecycle)`. The process-layer close paths
-  receive the claim through `ResidentOwner`:
+- **Close.** A selected owner exit borrows `ProcessState` and its current
+  `Process` together through `ResidentOwner`:
 
   ```rust
-  /// The current resident's generation claim, for its own terminal.
-  fn take_current_generation_claim(&mut self, pid: &Pid) -> Option<ResidentGenerationClaim>;
+  fn with_resident_and_state_mut<R>(
+      &mut self,
+      pid: &Pid,
+      visit: impl FnOnce(&mut ProcessState, &mut Process) -> R,
+  ) -> Option<R>;
   ```
 
-  sched implements it only for `ResidentAccess::Current` and only for the
-  current pid, so `prepare_selected_resident_close` and
-  `remove_process_halted` can close only the current resident. A non-current
-  close becomes a `None` and an `expect` failure in tests rather than a silent
-  directory transition. The table backend keeps each `StoredProcess` claim
-  beside it.
+  `prepare_selected_resident_close` completes fallible alias detachment
+  preparation first, then takes the claim from that same process under the
+  held alias lock. Sched implements the callback only for the current
+  resident. The table backend uses the same `Process` claim slot.
 - **Peers.** `writable_address`, `PeerWithdrawal`, `PeerPairWithdrawal`, and
   `read_peer_body` use the index and slot only. The withdrawal still flips
   membership to `Leased` and restores or republishes exactly one token, so
@@ -232,8 +242,8 @@ that holds a body (arena slot, `RunLease`, `PeerWithdrawal`, `CloseTransaction`,
   is in the body.
 - Peers are bodies too, so a peer borrow carries the peer's claim.
 - The claim is not `Clone`, cannot be minted outside publication, and is
-  consumed by close and movement. A test can still fabricate a scenario only
-  by going through publication.
+  consumed by close or borrowed by movement. A test can still fabricate a
+  scenario only by going through publication.
 
 ## 4. Failure modes
 
@@ -249,7 +259,7 @@ that holds a body (arena slot, `RunLease`, `PeerWithdrawal`, `CloseTransaction`,
 | Trace from another thread | Trace changes arrive as `publish_selected_trace_change` signals and VM-global epochs. Neither touches the directory row. |
 | `process_info` from another thread | An introspection request signal (`admit_next_selected_introspect`); the owner answers under its lease. ADR 0043 already places `ProcessSummary` under `RunLease`. |
 | VM halt | The halt walk leases each resident and closes it through its claim. |
-| Offline evacuation or binding transfer | The claim moves with the body through `FlightOwner`; destination installation mints the next-epoch claim before execution. A non-leased resident is required, as today (I2). |
+| Offline evacuation or binding transfer | The claim moves with the body through `FlightOwner`; movement restamps the unique claim's epoch, and destination installation restamps its home before execution. A non-leased resident is required, as today (I2). |
 | Panic inside a projection or peer visit | `RunLease::drop` restores the body (with its claim) as `RecoveryPending`; `PeerWithdrawal::drop` restores the peer body. Conservation: claims seated equals generations live. |
 | Scheduler teardown | Store retirement consumes each body's claim through the ordinary close; `ProcessTable::drop` does the same for table-backend residents. |
 | Identity domain terminalization | Excluded while the store retains a runtime owner (I7). A production store without one is a construction error. |
@@ -295,7 +305,9 @@ Each item names what a missed revalidation would look like.
    assert claim conservation (live generations equals seated claims) and a
    clean `RecoveryPending` restore. Allocation failure during close
    preparation restores the claim to the body. Migration destination refusal
-   returns the original claim.
+   returns the original flight with its restamped claim and guard for explicit
+   source restoration. An isolated guard drop leaves the route `Moving` while
+   the surviving flight still owns its claim.
 6. **Concurrency.** The real implementation thread test
    `resident_claim_observes_remote_first_ingress_install_and_staging` in
    `dreamvm-process` retains the unique claim on its owner thread while
@@ -310,7 +322,7 @@ Each item names what a missed revalidation would look like.
    A stress test with
    three schedulers sending, monitoring, killing, and calling
    `process_info` on a busy resident while it runs.
-7. **Differential (ADR 0008, pinned OTP 29.0.1).** Existing corpus plus:
+7. **Differential (ADR 0008, pinned OTP 29.0.5).** Existing corpus plus:
    ring and gen_server output; selective receive past junk; link, monitor,
    and exit storms within and across schedulers at +S2 and +S4;
    `exit(Pid, kill)` from another scheduler into a yielding loop;

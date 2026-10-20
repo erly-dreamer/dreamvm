@@ -17,8 +17,6 @@ use dreamvm_term::{Pid, VmIdentityDomain};
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
 use crate::live_set::LifecycleObservation;
-#[cfg(feature = "test-observability")]
-use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
     ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim, PreparedInitialRoute,
     PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
@@ -78,6 +76,13 @@ impl ResidentGenerationClaim {
     #[doc(hidden)]
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
         self.cell.open_arrival_ingress()
+    }
+
+    /// Exhaust this paused fixture's exact cell and held claim together.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn exhaust_route_epoch_for_test(&mut self) {
+        self.cell.exhaust_route_epoch_for_test();
     }
 }
 use crate::pid_gen::{PidAllocationError, PidGenerator};
@@ -555,17 +560,16 @@ impl PidDirectory {
             Ok((pid, _resolved)) if pid.local_parts(&self.identity_domain).is_none() => {
                 Err(PidMigrationError::ForeignPid)
             }
-            Ok((pid, resolved)) => {
-                self.live_set
-                    .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
-                    .map(|migration| PidMigration {
-                        owner: Arc::clone(self),
-                        pid,
-                        migration,
-                        active: true,
-                        fence: fence.take(),
-                    })
-            }
+            Ok((pid, resolved)) => self
+                .live_set
+                .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
+                .map(|migration| PidMigration {
+                    owner: Arc::clone(self),
+                    pid,
+                    migration,
+                    active: true,
+                    fence: fence.take(),
+                }),
         };
 
         #[cfg(feature = "test-observability")]
@@ -906,6 +910,7 @@ impl ResolvedPidRoute {
             ResolvedRoutePhase::Active { home } => ResolvedPidRouteState::Active {
                 home: usize::from(home),
             },
+            #[cfg(test)]
             ResolvedRoutePhase::Moving {
                 source,
                 destination,
@@ -927,6 +932,7 @@ impl ResolvedPidRoute {
         }
     }
 
+    #[cfg(test)]
     fn into_route(self) -> Result<(Pid, ResolvedRoute), PidMigrationError> {
         let phase = match self.state {
             ResolvedPidRouteState::PendingSpawn { home } => ResolvedRoutePhase::PendingSpawn {
@@ -1209,9 +1215,7 @@ impl Drop for PidMigration {
         // normal refusal and shutdown paths carry the flight and restore it
         // explicitly before releasing their original source placeholder.
         #[cfg(feature = "test-observability")]
-        self.owner
-            .migration_counters
-            .record_abandonment(RouteMigrationAbandonment::Inconclusive);
+        self.owner.migration_counters.record_abandonment();
     }
 }
 
@@ -1336,9 +1340,6 @@ struct PidMigrationCounters {
     destination_activations: std::sync::atomic::AtomicU64,
     source_restorations: std::sync::atomic::AtomicU64,
     abandonments: std::sync::atomic::AtomicU64,
-    abandonment_source_restorations: std::sync::atomic::AtomicU64,
-    abandonment_already_settled: std::sync::atomic::AtomicU64,
-    abandonment_inconclusive: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "test-observability")]
@@ -1363,20 +1364,9 @@ impl PidMigrationCounters {
         self.increment(&self.source_restorations);
     }
 
-    fn record_abandonment(&self, abandonment: RouteMigrationAbandonment) {
+    fn record_abandonment(&self) {
         self.increment(&self.abandonments);
-        match abandonment {
-            RouteMigrationAbandonment::RestoredSource => {
-                self.increment(&self.abandonment_source_restorations);
-            }
-            RouteMigrationAbandonment::AlreadySettled => {
-                self.increment(&self.abandonment_already_settled);
-            }
-            RouteMigrationAbandonment::Inconclusive => {
-                self.increment(&self.abandonment_inconclusive);
-                self.mark_inconclusive();
-            }
-        }
+        self.mark_inconclusive();
     }
 
     fn mark_inconclusive(&self) {
@@ -1416,11 +1406,6 @@ impl PidMigrationCounters {
             destination_activations: self.destination_activations.load(Ordering::Relaxed),
             source_restorations: self.source_restorations.load(Ordering::Relaxed),
             abandonments: self.abandonments.load(Ordering::Relaxed),
-            abandonment_source_restorations: self
-                .abandonment_source_restorations
-                .load(Ordering::Relaxed),
-            abandonment_already_settled: self.abandonment_already_settled.load(Ordering::Relaxed),
-            abandonment_inconclusive: self.abandonment_inconclusive.load(Ordering::Relaxed),
         }
     }
 }
@@ -1438,9 +1423,6 @@ pub struct PidMigrationObservation {
     destination_activations: u64,
     source_restorations: u64,
     abandonments: u64,
-    abandonment_source_restorations: u64,
-    abandonment_already_settled: u64,
-    abandonment_inconclusive: u64,
 }
 
 #[cfg(feature = "test-observability")]
@@ -1462,15 +1444,6 @@ impl PidMigrationObservation {
     }
     pub const fn abandonments(self) -> u64 {
         self.abandonments
-    }
-    pub const fn abandonment_source_restorations(self) -> u64 {
-        self.abandonment_source_restorations
-    }
-    pub const fn abandonment_already_settled(self) -> u64 {
-        self.abandonment_already_settled
-    }
-    pub const fn abandonment_inconclusive(self) -> u64 {
-        self.abandonment_inconclusive
     }
     pub const fn is_saturated(self) -> bool {
         self.saturated
@@ -1509,22 +1482,7 @@ impl PidMigrationObservation {
         let Some(move_outcomes) = move_outcomes.checked_add(self.abandonments) else {
             return None;
         };
-        let Some(abandonment_outcomes) = self
-            .abandonment_source_restorations
-            .checked_add(self.abandonment_already_settled)
-        else {
-            return None;
-        };
-        let Some(abandonment_outcomes) =
-            abandonment_outcomes.checked_add(self.abandonment_inconclusive)
-        else {
-            return None;
-        };
-        Some(
-            self.attempts == attempt_outcomes
-                && self.begins == move_outcomes
-                && self.abandonments == abandonment_outcomes,
-        )
+        Some(self.attempts == attempt_outcomes && self.begins == move_outcomes)
     }
 }
 
@@ -2312,9 +2270,6 @@ mod tests {
         assert_eq!(counters.destination_activations(), 0);
         assert_eq!(counters.source_restorations(), 0);
         assert_eq!(counters.abandonments(), 1);
-        assert_eq!(counters.abandonment_source_restorations(), 0);
-        assert_eq!(counters.abandonment_already_settled(), 0);
-        assert_eq!(counters.abandonment_inconclusive(), 1);
         assert!(counters.is_inconclusive());
         assert_eq!(counters.begun_outcomes_conserve(), None);
         assert_eq!(counters.conservation_holds(), None);
@@ -2518,9 +2473,6 @@ mod tests {
         assert_eq!(counters.destination_activations(), 1);
         assert_eq!(counters.source_restorations(), 1);
         assert_eq!(counters.abandonments(), 1);
-        assert_eq!(counters.abandonment_source_restorations(), 0);
-        assert_eq!(counters.abandonment_already_settled(), 0);
-        assert_eq!(counters.abandonment_inconclusive(), 1);
         assert!(counters.is_inconclusive());
         assert_eq!(counters.begun_outcomes_conserve(), None);
         assert_eq!(counters.conservation_holds(), None);

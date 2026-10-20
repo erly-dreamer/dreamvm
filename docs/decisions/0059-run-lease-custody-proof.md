@@ -46,17 +46,29 @@ returns one move-only `ResidentGenerationClaim`. The claim is not `Clone`, is
 `Send` so owner transfer can carry it, and pins the generation's arrival
 cell. It is the owner's half of the directory row:
 
-- close, VM-halt close, and owner-granted transfer consume it;
+- close and VM-halt close consume it; owner-granted transfer borrows it while
+  the whole resident flight retains ownership;
 - pending-spawn activation and stopped-assembly route seeding borrow it
   mutably;
-- transfer installation returns the destination's claim for the next route
-  epoch, and abandonment returns the original;
-- no pid-keyed close, halt close, or movement entry point remains.
+- movement restamps that same claim to the next route epoch while the source
+  still owns the flight; destination installation or explicit source
+  restoration then restamps its home;
+- no pid-only close, halt close, or movement mutation entry point remains.
 
 The resident body owns the claim. Every holder of a body (arena slot,
 `RunLease`, peer withdrawal, close transaction, flight owner, recovery owner)
 therefore holds exactly one claim, and every directory lifecycle transition of
 a seated generation is reachable only through its body.
+
+Movement's queue offer and refusal carrier keep the complete flight together
+with its movement guard. Ordinary refusal, queue closure, and halt drain
+restore or retire that joined custody explicitly. An unpaired movement guard
+drop cannot restore a separate surviving body's claim; it leaves the route
+fail-closed in `Moving`. That drop is a framework-abandonment boundary, not a
+normal cancellation path. Route-epoch exhaustion is detected from the seated
+claim before withdrawal and selects the normal `system_limit` terminal, so
+the resident's relationships and admission are retired through its original
+owner. The directory's direct exhaustion refusal still seals `Closing`.
 
 ### Custody is proved once, at acquisition
 
@@ -119,7 +131,7 @@ The implementation lands with:
   effects can rely on an exclusively held, unre-proved process.
 - Each resident body grows by one pointer and a small epoch field. The cell
   was already retained by the directory entry.
-- `PidDirectory`'s pid-keyed close entry points and the lease's retained route
+- `PidDirectory`'s pid-only close entry points and the lease's retained route
   observation are deleted. Tests that closed a leased resident through the
   directory become compile-fail tests.
 - A future path that must change a seated generation's directory row has to
