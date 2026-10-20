@@ -607,14 +607,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(timer) = cleanup.timeout_ref.as_ref() {
             self.context.cancel_receive_timer_ref(timer);
         }
-        match demonitor {
+        let incident = match demonitor {
             PreparedSelectedMailboxAwaitDemonitor::Resident => {
                 let _ = ResidentCallbackContext::commit_selected_process_demonitor(
                     &mut self.context,
                     &caller,
                     Some(&cleanup.target),
                     &cleanup.monitor,
-                    true,
                 );
                 None
             }
@@ -631,7 +630,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &caller,
                     None,
                     &cleanup.monitor,
-                    true,
                 );
                 incident
             }
@@ -656,11 +654,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &caller,
                     None,
                     &cleanup.monitor,
-                    true,
                 );
                 incident
             }
-        }
+        };
+        self.process_mut()
+            .inbox
+            .remove_delivered_monitor_down(&cleanup.monitor);
+        self.process_mut().inbox.flush_down_signal(&cleanup.monitor);
+        incident
     }
 
     fn prepare_selected_mailbox_await_return(
@@ -804,6 +806,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Err(Rejection::Retry(request));
         }
 
+        let (flush, retirement) = match self.with_resident_ops(heap_scope, |residents| {
+            residents.prepare_exact_current_mailbox_await_monitor_flush(generation)
+        }) {
+            Ok(prepared) => prepared,
+            Err(()) => return Err(Rejection::Retry(request)),
+        };
+        task.interp
+            .retain_deferred_monitor_flush_retirement(retirement);
+
         let pending_trace = task.pending_mailbox_await_trace.take();
         let mut trace_delivery = None;
         let mut publication_incident = None;
@@ -865,9 +876,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             publication_incident = publication_incident.or(Some(incident));
         }
-        let cleanup = self.with_resident_ops(heap_scope, |residents| {
-            residents.commit_exact_current_selected_mailbox_await(generation)
-        });
+        let cleanup = task
+            .interp
+            .with_deferred_monitor_flush_retirement(|retirement| {
+                self.with_resident_ops(heap_scope, |residents| {
+                    residents.commit_exact_current_mailbox_await_monitor_flush(
+                        generation, flush, retirement,
+                    )
+                })
+            });
         let cleanup = cleanup.expect(
             "validated mailbox-await destination commits its exact generation after trace publication",
         );

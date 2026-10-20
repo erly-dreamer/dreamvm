@@ -103,11 +103,14 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn has_exact_current_delivered_monitor_down(&self, monitor_ref: &DreamRef) -> bool {
         self.read_current_process(|process| {
-            process.is_some_and(|process| process.inbox.has_delivered_monitor_down(monitor_ref))
+            process.is_some_and(|process| {
+                process.inbox.has_delivered_monitor_down(monitor_ref)
+                    || process.has_deferred_monitor_down(monitor_ref)
+            })
         })
     }
 
-    /// Remove one delivered monitor `DOWN` from the exact current resident.
+    /// Remove one materialized monitor `DOWN` from the exact current resident.
     ///
     /// The terminal is allocation-free and operates only on the inbox's
     /// private scalar DOWN identity. A wrong ref leaves every mailbox cursor,
@@ -292,7 +295,10 @@ impl<'a> ResidentOps<'a> {
                 .inbox
                 .current_resident_receive_candidate(receive.removal.generation)
                 .map_err(|_| ())?;
-            process.prepare_deferred_monitor_flushes_with_receive(references, Some(candidate))
+            process.prepare_deferred_monitor_flushes_with_receive(
+                references,
+                Some(crate::inbox::DeferredMonitorReceive::Fiber(candidate)),
+            )
         })
     }
 
@@ -317,6 +323,46 @@ impl<'a> ResidentOps<'a> {
                 .expect("the fused cancellation retains its original receive");
             commit_prepared_resident_receive_token_from(process, receive.removal, token);
             process.take_fiber_wake_timer()
+        })
+    }
+
+    /// Reserve the original selected await and all matching converted sources.
+    #[doc(hidden)]
+    pub fn prepare_exact_current_mailbox_await_monitor_flush(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<
+        (
+            crate::PreparedDeferredMonitorFlush,
+            crate::DeferredMonitorFlushRetirement,
+        ),
+        (),
+    > {
+        self.write_current_process(|process| {
+            process
+                .ok_or(())?
+                .prepare_selected_mailbox_await_monitor_flush(generation)
+        })
+    }
+
+    /// Commit the original await and deferred cancellation under one snapshot.
+    #[doc(hidden)]
+    pub fn commit_exact_current_mailbox_await_monitor_flush(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        flush: crate::PreparedDeferredMonitorFlush,
+        retirement: &mut crate::DeferredMonitorFlushRetirement,
+    ) -> Option<crate::SelectedMailboxAwaitCleanup> {
+        self.write_current_process(|process| {
+            let process = process.expect("the original selected await remains installed");
+            let (cleanup, token) = process.commit_selected_mailbox_await_terminal_with_flush(
+                generation,
+                Some((flush, retirement)),
+            )?;
+            if let Some((token, live_token)) = token {
+                commit_selected_mailbox_await_token(process, token, live_token, &cleanup.monitor);
+            }
+            Some(cleanup)
         })
     }
 

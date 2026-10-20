@@ -2559,6 +2559,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     }
                 }
+                let deferred_monitor_flush = match clock_relationship {
+                    Some(PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                        reference,
+                        flush: true,
+                    }) => Some(
+                        self.prepare_running_deferred_monitor_flush(
+                            task,
+                            std::slice::from_ref(reference),
+                        )
+                        .map_err(|()| ResidentStatelessBifFailure::TerminalInstall)?,
+                    ),
+                    _ => None,
+                };
                 let (terminal, retirement_incident) = match prepared_terminal {
                     PreparedDirectTerminal::ReturnArgument(index) => (
                         task.interp
@@ -2618,6 +2631,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         "direct-process-bif",
                     );
                     return Err(failure);
+                }
+                if let Some(flush) = deferred_monitor_flush {
+                    self.commit_running_deferred_monitor_flush(task, flush);
                 }
                 if let Some(process_flag) = process_flag {
                     if let PreparedSelectedProcessFlag::SaveCalls { depth, .. } = &process_flag
@@ -3613,8 +3629,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &observer,
                         None,
                         &reference,
-                        flush,
                     );
+                    if flush {
+                        self.process_mut()
+                            .inbox
+                            .remove_delivered_monitor_down(&reference);
+                        self.process_mut().inbox.flush_down_signal(&reference);
+                    }
                     *clock_retirement = Some(locator);
                 }
                 PreparedSelectedProcessBifRelationship::GroupLeader { operation, connect } => {

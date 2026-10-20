@@ -9430,9 +9430,56 @@ impl Process {
         Some(request)
     }
 
+    /// Freeze the original mailbox-await candidate and cancellation before
+    /// receive tracing, alias withdrawal, or timer/relationship mutation.
+    pub(crate) fn prepare_selected_mailbox_await_monitor_flush(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
+        let state = self
+            .rare_opt()
+            .and_then(|rare| rare.selected_mailbox_await.as_ref())
+            .ok_or(())?;
+        let SelectedMailboxAwaitState::SelectingTerminal { common, source } = state else {
+            return Err(());
+        };
+        if common.generation != generation {
+            return Err(());
+        }
+        let receive = match source {
+            SelectedMailboxAwaitSource::Message(message) => Some(
+                self.inbox
+                    .monitor_flush_mailbox_await_receive(
+                        &message.removal.as_ref().ok_or(())?.candidate,
+                    )
+                    .map_err(|_| ())?,
+            ),
+            SelectedMailboxAwaitSource::Rootless => None,
+        };
+        let reference = common.monitor.clone();
+        self.prepare_deferred_monitor_flushes_with_receive(
+            std::slice::from_ref(&reference),
+            receive,
+        )
+    }
+
     pub(crate) fn commit_selected_mailbox_await_terminal(
         &mut self,
         generation: core::num::NonZeroU64,
+    ) -> Option<(
+        SelectedMailboxAwaitCleanup,
+        Option<(ResidentInboxMsgToken, bool)>,
+    )> {
+        self.commit_selected_mailbox_await_terminal_with_flush(generation, None)
+    }
+
+    pub(crate) fn commit_selected_mailbox_await_terminal_with_flush(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        flush: Option<(
+            PreparedDeferredMonitorFlush,
+            &mut DeferredMonitorFlushRetirement,
+        )>,
     ) -> Option<(
         SelectedMailboxAwaitCleanup,
         Option<(ResidentInboxMsgToken, bool)>,
@@ -9448,6 +9495,9 @@ impl Process {
                 Some(SelectedMailboxAwaitState::SelectingTerminal { common, source });
             return None;
         }
+        let flushed_token = flush.map(|(prepared, retirement)| {
+            self.commit_deferred_monitor_flush_with_receive(prepared, retirement)
+        });
         let token = match &mut source {
             SelectedMailboxAwaitSource::Message(message) => {
                 let removal = message
@@ -9455,12 +9505,24 @@ impl Process {
                     .take()
                     .expect("one selected mailbox terminal removes its message once");
                 Some((
-                    self.inbox
-                        .commit_resident_mailbox_await_candidate(removal.candidate),
+                    match flushed_token {
+                        Some(token) => {
+                            token.expect("the fused terminal retains its original await candidate")
+                        }
+                        None => self
+                            .inbox
+                            .commit_resident_mailbox_await_candidate(removal.candidate),
+                    },
                     removal.live_token,
                 ))
             }
-            SelectedMailboxAwaitSource::Rootless => None,
+            SelectedMailboxAwaitSource::Rootless => {
+                assert!(
+                    flushed_token.flatten().is_none(),
+                    "a rootless await has no message removal"
+                );
+                None
+            }
         };
         Some((
             SelectedMailboxAwaitCleanup {
@@ -10282,6 +10344,17 @@ impl Process {
         self.rare_opt_mut()?.monitors_out.remove(monitor_ref)
     }
 
+    /// Read the original DOWN purpose while its payload remains deferred.
+    #[doc(hidden)]
+    pub fn has_deferred_monitor_down(&self, reference: &DreamRef) -> bool {
+        let builders = self.rare_opt().map(|rare| &rare.deferred_message_builders);
+        self.inbox.has_deferred_message_matching(|id| {
+            matches!(builders.and_then(|builders| builders.get(&id))
+                .and_then(|entry| entry.monitor_flush.as_ref()),
+                Some(DeferredMonitorMessagePurpose::Down(candidate)) if candidate == reference)
+        })
+    }
+
     /// Preadmit cancellation before any monitor or mailbox mutation.
     #[doc(hidden)]
     pub fn prepare_deferred_monitor_flush(
@@ -10305,7 +10378,7 @@ impl Process {
     pub(crate) fn prepare_deferred_monitor_flushes_with_receive(
         &mut self,
         monitor_refs: &[DreamRef],
-        receive: Option<crate::inbox::ResidentReceiveCandidate>,
+        receive: Option<crate::inbox::DeferredMonitorReceive>,
     ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
         // Allocate all selection state before reserving the original inbox.
         // One slot per supplied role avoids a second reference authority.

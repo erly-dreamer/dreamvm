@@ -19,13 +19,49 @@ pub struct DeferredMessagePublicationReservation {
     priority: bool,
 }
 
+/// The original selected receive participating in one monitor-flush terminal.
+/// Mailbox-await keeps its independent cursor semantics; fiber receive resets
+/// the bytecode cursors through its existing terminal.
+pub(crate) enum DeferredMonitorReceive {
+    Fiber(ResidentReceiveCandidate),
+    MailboxAwait(ResidentMailboxAwaitCandidate),
+}
+
+impl DeferredMonitorReceive {
+    fn ordinary_index(
+        &self,
+        inbox: &Inbox,
+    ) -> Result<Option<usize>, ResidentReceiveCandidateRejection> {
+        let (lane, index) = match self {
+            Self::Fiber(candidate) => {
+                inbox.validate_resident_receive_candidate(candidate)?;
+                (candidate.lane, candidate.index)
+            }
+            Self::MailboxAwait(candidate) => {
+                inbox.validate_resident_mailbox_await_candidate(candidate)?;
+                (candidate.lane, candidate.index)
+            }
+        };
+        Ok(matches!(lane, ResidentReceiveLane::Ordinary).then_some(index))
+    }
+
+    fn commit(self, inbox: &mut Inbox) -> ResidentInboxMsgToken {
+        match self {
+            Self::Fiber(candidate) => inbox.commit_resident_receive_candidate(candidate),
+            Self::MailboxAwait(candidate) => {
+                inbox.commit_resident_mailbox_await_candidate(candidate)
+            }
+        }
+    }
+}
+
 /// Exact original deferred slots reserved for one monitor flush.
 /// The receipt contains no message roots or source owners.
 pub(crate) struct PreparedDeferredMonitorFlush {
     reservation: InboxPublicationReservation,
     snapshot: InboxPublicationSnapshot,
     indices: Vec<usize>,
-    receive: Option<ResidentReceiveCandidate>,
+    receive: Option<DeferredMonitorReceive>,
 }
 
 impl PreparedDeferredMonitorFlush {
@@ -2563,16 +2599,41 @@ impl Inbox {
         self.entries.try_reserve(1).map_err(|_| ())
     }
 
+    pub(crate) fn monitor_flush_mailbox_await_receive(
+        &self,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<DeferredMonitorReceive, ResidentReceiveCandidateRejection> {
+        self.validate_resident_mailbox_await_candidate(candidate)?;
+        Ok(DeferredMonitorReceive::MailboxAwait(
+            ResidentMailboxAwaitCandidate {
+                lane: candidate.lane,
+                index: candidate.index,
+                generation: candidate.generation,
+            },
+        ))
+    }
+
+    /// Inspect original converted-message identities without projecting terms.
+    pub(crate) fn has_deferred_message_matching(
+        &self,
+        mut matches: impl FnMut(u64) -> bool,
+    ) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(entry, InboxEntry::Signal(signal)
+                if matches!(signal.as_ref(), Signal::DeferredMessage { id, publication: Some(_) }
+                    if matches(*id)))
+        })
+    }
+
     /// Reserve cancellation of original converted messages without reading
     /// payloads. Classification receives their existing builder IDs only.
     pub(crate) fn prepare_deferred_monitor_flush(
         &mut self,
         mut remove: impl FnMut(u64) -> bool,
-        receive: Option<ResidentReceiveCandidate>,
+        receive: Option<DeferredMonitorReceive>,
     ) -> Result<Option<PreparedDeferredMonitorFlush>, ()> {
         if let Some(candidate) = receive.as_ref() {
-            self.validate_resident_receive_candidate(candidate)
-                .map_err(|_| ())?;
+            candidate.ordinary_index(self).map_err(|_| ())?;
         }
         let mut indices = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
@@ -2623,9 +2684,9 @@ impl Inbox {
             .validate(self, prepared.snapshot, Some(prepared.snapshot))
             .expect("a monitor flush retains its exact original inbox");
         let ordinary_receive = prepared.receive.as_ref().and_then(|candidate| {
-            self.validate_resident_receive_candidate(candidate)
-                .expect("the fused receive retains its original coordinate");
-            matches!(candidate.lane, ResidentReceiveLane::Ordinary).then_some(candidate.index)
+            candidate
+                .ordinary_index(self)
+                .expect("the fused receive retains its original coordinate")
         });
         assert!(
             ordinary_receive.is_none_or(|index| !prepared.indices.contains(&index)),
@@ -2634,9 +2695,8 @@ impl Inbox {
         // Both proofs name the original snapshot. Consume the original receive
         // first, then adjust only ordinary coordinates of the same rewrite.
         // No re-selection, refreshed proof, or fallible admission follows it.
-        let token = prepared
-            .receive
-            .map(|candidate| self.commit_resident_receive_candidate(candidate));
+        let token = prepared.receive.map(|candidate| candidate.commit(self));
+        let removed_deferred = !prepared.indices.is_empty();
         for index in prepared.indices.into_iter().rev() {
             let index = if ordinary_receive.is_some_and(|removed| removed < index) {
                 index - 1
@@ -2659,8 +2719,10 @@ impl Inbox {
                 .expect("the original deferred marker owns one signal credit");
             retire(*id, signal);
         }
-        self.priority_save_ptr = 0;
-        self.save_ptr = 0;
+        if removed_deferred {
+            self.priority_save_ptr = 0;
+            self.save_ptr = 0;
+        }
         prepared.reservation.finish();
         self.debug_assert_signal_floor();
         token

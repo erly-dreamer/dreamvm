@@ -1435,6 +1435,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             },
             _ => None,
         };
+        let flush = if let Some((reference, options)) = demonitor
+            && options.flush
+        {
+            match self.prepare_running_deferred_monitor_flush(task, std::slice::from_ref(reference))
+            {
+                Ok(flush) => Some(flush),
+                Err(()) => return RunningResidentMaterialization::Retry(pending),
+            }
+        } else {
+            None
+        };
         let request = pending
             .request
             .take()
@@ -1449,6 +1460,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return RunningResidentMaterialization::Fatal(failure);
             }
         };
+        if let Some(flush) = flush {
+            self.commit_running_deferred_monitor_flush(task, flush);
+        }
         if let Some((reference, options)) = demonitor {
             self.process_mut()
                 .take_selected_port_monitor_origin(reference);
@@ -4422,6 +4436,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let word = task
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &atom)?;
+                let flush = if options.flush {
+                    Some(
+                        self.prepare_running_deferred_monitor_flush(
+                            task,
+                            std::slice::from_ref(&reference),
+                        )
+                        .map_err(|()| ResidentStatelessBifFailure::TerminalInstall)?,
+                    )
+                } else {
+                    None
+                };
                 let mut containment =
                     self.prepare_running_process_bif_postpublication_containment()?;
                 let prepared = match port_table.prepare_port_data_owned(&port, source) {
@@ -4809,6 +4834,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // target, origin, and tagged-mailbox removals are allocation
                 // free and therefore cannot strand a published partial effect.
                 task.interp.finish_direct_port_return_word(armed, word);
+                if let Some(flush) = flush {
+                    self.commit_running_deferred_monitor_flush(task, flush);
+                }
                 let pending_down = prepared.commit();
                 let _origin = self
                     .process_mut()

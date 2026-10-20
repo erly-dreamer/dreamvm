@@ -77,7 +77,6 @@ use publication::restore_prevalidated_send_trace;
 #[cfg(test)]
 use publication::restore_prevalidated_seq_trace_receive;
 mod publication;
-pub(crate) use publication::PreparedDeferredMonitorFlush;
 pub use publication::{
     DeferredMessagePublicationReservation, InboxMessageInsertionReservation,
     PreparedOwnerLocalAliasSignal, PreparedOwnerLocalDirectMessage,
@@ -93,6 +92,7 @@ pub use publication::{
     ResidentSignalPublicationPreparationError, ResidentStagedPublicationPreparationFailure,
     SchedulerResidentInboxPostcommitPublication,
 };
+pub(crate) use publication::{DeferredMonitorReceive, PreparedDeferredMonitorFlush};
 use publication::{InboxMessageCounts, InboxPublicationBrand, InboxPublicationIdentity};
 mod staged;
 use staged::StagedSignalKind;
