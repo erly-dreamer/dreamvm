@@ -739,7 +739,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         retirement: dreamvm_process::DeferredMonitorFlushRetirement,
     ) {
-        if retirement.is_empty() {
+        if !retirement.has_reserved_capacity() {
             return;
         }
         let mut cleanup = ResidentTraceRetirement::empty();
@@ -747,6 +747,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.retain_resident_code_mutation_retirement(
             ResidentCodeMutationRetirement::TraceCleanup(cleanup),
         );
+    }
+
+    /// Lend the actual preadmitted post-lease owner during cancellation.
+    /// Unwind leaves every withdrawn source seated in the original holder.
+    #[doc(hidden)]
+    pub fn with_deferred_monitor_flush_retirement<R>(
+        &mut self,
+        visit: impl FnOnce(&mut dreamvm_process::DeferredMonitorFlushRetirement) -> R,
+    ) -> R {
+        let Some(ResidentCodeMutationRetirement::TraceCleanup(cleanup)) =
+            self.gates.resident_code_mutation_retirement_mut().as_mut()
+        else {
+            panic!("monitor cancellation retains its original cleanup carrier")
+        };
+        visit(
+            cleanup
+                .deferred_monitor_messages
+                .as_mut()
+                .expect("monitor cancellation preadmits its original retirement seats"),
+        )
     }
 
     pub(crate) fn withdraw_selected_meta_callback(&mut self) {

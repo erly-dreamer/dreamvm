@@ -4077,7 +4077,6 @@ impl DeferredMonitorMessagePurpose {
 #[must_use = "a prepared monitor flush must commit or cancel"]
 pub struct PreparedDeferredMonitorFlush {
     inbox: Option<crate::inbox::PreparedDeferredMonitorFlush>,
-    retired: Vec<(DeferredMessageEntry, Box<Signal>)>,
 }
 
 /// Original removed builders and tokens, retained solely for post-lease Drop.
@@ -4090,8 +4089,8 @@ pub struct DeferredMonitorFlushRetirement {
 
 impl DeferredMonitorFlushRetirement {
     #[doc(hidden)]
-    pub fn is_empty(&self) -> bool {
-        self.retired.is_empty()
+    pub fn has_reserved_capacity(&self) -> bool {
+        self.retired.capacity() != 0
     }
 
     /// Retire original owners after the heap loan and process restore.
@@ -10280,7 +10279,7 @@ impl Process {
     pub fn prepare_deferred_monitor_flush(
         &mut self,
         monitor_ref: &DreamRef,
-    ) -> Result<PreparedDeferredMonitorFlush, ()> {
+    ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
         let builders = self
             .rare
             .as_deref()
@@ -10305,16 +10304,24 @@ impl Process {
         retired
             .try_reserve_exact(inbox.as_ref().map_or(0, |inbox| inbox.len()))
             .map_err(|_| ())?;
-        Ok(PreparedDeferredMonitorFlush { inbox, retired })
+        Ok((
+            PreparedDeferredMonitorFlush { inbox },
+            DeferredMonitorFlushRetirement { retired },
+        ))
     }
 
     /// Withdraw each exact original builder with its original signal token.
     #[doc(hidden)]
     pub fn commit_deferred_monitor_flush(
         &mut self,
-        mut prepared: PreparedDeferredMonitorFlush,
-    ) -> DeferredMonitorFlushRetirement {
+        prepared: PreparedDeferredMonitorFlush,
+        retirement: &mut DeferredMonitorFlushRetirement,
+    ) {
         if let Some(inbox) = prepared.inbox {
+            assert!(
+                retirement.retired.is_empty() && retirement.retired.capacity() >= inbox.len(),
+                "the original postlease carrier owns every preadmitted retirement seat"
+            );
             let builders = &mut self
                 .rare
                 .as_deref_mut()
@@ -10325,13 +10332,10 @@ impl Process {
                     let builder = builders
                         .remove(&id)
                         .expect("a reserved flush retains its original builder");
-                    prepared.retired.push((builder, signal));
+                    retirement.retired.push((builder, signal));
                 });
             // Inbox indices retire backwards; source Drop retains FIFO order.
-            prepared.retired.reverse();
-        }
-        DeferredMonitorFlushRetirement {
-            retired: prepared.retired,
+            retirement.retired.reverse();
         }
     }
 
