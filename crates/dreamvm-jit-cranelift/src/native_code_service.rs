@@ -5999,14 +5999,20 @@ mod tests {
                         break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
-                        assert!(expected.is_none(), "external caller raised {error:?}");
                         let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
                         else {
                             panic!("ordinary callee has an owned exception terminal: {error:?}");
                         };
                         let (_, _, reason, stacktrace) = exception.into_parts();
+                        let reason =
+                            dreamvm_etf::owned_to_etf(reason).expect("original exception reason");
+                        assert!(
+                            expected.is_none(),
+                            "external caller raised {reason:?}; counts={:?}",
+                            execution_word_invocation::observation::snapshot()
+                        );
                         assert_eq!(
-                            dreamvm_etf::owned_to_etf(reason).expect("original exception reason"),
+                            reason,
                             erly_etf::Term::Atom(erly_symbols::Atom::known(if unwind {
                                 "parked_caller"
                             } else {

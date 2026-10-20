@@ -1992,6 +1992,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
+ "dreamvm-trace",
  "erly-etf",
  "erly-symbols",
  "inventory",

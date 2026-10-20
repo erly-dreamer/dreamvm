@@ -677,8 +677,24 @@ impl SelectedNativeContinuation for Continuation {
         mut self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
-        // A retained Yield already owns preadmitted scratch and any external
-        // attachment. Cold preparation remains outside this lexical borrower.
+        // Each returned external caller consumed the prior attachment. Admit
+        // the next one before reopening the original executable loan.
+        let external_calls = self
+            .binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+            .is_some_and(|packet| packet.has_external_calls());
+        if external_calls && self.external.is_none() {
+            let Ok(prepared) = scope.prepare_external_caller(&self.request) else {
+                return SelectedNativeScopedRunResult::new(
+                    SelectedNativeOutcome::ContinueBytecode,
+                    Some(self),
+                );
+            };
+            self.external = Some(prepared);
+        }
         let result = {
             let Continuation {
                 request,
