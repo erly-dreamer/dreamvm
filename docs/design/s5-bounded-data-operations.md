@@ -697,6 +697,11 @@ forest. If that HAMT has retired and only the immutable Fragment pair array
 remains, the array is the current provider, including its already published
 flat loader order where present. Canonical semantic schedules do not become
 physical traversal order, and the encoder retains no retired HAMT graph.
+Ordinary encoding and size-only traversal stream the original cursor one
+pair at a time, keeping only the active key/value and nested frames. A paid
+pending bitmap entry survives a real trap without provider replay; its key
+and value complete before selecting another pair. Only deterministic encoding
+collects the complete pair bank.
 Only `deterministic` sorts retained raw pairs with the synchronous relation
 consumer, under the same fence rather than a resident map snapshot. Flat-map
 sort work is charged when OTP uses its real encoding context; the existing

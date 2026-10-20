@@ -45,6 +45,12 @@ pub(super) enum Frame {
         remaining: usize,
         bytes: bool,
     },
+    MapStream {
+        source: Value,
+        cursor: RegionSetEtfEncodeMapCursor,
+        remaining: usize,
+        pending: Option<((Value, Value), usize)>,
+    },
     MapCollect {
         source: Value,
         cursor: RegionSetEtfEncodeMapCursor,
@@ -87,6 +93,24 @@ fn push(stream: &mut SelectedEtfEncodeStream, event: Event) -> SelectedEtfEncode
 
 fn retry(advance: &SelectedEtfEncodeAdvance) -> bool {
     matches!(advance, SelectedEtfEncodeAdvance::Retry)
+}
+
+/// Size traversal retries an exhausted entry check; encoding retains the
+/// already consumed bitmap entry. Both callers preserve this exact receipt.
+fn pay_map_internal(internal: &mut usize, size_only: bool, units: &mut i64) -> bool {
+    while *internal > 0 {
+        *units -= 1;
+        if !size_only {
+            *internal -= 1;
+        }
+        if *units <= 0 {
+            return false;
+        }
+        if size_only {
+            *internal -= 1;
+        }
+    }
+    true
 }
 
 /// Advance one existing frame without installing anything in the process heap.
@@ -289,12 +313,63 @@ pub(super) fn advance(
                     if retry(&result) {
                         frames.push(Frame::Value(source));
                     } else {
-                        frames.push(Frame::MapCollect {
-                            source,
-                            cursor: RegionSetEtfEncodeMapCursor::default(),
-                            pairs: Vec::new(),
-                            count,
-                            pending: None,
+                        frames.push(if deterministic && !size_only {
+                            Frame::MapStream {
+            source,
+            mut cursor,
+            remaining,
+            pending,
+        } => {
+            let selected = match pending {
+                Some(selected) => Some(selected),
+                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
+                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+            };
+            if let Some((pair, mut internal)) = selected {
+                if remaining == 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                if !pay_map_internal(&mut internal, size_only, units) {
+                    frames.push(Frame::MapStream {
+                        source,
+                        cursor,
+                        remaining,
+                        pending: Some((pair, internal)),
+                    });
+                    return Ok(SelectedEtfEncodeAdvance::Trapped);
+                }
+                // The common pre-pop reserve admits these three seats before
+                // progress. LIFO visits the complete key, then its value,
+                // before selecting another pair from the original provider.
+                frames.push(Frame::MapStream { source, cursor, remaining: remaining - 1, pending: None });
+                frames.push(Frame::Value(pair.1));
+                frames.push(Frame::Value(pair.0));
+                Ok(SelectedEtfEncodeAdvance::Advanced)
+            } else {
+                if remaining != 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::MapStream { source, cursor, remaining, pending: None });
+                }
+                Ok(result)
+            }
+        }
+        Frame::MapCollect {
+                                source,
+                                cursor: RegionSetEtfEncodeMapCursor::default(),
+                                pairs: Vec::new(),
+                                count,
+                                pending: None,
+                            }
+                        } else {
+                            Frame::MapStream {
+                                source,
+                                cursor: RegionSetEtfEncodeMapCursor::default(),
+                                remaining: count,
+                                pending: None,
+                            }
                         });
                     }
                     return Ok(result);
@@ -597,24 +672,15 @@ pub(super) fn advance(
                     .map(|pair| (pair, cursor.take_internal_bitmap_work())),
             };
             if let Some((pair, mut internal)) = selected {
-                while internal > 0 {
-                    *units -= 1;
-                    if !size_only {
-                        internal -= 1;
-                    }
-                    if *units <= 0 {
-                        frames.push(Frame::MapCollect {
-                            source,
-                            cursor,
-                            pairs,
-                            count,
-                            pending: Some((pair, internal)),
-                        });
-                        return Ok(SelectedEtfEncodeAdvance::Trapped);
-                    }
-                    if size_only {
-                        internal -= 1;
-                    }
+                if !pay_map_internal(&mut internal, size_only, units) {
+                    frames.push(Frame::MapCollect {
+                        source,
+                        cursor,
+                        pairs,
+                        count,
+                        pending: Some((pair, internal)),
+                    });
+                    return Ok(SelectedEtfEncodeAdvance::Trapped);
                 }
                 pairs.push(pair);
                 frames.push(Frame::MapCollect {
@@ -628,7 +694,7 @@ pub(super) fn advance(
                 if pairs.len() != count {
                     return Err(YieldingResumeFailure::Projection);
                 }
-                if size_only || !deterministic || count == 0 {
+                if count == 0 {
                     frames.push(Frame::Map {
                         pairs,
                         next: 0,
@@ -777,3 +843,6 @@ pub(super) fn external_size(
         }
     }
 }
+
+#[cfg(test)]
+mod streaming_tests;

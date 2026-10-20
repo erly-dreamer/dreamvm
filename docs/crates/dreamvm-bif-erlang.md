@@ -1078,6 +1078,9 @@ original routes. A Fragment whose retained storage is a pair array emits
 that original array order, without reconstructing a retired HAMT. The
 `deterministic` option alone sorts map keys, including
 flat maps, and retains the pinned OTP sort work across real yields.
+Ordinary encoding and size traversal retain one active map pair and the
+original physical cursor per nesting level. They do not collect the complete
+pair bank required by deterministic sorting.
 Ordinary HAMT bytes follow the current runtime's physical key routes and are
 not a cross-runtime representation guarantee. Use `deterministic` when the
 encoded map representation must be independent of those routes.
