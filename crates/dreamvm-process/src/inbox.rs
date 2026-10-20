@@ -1897,16 +1897,7 @@ impl Inbox {
     pub(crate) fn commit_selected_exit_system_tasks(
         &mut self,
         expected: &[SelectedQueuedExitSystemTask],
-        retired_ids: &mut Vec<OwnedTerm>,
     ) {
-        let owned = expected
-            .iter()
-            .filter(|task| matches!(task.request_id, SelectedSystemTaskRequestId::Owned(_)))
-            .count();
-        assert!(
-            retired_ids.capacity().saturating_sub(retired_ids.len()) >= owned,
-            "selected exit preadmits every original owned queued identifier"
-        );
         let mut observed = 0usize;
         self.remove_signals_where(
             |signal| SelectedQueuedExitSystemTask::from_signal(signal).is_some(),
@@ -1918,12 +1909,6 @@ impl Inbox {
                     Some(&task),
                     "selected exit commits the exact queued system-task order"
                 );
-                let Signal::SystemTask { request_id, .. } = signal else {
-                    unreachable!()
-                };
-                if let crate::PendingSystemTaskRequestId::Owned(owned) = request_id {
-                    retired_ids.push(owned);
-                }
                 observed += 1;
             },
         );

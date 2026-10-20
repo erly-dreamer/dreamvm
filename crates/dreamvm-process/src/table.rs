@@ -5540,7 +5540,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             system_tasks.try_reserve_exact(queued_system_tasks.len())?;
             system_tasks.extend(queued_system_tasks.iter().map(|task| {
                 SelectedOwnerExitSystemTask {
-                    request_id: task.request_id.clone(),
+                    request_id: crate::inbox::SelectedSystemTaskRequestId::Resident(task.request_id),
                     requester: task.requester.clone(),
                     kind: task.kind.clone(),
                 }
@@ -6806,10 +6806,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
                 lifecycle.pending_introspect_count,
                 introspect_retirements,
             );
-            process.commit_selected_exit_system_tasks(
-                &lifecycle.queued_system_tasks,
-                system_task_id_retirements,
-            );
+            process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
             let observed_pending_gc = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_gc.len());

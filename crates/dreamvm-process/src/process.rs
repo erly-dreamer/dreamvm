@@ -6394,10 +6394,8 @@ impl Process {
     pub(crate) fn commit_selected_exit_system_tasks(
         &mut self,
         prepared: &[crate::inbox::SelectedQueuedExitSystemTask],
-        retired_ids: &mut Vec<OwnedTerm>,
     ) {
-        self.inbox
-            .commit_selected_exit_system_tasks(prepared, retired_ids);
+        self.inbox.commit_selected_exit_system_tasks(prepared);
     }
 
     /// Move the exact queued liveness requests into default-false replies.
