@@ -44,8 +44,8 @@ pub use integer_recursion_before_instruction::{
     IntegerRecursionBeforeInstructionRejection, IntegerRecursionBeforeInstructionSchema,
     IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit,
     IntegerRecursionStatepointOwnership, NativeIntegerParentWord,
-    OwnedIntegerRecursionParentRecords,
-    OwnedIntegerRecursionStatepoints, verify_integer_recursion_before_instruction_schema,
+    OwnedIntegerRecursionParentRecords, OwnedIntegerRecursionStatepoints,
+    verify_integer_recursion_before_instruction_schema,
 };
 mod integer_recursion_initialization;
 pub use integer_recursion_initialization::{

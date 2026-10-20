@@ -15,6 +15,13 @@ include startup and teardown. They qualify the combined source batch, without
 individual-change attribution, historical recovery or later monitor/demonitor
 evidence. RSS ranges overlap.
 
+The selected [resident binary reader](runs/resident-binary-reader-2026-10-20.md)
+reduces component CPU by 74% to 87% for the measured signed/little-endian,
+float and UTF-32 reads, and by 20% to 22% for UTF-8/16. Extended aligned
+unsigned controls have flat CPU with 1.23% more instructions; the arbitrary-width
+fallback costs 0.56% more CPU. This accepts a measured component tradeoff,
+without establishing parser throughput or historical recovery.
+
 The selected [scoped published-source consumers](runs/local-published-opener-2026-10-20.md)
 avoid repeated unrelated cold-directory scans. Extended small-owner tests use
 6% less child CPU for bounded map projection, 12% less for referenced byte size

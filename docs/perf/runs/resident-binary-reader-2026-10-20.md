@@ -97,8 +97,8 @@ small fallback and aligned-instruction costs recorded. This removes temporary
 BigInts and vectors from fixed-width extraction through one checked reader,
 retains the existing wide fallback and unsigned shortcut, and adds no unsafe
 code, alternate storage owner or runtime selector. The measured tradeoff pays
-for that local change. Promotion still needs the affected runtime and oracle
-checks; no whole-runtime speedup follows from this table.
+for that local change. These measurements alone do not qualify runtime and
+oracle integration; no whole-runtime speedup follows from this table.
 
 Correctness coverage includes fitting-width boundaries, signed/endian cases,
 unaligned windows, zero-width representation, wide fallback, finite floats,

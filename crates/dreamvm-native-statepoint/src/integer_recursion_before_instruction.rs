@@ -770,30 +770,27 @@ impl OwnedIntegerRecursionParentRecords<'_, '_> {
     /// action is absent, indicating an implementation invariant violation.
     /// The packet and borrowed record bank remain immutable while this view lives.
     pub fn actions(&self) -> impl ExactSizeIterator<Item = &dreamvm_ir::ExecutionAction> {
-        self.words
-            .iter()
-            .take(self.active as usize)
-            .map(|record| {
-                let index = self
-                    .packet
-                    .parent_directory
-                    .binary_search_by_key(&record.return_coordinate, |(coordinate, _)| *coordinate)
-                    .expect("verified parent coordinate");
-                let ordinal = self.packet.parent_directory[index].1;
-                self.packet
-                    .execution
-                    .iter()
-                    .flat_map(|ir| ir.actions())
-                    .filter(|action| {
-                        matches!(
-                            action.kind,
-                            dreamvm_ir::ControlFlowEdgeKind::CallReturn {
-                                target: dreamvm_ir::CallTarget::Local { .. }
-                            }
-                        )
-                    })
-                    .nth(ordinal)
-                    .expect("sealed complete return inventory")
-            })
+        self.words.iter().take(self.active as usize).map(|record| {
+            let index = self
+                .packet
+                .parent_directory
+                .binary_search_by_key(&record.return_coordinate, |(coordinate, _)| *coordinate)
+                .expect("verified parent coordinate");
+            let ordinal = self.packet.parent_directory[index].1;
+            self.packet
+                .execution
+                .iter()
+                .flat_map(|ir| ir.actions())
+                .filter(|action| {
+                    matches!(
+                        action.kind,
+                        dreamvm_ir::ControlFlowEdgeKind::CallReturn {
+                            target: dreamvm_ir::CallTarget::Local { .. }
+                        }
+                    )
+                })
+                .nth(ordinal)
+                .expect("sealed complete return inventory")
+        })
     }
 }

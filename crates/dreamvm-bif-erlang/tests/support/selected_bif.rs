@@ -656,7 +656,6 @@ impl YieldingResumeDestination for UnsignedDestination {
                         };
                         match purpose {
                             P::ExactEquality => left.exact_equal(&right).map(R::Equality),
-                            P::EquivalentEquality => left.equivalent_equal(&right).map(R::Equality),
                             P::ArithmeticOrder => {
                                 unreachable!("scheduler arithmetic service required")
                             }
