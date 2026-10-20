@@ -56,7 +56,7 @@ Targets, 2026-10-18 attribution, instructions:u per op unless noted:
 | minor collection | 84 to 125 per live word, O(old) enumeration | 650 to 1,100 per live word | under 100 per live young word, zero old words visited |
 | `length/1` of a short list (`ddp` cons probe) | inline | 1,015 per call | under 60 |
 
-## 1. What bounded data work costs today
+## 1. Historical baseline: bounded data work on 2026-10-18
 
 ### 1.1 Relations
 

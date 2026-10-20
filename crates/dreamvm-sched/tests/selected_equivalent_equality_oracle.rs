@@ -403,6 +403,70 @@ fn selected_exact_dispatch_sites_preserve_both_results_past_the_old_bound() {
 }
 
 #[test]
+fn exact_guards_compare_real_compound_literal_operands_in_both_positions() {
+    let module = lower_fixture(SITE_FIXTURE);
+    for function in ["literal_right_exact_guard", "literal_left_exact_guard"] {
+        assert!(
+            function_body(&module, function, 1)
+                .iter()
+                .any(|instruction| matches!(
+                    instruction,
+                    Instruction::IsEqExact {
+                        a: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    } | Instruction::IsEqExact {
+                        b: dreamvm_ir::Operand::Literal(_),
+                        ..
+                    }
+                )),
+            "{function} must retain a literal at the exact comparison site"
+        );
+    }
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .unwrap();
+    let literal = |last| {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("literal_marker")),
+            EtfTerm::Map(
+                (0..40)
+                    .map(|index| {
+                        (
+                            EtfTerm::Integer(index),
+                            EtfTerm::Map(vec![(
+                                EtfTerm::Atom(Atom::known("inner")),
+                                EtfTerm::Integer(if index == 39 { last } else { index }),
+                            )]),
+                        )
+                    })
+                    .collect(),
+            ),
+        ])
+    };
+    for function in ["literal_right_exact_guard", "literal_left_exact_guard"] {
+        assert!(run_selected_bool(
+            &mut scheduler,
+            &owner,
+            function,
+            vec![literal(39)]
+        ));
+        assert!(!run_selected_bool(
+            &mut scheduler,
+            &owner,
+            function,
+            vec![literal(-1)]
+        ));
+        assert!(!run_selected_bool(
+            &mut scheduler,
+            &owner,
+            function,
+            vec![EtfTerm::Nil]
+        ));
+    }
+}
+
+#[test]
 fn exact_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
     struct ContinuedVisitor(Vec<String>);
     impl OwnedTermVisitor for ContinuedVisitor {
@@ -676,7 +740,11 @@ fn run_pinned_otp() -> Option<String> {
           comparison_bif_sites:exact_guard(A,B), \
           comparison_bif_sites:exact_ne_guard(A,B), \
           compare:apply_compare('=:=',A,B), \
-          compare:apply_compare_nontail('=:=',A,B)]]), halt().",
+          compare:apply_compare_nontail('=:=',A,B)]]), \
+         L={{literal_marker,maps:from_list([{{I,#{{inner=>I}}}} || I<-lists:seq(0,39)])}}, \
+         io:format(\"~0p~n\", [{{comparison_bif_sites:literal_right_exact_guard(L), \
+          comparison_bif_sites:literal_left_exact_guard(L), \
+          comparison_bif_sites:literal_right_exact_guard(nil)}}]), halt().",
         fixture_stem.display(),
         site_fixture_stem.display(),
     );
@@ -701,7 +769,7 @@ fn compare_cases_match_pinned_otp() {
     };
     assert_eq!(
         output,
-        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n[true,true,true,false,false,false,true,false,true,{true,continued}]\n"
+        "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n[true,true,true,false,false,false,true,false,true,{true,continued}]\n{true,true,false}\n"
     );
 }
 

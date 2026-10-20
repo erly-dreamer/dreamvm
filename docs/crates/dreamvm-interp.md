@@ -3556,15 +3556,12 @@ argument slots; the tuple plan and root count remain unchanged. Retained holders
 and unresolved or compound literals keep their original preparation and retry
 path. Destination publication remains the canonical prepared-build commit.
 
-Exact equality of qualified Small, Atom and Nil operands bypasses graph
-semantic admission only while the original holder and workspace are clear.
-This bounded scalar guard carries no reduction charge, matching OTP, and
-leaves the graph read barrier untouched.
-Retained graph operations continue through their original rooted protocol.
-Resident register probes return the same typed result through the current term
-owner; no borrowed term view escapes to the interpreter. Literal operands keep
-their activated-module view, and compounds retain their existing class probe
-and semantic-pair fallback.
+Exact equality resolves qualified scalar and compound operands before any
+lexical semantic workspace request. Resident and activated literal operands
+use the synchronous borrowed kernel, with no comparison barrier, child-root
+admission, suspension, or per-pair reduction charge. Activated literals keep
+their module-owned source while their descendants are compared. Equivalent
+equality and ordering retain their original rooted protocols.
 
 Arithmetic ordering of two qualified Small operands uses their signed values
 under the same clear-holder, clear-workspace and activated-VM checks. Both
@@ -3575,10 +3572,10 @@ canonical semantic pair, including numeric coercion and retained retries.
 Resident Small guards return through the owner scope's typed scalar projection;
 activated literals keep their original term view.
 
-The same clear-state exact-equality probe also observes the peer's qualified
-root class. An Atom or Nil against a different class is a terminal mismatch.
-Congruent classes, graph-backed atoms and other numeric comparisons retain the
-canonical graph path; no compound children are compared by this probe.
+The exact-equality scalar probe observes the peer's qualified root class.
+An Atom or Nil against a different class is a terminal mismatch. Congruent
+classes and compound descendants proceed through the synchronous exact
+kernel under their original source loans.
 
 Yielding root equality may finish from two Small, Atom or Nil projections after
 the original heap owner admits both roots. Any numeric graph retains the

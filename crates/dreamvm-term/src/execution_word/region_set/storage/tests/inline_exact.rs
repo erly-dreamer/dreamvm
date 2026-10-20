@@ -144,6 +144,190 @@ fn assert_inline(left: &Shape, right: &Shape, expected: bool) {
 }
 
 #[test]
+fn synchronous_exact_invokes_activated_sources_for_scalar_fragment_and_store_compositions() {
+    let small_map = Shape::Map(vec![(Shape::Small(1), Shape::Small(2))]);
+    let small_literal = EtfTerm::Map(vec![(EtfTerm::Integer(1), EtfTerm::Integer(2))]);
+    let large_map = |last| {
+        Shape::Map(
+            (0..40)
+                .map(|index| {
+                    (
+                        Shape::Tuple(vec![Shape::Small(index)]),
+                        Shape::Tuple(vec![Shape::Small(if index == 39 { last } else { index })]),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let large_literal = |last| {
+        EtfTerm::Map(
+            (0..40)
+                .map(|index| {
+                    (
+                        EtfTerm::Tuple(vec![EtfTerm::Integer(index)]),
+                        EtfTerm::Tuple(vec![EtfTerm::Integer(if index == 39 {
+                            last
+                        } else {
+                            index
+                        })]),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let cases = [
+        (Shape::Small(7), EtfTerm::Integer(7), EtfTerm::Integer(8)),
+        (
+            small_map.clone(),
+            small_literal.clone(),
+            EtfTerm::Map(vec![(EtfTerm::Integer(1), EtfTerm::Integer(3))]),
+        ),
+        (large_map(39), large_literal(39), large_literal(-1)),
+        (
+            Shape::Tuple(vec![
+                small_map,
+                large_map(39),
+                Shape::List(vec![Shape::Small(5); 5_000]),
+            ]),
+            EtfTerm::Tuple(vec![
+                small_literal.clone(),
+                large_literal(39),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Integer(5); 5_000],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ]),
+            EtfTerm::Tuple(vec![
+                small_literal,
+                large_literal(-1),
+                EtfTerm::List {
+                    elements: vec![EtfTerm::Integer(5); 5_000],
+                    tail: Box::new(EtfTerm::Nil),
+                },
+            ]),
+        ),
+    ];
+    for (case, (resident_shape, literal, unequal)) in cases.into_iter().enumerate() {
+        let domain = Domain::new();
+        let activate = |value: &EtfTerm, generation| {
+            domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(value)],
+                    crate::ModuleLiteralActivationIdentity::new(
+                        NonZeroU64::new(1).unwrap(),
+                        NonZeroU64::new(generation).unwrap(),
+                    ),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("activate case {case}, generation {generation}: {failure:?}")
+                })
+        };
+        let first = activate(&literal, 1);
+        let independent = activate(&literal, 2);
+        let different = activate(&unequal, 3);
+        let first = first.select_role(&first.roles()[0]).unwrap();
+        let independent = independent.select_role(&independent.roles()[0]).unwrap();
+        let different = different.select_role(&different.roles()[0]).unwrap();
+        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = stage(builder, &resident_shape)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        first
+            .with_term_ref(|left| {
+                match &resident_shape {
+                    Shape::Map(pairs) if pairs.len() == 40 => {
+                        let SemanticValue::Object(object) = left.root_value().unwrap() else {
+                            panic!("large activated map must have a semantic object");
+                        };
+                        assert_eq!(
+                            left.borrowed_exact_map_store(object)
+                                .unwrap()
+                                .unwrap()
+                                .0
+                                .len(),
+                            40
+                        );
+                    }
+                    Shape::Tuple(_) => {
+                        left.with_tuple_element(0, |flat| {
+                            let SemanticValue::Object(object) = flat.root_value().unwrap() else {
+                                panic!("nested flat map must have a semantic object");
+                            };
+                            assert!(flat.borrowed_exact_map_store(object).unwrap().is_none());
+                        })
+                        .unwrap()
+                        .unwrap();
+                        left.with_tuple_element(1, |hamt| {
+                            let SemanticValue::Object(object) = hamt.root_value().unwrap() else {
+                                panic!("nested HAMT map must have a semantic object");
+                            };
+                            assert_eq!(
+                                hamt.borrowed_exact_map_store(object)
+                                    .unwrap()
+                                    .unwrap()
+                                    .0
+                                    .len(),
+                                40
+                            );
+                        })
+                        .unwrap()
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+                independent
+                    .with_term_ref(|right| {
+                        assert!(
+                            left.exact_equal(&right).unwrap(),
+                            "independent activated sources: {resident_shape:?}"
+                        );
+                        assert!(right.exact_equal(&left).unwrap());
+                    })
+                    .unwrap();
+                different
+                    .with_term_ref(|right| {
+                        assert!(!left.exact_equal(&right).unwrap());
+                        assert!(!right.exact_equal(&left).unwrap());
+                    })
+                    .unwrap();
+                owner
+                    .with_owner_term_ref(root, |resident| {
+                        assert!(
+                            resident.exact_equal_activated(&left).unwrap(),
+                            "resident/activated: {resident_shape:?}"
+                        );
+                        different
+                            .with_term_ref(|different| {
+                                assert!(!resident.exact_equal_activated(&different).unwrap())
+                            })
+                            .unwrap();
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
+    }
+}
+
+#[test]
 fn exact_stack_refusal_preserves_the_readable_owner() {
     use Shape::*;
     let value = Tuple(vec![Tuple(vec![Small(1)]), Small(2)]);

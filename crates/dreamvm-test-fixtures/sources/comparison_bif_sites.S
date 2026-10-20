@@ -1,10 +1,10 @@
 {module, comparison_bif_sites}.
 
-{exports, [{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2}]}.
+{exports, [{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2},{literal_right_exact_guard,1},{literal_left_exact_guard,1}]}.
 
 {attributes, []}.
 
-{labels, 27}.
+{labels, 33}.
 
 %% OTP normally lowers comparison expressions to the allocation-free `bif`
 %% opcode. Assemble the other legal native-dispatch sites explicitly so the
@@ -100,5 +100,30 @@
     {move,{atom,true},{x,0}}.
     return.
   {label,26}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+%% Keep compound literals at real guard operand sites; source expressions
+%% can otherwise fold the comparison or move the literal into a register.
+
+{function, literal_right_exact_guard, 1, 28}.
+  {label,27}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_right_exact_guard},1}.
+  {label,28}.
+    {test,is_eq_exact,{f,29},[{x,0},{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,29}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_left_exact_guard, 1, 31}.
+  {label,30}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_left_exact_guard},1}.
+  {label,31}.
+    {test,is_eq_exact,{f,32},[{literal,{literal_marker,#{0=>#{inner=>0},1=>#{inner=>1},2=>#{inner=>2},3=>#{inner=>3},4=>#{inner=>4},5=>#{inner=>5},6=>#{inner=>6},7=>#{inner=>7},8=>#{inner=>8},9=>#{inner=>9},10=>#{inner=>10},11=>#{inner=>11},12=>#{inner=>12},13=>#{inner=>13},14=>#{inner=>14},15=>#{inner=>15},16=>#{inner=>16},17=>#{inner=>17},18=>#{inner=>18},19=>#{inner=>19},20=>#{inner=>20},21=>#{inner=>21},22=>#{inner=>22},23=>#{inner=>23},24=>#{inner=>24},25=>#{inner=>25},26=>#{inner=>26},27=>#{inner=>27},28=>#{inner=>28},29=>#{inner=>29},30=>#{inner=>30},31=>#{inner=>31},32=>#{inner=>32},33=>#{inner=>33},34=>#{inner=>34},35=>#{inner=>35},36=>#{inner=>36},37=>#{inner=>37},38=>#{inner=>38},39=>#{inner=>39}}}},{x,0}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,32}.
     {move,{atom,false},{x,0}}.
     return.
