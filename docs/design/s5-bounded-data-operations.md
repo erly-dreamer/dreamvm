@@ -1396,3 +1396,41 @@ attribution did not cover.
 - **Converting `maps:merge`, `phash2`, persistent-term and ETS traps now.** They
   are fenced in OTP and can use this protocol, but no attributed row needs
   them; each converts with its own consumer.
+
+## Literal areas cut plan
+
+Cut order for ADR 0063 "Literals live in literal areas". Each step carries a
+counter-law test on a real `.beam` fixture and an OTP differential.
+
+1. **LiteralArea type.** Wrap the activated cohort's immutable Fragment and
+   HAMT stores in one `Arc`. Add the cold-slot descriptor kind holding the
+   `Arc`. Delete the `B5Header` literal-origin vector; the field becomes the
+   young cold-slot list and the header stays 56 bytes. Measure: header size
+   assert, density baseline unchanged, the `erts_debug:same/2` identity
+   differential (L2) still passes. Owners: `dreamvm-term` storage and
+   `module_literal.rs`; the loader's activation call site.
+2. **External literal words.** A literal operand becomes an external word
+   (slot plus object offset) instead of `try_reuse_activated_module_literals`
+   copying. Collection keeps the slot and never enters the area. Measure: the
+   20,000-entry literal case, `total_heap_size` 514,837 to 233, forced GC 128M
+   to under 20K instructions, plus a literal-operand microbench A/B. Owners:
+   `dreamvm-term` read paths (eq, hash, ETF as copy sites), `dreamvm-gc` slot
+   skip, `dreamvm-interp` operand fetch. The largest cut.
+3. **Message and spawn sharing.** Literals travel by manifest entry in local
+   and alias sends, `enif_send`-style sends and spawn arguments; they are
+   copied into ETS, persistent terms, ETF, distribution, `OwnedTerm` egress
+   and host replies. The release epoch is checked at the carrier commit.
+   Measure: word-count differential for a literal-bearing send; ring and gs
+   A/B. Owners: `dreamvm-process` inbox and carriers; the ETS, persistent-term
+   and ETF copy-out sites.
+4. **Purge release.** Release epoch plus a copy-literals task to every holder
+   (major collection, one forwarding table, drop the slot), wired to
+   `erts_internal:wait_release_literal_area_switch` and the literal area
+   collector. A missed holder costs memory and never reads freed storage.
+   Measure: purge differential against OTP. Owners: `dreamvm-sched` task
+   fan-out, code server and loader; persistent-term values reuse the same
+   kind and follow this step.
+5. **Register.** Close the literal and persistent-term heap-size rows of the
+   parity register.
+
+Funs come after the literal areas.
