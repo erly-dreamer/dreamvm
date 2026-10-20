@@ -5,13 +5,12 @@
 //! - `=:=` (exact equality): same type AND same value; `1 =:= 1.0` is `false`.
 //! - `==` (structural equality): numeric coercion; `1 == 1.0` is `true`.
 //!
-//! Exact equality decides inside the calling immutable borrow. Numeric
-//! equivalence and term order use the process-owned yielding semantic workspace.
+//! Equality decides inside the calling immutable borrow. Term order uses
+//! the process-owned yielding semantic workspace.
 
 use std::cmp::Ordering;
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, TermRef};
-use dreamvm_term::LexicalTermClass;
 
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
@@ -25,8 +24,6 @@ const COMPARISON_WORK_PER_SLICE: u32 = 64;
 
 #[derive(Clone, Copy)]
 enum ComparisonOperator {
-    EquivalentEq,
-    EquivalentNe,
     Less,
     Greater,
     LessOrEqual,
@@ -45,7 +42,6 @@ enum ComparisonTerminal {
 impl ComparisonOperator {
     const fn purpose(self) -> YieldingSemanticPurpose {
         match self {
-            Self::EquivalentEq | Self::EquivalentNe => YieldingSemanticPurpose::EquivalentEquality,
             Self::Less
             | Self::Greater
             | Self::LessOrEqual
@@ -63,12 +59,6 @@ impl ComparisonOperator {
         right: YieldingRootId,
     ) -> Option<ComparisonTerminal> {
         match (self, result) {
-            (Self::EquivalentEq, YieldingSemanticResult::Equality(equal)) => {
-                Some(ComparisonTerminal::Boolean(equal))
-            }
-            (Self::EquivalentNe, YieldingSemanticResult::Equality(equal)) => {
-                Some(ComparisonTerminal::Boolean(!equal))
-            }
             (Self::Less, YieldingSemanticResult::Ordering(order)) => {
                 Some(ComparisonTerminal::Boolean(order == Ordering::Less))
             }
@@ -200,74 +190,41 @@ pub(crate) fn start_exact_order() -> YieldingBifStart {
     start_comparison(ComparisonOperator::ExactOrder)
 }
 
-// A validated scalar pair completes one semantic step. Compound values use
-// the rooted, reduction-bounded continuation, including shared-word inputs.
-fn is_scalar(value: TermRef<'_>) -> bool {
-    value.as_small().is_some()
-        || matches!(
-            value.class(),
-            Ok(LexicalTermClass::Float | LexicalTermClass::Atom | LexicalTermClass::Nil)
-        )
-}
-
-fn bounded_equality(args: BifArgs<'_>, operator: ComparisonOperator) -> Option<bool> {
-    args.with_term_ref_pair(0, 1, |left, right| {
-        if !is_scalar(left) || !is_scalar(right) {
-            return Ok(None);
-        }
-        match operator {
-            ComparisonOperator::EquivalentEq => left.equivalent_equal(right).map(Some),
-            _ => Ok(None),
-        }
-    })
-    .ok()?
-    .ok()?
-}
-
-fn exact_equality<'call>(
+// Equality completes under the argument pair's immutable owner borrow.
+fn equality<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    compare: for<'a> fn(
+        TermRef<'a>,
+        TermRef<'a>,
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>,
     negate: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let equal = match args.with_term_ref_pair(0, 1, |left, right| left.exact_equal(right)) {
+    let equal = match args.with_term_ref_pair(0, 1, compare) {
         Ok(Ok(equal)) => equal,
         Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
             return call
                 .raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-                .expect("exact stack refusal leaves the exception terminal available");
+                .expect("equality stack refusal leaves the exception terminal available");
         }
         _ => {
             return call
                 .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
-                .expect("invalid exact operands leave the exception terminal available");
+                .expect("invalid equality operands leave the exception terminal available");
         }
     };
     call.return_bool(args, equal != negate).unwrap_or_else(|_| {
         call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-            .expect("exact result refusal leaves the exception terminal available")
+            .expect("equality result refusal leaves the exception terminal available")
     })
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "==",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "==", arity = 2, cost = 1)]
 pub fn bif_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    if let Some(equal) = bounded_equality(args, ComparisonOperator::EquivalentEq) {
-        call.charge_extra_reductions(1);
-        return call
-            .return_bool(args, equal)
-            .expect("one bounded semantic pair installs its boolean");
-    }
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
-        ComparisonOperator::EquivalentEq,
-    ))
+    equality(call, args, TermRef::equivalent_equal, false)
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=:=", arity = 2, cost = 1)]
@@ -275,32 +232,15 @@ pub fn bif_exact_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    exact_equality(call, args, false)
+    equality(call, args, TermRef::exact_equal, false)
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "/=",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "/=", arity = 2, cost = 1)]
 pub fn bif_ne_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    if let Some(equal) = bounded_equality(_args, ComparisonOperator::EquivalentEq) {
-        // A refused speculative terminal leaves this call's terminal and
-        // original argument/pin cohorts unchanged. Keep the original rooted
-        // comparison and its result-install failure policy in that case.
-        if let Ok(outcome) = _call.return_bool(_args, !equal) {
-            _call.charge_extra_reductions(1);
-            return outcome;
-        }
-    }
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
-        ComparisonOperator::EquivalentNe,
-    ))
+    equality(call, args, TermRef::equivalent_equal, true)
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=/=", arity = 2, cost = 1)]
@@ -308,7 +248,7 @@ pub fn bif_exact_ne_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    exact_equality(call, args, true)
+    equality(call, args, TermRef::exact_equal, true)
 }
 
 #[dreamvm_bif_macro::bif(
