@@ -463,7 +463,10 @@ fn real_deterministic_map_sort_keeps_tiny_budget_across_host_refills() {
                 .first()
                 .expect("the real comparator runs before the first paid sort trap");
             assert_eq!(reductions, 8, "host refills retain the original allowance");
-            assert!(host_yields >= 1, "size traversal crosses a real host refill before sorting");
+            assert!(
+                host_yields >= 1,
+                "size traversal crosses a real host refill before sorting"
+            );
             assert!(probe.fenced_slices > 2);
         });
     });
