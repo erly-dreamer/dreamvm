@@ -1027,15 +1027,40 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
     for key in keys.iter().rev() {
         atom_registry::intern_atom(key);
     }
+    let literal = |loose| {
+        EtfTerm::Map(
+            keys.iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    (
+                        EtfTerm::Atom(key.clone()),
+                        if loose {
+                            EtfTerm::Float(erly_etf::EtfFloat::try_from(index as f64).unwrap())
+                        } else {
+                            EtfTerm::Integer(index as i32)
+                        },
+                    )
+                })
+                .collect(),
+        )
+    };
+    let stores = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&literal(false)),
+                ModuleLiteralInput::etf(&literal(true)),
+            ],
+            crate::ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let mut maps = Vec::new();
-        for (flat, loose, changed) in [
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
-            (false, false, false),
-            (false, true, false),
-        ] {
+        for (loose, changed) in [(false, false), (true, false), (false, true)] {
             let fields = keys
                 .iter()
                 .enumerate()
@@ -1053,24 +1078,7 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
                     Ok((key.clone(), value))
                 })
                 .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
-            let map = if flat {
-                builder.ordered_atom_map(&fields)?
-            } else {
-                let pairs = fields
-                    .into_iter()
-                    .map(|(key, value)| Ok((builder.atom(key)?, value)))
-                    .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
-                builder.canonical_map(
-                    &pairs,
-                    CanonicalMapBuildBudget::new(
-                        96,
-                        96 * 96 + 8,
-                        100_000_000,
-                        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
-                    ),
-                )?
-            };
-            maps.push(map);
+            maps.push(builder.ordered_atom_map(&fields)?);
         }
         let outer_key = builder.atom(Atom::known("wide_equal_outer"))?;
         let value = builder.small(7)?;
@@ -1100,14 +1108,12 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
         .exported_root;
     owner
         .with_owner_term_ref(root, |tuple| {
-            for (left_index, right_index, expected, preparations) in [
-                (0, 1, true, 2),
-                (1, 0, true, 2),
-                (0, 2, false, 2),
-                (0, 3, true, 1),
-                (3, 0, true, 1),
-                (0, 4, true, 1),
-                (4, 0, true, 1),
+            for (left_index, right_index, expected) in [
+                (0, 1, true),
+                (1, 0, true),
+                (0, 2, false),
+                (3, 4, true),
+                (5, 6, false),
             ] {
                 tuple
                     .with_tuple_element(left_index, |left| {
@@ -1117,16 +1123,62 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
                                 assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
                                 assert_eq!(
                                     super::super::exact_equality::wide_flat_preparations() - before,
-                                    preparations
+                                    2
                                 );
-                                let exact = left_index == 0 && right_index == 3
-                                    || left_index == 3 && right_index == 0;
-                                assert_eq!(left.exact_equal(&right).unwrap(), exact);
+                                assert!(!left.exact_equal(&right).unwrap());
                             })
                             .unwrap()
                             .unwrap();
                     })
                     .unwrap()
+                    .unwrap();
+            }
+            for (ordinal, role) in stores.roles().iter().enumerate() {
+                stores
+                    .select_role(role)
+                    .unwrap()
+                    .with_term_ref(|store| {
+                        let SemanticValue::Object(object) = store.root_value().unwrap() else {
+                            panic!("activated map");
+                        };
+                        assert!(
+                            store.borrowed_exact_map_store(object).unwrap().is_some(),
+                            "the mixed operand is an actual routed Store"
+                        );
+                        for (index, expected) in [(0, true), (2, false)] {
+                            tuple
+                                .with_tuple_element(index, |flat| {
+                                    let source = flat.semantic_source().unwrap();
+                                    let SemanticValue::Object(LiveSemanticObject::Resident(
+                                        LiveResidentSemanticObject::Descriptor(reference),
+                                    )) = source.root_value().unwrap()
+                                    else {
+                                        panic!("native Flat descriptor");
+                                    };
+                                    assert_eq!(
+                                        reference.kind,
+                                        DescriptorRecordKind::ResidentFlatMap
+                                    );
+                                    let before =
+                                        super::super::exact_equality::wide_flat_preparations();
+                                    assert_eq!(
+                                        flat.equivalent_equal_activated(&store).unwrap(),
+                                        expected
+                                    );
+                                    assert_eq!(
+                                        super::super::exact_equality::wide_flat_preparations()
+                                            - before,
+                                        1
+                                    );
+                                    assert_eq!(
+                                        flat.exact_equal_activated(&store).unwrap(),
+                                        expected && ordinal == 0
+                                    );
+                                })
+                                .unwrap()
+                                .unwrap();
+                        }
+                    })
                     .unwrap();
             }
             tuple
