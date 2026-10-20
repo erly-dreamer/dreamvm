@@ -457,9 +457,9 @@ keeps an unsupported wrapper interpreted even when its module owns a valid
 scalar artifact. Object inspection does not establish runtime execution of the
 specialized recipe or a fused native filter fairness obligation.
 
-A native cross-module call uses whole-region replay for this boundary instead.
-An unwind record contains a module-relative instruction offset but no module
-identity, so propagating a foreign callee's record would resume it against the
+The historical object-inspection cross-module recipe uses whole-region replay
+for this boundary instead. An unwind record contains a module-relative
+instruction offset but no module identity, so propagating a foreign callee's record would resume it against the
 caller module. The call site converts only that heap-shortfall status to a
 deopt; the existing cross-module fallback restores the entry arguments and the
 live interpreter reaches the check through its module table. The scheduler's
@@ -472,11 +472,14 @@ Calls use several native shapes:
 - self-tail recursion becomes a native loop;
 - eligible self-recursive, mutually recursive, and tail-cycle groups compile
   as a strongly connected component with explicit yield and unwind state;
-- a cross-module `CallExt` or `CallExtOnly` is not lowered natively: the
-  region leaves through its deopt block and the interpreter resolves the callee
-  through the live module table. Cross-module calls inside a recursion SCC
-  likewise stay on the interpreter, because a call-out's argument staging can
-  overwrite its input registers before the deopt path re-executes the call.
+- the selected integer producer admits recursive non-tail `CallExt` through
+  its source-bound handoff. Qualified warmed user-module sites retain the
+  current bank and native parents while the original interpreter dispatcher
+  resolves the callee. Direct native links remain a later boundary;
+- cold, unsupported or unqualified external sites and `CallExtOnly` retain
+  publication and ordinary bytecode dispatch. Historical compiler wrappers
+  still reject recursive external calls because their call-out argument
+  staging does not provide the integer product's sealed handoff.
 
 ### Process-aware regions
 

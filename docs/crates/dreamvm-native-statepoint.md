@@ -409,8 +409,11 @@ obligations bind the actual owned semantic action, import MFA, debit and normal
 successor. Returning successors require a complete emitted bank, actual X0,
 clobbered X1 and no additional paid debit. The initial emitter admits only
 zero-cost successor instructions. The local parked-parent component covers
-local CallReturn records; external calls reconstruct into ordinary interpreter
-frames. No obligation resolves a callee or admits a generation.
+local CallReturn records. Qualified warmed non-tail external handoffs can
+retain the current bank and those native parents through the original caller
+attachment; fallback and frame observation reconstruct ordinary interpreter
+frames from the same packet. No obligation resolves a callee or admits a
+generation.
 
 The owned selected packet retains whether its verified reachable actions
 contain an external call. This immutable fact derives from the same actions

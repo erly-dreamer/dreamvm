@@ -298,7 +298,8 @@ prefix without decoding a second frame format. Preserve the existing purge
 charges and generation check. Materialization, exit and hibernation invalidate
 the bank's execution state; retire the original executable control through the
 existing Task retirement boundary, outside the heap and resident guards.
-External calls still materialize and use the existing parked-caller bridge.
+External calls outside section 2.1.1's qualified retention path materialize
+and use the existing parked-caller bridge.
 
 **Deletion and acceptance.** Delete full parent publication on a real budget
 yield and the matching normal-resume `loan.frame`/`loan.parent` collection,
@@ -320,15 +321,14 @@ reductions and logical stack/resource accounting across forced real yields.
 Failure to provide the disjoint lender, complete root inventory,
 allocation-free materialization or original binding lifetime stops this cut.
 
-### 2.1.1 Next cut: retain a native caller through external dispatch
+### 2.1.1 Current-ABI frame consumer: retain an external caller
 
 The current integer product now retains one typed X/Y/parent bank across real
-budget yields. It still publishes that entire bank before an unprojected
-`CallExt` or `CallExtOnly`, then parks its original binding control while the
-interpreter dispatches the callee. The next complete consumer cut covers
-non-tail `CallExt`: it keeps the same ABI and Task-owned `CodeBindingLease`,
-but retains the caller's typed Y/parent extent across that actual external
-call and return. This replaces full-parent publication on that user-module
+budget yields. Cold and unqualified `CallExt` sites and `CallExtOnly` still
+publish that entire bank and park its original binding control while the
+interpreter dispatches the callee. The qualified warmed non-tail `CallExt`
+consumer keeps the same ABI and Task-owned `CodeBindingLease`, retaining the
+caller's typed Y/parent extent across that actual external call and return. This replaces full-parent publication on that user-module
 path, not through an inactive `NativeStack` or link-cell precursor. BIFs, NIFs,
 autoload and other call targets still use the original interpreter dispatch;
 the first cut materializes before a fallback target's first effect unless its
@@ -772,9 +772,11 @@ Three widenings are required by the targets; nothing else is.
    code tests immediates inline and passes compound words to helpers. Append
    carries a list accumulator and counters a magic-ref tuple.
 2. **External calls.** `call_ext`, `call_ext_only` and `call_ext_last` lower
-   to link-cell calls in any admitted body, including inside a recursion SCC
-   (today a recursion-mode body cannot contain a `CallExt`,
-   `crates/dreamvm-test-fixtures/sources/jit_callext_a.erl`).
+   to link-cell calls in any admitted body, including inside a recursion SCC.
+   The current integer producer already admits recursive non-tail `CallExt`
+   through the original dispatcher, retaining its bank at qualified warmed
+   user-module sites. Direct links and tail-call retention remain later work;
+   historical compiler wrappers still reject recursive external calls.
 3. **Helper ops.** `bif`, `gc_bif`, `test_heap`, `put_list`, `put_tuple2`,
    `bs_start_match3/4`, `bs_match`, `bs_get_tail`, `get_tuple_element`,
    `is_tagged_tuple`, `get_list`, `get_hd`, `get_tl`, `get_map_elements` and
@@ -1039,9 +1041,10 @@ ABI 4.0 and the SDK consumer modes.
 ## 9. Next implementation boundary and file fence
 
 The current ABI has already cut over Direct entry, quiet in-slot refill and
-process-owned typed banks across real budget yields. The next producer and
-consumer boundary is section 2.1.1's retained external caller. It keeps the
-actual integer artifact, invocation, packet and Task lease. It changes the
+process-owned typed banks across real budget yields. Section 2.1.1 extends
+that current boundary to qualified warmed non-tail external calls, including
+recursive members with actual native parents. It keeps the actual integer
+artifact, invocation, packet and Task lease. Its handoff uses the
 status-3 `CallExt` exit in `dreamvm-jit-cranelift`'s
 `native_code_service/execution_word_invocation.rs`; the bank and attachment
 move in `dreamvm-interp/src/selected_native_entry.rs`; non-tail call, return,
@@ -1052,16 +1055,17 @@ tail fallback and resident-exception seams in `dreamvm-interp/src/lib.rs`,
 `process_kernel/kernel/parked.rs`, `task.rs` and
 `selected_native_execution.rs`. The run-loop's current Direct result and
 retirement arms consume the same attached control. The existing
-`jit_callext_native_a` and `jit_callext_a`/`jit_callext_b` fixtures exercise
-the real external producer; extend them with nested native and interpreted
-returns, unchanged tail publication, reload, exception, observer and moving-GC
-consumers.
+`jit_retained_external` and `jit_retained_recursive` fixtures exercise the
+bounded producer with nested native and interpreted returns, exception,
+observer, moving-GC and refusal consumers. Tail calls retain their original
+publication path; broader linking and helpers require their own complete
+producer and consumer proof.
 
 That cut deletes whole-parent publication and later parent re-collection at
 the selected non-tail external handoff. Tail publication remains. It retains
-the current packet verifier and parked Task control. It is not accepted until
-the unchanged native caller can survive nested minor and major collections,
-return with exact X0 and paid debit, or materialize before every canonical
+the current packet verifier and parked Task control. Acceptance requires that
+the unchanged native caller survives nested minor and major collections,
+returns with exact X0 and paid debit, or materializes before every canonical
 observer and unwind. Test-only
 counters must distinguish parent publication, parent verification, new bank
 allocation, physical entries and logical turns. Compare output, reductions,
