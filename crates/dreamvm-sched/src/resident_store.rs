@@ -2341,7 +2341,7 @@ impl ResidentStore {
     /// withdrawing the body; that custody travels in the original Process.
     pub(crate) fn prepare_migration_body_owner_storage(
         &mut self,
-        route: &ResolvedPidRoute,
+        pid: &Pid,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<
         ResidentBodyOwnerTransferStorage,
@@ -2350,21 +2350,11 @@ impl ResidentStore {
         self.require_home()
             .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?;
         let address = self
-            .observe(route.key().pid())
+            .observe(pid)
             .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?
             .ok_or(ResidentBodyOwnerPreparationRefusal::Seat(
                 ResidentSeatError::StaleDirectory,
             ))?;
-        if !matches!(route.state(), ResolvedPidRouteState::Active { home } | ResolvedPidRouteState::PendingSpawn { home } if home == self.home)
-            || self
-                .validate_route(route.key().pid(), address.directory, Some(route))
-                .map_err(ResidentBodyOwnerPreparationRefusal::Seat)?
-                != address.route
-        {
-            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
-                ResidentSeatError::StaleDirectory,
-            ));
-        }
         let body = self.arena[address.slot.index()]
             .body
             .as_mut()
@@ -2373,11 +2363,6 @@ impl ResidentStore {
             .contents
             .as_mut()
             .expect("a seated migration candidate owns its complete payload");
-        if !contents.execution.matches_migration_route(route, self.home) {
-            return Err(ResidentBodyOwnerPreparationRefusal::Seat(
-                ResidentSeatError::StaleDirectory,
-            ));
-        }
         if contents.process.scheduler_binding() == Some(self.home + 1) {
             return Err(ResidentBodyOwnerPreparationRefusal::Seat(
                 ResidentSeatError::AdmissionMismatch,
@@ -3803,29 +3788,20 @@ impl ResidentStore {
     #[cfg(feature = "beam")]
     pub(crate) fn withdraw_migration(
         &mut self,
-        route: &ResolvedPidRoute,
+        pid: &Pid,
     ) -> Result<(ResidentMigrationSource, ResidentBodyOwner), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let pid = route.key().pid();
         let address = self
             .observe(pid)?
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        if !matches!(route.state(), ResolvedPidRouteState::Active { home } | ResolvedPidRouteState::PendingSpawn { home } if home == self.home)
-            || self.validate_route(pid, address.directory, Some(route))? != address.route
-        {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
         let slot = &self.arena[address.slot.index()];
         let body = slot
             .body
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        if !body.execution.matches_migration_route(route, self.home) {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
         if body.process.scheduler_binding() == Some(self.home + 1)
             || !body.execution.is_migratable_beam()
         {
@@ -13622,7 +13598,7 @@ mod tests {
         );
         let route = directory.resolve_route(&moving).unwrap();
         let original = fixture.store.observe(&moving).unwrap().unwrap();
-        let (source, body) = fixture.store.withdraw_migration(&route).unwrap();
+        let (source, body) = fixture.store.withdraw_migration(&moving).unwrap();
         fixture
             .store
             .abort_prepared_migration(source, body, &route)
@@ -13744,7 +13720,7 @@ mod tests {
         let route = directory.resolve_route(&moving).unwrap();
         let ingress = route.open_arrival_ingress().unwrap();
         let fence = ingress.prepare_owner_transfer(None).unwrap();
-        let (source, mut body) = fixture.store.withdraw_migration(&route).unwrap();
+        let (source, mut body) = fixture.store.withdraw_migration(&moving).unwrap();
         let original_body = &*body as *const ResidentBody;
         let claim = body
             .process
@@ -13812,7 +13788,7 @@ mod tests {
         let route = directory.resolve_route(&moving).unwrap();
         let ingress = route.open_arrival_ingress().unwrap();
         let fence = ingress.prepare_owner_transfer(None).unwrap();
-        let (source, mut body) = fixture.store.withdraw_migration(&route).unwrap();
+        let (source, mut body) = fixture.store.withdraw_migration(&moving).unwrap();
         let pending_origin = fixture
             .store
             .prepare_migration_pending_origin(&source)

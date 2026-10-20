@@ -13173,7 +13173,7 @@ mod tests {
             })
             .unwrap();
         let route = directory.resolve_route(&original).unwrap();
-        let (source, body) = sched.kernel.residents.withdraw_migration(&route).unwrap();
+        let (source, body) = sched.kernel.residents.withdraw_migration(&original).unwrap();
         sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "retry_service".to_string(),
             message: selected_dist_test_message(sched, 77),

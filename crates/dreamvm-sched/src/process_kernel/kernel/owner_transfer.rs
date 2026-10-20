@@ -58,9 +58,9 @@ impl ProcessKernel {
             .ok_or(())??;
         let storage = self
             .residents
-            .prepare_migration_body_owner_storage(&route, self.state.term_domain_lease())
+            .prepare_migration_body_owner_storage(&pid, self.state.term_domain_lease())
             .map_err(|_| ())?;
-        let (source, body) = self.residents.withdraw_migration(&route).map_err(|_| ())?;
+        let (source, body) = self.residents.withdraw_migration(&pid).map_err(|_| ())?;
         // Withdrawal and this observation occur without any callback or Store
         // mutation between them, so they name the same original placeholder.
         let origin = self

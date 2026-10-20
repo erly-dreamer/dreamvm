@@ -1048,14 +1048,14 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
         lease.finish_parked();
         let storage = kernel
             .residents
-            .prepare_migration_body_owner_storage(&route, kernel.state.term_domain_lease())
+            .prepare_migration_body_owner_storage(&pid, kernel.state.term_domain_lease())
             .unwrap_or_else(|error| panic!("source preadmission: {error:?}"));
         let fence = route
             .open_arrival_ingress()
             .unwrap()
             .prepare_owner_transfer(None)
             .unwrap();
-        let (source, body) = kernel.residents.withdraw_migration(&route).unwrap();
+        let (source, body) = kernel.residents.withdraw_migration(&pid).unwrap();
         let origin = kernel
             .residents
             .prepare_migration_pending_origin(&source)
@@ -1528,7 +1528,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
         .pid_directory_handle()
         .resolve_route(&receiver)
         .unwrap();
-    assert!(kernel.residents.withdraw_migration(&route).is_err());
+    assert!(kernel.residents.withdraw_migration(&receiver).is_err());
 
     // Evacuation must retain the original local service frontier even
     // after its physical home stops admitting ordinary BEAM slices.
@@ -1571,7 +1571,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
             .unwrap(),
         Some(0)
     );
-    let (source, body) = kernel.residents.withdraw_migration(&route).unwrap();
+    let (source, body) = kernel.residents.withdraw_migration(&receiver).unwrap();
     kernel
         .residents
         .abort_prepared_migration(source, body, &route)
