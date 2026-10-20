@@ -869,9 +869,9 @@ impl BinaryOwnerLease {
         })?;
         let retained_byte_charge = bytes.len();
         owner.with_arc_mut(|owner| {
-            triomphe::Arc::get_mut(owner)
+            *triomphe::Arc::get_mut(owner)
                 .expect("an unpublished copied iovec seat is uniquely owned")
-                .header.header = std::mem::take(bytes);
+                .header_mut() = std::mem::take(bytes);
         });
         Ok(Self {
             storage: BinaryOwnerLeaseStorage::IovecCopied(owner),

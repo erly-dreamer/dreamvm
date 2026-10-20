@@ -6351,13 +6351,19 @@ fn iovec_copied_arena_refusal_preserves_original_allocation_and_progress() {
     let pointer = bytes.as_ptr();
     let capacity = bytes.capacity();
     crate::binary_storage::arm_prepared_owner_allocation_fault();
-    let refusal = PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes_in_place(&mut bytes);
-    assert!(matches!(refusal, Err(RegionSetTermBuildRejection::Allocation)));
+    let refusal =
+        PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes_in_place(&mut bytes);
+    assert!(matches!(
+        refusal,
+        Err(RegionSetTermBuildRejection::Allocation)
+    ));
     assert_eq!(bytes.as_ptr(), pointer);
     assert_eq!(bytes.capacity(), capacity);
     assert_eq!(bytes.len(), 4097);
     assert!(bytes.iter().all(|byte| *byte == 0x5a));
-    let source = PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes_in_place(&mut bytes).unwrap();
+    let source =
+        PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes_in_place(&mut bytes)
+            .unwrap();
     assert!(bytes.is_empty());
     assert_eq!(source.bytes().as_ptr(), pointer);
     assert_eq!(source.bytes().len(), 4097);

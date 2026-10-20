@@ -201,7 +201,8 @@ pub(super) fn advance(
                     } else {
                         None
                     };
-                    if scatter && bit_len.is_multiple_of(8) && stream.retains_iovec_binary_payload() {
+                    if scatter && bit_len.is_multiple_of(8) && stream.retains_iovec_binary_payload()
+                    {
                         let range = range.ok_or(YieldingResumeFailure::Projection)?;
                         let result = SelectedEtfContinuation::encode_event_result(
                             stream.push_iovec_binary_range(&range),

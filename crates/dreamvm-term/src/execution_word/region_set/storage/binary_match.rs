@@ -170,7 +170,10 @@ impl ResidentBinaryMatchSource<'_> {
     pub fn try_from_iovec_copied_bytes_in_place(
         bytes: &mut Vec<u8>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        let Some(bit_len) = u64::try_from(bytes.len()).ok().and_then(|len| len.checked_mul(8)) else {
+        let Some(bit_len) = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+        else {
             return Err(RegionSetTermBuildRejection::Capacity);
         };
         if bit_len > BINARY_SYSTEM_LIMIT_BITS {
