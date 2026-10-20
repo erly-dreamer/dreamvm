@@ -298,6 +298,7 @@ impl PidDirectory {
             admission: Some(admission),
             publication: Some(publication),
             lifecycle: lifecycle.take(),
+            #[cfg(any(test, feature = "test-observability"))]
             generation_claim: None,
         })
     }
@@ -335,6 +336,7 @@ impl PidDirectory {
             admission: Some(admission),
             publication: Some(publication),
             lifecycle,
+            #[cfg(any(test, feature = "test-observability"))]
             generation_claim: None,
         })
     }
@@ -1748,6 +1750,7 @@ pub struct FreshPidReservation {
     admission: Option<ProcessAdmissionReservation>,
     publication: Option<PreparedProcessPublication>,
     lifecycle: Option<TraceLifecyclePermit>,
+    #[cfg(any(test, feature = "test-observability"))]
     generation_claim: Option<ResidentGenerationClaim>,
 }
 
@@ -1793,10 +1796,12 @@ impl FreshPidReservation {
     /// armed. The caller can first roll back any concrete resident and
     /// attachment seats, then let this reservation remove the private cell and
     /// restore `+P`.
+    #[cfg(any(test, feature = "test-observability"))]
     pub(crate) fn try_publish(&mut self) -> bool {
         self.try_publish_with(&mut || {}).unwrap_or(false)
     }
 
+    #[cfg(any(test, feature = "test-observability"))]
     pub(crate) fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
         let mut claim = None;
         let result = self.try_publish_if_then(&mut || true, &mut |minted| {
@@ -1807,15 +1812,6 @@ impl FreshPidReservation {
             assert!(self.generation_claim.replace(claim).is_none());
         }
         result
-    }
-
-    pub(crate) fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
-        let mut claim = None;
-        let result = self.try_publish_if_then(ready, &mut |minted| claim = Some(minted));
-        if let Some(claim) = claim {
-            assert!(self.generation_claim.replace(claim).is_none());
-        }
-        result.unwrap_or(false)
     }
 
     pub(crate) fn try_publish_if_with_claim(
@@ -1835,6 +1831,7 @@ impl FreshPidReservation {
         self.try_publish_if_then(&mut || true, commit)
     }
 
+    #[cfg(test)]
     pub(crate) fn take_published_generation_claim(&mut self) -> Option<ResidentGenerationClaim> {
         self.generation_claim.take()
     }
