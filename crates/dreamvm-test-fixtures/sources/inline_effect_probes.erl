@@ -10,7 +10,8 @@
 -export([gen_calls/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
-         monitor_cycles/1, monitor_alias_cycles/1, server/0, relay/1, idle/0]).
+         monitor_cycles/1, monitor_alias_cycles/1, monitor_gc_boundary/1,
+         server/0, relay/1, idle/0]).
 
 %% --- a gen_server-shaped call -------------------------------------------
 
@@ -190,3 +191,10 @@ monitor_alias_cycles(Target, N) ->
     Mref = erlang:monitor(process, Target, [{alias, demonitor}]),
     true = erlang:demonitor(Mref),
     monitor_alias_cycles(Target, N - 1).
+
+%% A successful non-tail process BIF must honor existing GC pressure before
+%% the next relationship operation executes.
+monitor_gc_boundary(Target) ->
+    Monitor = erlang:monitor(process, Target),
+    true = erlang:demonitor(Monitor),
+    ok.

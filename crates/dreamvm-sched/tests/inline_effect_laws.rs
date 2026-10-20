@@ -573,3 +573,90 @@ fn assert_relationship_fault_does_not_replay(fault: RelationshipFault) {
         .join()
         .unwrap();
 }
+
+#[test]
+fn fitting_monitor_preserves_the_post_bif_gc_boundary() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
+            let scheduler = &mut schedulers[0];
+            let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "inline_effect_probes",
+            ))
+            .unwrap();
+            let lowered =
+                lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(lowered))
+                .unwrap();
+            let idle = scheduler.atom_table().intern("idle").unwrap();
+            let target = scheduler.spawn_activated_module(
+                Arc::clone(&module),
+                EntryPoint {
+                    function: idle,
+                    args: vec![],
+                },
+                SpawnOpts::default(),
+            );
+            assert!(matches!(scheduler.run_one(), RunResult::Waiting(ref pid) if pid == &target));
+            let function = scheduler
+                .atom_table()
+                .intern("monitor_gc_boundary")
+                .unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(target.to_erly())])
+                .unwrap();
+            let pid = scheduler.spawn_activated_module(
+                module,
+                entry,
+                SpawnOpts {
+                    min_heap_size: Some(8000),
+                    ..SpawnOpts::default()
+                },
+            );
+            scheduler
+                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.request_gc(dreamvm_process::GcRequest::Major);
+                })
+                .unwrap();
+            let collections = scheduler.vm_registries().gc_accounting.totals().0;
+            drop(effect_counters::take());
+            let result = scheduler.run_one();
+            let counts = effect_counters::take();
+            assert_eq!(counts.fitting_monitor_commits, 1, "{counts:?}");
+            assert_eq!(
+                counts.fitting_demonitor_commits, 0,
+                "collection precedes the next bytecode relationship: {counts:?}"
+            );
+            assert!(
+                matches!(result, RunResult::Yielded(ref ran) if ran == &pid),
+                "{result:?}"
+            );
+            assert!(scheduler.test_with_resident(&pid, |_| ()).is_some());
+            assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections);
+            for _ in 0..32 {
+                match scheduler.run_one() {
+                    RunResult::Exited(exited, _, value) if exited == pid => {
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).unwrap(),
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("ok"))
+                        );
+                        let resumed = effect_counters::take();
+                        assert_eq!(resumed.fitting_monitor_commits, 0, "{resumed:?}");
+                        assert_eq!(resumed.fitting_demonitor_commits, 1, "{resumed:?}");
+                        return;
+                    }
+                    RunResult::Exception(exited, error) if exited == pid => panic!("{error:?}"),
+                    _ => {}
+                }
+            }
+            panic!("the original monitor call resumes and returns once");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
