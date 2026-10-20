@@ -20,7 +20,13 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
         dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fenced_etf_encode"))
             .unwrap();
     let lowered = dreamvm_ir::lower(&parsed, &bifs).unwrap();
+    // garbage_collect/0 is OTP bytecode over the selected GC provider.
+    // Load the real wrapper so the identity assertions cross an actual GC.
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang").unwrap();
+    let erlang = dreamvm_loader::parse_beam(erlang).unwrap();
+    let erlang = dreamvm_ir::lower(&erlang, &bifs).unwrap();
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs).unwrap();
+    scheduler.activate_portable_module(Arc::new(erlang)).unwrap();
     let module = scheduler
         .activate_portable_module(Arc::new(lowered))
         .unwrap();
