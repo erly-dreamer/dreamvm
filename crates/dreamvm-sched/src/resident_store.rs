@@ -15634,7 +15634,7 @@ mod tests {
                 );
                 fixture.store.audit_directory_mirror();
 
-                if next_random(&mut random) % 2 == 0 {
+                if next_random(&mut random).is_multiple_of(2) {
                     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut lease = fixture.store.lease(address).unwrap();
                         lease.with_exact_resident(|_, _| panic!("model projection unwind"));
@@ -15662,7 +15662,7 @@ mod tests {
                 fixture.store.audit_directory_mirror();
                 drop(blocked);
                 let mut lease = fixture.store.lease(address).unwrap();
-                if next_random(&mut random) % 2 == 0 {
+                if next_random(&mut random).is_multiple_of(2) {
                     let close = match lease.begin_close() {
                         Ok(close) => close,
                         Err(_) => panic!("an admitted close consumes the surviving claim"),

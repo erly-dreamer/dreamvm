@@ -11977,22 +11977,25 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                     .selected_monitor_tags
                     .contains_key(&reference)
             );
-            drop(source);
-            source_lent.store(false, Ordering::SeqCst);
-            // Exercise the unchanged owning relationship consumer after its source
-            // lender has ended, including last-owner arbitrary-resource retirement.
-            assert!(context.commit_selected_process_demonitor(
-                &observer,
-                Some(&target),
-                &reference,
-                false
-            ));
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        })
+        .unwrap();
+    lease.finish_parked();
+    source_lent.store(false, Ordering::SeqCst);
+    // Exercise the owning consumer after the active heap lender has returned,
+    // including last-owner arbitrary-resource retirement.
+    kernel.with_resident_owner(|context| {
+        assert!(context.commit_selected_process_demonitor(
+            &observer,
+            Some(&target),
+            &reference,
+            false
+        ));
+    });
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    kernel
+        .with_resident(&observer, |process| {
             assert!(
-                !context
-                    .residents
-                    .current_process()
-                    .unwrap()
+                !process
                     .rare_opt()
                     .unwrap()
                     .selected_monitor_tags
@@ -12000,6 +12003,4 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
             );
         })
         .unwrap();
-    lease.finish_parked();
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
