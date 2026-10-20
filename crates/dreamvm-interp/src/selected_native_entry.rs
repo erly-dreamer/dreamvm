@@ -2053,6 +2053,12 @@ pub(super) enum NativeLocalCallLexical<'loan> {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Whether the original integer continuation owns a frozen native frame.
+    #[doc(hidden)]
+    pub fn frozen_native_integer_bank_pending(&self) -> bool {
+        self.native_local_call.frozen_bank().is_some()
+    }
+
     /// Lend only the accepted original call under the scheduler's current scope.
     #[doc(hidden)]
     pub fn with_native_local_call_entry<'loan, 'heap, R>(

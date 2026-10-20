@@ -2332,6 +2332,11 @@ impl ProcessKernel {
                     // slot entry; an existing callable/resume owner wins.
                     task.interp
                         .seed_activated_dispatch_module(&task.module);
+                    if crate::process_kernel::introspect::selected_introspect_requires_canonical_frames(&parsed)
+                        && let Some(continuation) = task.pending_native_execution.as_ref()
+                    {
+                        continuation.materialize_for_frame_observer(&mut task.interp, &mut heap_scope);
+                    }
                     let mut execution = match task
                         .interp
                         .selected_introspect_execution_snapshot(

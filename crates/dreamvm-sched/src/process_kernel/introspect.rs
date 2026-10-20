@@ -491,6 +491,19 @@ pub(crate) fn selected_process_info_requires_heap_inventory(
 }
 
 #[cfg(feature = "beam")]
+pub(crate) fn selected_introspect_requires_canonical_frames(
+    parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
+) -> bool {
+    parsed.debugger.is_some()
+        || parsed.keys.iter().any(|key| {
+            matches!(key,
+                dreamvm_interp::SelectedIntrospectParsedKey::Atom(name)
+                    if matches!(name.as_str(),
+                        "current_function" | "current_location" | "current_stacktrace" | "backtrace"))
+        })
+}
+
+#[cfg(feature = "beam")]
 pub(crate) fn selected_process_info_heap_observation(
     scope: &dreamvm_gc::ProcessTermScope<'_>,
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,

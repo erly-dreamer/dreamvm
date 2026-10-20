@@ -702,7 +702,8 @@ impl Drop for ExternalCallerRetirement {
     }
 }
 
-/// Suspended native control; all term words remain in interpreter roots.
+/// Suspended native control. The interpreter inventory owns any retained
+/// process bank roots, while this control retains the original code binding.
 #[doc(hidden)]
 pub trait SelectedNativeContinuation: Send + Sync {
     /// Borrow its original invocation solely for an exact restored-frame join.
@@ -711,6 +712,14 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// Integer and term continuations use that Dispatcher for native reentry.
     fn requires_process_term_context(&self) -> bool {
         false
+    }
+    /// Materialize a frozen frame only when a frame observer needs ordinary
+    /// X/Y and return records. Other selected products have canonical frames.
+    fn materialize_for_frame_observer(
+        &self,
+        _process: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        _heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) {
     }
     /// Resume retained control within the scheduler's original active quantum.
     /// All original interpreter publication completes before the outcome returns.

@@ -660,12 +660,71 @@ fn project_scalar_calls(
     }
     Some(calls)
 }
+fn materialize_frozen_integer_bank(
+    binding: &CodeBindingLease,
+    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+) -> Result<(), ()> {
+    let packet = binding
+        .binding
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.integer_packet())
+        .ok_or(())?;
+    let frozen = loan.frozen_integer_bank_resume().ok_or(())?;
+    let site = packet
+        .verify_current_frame(
+            frozen.source,
+            INTEGER_RUNNING_X_WORDS,
+            INTEGER_CURRENT_Y_WORDS,
+        )
+        .map_err(|_| ())?;
+    let (x, y) = loan
+        .with_integer_bank(|bank| {
+            let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+            for (slot, word) in x.iter_mut().zip(bank.x) {
+                *slot = decode(word)?;
+            }
+            Ok::<_, ()>((x, [decode(bank.y[0])?, decode(bank.y[1])?]))
+        })
+        .map_err(|_| ())??;
+    loan.publish_integer_bank_before_instruction(
+        packet,
+        NativeIntegerFrame {
+            x,
+            y,
+            frame_words: frozen.frame_words,
+            parent_count: frozen.parent_count,
+            source: frozen.source,
+            resume: frozen.source.offset.index() as u64 + 1,
+            reductions: frozen.reductions,
+            observed_epoch: frozen.observed_epoch,
+        },
+        site,
+    )
+    .map_err(|_| ())
+}
+
 impl SelectedNativeContinuation for Continuation {
     fn invocation(&self) -> &NativeLocalCallEntryRequest {
         &self.request
     }
     fn requires_process_term_context(&self) -> bool {
         true
+    }
+    fn materialize_for_frame_observer(
+        &self,
+        process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) {
+        if !process.frozen_native_integer_bank_pending() {
+            return;
+        }
+        process
+            .with_native_local_call_entry(&self.request, heap, |mut loan| {
+                materialize_frozen_integer_bank(&self.binding, &mut loan)
+                    .expect("frozen bank has preadmitted canonical materialization");
+            })
+            .expect("frozen bank remains bound to the original resident source");
     }
     fn resume_in_scope(
         mut self: Box<Self>,
@@ -727,6 +786,26 @@ impl SelectedNativeContinuation for Continuation {
                         private_resume,
                         true,
                     );
+                    // A real budget yield retains the bank across scheduling.
+                    // A later unchanged refusal or early binding decline must
+                    // publish that exact frame before ordinary bytecode reads
+                    // canonical X/Y and return records. A post-entry protocol
+                    // error cannot replay the older frozen receipt.
+                    let result = if loan.frozen_integer_bank_resume().is_some() {
+                        match result {
+                            Ok(NativeExit::Bytecode | NativeExit::Declined) => {
+                                if materialize_frozen_integer_bank(binding, &mut loan).is_err() {
+                                    Ok(NativeExit::PrivateInvariant)
+                                } else {
+                                    result
+                                }
+                            }
+                            Err(()) => Ok(NativeExit::PrivateInvariant),
+                            _ => result,
+                        }
+                    } else {
+                        result
+                    };
                     match result {
                         Ok(NativeExit::Quiet(quiet)) => {
                             if let Some(budget) = quiet_poll(

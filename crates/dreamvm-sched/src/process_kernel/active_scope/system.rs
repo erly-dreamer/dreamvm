@@ -215,6 +215,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             port_table,
             self.context.state,
         )?;
+        if crate::process_kernel::introspect::selected_introspect_requires_canonical_frames(&parsed)
+            && let Some(continuation) = task.pending_native_execution.as_ref()
+        {
+            continuation.materialize_for_frame_observer(&mut task.interp, heap_scope);
+        }
         let mut pins = std::mem::take(&mut parsed.pins);
         let mut execution_snapshot = match task.interp.selected_introspect_execution_snapshot(
             process_bifs,
