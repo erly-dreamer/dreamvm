@@ -4798,6 +4798,125 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn real_scheduler_term_handoff_enters_direct_integer_in_same_slot() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let caller = lowered_fixture_module("term_to_integer_direct_probe", &bifs);
+        let fib = lowered_fixture_module("fib", &bifs);
+        let source = match fib.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real integer fixture source"),
+        };
+        let head = caller
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && caller
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real term caller entry");
+        let entry_ip = *caller
+            .label_offsets
+            .get(&head.entry)
+            .expect("real term caller offset");
+
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original native service owner");
+        let term_waiter = pending(service.request_term_head(
+            &caller,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&term_waiter), NativeTextTerminal::Owned);
+        drop(term_waiter);
+        let integer_waiter =
+            pending(service.request_module(&fib, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&integer_waiter), NativeTextTerminal::Owned);
+        drop(integer_waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("original scheduler construction");
+        scheduler
+            .activate_portable_module(fib)
+            .expect("generated integer target publication");
+        let activated = scheduler
+            .activate_portable_module(caller)
+            .expect("selected term caller publication");
+        let start = scheduler.atom_table().intern("start").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(start, &[])
+            .expect("ordinary boot entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original resident admission");
+
+        execution_word_invocation::observation::begin(source, 256);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let mut finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("integer result"),
+                        erly_etf::Term::SmallInteger(21)
+                    );
+                    finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("mixed term and integer call raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            finished,
+            "mixed native handoff completes within the scheduler bound"
+        );
+        let integer = execution_word_invocation::observation::snapshot();
+        let term = crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert!(
+            integer.calls > 0,
+            "actual generated integer target: {integer:?}"
+        );
+        assert!(
+            integer.scoped_entries > 0,
+            "Direct enters the Dispatcher: {integer:?}"
+        );
+        assert_eq!(
+            integer.exits[4], 0,
+            "no invalid integer refusal: {integer:?}"
+        );
+        assert_eq!(
+            term.call_ext_completed, 1,
+            "append completes once: {term:?}"
+        );
+        assert!(
+            term.call_ext_handoffs > 0,
+            "term caller hands off once: {term:?}"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;

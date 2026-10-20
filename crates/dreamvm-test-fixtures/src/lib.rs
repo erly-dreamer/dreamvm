@@ -424,6 +424,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // caller exercises a canonical cross-module handoff.
     "term_call_ext_effect_probe",
     "term_call_ext_effect_target",
+    "term_to_integer_direct_probe",
     "ping_pong_bench",
     "soak_mailbox",
     "portable_hash_sites",
