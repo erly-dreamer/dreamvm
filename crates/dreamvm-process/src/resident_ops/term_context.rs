@@ -438,11 +438,7 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow().committed_allocation_words()
     }
 
-    /// Read scalar occupancy from the current heap after a native read loan
-    /// closes. This is not a root or collection capability.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn observation(&self) -> ProcessHeapObservation {
+    pub(super) fn observation(&self) -> ProcessHeapObservation {
         self.heap.borrow().observation()
     }
 

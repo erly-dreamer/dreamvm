@@ -1341,6 +1341,20 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Charge a completed private native budget to the exact current process.
+    /// The scheduler calls this only after its quiet predicate succeeds and
+    /// before opening the next logical budget turn.
+    #[doc(hidden)]
+    pub fn add_current_native_reductions(&mut self, spent: u64) -> bool {
+        self.write_current_process(|process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.reductions = process.reductions.saturating_add(spent);
+            true
+        })
+    }
+
     /// Lend one current-process word to an exact lexical term reader.
     ///
     /// This operation is valid only on the scheduler facade bound beside the

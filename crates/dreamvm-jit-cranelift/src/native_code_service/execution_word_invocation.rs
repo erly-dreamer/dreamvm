@@ -660,10 +660,10 @@ impl SelectedNativeContinuation for Continuation {
                     Some(self),
                 );
             };
-            let mut private_resume = false;
-            loop {
-                let result = scope.with_native_local_call_entry(request, |mut loan| {
-                    execute(
+            scope.with_native_local_call_entry(request, |mut loan, quiet_poll| {
+                let mut private_resume = false;
+                loop {
+                    let result = execute(
                         binding,
                         request,
                         scratch,
@@ -671,27 +671,36 @@ impl SelectedNativeContinuation for Continuation {
                         scalar_calls.as_ref(),
                         private_resume,
                         true,
-                    )
-                });
-                let Ok(Ok(NativeExit::Quiet(quiet))) = result else {
-                    break result;
-                };
-                if let Some(budget) = scope.try_quiet_refill(
-                    quiet.frame.observed_epoch,
-                    quiet.stack_words,
-                    quiet.frame.reductions,
-                ) {
-                    if budget <= 0 {
-                        break Ok(Err(()));
+                    );
+                    match result {
+                        Ok(NativeExit::Quiet(quiet)) => {
+                            if let Some(budget) = quiet_poll(
+                                &mut loan,
+                                quiet.frame.observed_epoch,
+                                quiet.stack_words,
+                                quiet.frame.reductions,
+                            ) {
+                                if budget <= 0 {
+                                    break Ok(NativeExit::PrivateInvariant);
+                                }
+                                scratch.metadata[0] = i64::from(budget) as u64;
+                                private_resume = true;
+                                continue;
+                            }
+                            break publish_quiet_frame(binding, scratch, &mut loan, quiet)
+                                .or(Ok(NativeExit::PrivateInvariant));
+                        }
+                        Ok(NativeExit::PrivateDeopt(quiet)) => {
+                            break publish_quiet_frame(binding, scratch, &mut loan, quiet)
+                                .or(Ok(NativeExit::PrivateInvariant));
+                        }
+                        Ok(NativeExit::Bytecode) | Err(()) if private_resume => {
+                            break Ok(NativeExit::PrivateInvariant);
+                        }
+                        result => break result,
                     }
-                    scratch.metadata[0] = i64::from(budget) as u64;
-                    private_resume = true;
-                    continue;
                 }
-                break scope.with_native_local_call_entry(request, |mut loan| {
-                    publish_quiet_frame(binding, scratch, &mut loan, quiet)
-                });
-            }
+            })
         };
         #[cfg(test)]
         if matches!(result, Ok(Ok(_))) {
@@ -707,10 +716,15 @@ impl SelectedNativeContinuation for Continuation {
         if matches!(result, Ok(Ok(NativeExit::Yield | NativeExit::External))) {
             SelectedNativeScopedRunResult::new(finish_invocation(self, result), None)
         } else {
-            let outcome = if matches!(result, Ok(Err(()))) {
-                SelectedNativeOutcome::ProtocolFailure { displaced: None }
-            } else {
-                SelectedNativeOutcome::ContinueBytecode
+            let outcome = match result {
+                Ok(Ok(NativeExit::PrivateInvariant | NativeExit::PrivateDeopt(_))) => {
+                    SelectedNativeOutcome::FrameworkPanic {
+                        payload: Box::new("private native frame could not be published"),
+                        displaced: None,
+                    }
+                }
+                Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                _ => SelectedNativeOutcome::ContinueBytecode,
             };
             SelectedNativeScopedRunResult::new(outcome, Some(self))
         }
@@ -798,7 +812,7 @@ fn finish_invocation(
             SelectedNativeOutcome::ParkExternal(prepared.park(continuation))
         }
         Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
-        Ok(Ok(NativeExit::Quiet(_))) => {
+        Ok(Ok(NativeExit::Quiet(_) | NativeExit::PrivateDeopt(_) | NativeExit::PrivateInvariant)) => {
             unreachable!("private quiet frames never leave the scoped dispatcher")
         }
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
@@ -877,6 +891,8 @@ enum NativeExit {
     Yield,
     External,
     Quiet(QuietIntegerFrame),
+    PrivateDeopt(QuietIntegerFrame),
+    PrivateInvariant,
 }
 
 #[derive(Clone, Copy)]
@@ -1173,6 +1189,7 @@ fn execute(
             break Ok((status, original_x, original_y, original_metadata));
         }
     })?;
+    let private_deopt = status == 4 && private_resume;
     if status == 4 {
         let unchanged_parents = scratch
             .typed_parents
@@ -1182,15 +1199,16 @@ fn execute(
                 encode(parent.y0).ok() == Some(scratch.parents[index * 2])
                     && parent.return_coordinate == scratch.parents[index * 2 + 1]
             });
-        return if scratch.x == original_x
+        let unchanged = scratch.x == original_x
             && scratch.y == original_y
             && scratch.metadata == original_metadata
-            && unchanged_parents
-        {
-            Ok(NativeExit::Bytecode)
-        } else {
-            Err(())
-        };
+            && unchanged_parents;
+        if !unchanged {
+            return Err(());
+        }
+        if !private_deopt {
+            return Ok(NativeExit::Bytecode);
+        }
     }
     let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
     if reductions > entry_reductions || scratch.metadata[1] != observed_epoch {
@@ -1220,7 +1238,7 @@ fn execute(
             .map_err(|_| ())?;
         return Ok(NativeExit::Bytecode);
     }
-    if !matches!(status, 1..=3) {
+    if !matches!(status, 1..=3) && !private_deopt {
         return Err(());
     }
     let source_selector = scratch.metadata[2];
@@ -1253,15 +1271,20 @@ fn execute(
         reductions,
         observed_epoch: scratch.metadata[1],
     };
-    if status == 1 && quiet_enabled {
+    if (status == 1 && quiet_enabled) || private_deopt {
         let stack_words = loan
-            .retain_private_before_instruction(&frame, site)
+            .private_stack_words_before_instruction(&frame, site)
             .map_err(|_| ())?;
-        return Ok(NativeExit::Quiet(QuietIntegerFrame {
+        let quiet = QuietIntegerFrame {
             frame,
             site_index,
             stack_words,
-        }));
+        };
+        return Ok(if private_deopt {
+            NativeExit::PrivateDeopt(quiet)
+        } else {
+            NativeExit::Quiet(quiet)
+        });
     }
     loan.publish_before_instruction(
         frame,

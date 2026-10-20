@@ -2994,17 +2994,15 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .capacity = capacity;
         Ok(())
     }
-    /// Keep a validated scalar frame private across a quiet budget check.
+    /// Measure a validated scalar frame while this original loan stays live.
     ///
-    /// The caller owns the only scratch bank and must publish it before any
-    /// collection, handoff, or ordinary interpreter instruction. This method
-    /// retains the original call holder when a fresh entry's heap loan ends;
-    /// it grants no term root outside that owner-private scratch.
+    /// The caller owns the only scratch bank and must publish it before this
+    /// loan ends, any collection, handoff, or ordinary interpreter instruction.
     ///
     /// # Errors
     /// Refuses a stale entry, mismatched site, or overflowing stack extent.
-    pub fn retain_private_before_instruction(
-        &mut self,
+    pub fn private_stack_words_before_instruction(
+        &self,
         frame: &NativeIntegerFrame,
         site: &IntegerRecursionBeforeInstructionSite,
     ) -> Result<usize, NativeLocalCallEntryRefusal> {
@@ -3031,10 +3029,19 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .and_then(|words| words.checked_add(usize::from(frame.frame_words)))
             .and_then(|words| words.checked_add(usize::from(site.frame_open())))
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        // `published` also means that the fresh original call holder cannot
-        // be discarded by this loan's Drop. No interpreter frame is written.
-        self.published = true;
         Ok(stack_words)
+    }
+
+    /// Lend this loan's actual process and scalar heap occupancy between two
+    /// generated invocations. The caller must end every reader before entry
+    /// and may only perform pure readiness and budget accounting here.
+    #[doc(hidden)]
+    pub fn with_native_quiet_budget<R>(
+        &mut self,
+        run: impl FnOnce(&mut ProcessImpl<P>, dreamvm_gc::ProcessHeapObservation) -> R,
+    ) -> R {
+        let heap = self.heap.observation();
+        run(self.process, heap)
     }
 
     /// Validate the complete original packet publication before changing slots.
@@ -3761,18 +3768,6 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
-    /// Lend the retained process and its original BIF context after a native
-    /// heap loan closes. A caller can inspect current resident work and fold
-    /// one budget here without exposing the dispatch owner or heap scope.
-    #[doc(hidden)]
-    pub fn with_native_quiet_boundary<R>(
-        &mut self,
-        callback: impl FnOnce(&mut ProcessImpl<P>, &mut ProcessBifCtx<'_>) -> R,
-    ) -> Option<R> {
-        let context = self.proc_ctx.as_deref_mut()?;
-        Some(callback(&mut *self.process, context))
-    }
-
     /// Run one original native continuation under this dispatcher's retained
     /// module owner, then restore that owner before publishing any outcome.
     ///
@@ -4483,15 +4478,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
-    /// Lend the current resident heap and the accepted integer call while
-    /// this dispatcher's original code owner and BIF context remain live.
-    /// The heap loan ends before the scheduler resumes slot accounting.
+    /// Lend the current resident heap, accepted integer call, and exact
+    /// resident callback while this dispatcher's original owners remain live.
+    /// A private budget poll may read the live resident after its inner term
+    /// reader ends, but cannot reborrow the heap controller or collect.
     #[doc(hidden)]
     pub fn with_native_local_call_entry<R>(
         &mut self,
         request: &NativeLocalCallEntryRequest,
         identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
-        callback: impl for<'loan, 'heap> FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
+        callback: impl for<'loan, 'heap> FnOnce(
+            NativeLocalCallLoan<'loan, 'heap, P>,
+            &'loan mut ProcessBifCtx<'ctx>,
+        ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         self.process
             .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
@@ -4515,13 +4514,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         self.process.gates.expire_debugger_x_context();
         let process = &mut *self.process;
+        let context = self
+            .proc_ctx
+            .as_deref_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         Ok(term_context.with_current_scope(|heap| {
             callback(NativeLocalCallLoan {
                 process,
                 heap,
                 request,
                 published: false,
-            })
+            }, context)
         }))
     }
 

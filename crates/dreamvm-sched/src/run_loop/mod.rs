@@ -1422,6 +1422,7 @@ fn run_dispatcher_with_native_term_entry(
     epoch: &AtomicU64,
     trace_generation: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1452,7 +1453,8 @@ fn run_dispatcher_with_native_term_entry(
                     epoch,
                     Some(identity_runtime_owner),
                 )
-                .with_trace_generation(trace_generation),
+                .with_trace_generation(trace_generation)
+                .with_quiet_refill(quiet_refill),
                 request,
             )
         });
@@ -1482,6 +1484,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     read_used_this_lease: &'ctx mut bool,
     zero_charge_lexical_root_admissions: &'ctx mut usize,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1511,7 +1514,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     epoch,
                     Some(identity_runtime_owner),
                 )
-                .with_trace_generation(trace_generation),
+                .with_trace_generation(trace_generation)
+                .with_quiet_refill(quiet_refill),
                 request,
             )
         });
@@ -1527,6 +1531,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 epoch,
                 trace_generation,
                 identity_runtime_owner,
+                quiet_refill,
             ),
         };
     }
@@ -1541,7 +1546,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     epoch,
                     Some(identity_runtime_owner),
                 )
-                .with_trace_generation(trace_generation),
+                .with_trace_generation(trace_generation)
+                .with_quiet_refill(quiet_refill),
                 request,
             )
         });
@@ -1558,6 +1564,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             epoch,
             trace_generation,
             identity_runtime_owner,
+            quiet_refill,
         );
     }
 
@@ -1574,6 +1581,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     epoch,
                     trace_generation,
                     identity_runtime_owner,
+                    quiet_refill,
                 );
             }
         };
@@ -1589,7 +1597,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     epoch,
                     Some(identity_runtime_owner),
                 )
-                .with_trace_generation(trace_generation),
+                .with_trace_generation(trace_generation)
+                .with_quiet_refill(quiet_refill),
                 request,
             ) {
                 return DispatcherSlotOutcome::Native(
@@ -1607,6 +1616,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 epoch,
                 trace_generation,
                 identity_runtime_owner,
+                quiet_refill,
             )
         },
     )

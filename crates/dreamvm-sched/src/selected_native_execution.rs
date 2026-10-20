@@ -293,9 +293,10 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     quiet_refill: Option<&'scope mut NativeQuietRefill<'scope>>,
 }
 
-type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
+pub(crate) type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
         &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         &mut dreamvm_interp::ProcessBifCtx<'ctx>,
+        dreamvm_gc::ProcessHeapObservation,
         usize,
         i32,
     ) -> Option<i32>
@@ -385,28 +386,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     ) -> Self {
         self.quiet_refill = Some(refill);
         self
-    }
-
-    /// Fold one private native budget only after its heap loan has closed.
-    /// A missing slot callback or any local pending work declines in place.
-    pub fn try_quiet_refill(
-        &mut self,
-        observed_epoch: u64,
-        stack_words: usize,
-        remaining: i32,
-    ) -> Option<i32> {
-        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
-            return None;
-        }
-        let refill = self.quiet_refill.as_deref_mut()?;
-        match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { .. } => None,
-            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => dispatcher
-                .with_native_quiet_boundary(|process, context| {
-                    refill(process, context, stack_words, remaining)
-                })
-                .flatten(),
-        }
     }
 
     /// Borrow the selected entry's original code server and BIF table.
@@ -566,17 +545,42 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         callback: impl for<'loan, 'term> FnOnce(
             dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
+            &mut dyn FnMut(
+                &mut dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
+                u64,
+                usize,
+                i32,
+            ) -> Option<i32>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
+        let epoch = self.epoch;
+        let mut refill = self.quiet_refill.as_deref_mut();
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct { process, heap, .. } => process
-                .with_native_local_call_entry(request, heap, callback)
+                .with_native_local_call_entry(request, heap, |loan| {
+                    callback(loan, &mut |_, _, _, _| None)
+                })
                 .map_err(SelectedNativeLoanRefusal::Entry),
             SelectedNativeRunScopeSource::Dispatcher {
                 dispatcher,
                 identity_runtime_owner,
             } => dispatcher
-                .with_native_local_call_entry(request, *identity_runtime_owner, callback)
+                .with_native_local_call_entry(
+                    request,
+                    *identity_runtime_owner,
+                    |loan, context| {
+                        let mut poll = |loan: &mut dreamvm_interp::NativeLocalCallLoan<'_, '_, crate::LatencyPolicy>, observed_epoch, stack_words, remaining| {
+                            if epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
+                                return None;
+                            }
+                            let refill = refill.as_deref_mut()?;
+                            loan.with_native_quiet_budget(|process, heap| {
+                                refill(process, context, heap, stack_words, remaining)
+                            })
+                        };
+                        callback(loan, &mut poll)
+                    },
+                )
                 .map_err(SelectedNativeLoanRefusal::Entry),
         }
     }
