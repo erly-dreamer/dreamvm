@@ -4213,6 +4213,7 @@ mod tests {
     fn real_scheduler_fib_native(
         n: i32,
         capacity: usize,
+        schedule_trace_boundary: bool,
     ) -> execution_word_invocation::observation::Counts {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
@@ -4251,6 +4252,13 @@ mod tests {
         let pid = scheduler
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
+        if schedule_trace_boundary {
+            scheduler
+                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+                })
+                .expect("the trace source remains seated");
+        }
         execution_word_invocation::observation::begin(source, capacity);
         let mut last_outcome = String::new();
         let mut first_outcomes = Vec::new();
@@ -4292,7 +4300,7 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_fib_native_yield_resume() {
-        let counts = real_scheduler_fib_native(18, 256);
+        let counts = real_scheduler_fib_native(18, 256, false);
         assert!(counts.calls > 0, "actual generated calls: {counts:?}");
         assert!(counts.exits[0] > 0, "actual generated return: {counts:?}");
         assert!(counts.exits[1] > 0, "actual generated yield: {counts:?}");
@@ -4314,8 +4322,34 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_fib_native_schedule_trace_forces_publication() {
+        let counts = real_scheduler_fib_native(18, 256, true);
+        assert!(
+            counts.resumes > 0,
+            "a real boundary resumes native control: {counts:?}"
+        );
+        assert!(
+            counts.exits[1] > 0,
+            "generated code reaches its budget: {counts:?}"
+        );
+        assert_eq!(
+            counts.quiet_refills, 0,
+            "schedule tracing needs every boundary: {counts:?}"
+        );
+        assert_eq!(
+            counts.calls, counts.scoped_entries,
+            "every call uses its Dispatcher: {counts:?}"
+        );
+        assert_eq!(
+            counts.exits[4], 0,
+            "no invalid generated refusal: {counts:?}"
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     fn real_scheduler_fib_native_parent_capacity_deopt() {
-        let counts = real_scheduler_fib_native(12, 1);
+        let counts = real_scheduler_fib_native(12, 1, false);
         assert!(counts.calls > 0, "actual generated calls: {counts:?}");
         assert!(
             counts.exits[3] > 0,

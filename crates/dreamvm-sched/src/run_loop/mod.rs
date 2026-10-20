@@ -8260,7 +8260,9 @@ impl Scheduler {
                                                 || dreamvm_bif_erlang::trace::system_profile_is_active_on(quiet_vm)
                                                 || dreamvm_bif_erlang::trace::system_monitor_any_on(quiet_vm)
                                                 || dreamvm_bif_erlang::msacc::is_enabled_on(quiet_vm)
-                                                || !quiet_vm.clock.time_until_update().is_ok_and(|until| !until.is_zero())
+                                                || dreamvm_gc::young_alloc_pressure()
+                                                || (!quiet_vm.virtual_clock.is_enabled()
+                                                    && !quiet_vm.clock.time_until_update().is_ok_and(|until| !until.is_zero()))
                                             {
                                                 return None;
                                             }

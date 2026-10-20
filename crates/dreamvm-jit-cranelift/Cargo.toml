@@ -51,6 +51,7 @@ loom = { workspace = true, optional = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-trace = { path = "../dreamvm-trace" }
 inventory = { workspace = true }
 # Resident execution laws use the original scheduler system-task test seam.
 dreamvm-sched = { path = "../dreamvm-sched", features = ["test-observability"] }
