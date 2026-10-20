@@ -170,10 +170,8 @@ fn actual_iovec_partial_and_unaligned_sources_preserve_wire_geometry() {
     assert_boolean(&fields[0], false);
     assert_boolean(&fields[1], false);
     assert_iovec_wire(&fields[2], &partial);
-    assert!(
-        reads.etf_binary_chunk_reads > 0,
-        "partial fallback reads actual payload"
-    );
+    assert_eq!(reads.etf_binary_chunk_reads, 1,
+        "aligned partial output reads only its bounded trailing bits");
     let unaligned: Vec<u8> = bytes
         .windows(2)
         .map(|pair| (pair[0] << 3) | (pair[1] >> 5))

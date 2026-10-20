@@ -213,11 +213,20 @@ pub(super) fn advance(
                     } else {
                         SelectedEtfIovecSourceOrigin::Backing
                     };
-                    if scatter && bit_len.is_multiple_of(8) && stream.retains_iovec_binary_payload()
-                    {
+                    if scatter && stream.retains_iovec_binary_payload() {
                         let range = range.ok_or(YieldingResumeFailure::Projection)?;
+                        let trailing = if bit_len.is_multiple_of(8) {
+                            None
+                        } else {
+                            Some(required(project(reader.etf_encode_binary_chunk(
+                                &source, bit_len - bit_len % 8,
+                            ))?)?)
+                        };
+                        let prefix = range.checked_driver_byte_subrange(
+                            0, usize::try_from(bit_len / 8).map_err(|_| YieldingResumeFailure::Projection)?,
+                        ).map_err(|_| YieldingResumeFailure::Projection)?;
                         let result = SelectedEtfContinuation::encode_event_result(
-                            stream.push_iovec_binary_range(&range),
+                            stream.push_iovec_binary_range(&prefix, trailing),
                         );
                         if retry(&result) {
                             frames.push(Frame::Value(source));

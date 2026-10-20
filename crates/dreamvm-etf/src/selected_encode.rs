@@ -1898,67 +1898,81 @@ impl SelectedEtfEncodeStream {
         self.iovec_layout && !self.iovec_hash
     }
 
-    /// Admit one qualified byte-aligned scatter range through the same writer.
+    /// Admit a qualified whole-byte scatter prefix and optional trailing bits.
     ///
-    /// The caller must first establish OTP's actual source-scatter eligibility.
-    /// The writer validates the exact range extent and header/end geometry;
-    /// no payload chunk is read or copied. Hashing and compression keep the
-    /// ordinary event path and its required byte work.
+    /// The caller first qualifies the original source's actual scatter
+    /// eligibility and exact prefix extent. The writer retains that prefix
+    /// without reading or copying it, then copies at most one masked byte for
+    /// the optional high-aligned trailing chunk. A partial source's shrunken
+    /// prefix does not establish identity with its original full descriptor.
+    /// Hashing and compression keep their ordinary required byte work.
     ///
     /// # Errors
-    /// Rejects an ineligible mode, scalar overlap, extent or storage refusal.
+    /// Rejects an ineligible mode, scalar overlap, malformed tail or extent,
+    /// wire limit or storage refusal before withdrawing a source owner.
     #[doc(hidden)]
     pub fn push_iovec_binary_range(
         &mut self,
         range: &dreamvm_term::RetainedBinaryRange,
+        trailing: Option<(u64, u8)>,
     ) -> Result<(), SelectedEtfEncodeFailure> {
-        let bit_len = range.bit_len();
-        let bytes =
-            usize::try_from(bit_len / 8).map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+        let prefix_bits = range.bit_len();
+        let bytes = usize::try_from(prefix_bits / 8)
+            .map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+        let tail_width = trailing.map_or(0, |(_, width)| width);
         if !self.retains_iovec_binary_payload()
             || self.visitor.size_only
-            || !bit_len.is_multiple_of(8)
+            || !prefix_bits.is_multiple_of(8)
             || range.bytes().len() != bytes
             || self.visitor.scalar.is_some()
+            || trailing.is_some_and(|(_, width)| !(1..8).contains(&width))
         {
             return Err(SelectedEtfEncodeFailure::Etf(projection(
-                "retained iovec payload requires a qualified whole-byte scatter",
+                "retained iovec payload requires a qualified whole-byte prefix and bounded tail",
             )));
         }
-        // Admit all host seats before the retained owner or semantic cursor
-        // moves. The range remains independently owned by the caller on refusal.
-        self.iovec_segments
-            .try_reserve(3)
-            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
-        self.visitor
-            .chunks
-            .try_reserve(3)
-            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
-        self.visitor
-            .scalar_bytes
-            .try_reserve(5)
-            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
-        let total = self
-            .visitor
-            .total_len
-            .checked_add(5)
-            .and_then(|n| n.checked_add(bytes))
-            .filter(|n| *n <= self.visitor.max_len)
+        let bit_len = prefix_bits.checked_add(u64::from(tail_width))
             .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
-        u32::try_from(bytes).map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+        let tail_len = usize::from(trailing.is_some());
+        let header_len = 5 + tail_len;
+        // Admit all seats, including the only copied payload byte, before any
+        // semantic progress or owner withdrawal. End validation stays shared.
+        self.iovec_segments.try_reserve(3)
+            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+        self.visitor.chunks.try_reserve(4)
+            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+        self.visitor.scalar_bytes.try_reserve(header_len)
+            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+        let prefix_end = self.visitor.total_len.checked_add(header_len)
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+        prefix_end.checked_add(tail_len).filter(|n| *n <= self.visitor.max_len)
+            .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+        u32::try_from(bytes.checked_add(tail_len).ok_or(SelectedEtfEncodeFailure::WireLimit)?)
+            .map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+        let tail = if let Some((bits, width)) = trailing {
+            let bits = bits & (u64::MAX << (64 - width));
+            let mut copied = Vec::new();
+            copied.try_reserve_exact(1).map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            copied.push(bits.to_be_bytes()[0]);
+            Some((bits, width, EncodedEtfChunk::from(copied.into_boxed_slice())))
+        } else {
+            None
+        };
         let chunk = EncodedEtfChunk::try_from_owner(SelectedEtfBinaryBytes(range.clone()))
             .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
         self.begin_binary_event(bit_len, true, true)?;
-        let Some(SelectedEtfScalar::Binary {
-            next_bit, payload, ..
-        }) = self.visitor.scalar.as_mut()
-        else {
+        let Some(SelectedEtfScalar::Binary { next_bit, payload, .. }) = self.visitor.scalar.as_mut() else {
             unreachable!("the retained binary header installed its scalar")
         };
-        *next_bit = bit_len;
+        *next_bit = prefix_bits;
         *payload = SelectedEtfSegment::Size(bytes);
-        self.visitor.total_len = total;
+        self.visitor.total_len = prefix_end;
         self.visitor.chunks.push(chunk);
+        if let Some((bits, width, chunk)) = tail {
+            self.push(SelectedEtfEncodeEvent::BinaryChunk { bits, width })?;
+            self.visitor.chunks.push(chunk);
+        }
         self.push(SelectedEtfEncodeEvent::EndBinary)
     }
 
@@ -2852,7 +2866,7 @@ mod tests {
                 .unwrap();
         let mut stream =
             SelectedEtfEncodeStream::new_iovec(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
-        stream.push_iovec_binary_range(&range).unwrap();
+        stream.push_iovec_binary_range(&range, None).unwrap();
         assert_eq!(stream.visitor.chunks.len(), 2);
         assert_eq!(stream.visitor.chunks[0].owned_bytes_mut().unwrap().len(), 5);
         assert!(stream.visitor.chunks[1].owned_bytes_mut().is_none());
@@ -2877,6 +2891,58 @@ mod tests {
         finish.retain_completed_iovec_chunks(&mut chunks).unwrap();
         assert!(chunks.is_empty());
         assert_eq!(finish.retained_chunks.len(), 3);
+    }
+
+    #[test]
+    fn retained_iovec_partial_prefix_copies_only_one_masked_tail_byte() {
+        let range = dreamvm_term::RetainedBinaryRange::try_from_driver_copied_bytes(vec![0x5a; 65]).unwrap();
+        let original = range.bytes().as_ptr();
+        let mut stream = SelectedEtfEncodeStream::new_iovec(
+            SelectedEtfEncodeOptions::otp_default(), usize::MAX,
+        );
+        stream.push_iovec_binary_range(&range, Some((u64::MAX, 3))).unwrap();
+        assert_eq!(stream.visitor.chunks.len(), 3);
+        assert_eq!(stream.visitor.chunks[1].as_ref().as_ptr(), original);
+        assert!(stream.visitor.chunks[1].owned_bytes_mut().is_none());
+        assert_eq!(stream.visitor.chunks[2].owned_bytes_mut().unwrap().as_slice(), &[0xe0]);
+        let mut finish = stream.finish_in_place().unwrap();
+        let (output, work) = finish.resume_in_place(1).unwrap();
+        assert_eq!(work, 0);
+        let (bytes, _, segments) = output.unwrap().into_buffered_iovec_parts();
+        assert_eq!(segments, vec![
+            SelectedEtfIovecSegment::Copied { start: 0, len: 7 },
+            SelectedEtfIovecSegment::Scattered { start: 7, len: 65, source_index: 0 },
+            SelectedEtfIovecSegment::Copied { start: 72, len: 1 },
+        ]);
+        let mut expected = vec![0x5a; 65];
+        expected.push(0xe0);
+        let expected = erly_etf::encode_with_prefix(&Term::BitBinary(
+            erly_etf::BitBinary::new(expected, 3).unwrap(),
+        ));
+        let chunks = bytes.into_chunks();
+        let actual = chunks.iter().flat_map(|chunk| chunk.as_ref().iter().copied()).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn retained_iovec_partial_tail_validation_precedes_writer_progress() {
+        let range = dreamvm_term::RetainedBinaryRange::try_from_driver_copied_bytes(vec![0x5a; 65]).unwrap();
+        for width in [0, 8, 64, 255] {
+            let mut stream = SelectedEtfEncodeStream::new_iovec(
+                SelectedEtfEncodeOptions::otp_default(), usize::MAX,
+            );
+            assert!(stream.push_iovec_binary_range(&range, Some((u64::MAX, width))).is_err());
+            assert!(stream.visitor.chunks.is_empty());
+            assert!(stream.visitor.scalar.is_none());
+            assert_eq!(stream.visitor.total_len, 0);
+            assert!(stream.iovec_segments.is_empty());
+        }
+        let mut stream = SelectedEtfEncodeStream::new_iovec(
+            SelectedEtfEncodeOptions::otp_default(), 71,
+        );
+        assert!(stream.push_iovec_binary_range(&range, Some((u64::MAX, 3))).is_err());
+        assert!(stream.visitor.chunks.is_empty());
+        assert!(stream.visitor.scalar.is_none());
     }
 
     #[test]
@@ -2905,7 +2971,7 @@ mod tests {
                     .unwrap_or_else(|_| panic!("probe owner admission")),
             ])
             .unwrap();
-        stream.push_iovec_binary_range(&range).unwrap();
+        stream.push_iovec_binary_range(&range, None).unwrap();
         stream.push(SelectedEtfEncodeEvent::End).unwrap();
         let mut finish = stream.finish_in_place().unwrap();
         let (output, _) = finish.resume_in_place(1).unwrap();
@@ -2924,7 +2990,7 @@ mod tests {
             .unwrap();
         let mut ordinary =
             SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
-        assert!(ordinary.push_iovec_binary_range(&range).is_err());
+        assert!(ordinary.push_iovec_binary_range(&range, None).is_err());
         assert!(ordinary.visitor.chunks.is_empty());
         let options = SelectedEtfEncodeOptions::new(
             SelectedEtfMinorVersion::V2,
@@ -2934,7 +3000,8 @@ mod tests {
         )
         .unwrap();
         let mut compressed = SelectedEtfEncodeStream::new_iovec(options, usize::MAX);
-        assert!(compressed.push_iovec_binary_range(&range).is_err());
+        assert!(compressed.push_iovec_binary_range(&range, None).is_err());
+        assert!(compressed.push_iovec_binary_range(&range, Some((u64::MAX, 3))).is_err());
         let options = SelectedEtfEncodeOptions::new(
             SelectedEtfMinorVersion::V2,
             false,
@@ -2943,7 +3010,8 @@ mod tests {
         )
         .unwrap();
         let mut local = SelectedEtfEncodeStream::new_iovec(options, usize::MAX);
-        assert!(local.push_iovec_binary_range(&range).is_err());
+        assert!(local.push_iovec_binary_range(&range, None).is_err());
+        assert!(local.push_iovec_binary_range(&range, Some((u64::MAX, 3))).is_err());
     }
 
     #[test]

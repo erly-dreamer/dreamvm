@@ -749,8 +749,12 @@ ends that saved allowance. Pending compression exhausts its saved invocation
 cap once, not a fresh quantum obtained merely by copying host buffers.
 
 `term_to_iovec` retains true scatter payloads in the same encoded chunk owner
-without reading or flattening their bytes. Local hashing, compression and
-unaligned or partial-byte fallbacks retain the payload work required by OTP.
+without reading or flattening their bytes. A byte-aligned partial-bit source
+retains its whole-byte prefix and reads only the bounded trailing bits into
+one masked copied byte, as pinned `external.c` does before `store_in_vec`.
+Its shrunken output prefix never claims the original full-source descriptor.
+Local hashing, compression and unaligned fallbacks retain the payload work
+required by OTP.
 A linear output cursor copies only framed copied spans into the existing common
 iovec arena; refusal to admit its shared owner preserves the original vector
 allocation and cursor, without recopying paid progress. Arbitrary retained byte

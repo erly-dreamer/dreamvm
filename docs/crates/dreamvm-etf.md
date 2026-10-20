@@ -37,8 +37,9 @@ passes between decode, callback completion, and mailbox publication.
   chunks and finishes without flattening their payloads. Its runtime cursor
   copies only framed copied runs into the common iovec arena, advances linearly
   past scattered ranges, and preserves the arena allocation and cursor on
-  owner-admission refusal. Local hashing, compression, and unaligned or
-  partial-byte fallbacks retain their required payload traversal. Lower finalization retains its
+  owner-admission refusal. A byte-aligned partial-bit source retains its whole
+  byte prefix and copies only the masked trailing byte. Local hashing,
+  compression and unaligned fallbacks retain their required payload traversal. Lower finalization retains its
   owned body progress; the runtime copies and installs completed output
   without adding semantic charges for host buffer slices. Finalization stops
   at phase boundaries: copying counts input bytes, local hashing counts hashed
