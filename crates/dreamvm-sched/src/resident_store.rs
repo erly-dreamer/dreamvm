@@ -3283,6 +3283,18 @@ impl<'store> PreparedRuntimeResidentSeat<'store, '_> {
 }
 
 impl CommittedResidentSeat<'_> {
+    /// Publish the PID and attach its unique generation to this private seat
+    /// in the same lifecycle admission closure. A refusal rolls the seat back.
+    pub(crate) fn try_publish(self, publication: &mut RuntimePidPublication) -> bool {
+        let mut resident = Some(self);
+        publication.try_publish_with_claim(&mut |claim| {
+            let _ = resident
+                .take()
+                .expect("one private resident commits once")
+                .commit(claim);
+        }) == Some(true)
+    }
+
     /// Recheck the initial arguments while this exact seat is still private.
     /// No process-owned word exists outside its fresh interpreter at this edge.
     #[cfg(feature = "beam")]
@@ -4674,14 +4686,9 @@ impl ResidentStore {
                 InitialMembership::Parked,
             )
             .map_err(|_| SpawnLimitError)?;
-        let resident = seat.install();
-        if !publication.try_publish() {
+        if !seat.install().try_publish(&mut publication) {
             return Err(SpawnLimitError);
         }
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         Ok(child)
     }
 
@@ -4784,7 +4791,14 @@ impl ResidentStore {
             SelectedBeamBirthReceipt::prepare(pid, generation, source, sender);
         let mut resident = seat.install();
         resident.bind_beam_birth_cleanup(cleanup);
-        if !publication.try_publish() {
+        let mut resident = Some(resident);
+        if publication.try_publish_with_claim(&mut |claim| {
+            let _ = resident
+                .take()
+                .expect("one selected child seat")
+                .commit(claim);
+        }) != Some(true)
+        {
             // The seat is still private. Disarm its external close baton;
             // rollback owns removal, then return the exact original sources.
             receipt.disarm_private_rollback();
@@ -4798,10 +4812,6 @@ impl ResidentStore {
             .as_mut()
             .expect("published birth retains its source")
             .lifecycle = publication.take_published_lifecycle_permit();
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         SelectedBeamBirthReply::Accepted(receipt)
     }
 
@@ -4986,8 +4996,7 @@ impl ResidentStore {
             Ok(seat) => seat,
             Err(_) => return Err(SelectedDistSpawnAdmissionFailure::SystemLimit(reply)),
         };
-        let resident = seat.install();
-        if !publication.try_publish() {
+        if !seat.install().try_publish(&mut publication) {
             return Err(SelectedDistSpawnAdmissionFailure::Fatal);
         }
         let (events, trace_token) = match prepared_trace {
@@ -5005,10 +5014,6 @@ impl ResidentStore {
             trace_token,
         });
         state.commit_selected_dist_spawn_reply(reply);
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         Ok((child, events))
     }
 
@@ -5123,14 +5128,9 @@ impl ResidentStore {
         ) else {
             return false;
         };
-        let resident = seat.install();
-        if !publication.try_publish() {
+        if !seat.install().try_publish(&mut publication) {
             return false;
         }
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         true
     }
 

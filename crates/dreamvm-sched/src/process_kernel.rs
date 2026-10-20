@@ -3227,12 +3227,10 @@ impl ProcessKernel {
                 InitialMembership::Parked,
             )
             .expect("runtime helper resident capacity");
-        let resident = seat.install();
-        assert!(publication.try_publish(), "runtime helper PID publication");
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
+        assert!(
+            seat.install().try_publish(&mut publication),
+            "runtime helper PID publication"
+        );
         pid
     }
 

@@ -1386,14 +1386,9 @@ impl ProcessKernel {
                 InitialMembership::Parked,
             )
             .map_err(|_| dreamvm_process::SpawnLimitError)?;
-        let resident = seat.install();
-        if !publication.try_publish() {
+        if !seat.install().try_publish(&mut publication) {
             return Err(dreamvm_process::SpawnLimitError);
         }
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         Ok(pid)
     }
 

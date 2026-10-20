@@ -74,13 +74,9 @@ impl ProcessKernel {
             placement.publish();
         }
         assert!(
-            publication.try_publish(),
+            resident.try_publish(&mut publication),
             "a private native PID publishes once"
         );
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         attachment.commit();
         Ok((pid, placement_published))
     }

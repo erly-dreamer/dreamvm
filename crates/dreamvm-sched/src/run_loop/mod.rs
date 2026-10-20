@@ -445,7 +445,7 @@ impl ReservedBeamProcess<'_> {
                 InitialMembership::Queued,
             )
             .map_err(|_| DirectSpawnError::SystemLimit)?;
-        let mut resident = seat.install();
+        let mut resident = Some(seat.install());
         let arguments = loop {
             // Detach only reachable entry roots. Old unused origin records in
             // the private heap must not keep a successfully refreshed birth
@@ -453,77 +453,91 @@ impl ReservedBeamProcess<'_> {
             let arguments = if argument_count == 0 {
                 None
             } else {
-                resident.with_private_beam_arguments(|mut scope, task| {
-                    if !scope.has_persistent_literal_origins() {
-                        return Ok(None);
-                    }
-                    task.interp
-                        .with_selected_spawn_argument_slots(argument_count, |words| {
-                            scope
-                                .detach_owned_term_cohort(lease, words)
-                                .map(Some)
-                                .map_err(|_| DirectSpawnError::SystemLimit)
-                        })
-                        .expect("the original entry prefix remains reserved")
-                })?
+                resident
+                    .as_mut()
+                    .expect("the unpublished entry retains its seat")
+                    .with_private_beam_arguments(|mut scope, task| {
+                        if !scope.has_persistent_literal_origins() {
+                            return Ok(None);
+                        }
+                        task.interp
+                            .with_selected_spawn_argument_slots(argument_count, |words| {
+                                scope
+                                    .detach_owned_term_cohort(lease, words)
+                                    .map(Some)
+                                    .map_err(|_| DirectSpawnError::SystemLimit)
+                            })
+                            .expect("the original entry prefix remains reserved")
+                    })?
             };
             let mut retired = false;
-            let published = publication.try_publish_if(&mut || {
-                if arguments
-                    .as_ref()
-                    .is_some_and(|cohort| !cohort.persistent_literals_are_published())
-                {
-                    retired = true;
-                    return false;
-                }
-                // The placement token already owns its write guard and exact
-                // capacity. Insertion acquires no lock and occurs only after
-                // this birth is ordered before the release's live snapshot.
-                if let Some(placement) = placement.take() {
-                    placement.publish();
-                }
-                true
-            });
+            let published = publication.try_publish_if_with_claim(
+                &mut || {
+                    if arguments
+                        .as_ref()
+                        .is_some_and(|cohort| !cohort.persistent_literals_are_published())
+                    {
+                        retired = true;
+                        return false;
+                    }
+                    // The placement token already owns its write guard and exact
+                    // capacity. Insertion acquires no lock and occurs only after
+                    // this birth is ordered before the release's live snapshot.
+                    if let Some(placement) = placement.take() {
+                        placement.publish();
+                    }
+                    true
+                },
+                &mut |claim| {
+                    let _ = resident
+                        .take()
+                        .expect("the ready entry commits once")
+                        .commit(claim);
+                },
+            );
             if published {
                 break arguments;
             }
             assert!(retired, "a private BEAM PID publishes once");
             let mut arguments = arguments;
-            resident.with_private_beam_arguments(|mut scope, task| {
-                task.interp
-                    .with_selected_spawn_argument_slots(argument_count, |words| {
-                        let mut outputs = Vec::new();
-                        outputs
-                            .try_reserve_exact(words.len())
-                            .map_err(|_| DirectSpawnError::SystemLimit)?;
-                        outputs.resize(words.len(), scope.nil());
-                        let mut slots = Vec::new();
-                        slots
-                            .try_reserve_exact(words.len())
-                            .map_err(|_| DirectSpawnError::SystemLimit)?;
-                        slots.extend(words.iter_mut().map(Some));
-                        let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
-                            .expect("every original entry argument is rooted");
-                        let installer = scope
-                            .prepare_guarded_owned_term_cohort_install(
-                                lease,
-                                &mut arguments,
-                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                                &mut outputs,
-                                |_| Ok::<_, core::convert::Infallible>(roots),
-                            )
-                            .map_err(|_| DirectSpawnError::SystemLimit)?;
-                        let commit = installer
-                            .install()
-                            .map_err(|_| DirectSpawnError::SystemLimit)?;
-                        if commit.retirement_incident {
-                            return Err(DirectSpawnError::SystemLimit);
-                        }
-                        words.copy_from_slice(&outputs);
-                        Ok(())
-                    })
-                    .expect("the original entry prefix remains reserved")
-            })?;
+            resident
+                .as_mut()
+                .expect("the retired entry remains private")
+                .with_private_beam_arguments(|mut scope, task| {
+                    task.interp
+                        .with_selected_spawn_argument_slots(argument_count, |words| {
+                            let mut outputs = Vec::new();
+                            outputs
+                                .try_reserve_exact(words.len())
+                                .map_err(|_| DirectSpawnError::SystemLimit)?;
+                            outputs.resize(words.len(), scope.nil());
+                            let mut slots = Vec::new();
+                            slots
+                                .try_reserve_exact(words.len())
+                                .map_err(|_| DirectSpawnError::SystemLimit)?;
+                            slots.extend(words.iter_mut().map(Some));
+                            let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
+                                .expect("every original entry argument is rooted");
+                            let installer = scope
+                                .prepare_guarded_owned_term_cohort_install(
+                                    lease,
+                                    &mut arguments,
+                                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                    &mut outputs,
+                                    |_| Ok::<_, core::convert::Infallible>(roots),
+                                )
+                                .map_err(|_| DirectSpawnError::SystemLimit)?;
+                            let commit = installer
+                                .install()
+                                .map_err(|_| DirectSpawnError::SystemLimit)?;
+                            if commit.retirement_incident {
+                                return Err(DirectSpawnError::SystemLimit);
+                            }
+                            words.copy_from_slice(&outputs);
+                            Ok(())
+                        })
+                        .expect("the original entry prefix remains reserved")
+                })?;
             // The old guard contains retired cells by design. The next loop
             // captures the newly installed X roots, never that old cohort.
             if let Some(arguments) = arguments
@@ -533,10 +547,6 @@ impl ReservedBeamProcess<'_> {
                 crate::host_attachment::retire_panic_contained(incident);
             }
         };
-        let claim = publication
-            .take_published_generation_claim()
-            .expect("a published resident owns its generation");
-        let _ = resident.commit(claim);
         if let Some(arguments) = arguments
             && let Some(incident) =
                 crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())

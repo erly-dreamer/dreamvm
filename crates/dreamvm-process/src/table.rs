@@ -14192,19 +14192,17 @@ impl ReservedProcess {
                 "a fresh direct process has no pending-limit entry"
             );
         }
-        if !reservation.try_publish() {
-            let _ = table.processes.remove_by_key(key);
-            table.pending_work_limited_processes.remove(&key);
-        } else {
-            let claim = reservation
-                .take_published_generation_claim()
-                .expect("a published table process owns its generation");
+        if reservation.try_publish_with_claim(&mut |claim| {
             let stored = table
                 .processes
                 .inner
                 .get_mut(&key.0)
                 .expect("the published table process remains seated");
             stored.process.install_generation_claim(claim);
+        }) != Some(true)
+        {
+            let _ = table.processes.remove_by_key(key);
+            table.pending_work_limited_processes.remove(&key);
         }
         pid
     }
@@ -15242,19 +15240,18 @@ impl ProcessTable {
             self.pending_work_limited_processes.insert(key);
         }
         self.processes.insert(key, process);
-        assert!(
-            reservation.try_publish(),
+        assert_eq!(
+            reservation.try_publish_with_claim(&mut |claim| {
+                let stored = self
+                    .processes
+                    .inner
+                    .get_mut(&key.0)
+                    .expect("the installed process remains seated");
+                stored.process.install_generation_claim(claim);
+            }),
+            Some(true),
             "an installed process publishes once"
         );
-        let claim = reservation
-            .take_published_generation_claim()
-            .expect("an installed process owns its generation");
-        let stored = self
-            .processes
-            .inner
-            .get_mut(&key.0)
-            .expect("the installed process remains seated");
-        stored.process.install_generation_claim(claim);
     }
 
     /// Whether `pid` has a live `Process` record in this table.
