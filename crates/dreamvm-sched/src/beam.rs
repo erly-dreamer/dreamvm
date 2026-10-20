@@ -5373,6 +5373,19 @@ impl Scheduler {
         self.kernel.test_selected_process_heap_observation(pid)
     }
 
+    /// Inspect the first active frozen native parent without projecting a term.
+    /// The execution Task remains seated in its original resident owner.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_frozen_native_integer_parent_word(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_term::ExecutionWord> {
+        self.kernel
+            .with_beam_task(pid, |task| task.interp.test_frozen_native_integer_parent_word())
+            .flatten()
+    }
+
     /// Make the next committed RegionSet-replacing process term build report
     /// an old-owner retirement incident.
     #[cfg(feature = "test-observability")]

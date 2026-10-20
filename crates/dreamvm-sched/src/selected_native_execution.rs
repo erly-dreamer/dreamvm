@@ -224,6 +224,19 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
 }
 
 impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
+    /// Read the actual process bank after a scoped entry refuses its loan.
+    #[doc(hidden)]
+    pub fn frozen_native_integer_bank_pending(&self) -> bool {
+        match &self.source {
+            SelectedNativeRunScopeSource::Direct { process, .. } => {
+                process.frozen_native_integer_bank_pending()
+            }
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
+                dispatcher.frozen_native_integer_bank_pending()
+            }
+        }
+    }
+
     /// Observe the original Task's parked controls after caller preparation.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

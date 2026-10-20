@@ -397,7 +397,10 @@ mod tests {
         let nil = dreamvm_term::execution_word_proof().nil();
         let mut x = [nil; INTEGER_RUNNING_X_WORDS];
         let mut y = [nil; INTEGER_CURRENT_Y_WORDS];
-        let mut parents = [NativeIntegerParentWord { y0: nil, return_coordinate: 0 }; 2];
+        let mut parents = [NativeIntegerParentWord {
+            y0: nil,
+            return_coordinate: 0,
+        }; 2];
         let mut metadata = [0; 4];
         let mut inputs = IntegerEntryInputs::new(
             &epoch,

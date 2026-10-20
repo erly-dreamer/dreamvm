@@ -6789,6 +6789,14 @@ mod tests {
             .expect("original runtime process");
         execution_word_invocation::observation::begin(source, native_capacity.unwrap_or(256));
         if collect {
+            // Actual schedule tracing requires a physical boundary at each
+            // reduction turn, so the first retained parent cannot disappear
+            // inside a quiet refill before the major-GC request is posted.
+            scheduler
+                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+                })
+                .expect("the traced rec_hold source remains seated");
             for _ in 0..1000 {
                 match scheduler.run_one() {
                     RunResult::Exited(owner, _, _) | RunResult::Exception(owner, _)
@@ -6807,6 +6815,9 @@ mod tests {
                 before.exits[1] > 0,
                 "actual native budget yield: {before:?}"
             );
+            let frozen_parent = scheduler
+                .test_frozen_native_integer_parent_word(&pid)
+                .expect("real yield retains the opaque parent in the typed bank");
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             assert!(scheduler.test_request_major_gc(&pid, &pid, 97003));
             let mut collected = false;
@@ -6825,6 +6836,13 @@ mod tests {
             assert!(
                 collected,
                 "the original complete root inventory is collected"
+            );
+            let rewritten_parent = scheduler
+                .test_frozen_native_integer_parent_word(&pid)
+                .expect("moving GC preserves the frozen bank before native reentry");
+            assert_ne!(
+                rewritten_parent, frozen_parent,
+                "major GC rewrites the actual opaque parent slot while native control is frozen"
             );
         }
         for _ in 0..10000 {

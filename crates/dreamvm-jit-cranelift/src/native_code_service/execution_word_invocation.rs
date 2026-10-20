@@ -2,8 +2,8 @@
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
 use dreamvm_interp::{
-    CostModel, NativeIntegerFrame, NativeIntegerSlot,
-    NativeLocalCallEntryProbe, NativeLocalCallEntryRequest, NativeLocalCallLoan,
+    CostModel, NativeIntegerFrame, NativeIntegerSlot, NativeLocalCallEntryProbe,
+    NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_ir::{Instruction, Register};
 use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
@@ -845,6 +845,7 @@ impl SelectedNativeContinuation for Continuation {
                 }
             })
         };
+        let frozen_loan_refusal = result.is_err() && scope.frozen_native_integer_bank_pending();
         #[cfg(test)]
         if matches!(result, Ok(Ok(_))) {
             observation::record_scoped_entry(
@@ -860,6 +861,10 @@ impl SelectedNativeContinuation for Continuation {
             SelectedNativeScopedRunResult::new(finish_invocation(self, result), None)
         } else {
             let outcome = match result {
+                Err(_) if frozen_loan_refusal => SelectedNativeOutcome::FrameworkPanic {
+                    payload: Box::new("frozen native frame refused its original entry loan"),
+                    displaced: None,
+                },
                 Ok(Ok(NativeExit::PrivateInvariant | NativeExit::PrivateDeopt(_))) => {
                     SelectedNativeOutcome::FrameworkPanic {
                         payload: Box::new("private native frame could not be published"),
@@ -1113,164 +1118,167 @@ fn execute(
     };
     let (status, original_x, original_y, original_metadata) = loan
         .with_integer_bank_read_scope(|bank, reader| {
-        let active = u32::try_from(parent_count).map_err(|_| ())?;
-        let capacity = u32::try_from(capacity).map_err(|_| ())?;
-        packet.verify_parent_records(&bank.parents, active, capacity).map_err(|_| ())?;
-        let mut inputs = IntegerEntryInputs::new(
-            reader.code_epoch(),
-            &mut bank.x,
-            &mut bank.y,
-            &mut bank.parents,
-            &mut scratch.metadata,
-            entry_reductions,
-            observed_epoch,
-            resume,
-            parent_count,
-        )
-        .ok_or(())?;
-        loop {
-            let (original_x, original_y, original_metadata) = {
-                let (x, y, _, metadata) = inputs.banks_mut();
-                (*x, *y, *metadata)
-            };
-            let status = {
-                if !inputs.refresh() {
+            let active = u32::try_from(parent_count).map_err(|_| ())?;
+            let capacity = u32::try_from(capacity).map_err(|_| ())?;
+            packet
+                .verify_parent_records(&bank.parents, active, capacity)
+                .map_err(|_| ())?;
+            let mut inputs = IntegerEntryInputs::new(
+                reader.code_epoch(),
+                &mut bank.x,
+                &mut bank.y,
+                &mut bank.parents,
+                &mut scratch.metadata,
+                entry_reductions,
+                observed_epoch,
+                resume,
+                parent_count,
+            )
+            .ok_or(())?;
+            loop {
+                let (original_x, original_y, original_metadata) = {
+                    let (x, y, _, metadata) = inputs.banks_mut();
+                    (*x, *y, *metadata)
+                };
+                let status = {
+                    if !inputs.refresh() {
+                        return Err(());
+                    }
+                    let (runtime, code, frame) = inputs.contexts();
+                    // SAFETY: the sole loader sealed this exact nonempty role7 definition
+                    // and its closed local SystemV body. The exact generation binding and
+                    // original resident loan remain live. Actual adapter types borrow all
+                    // bounded banks and the original AtomicU64 for this synchronous call.
+                    // No generated pointer is retained or decoded as term ownership.
+                    unsafe {
+                        let entry: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u32 =
+                            core::mem::transmute(entry.as_ptr());
+                        entry(runtime, code, frame)
+                    }
+                };
+                #[cfg(test)]
+                observation::record(
+                    module.metadata.source_identity,
+                    original_metadata[2] != 0,
+                    status,
+                );
+                let (x, _, parents, metadata) = inputs.banks_mut();
+                let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
+                if reductions > entry_reductions || metadata[1] != observed_epoch {
                     return Err(());
                 }
-                let (runtime, code, frame) = inputs.contexts();
-                // SAFETY: the sole loader sealed this exact nonempty role7 definition
-                // and its closed local SystemV body. The exact generation binding and
-                // original resident loan remain live. Actual adapter types borrow all
-                // bounded banks and the original AtomicU64 for this synchronous call.
-                // No generated pointer is retained or decoded as term ownership.
-                unsafe {
-                    let entry: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u32 =
-                        core::mem::transmute(entry.as_ptr());
-                    entry(runtime, code, frame)
-                }
-            };
-            #[cfg(test)]
-            observation::record(
-                module.metadata.source_identity,
-                original_metadata[2] != 0,
-                status,
-            );
-            let (x, _, parents, metadata) = inputs.banks_mut();
-            let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
-            if reductions > entry_reductions || metadata[1] != observed_epoch {
-                return Err(());
-            }
-            let active = u32::try_from(metadata[3]).map_err(|_| ())?;
-            packet
-                .verify_parent_records(parents, active, capacity)
-                .map_err(|_| ())?;
-            let source_selector = metadata[2];
-            if status == 3
-                && let Some(calls) = scalar_calls
-                && calls.epoch == observed_epoch
-                && reader
-                    .code_epoch()
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    == calls.epoch
-                && let Some(call) = calls
-                    .calls
-                    .iter()
-                    .find(|call| call.source.offset.index() as u64 + 1 == source_selector)
-            {
-                if let ProjectedCallOperation::Binary { source } = &call.operation {
-                    let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
-                    for (slot, word) in bank.iter_mut().zip(*x) {
-                        *slot = decode(word)?;
-                    }
-                    if let Some(step) = reader
-                        .try_binary_operation(*source, &bank)
-                        .map_err(|_| ())?
-                    {
-                        for (register, word) in step.writes.into_iter().take(step.write_count) {
-                            let Register::X(index) = register else {
-                                return Err(());
-                            };
-                            x[usize::from(index)] = word;
+                let active = u32::try_from(metadata[3]).map_err(|_| ())?;
+                packet
+                    .verify_parent_records(parents, active, capacity)
+                    .map_err(|_| ())?;
+                let source_selector = metadata[2];
+                if status == 3
+                    && let Some(calls) = scalar_calls
+                    && calls.epoch == observed_epoch
+                    && reader
+                        .code_epoch()
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == calls.epoch
+                    && let Some(call) = calls
+                        .calls
+                        .iter()
+                        .find(|call| call.source.offset.index() as u64 + 1 == source_selector)
+                {
+                    if let ProjectedCallOperation::Binary { source } = &call.operation {
+                        let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+                        for (slot, word) in bank.iter_mut().zip(*x) {
+                            *slot = decode(word)?;
                         }
-                        metadata[2] = step.successor as u64 + 1;
+                        if let Some(step) = reader
+                            .try_binary_operation(*source, &bank)
+                            .map_err(|_| ())?
+                        {
+                            for (register, word) in step.writes.into_iter().take(step.write_count) {
+                                let Register::X(index) = register else {
+                                    return Err(());
+                                };
+                                x[usize::from(index)] = word;
+                            }
+                            metadata[2] = step.successor as u64 + 1;
+                            continue;
+                        }
+                    }
+                    let entry_cost = match call.operation {
+                        ProjectedCallOperation::Binary { .. } => 0,
+                        _ => reader
+                            .external_call_entry_cost(call.source)
+                            .map_err(|_| ())?,
+                    };
+                    let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
+                    let result = match &call.operation {
+                        ProjectedCallOperation::Arithmetic { op, a, b }
+                            if body_budget > call.cost =>
+                        {
+                            if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
+                                (decode(x[*a])?, decode(x[*b])?)
+                            {
+                                use crate::compiler::InspectionIntegerOpcode as Op;
+                                let value = match op {
+                                    Op::Add => a.checked_add(b),
+                                    Op::Sub => a.checked_sub(b),
+                                    Op::Mul => a.checked_mul(b),
+                                    _ => None,
+                                };
+                                value
+                                    .filter(|value| {
+                                        (dreamvm_term::fixnum::FIXNUM_MIN
+                                            ..=dreamvm_term::fixnum::FIXNUM_MAX)
+                                            .contains(value)
+                                    })
+                                    .map(|value| {
+                                        (
+                                            encode(NativeIntegerSlot::Small(value)),
+                                            call.cost.saturating_add(entry_cost),
+                                        )
+                                    })
+                            } else {
+                                None
+                            }
+                        }
+                        ProjectedCallOperation::Forward { bif } => reader
+                            .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
+                            .map_err(|_| ())?
+                            .filter(|(_, cost)| body_budget > *cost)
+                            .map(|(ordinal, cost)| {
+                                (Ok(x[ordinal]), cost.saturating_add(entry_cost))
+                            }),
+                        ProjectedCallOperation::FixedCounter { bif, result } => reader
+                            .try_fixed_counter_add(
+                                *bif,
+                                [decode(x[0])?, decode(x[1])?, decode(x[2])?],
+                                *result,
+                                body_budget,
+                            )
+                            .map_err(|_| ())?
+                            .map(|remaining| (Ok(*result), reductions.saturating_sub(remaining))),
+                        _ => None,
+                    };
+                    if let Some((value, cost)) = result {
+                        let value = value?;
+                        x.fill(encode(NativeIntegerSlot::Nil)?);
+                        x[0] = value;
+                        metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
+                        metadata[2] = call.successor as u64 + 1;
                         continue;
                     }
                 }
-                let entry_cost = match call.operation {
-                    ProjectedCallOperation::Binary { .. } => 0,
-                    _ => reader
-                        .external_call_entry_cost(call.source)
-                        .map_err(|_| ())?,
-                };
-                let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
-                let result = match &call.operation {
-                    ProjectedCallOperation::Arithmetic { op, a, b } if body_budget > call.cost => {
-                        if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
-                            (decode(x[*a])?, decode(x[*b])?)
-                        {
-                            use crate::compiler::InspectionIntegerOpcode as Op;
-                            let value = match op {
-                                Op::Add => a.checked_add(b),
-                                Op::Sub => a.checked_sub(b),
-                                Op::Mul => a.checked_mul(b),
-                                _ => None,
-                            };
-                            value
-                                .filter(|value| {
-                                    (dreamvm_term::fixnum::FIXNUM_MIN
-                                        ..=dreamvm_term::fixnum::FIXNUM_MAX)
-                                        .contains(value)
-                                })
-                                .map(|value| {
-                                    (
-                                        encode(NativeIntegerSlot::Small(value)),
-                                        call.cost.saturating_add(entry_cost),
-                                    )
-                                })
-                        } else {
-                            None
-                        }
-                    }
-                    ProjectedCallOperation::Forward { bif } => reader
-                        .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
-                        .map_err(|_| ())?
-                        .filter(|(_, cost)| body_budget > *cost)
-                        .map(|(ordinal, cost)| (Ok(x[ordinal]), cost.saturating_add(entry_cost))),
-                    ProjectedCallOperation::FixedCounter { bif, result } => reader
-                        .try_fixed_counter_add(
-                            *bif,
-                            [decode(x[0])?, decode(x[1])?, decode(x[2])?],
-                            *result,
-                            body_budget,
-                        )
-                        .map_err(|_| ())?
-                        .map(|remaining| {
-                            (
-                                Ok(*result),
-                                reductions.saturating_sub(remaining),
-                            )
-                        }),
-                    _ => None,
-                };
-                if let Some((value, cost)) = result {
-                    let value = value?;
-                    x.fill(encode(NativeIntegerSlot::Nil)?);
-                    x[0] = value;
-                    metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
-                    metadata[2] = call.successor as u64 + 1;
-                    continue;
-                }
+                break Ok((status, original_x, original_y, original_metadata));
             }
-            break Ok((status, original_x, original_y, original_metadata));
-        }
-    })
-    .map_err(|_| ())??;
+        })
+        .map_err(|_| ())??;
     let private_deopt = status == 4 && private_resume;
     if status == 4 {
-        // The sealed Refused block is reachable only during entry reload,
-        // before the body can write X, Y or a parent row. It stores only the
-        // scalar receipt. Keep the live current-bank equality as a runtime
-        // check without copying every parent on every machine entry.
+        // A valid Refused exit is reached before the body writes X, Y or a
+        // parent row. The generated return dispatcher also has a defensive
+        // unmatched-coordinate edge after a parent pop. The host verifies
+        // every active coordinate before entry, and that edge changes the
+        // scalar parent count if reached, so this unchanged check rejects it
+        // as a protocol incident. No per-entry parent snapshot is needed.
         let unchanged = loan
             .with_integer_bank(|bank| bank.x == original_x && bank.y == original_y)
             .map_err(|_| ())?
@@ -1310,10 +1318,10 @@ fn execute(
         ) {
             return Err(());
         }
-        let result = loan.with_integer_bank(|bank| decode(bank.x[0]))
+        let result = loan
+            .with_integer_bank(|bank| decode(bank.x[0]))
             .map_err(|_| ())??;
-        loan.publish_return(result, reductions)
-            .map_err(|_| ())?;
+        loan.publish_return(result, reductions).map_err(|_| ())?;
         return Ok(NativeExit::Bytecode);
     }
     if !matches!(status, 1..=3) && !private_deopt {

@@ -377,10 +377,9 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::with_native_scoped_caller_admission_refusal;
 pub use selected_native_entry::{
     NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume,
-    NativeIntegerFrame, NativeIntegerParent,
-    NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
-    NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan,
+    NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
+    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
@@ -7016,7 +7015,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             for parent in &mut bank.parents[..parents] {
-                visit(InterpreterExecutionRootRole::NativeIntegerParent, &mut parent.y0);
+                visit(
+                    InterpreterExecutionRootRole::NativeIntegerParent,
+                    &mut parent.y0,
+                );
             }
         }
         for (key, value) in &mut self.pdict {
