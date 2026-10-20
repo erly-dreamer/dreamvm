@@ -2490,6 +2490,18 @@ fn collection_lease_receipts_keep_store_identity_and_retry_refusal() {
     arm_persistent_map_fault(fault);
     assert!(totals.observe(&second).is_err());
     assert_eq!(totals.observe(&second).unwrap(), expected);
+
+    let scratch_attempts = first.external_lease_census().unwrap().scratch.reserve_attempts;
+    for ordinal in 0..scratch_attempts {
+        let mut totals = B5CollectionLeaseTotals::default();
+        let fault = PersistentMapFault::BeforeTransitiveCensusReserve { ordinal };
+        arm_persistent_map_fault(fault);
+        assert!(totals.observe(&first).is_err());
+        // Retrying this same cache must enter the physical census again.
+        arm_persistent_map_fault(fault);
+        assert!(totals.observe(&first).is_err());
+        assert_eq!(totals.observe(&first).unwrap(), expected);
+    }
 }
 
 #[cfg(feature = "collection-lease-census")]
