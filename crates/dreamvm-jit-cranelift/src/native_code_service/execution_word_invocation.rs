@@ -720,7 +720,7 @@ impl SelectedNativeContinuation for Continuation {
         let owner = self.request.callable().module();
         let module = owner.module();
         process
-            .with_frozen_native_integer_parents(|parents, active| {
+            .with_frozen_native_integer_parents(&self.request, |parents, active| {
                 packet
                     .verify_parent_records(
                         parents,
@@ -755,7 +755,11 @@ impl SelectedNativeContinuation for Continuation {
         process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> bool {
-        let packet = self.binding.binding.artifact.as_ref()
+        let packet = self
+            .binding
+            .binding
+            .artifact
+            .as_ref()
             .and_then(|artifact| artifact.integer_packet())
             .expect("integer continuation retains its original packet");
         process.materialize_retained_native_caller(&self.request, packet, heap)
@@ -792,10 +796,17 @@ impl SelectedNativeContinuation for Continuation {
             .is_some_and(|packet| packet.has_external_calls());
         if external_calls && self.external.is_none() {
             let Ok(prepared) = scope.prepare_external_caller(&self.request) else {
-                return SelectedNativeScopedRunResult::new(
-                    SelectedNativeOutcome::ContinueBytecode,
-                    Some(self),
-                );
+                let outcome = if scope.frozen_native_integer_bank_pending() {
+                    match scope.with_native_local_call_entry(&self.request, |mut loan, _| {
+                        materialize_frozen_integer_bank(&self.binding, &mut loan)
+                    }) {
+                        Ok(Ok(())) => SelectedNativeOutcome::ContinueBytecode,
+                        _ => SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                    }
+                } else {
+                    SelectedNativeOutcome::ContinueBytecode
+                };
+                return SelectedNativeScopedRunResult::new(outcome, Some(self));
             };
             self.external = Some(prepared);
         }
@@ -807,6 +818,9 @@ impl SelectedNativeContinuation for Continuation {
                 scope
                     .parked_external_caller_count()
                     .expect("original active Task"),
+                scope
+                    .parked_external_caller_storage_count()
+                    .expect("original parked storage"),
             );
         }
         let result = {
@@ -824,10 +838,6 @@ impl SelectedNativeContinuation for Continuation {
                 );
             };
             scope.with_native_local_call_entry(request, |mut loan, quiet_poll| {
-                if loan.take_external_materialization_request() {
-                    materialize_frozen_integer_bank(binding, &mut loan)?;
-                    return Ok(NativeExit::Bytecode);
-                }
                 let mut private_resume = false;
                 loop {
                     let result = execute(
@@ -1425,8 +1435,12 @@ fn execute(
     }
     if status == 3
         && let Some(action) = packet.external_call(site.source())
-        && loan.retain_integer_external_caller(packet, frame, site, action).map_err(|_| ())?
+        && loan
+            .retain_integer_external_caller(packet, frame, site, action)
+            .map_err(|_| ())?
     {
+        #[cfg(test)]
+        deep_external_observation::record_retention(request, frame.parent_count);
         return Ok(NativeExit::External);
     }
     loan.publish_integer_bank_before_instruction(packet, frame, site)

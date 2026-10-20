@@ -842,8 +842,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         }
         if !call.tail {
-            self.call_stack
-                .try_reserve(1)
+            self.try_reserve_return_frames(1)
                 .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         }
         Ok(PreparedResidentDemonitorFlush {
@@ -960,8 +959,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         }
         if !call.tail {
-            self.call_stack
-                .try_reserve(1)
+            self.try_reserve_return_frames(1)
                 .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         }
         Ok(PreparedResidentMonitorNodeFallback { owner, entry_ip })

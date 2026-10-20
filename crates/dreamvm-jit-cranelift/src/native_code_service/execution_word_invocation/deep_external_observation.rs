@@ -6,6 +6,9 @@ pub(in crate::native_code_service) struct Counts {
     pub fresh: usize,
     pub resumed: usize,
     pub max_parked: usize,
+    pub max_owned_controls: usize,
+    pub retained_calls: usize,
+    pub retained_parents: usize,
     pub duplicate_resumes: usize,
 }
 
@@ -44,10 +47,16 @@ pub(super) fn watches(request: &NativeLocalCallEntryRequest) -> bool {
     })
 }
 
-pub(super) fn record(request: &NativeLocalCallEntryRequest, resumed: bool, parked: usize) {
+pub(super) fn record(
+    request: &NativeLocalCallEntryRequest,
+    resumed: bool,
+    parked: usize,
+    owned: usize,
+) {
     WATCH.with_borrow_mut(|watch| {
         let watch = watch.as_mut().expect("selected watched source");
         watch.counts.max_parked = watch.counts.max_parked.max(parked);
+        watch.counts.max_owned_controls = watch.counts.max_owned_controls.max(owned);
         if resumed {
             watch.counts.resumed += 1;
             // All callers are allocated on descent; ascent makes no further
@@ -64,6 +73,16 @@ pub(super) fn record(request: &NativeLocalCallEntryRequest, resumed: bool, parke
             watch.counts.fresh += 1;
         }
     });
+}
+
+pub(super) fn record_retention(request: &NativeLocalCallEntryRequest, parents: usize) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| {
+            let watch = watch.as_mut().expect("watched original caller");
+            watch.counts.retained_calls += 1;
+            watch.counts.retained_parents += parents;
+        });
+    }
 }
 
 pub(in crate::native_code_service) fn finish() -> Counts {

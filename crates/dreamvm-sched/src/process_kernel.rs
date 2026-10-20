@@ -2264,6 +2264,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ..
             }
         ) {
+            task.materialize_native_frames(heap);
             match task.interp.selected_message_trace_dump() {
                 Ok(dump) => dump,
                 Err(dreamvm_interp::InterpError::SelectedTraceSemanticService {

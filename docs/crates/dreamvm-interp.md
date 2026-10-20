@@ -3852,14 +3852,16 @@ source/debit. Warmed nonintercept non-tail user-module sites can instead move
 the sealed bank into that same attachment, using the activated module's
 existing BIF misses and positive current-epoch remote target. The Dispatcher
 requalifies those original facts and observation gates before effects. A miss
-reopens the original bank solely for materialization at its unchanged source.
+materializes through the original bank and Task packet at its unchanged source.
 The root visitor and count plan include active, pending and frame-attached
-banks by their sealed masks and actual active parent prefix. Missing physical
-Y and return-frame storage remains reserved through ordinary stack growth.
+banks by their sealed masks and actual active parent prefix. Preadmitted inert canonical Y holes preserve callee physical-Y references
+while retained banks alone own caller terms. Missing return-frame storage
+remains reserved through ordinary stack growth. Initializing the holes remains
+O(depth). Callback effects materialize before creating external depth receipts.
 Normal return installs actual X0 in the original bank and resumes its original
 control without collecting native parents from canonical frames. Canonical
-frame observers publish retained extents once and repair interleaved stack
-indexes before reading them.
+frame observers fill the original Y holes once and splice return metadata,
+repairing interleaved return depths before reading them.
 
 Published cold callers retain scalar control and its exact source/debit.
 Ordinary successful user-module dispatch

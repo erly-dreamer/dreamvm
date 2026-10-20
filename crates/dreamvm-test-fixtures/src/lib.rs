@@ -393,6 +393,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "jit_nested_external_a",
     "jit_nested_external_b",
     "jit_nested_external_drv",
+    "jit_retained_external",
+    "jit_retained_external_target",
+    "jit_retained_external_observer",
     // Gate-2 A0 dispatch-slot workload: driver loop -> jit_slot_caller:hot/1
     // (K=4 slot-resolved cross-module calls) -> jit_slot_callee:mix/2 (a real,
     // non-inlinable, non-raw-fixnum leaf entered through its own frame). See each

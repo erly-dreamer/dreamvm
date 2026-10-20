@@ -8827,6 +8827,16 @@ impl Scheduler {
                                 resume_ip: _,
                                 allocation_retry,
                             }) => {
+                                if task.interp.has_retained_native_callers() {
+                                    task.materialize_native_frames(&mut heap_scope);
+                                    slot.restore_default_message_wakes(iteration_wakeups);
+                                    slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                                    *slot.deleted_modules_scratch = iteration_deleted_modules;
+                                    if let Some(elapsed) = iteration_elapsed {
+                                        operand_materialization_elapsed += elapsed;
+                                    }
+                                    continue;
+                                }
                                 slot.restore_default_message_wakes(iteration_wakeups);
                                 slot.restore_default_signal_wakes(iteration_signal_wakeups);
                                 *slot.deleted_modules_scratch = iteration_deleted_modules;
@@ -12279,10 +12289,11 @@ impl Scheduler {
             // immediate completion and deferred profile-delivery retries.
             drop(process_scope);
             if let Some(mut continuation) = next_same_slot.borrow_mut().take() {
-                if let Err(incident) = self.kernel.retire_marked_native_callers(&continuation.0) {
+                if let Err(incident) = kernel.retire_marked_native_callers(&continuation.0) {
                     assert!(same_slot_incident.is_none());
                     same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(), incident,
+                        continuation.0.clone(),
+                        incident,
                     ));
                 }
                 if let Some(request) = native_step.borrow_mut().take() {
@@ -12376,16 +12387,20 @@ impl Scheduler {
             // the original parked controls. Take each owner through the Task,
             // restore that short task loan, then retire its executable lease.
             let retirement_pid = match &driven.value.0 {
-                RunResult::Yielded(pid) | RunResult::Waiting(pid)
-                    | RunResult::ResidentActionWait(pid) | RunResult::Exited(pid, ..)
-                    | RunResult::Exception(pid, ..) => Some(pid),
+                RunResult::Yielded(pid)
+                | RunResult::Waiting(pid)
+                | RunResult::ResidentActionWait(pid)
+                | RunResult::Exited(pid, ..)
+                | RunResult::Exception(pid, ..) => Some(pid),
                 _ => None,
             };
             if let Some(pid) = retirement_pid
                 && let Err(incident) = self.kernel.retire_marked_native_callers(pid)
             {
                 self.terminate_process_immediately_with_incident(
-                    pid, ExitReason::SystemLimit, incident,
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
                 );
             }
 

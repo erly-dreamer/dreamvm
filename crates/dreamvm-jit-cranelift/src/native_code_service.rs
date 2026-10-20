@@ -6725,6 +6725,439 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RetainedCallerAction {
+        Return,
+        MajorGc,
+        MinorGc,
+        Observe,
+        Cancel,
+        CodeBarrier,
+        Repeat,
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[derive(Debug)]
+    struct RetainedCallerRun {
+        outcome: Option<Result<erly_etf::Term, (erly_etf::Term, erly_etf::Term)>>,
+        observation: Option<erly_etf::Term>,
+        reductions: u64,
+        retained_calls: usize,
+        retained_parents: usize,
+        max_owned_controls: usize,
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    fn real_scheduler_retained_external(
+        native: bool,
+        head: &str,
+        action: RetainedCallerAction,
+    ) -> RetainedCallerRun {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let caller = lowered_fixture_module("jit_retained_external", &bifs);
+        let target = lowered_fixture_module("jit_retained_external_target", &bifs);
+        let observer = lowered_fixture_module("jit_retained_external_observer", &bifs);
+        let nested = lowered_fixture_module("rec_hold", &bifs);
+        let source = |module: &dreamvm_ir::DreamModule| match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("committed source-backed fixture"),
+        };
+        let sources = [source(&caller), source(&nested)];
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut provider = None;
+        let mut scheduler = if native {
+            let plan = production_plan(&bifs);
+            let (construction, service) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let owner = service.upgrade().expect("original native service");
+            let entry = caller
+                .resolve_exported_function(&erly_symbols::Atom::known(head), 2)
+                .unwrap();
+            let waiter = pending(owner.request_integer_head(
+                &caller,
+                entry,
+                2,
+                &bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            if head == "hold_native" {
+                let entry = nested
+                    .resolve_exported_function(&erly_symbols::Atom::known("hold_unwind"), 2)
+                    .unwrap();
+                let waiter = pending(owner.request_integer_head(
+                    &nested,
+                    entry,
+                    2,
+                    &bifs,
+                    declaration(plan.limits()),
+                ));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            }
+            drop(owner);
+            provider = Some(service);
+            Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .unwrap()
+        } else {
+            Scheduler::with_environment(dreamvm_atom_table::AtomTable::default(), bifs, environment)
+                .unwrap()
+        };
+        let caller = scheduler.activate_portable_module(caller).unwrap();
+        scheduler.activate_portable_module(target).unwrap();
+        scheduler.activate_portable_module(nested).unwrap();
+        let observer = scheduler.activate_portable_module(observer).unwrap();
+        let expected = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("kept")),
+            erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(73)]),
+            erly_etf::Term::Binary(vec![0x5a; 64]),
+        ]);
+        let mut result = RetainedCallerRun {
+            outcome: None,
+            observation: None,
+            reductions: 0,
+            retained_calls: 0,
+            retained_parents: 0,
+            max_owned_controls: 0,
+        };
+        // Warm the actual external source and positive target under this same
+        // activated owner. The second invocation is the retained consumer.
+        for depth in [0, 64] {
+            let repeated = depth != 0 && action == RetainedCallerAction::Repeat;
+            let function = scheduler
+                .atom_table()
+                .intern(if repeated { "repeat" } else { head })
+                .unwrap();
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    function,
+                    &[erly_etf::Term::Integer(depth), expected.clone()],
+                )
+                .unwrap();
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(
+                    Arc::clone(if repeated { &observer } else { &caller }),
+                    entry,
+                )
+                .unwrap();
+            scheduler
+                .test_with_resident_mut_preserving_membership(&pid, |process| {
+                    process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+                })
+                .unwrap();
+            let before = scheduler.vm_registries().runtime_metrics.reductions_total();
+            let mut inspected = None;
+            let mut acted = depth == 0;
+            let mut finished = false;
+            let mut outcome = None;
+            if depth != 0 {
+                execution_word_invocation::deep_external_observation::begin(sources);
+            }
+            for _ in 0..20000 {
+                let step = scheduler.run_one();
+                if head == "hold_pause"
+                    && inspected.is_none()
+                    && scheduler.test_at_receive_boundary(
+                        &pid,
+                        "jit_retained_external_target",
+                        "grow_pause",
+                        2,
+                    )
+                {
+                    if native && depth != 0 {
+                        let (banks, parents, reserved, _) =
+                            scheduler.test_retained_native_integer_banks(&pid).unwrap();
+                        assert!(
+                            banks > 0 && parents > 0 && reserved >= parents,
+                            "actual opaque parents remain attached below interpreted pressure"
+                        );
+                    }
+                    if depth != 0 && action == RetainedCallerAction::Cancel {
+                        scheduler.terminate_process(&pid, dreamvm_process::ExitReason::Kill);
+                        acted = true;
+                    } else {
+                        if depth != 0
+                            && matches!(
+                                action,
+                                RetainedCallerAction::MajorGc | RetainedCallerAction::MinorGc
+                            )
+                        {
+                            let collections = scheduler.vm_registries().gc_accounting.totals().0;
+                            let old = scheduler
+                                .test_retained_native_integer_banks(&pid)
+                                .and_then(|(_, _, _, word)| word);
+                            if action == RetainedCallerAction::MajorGc {
+                                assert!(scheduler.test_request_major_gc(&pid, &pid, 97101));
+                            } else {
+                                assert!(scheduler.test_request_minor_gc(&pid, &pid, 97102));
+                            }
+                            for _ in 0..1000 {
+                                scheduler.run_one();
+                                if scheduler.vm_registries().gc_accounting.totals().0 > collections
+                                {
+                                    break;
+                                }
+                            }
+                            assert!(
+                                scheduler.vm_registries().gc_accounting.totals().0 > collections
+                            );
+                            if native {
+                                let rewritten = scheduler
+                                    .test_retained_native_integer_banks(&pid)
+                                    .unwrap()
+                                    .3;
+                                assert!(old.is_some() && rewritten.is_some());
+                                assert_ne!(
+                                    old, rewritten,
+                                    "moving collection rewrites the attached caller bank"
+                                );
+                            }
+                        }
+                        let function = scheduler.atom_table().intern("inspect").unwrap();
+                        let entry = scheduler
+                            .prepare_selected_direct_entry(
+                                function,
+                                &[erly_etf::Term::Pid(pid.to_erly())],
+                            )
+                            .unwrap();
+                        inspected = Some(
+                            scheduler
+                                .try_spawn_activated_boot_driver(Arc::clone(&observer), entry)
+                                .unwrap(),
+                        );
+                        acted = true;
+                    }
+                }
+                if depth != 0
+                    && action == RetainedCallerAction::CodeBarrier
+                    && !acted
+                    && (!native
+                        || scheduler
+                            .test_retained_native_integer_banks(&pid)
+                            .is_some_and(|value| value.0 > 0))
+                {
+                    scheduler.test_trace_code_barrier();
+                    acted = true;
+                }
+                if depth != 0
+                    && action == RetainedCallerAction::MajorGc
+                    && head == "hold_native"
+                    && !acted
+                    && (!native
+                        || scheduler
+                            .test_retained_native_integer_banks(&pid)
+                            .is_some_and(|value| value.0 > 0))
+                {
+                    assert!(scheduler.test_request_major_gc(&pid, &pid, 97103));
+                    acted = true;
+                }
+                match step {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        assert!(matches!(reason, SchedulerExitReason::Normal));
+                        outcome = Some(Ok(dreamvm_etf::owned_to_etf(value).unwrap()));
+                        finished = true;
+                        break;
+                    }
+                    RunResult::Exception(
+                        owner,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) if owner == pid => {
+                        let (_, _, reason, trace) = exception.into_parts();
+                        outcome = Some(Err((
+                            dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            dreamvm_etf::owned_to_etf(trace).unwrap(),
+                        )));
+                        finished = true;
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("retained caller: {error:?}")
+                    }
+                    RunResult::Exited(owner, reason, value)
+                        if inspected.as_ref() == Some(&owner) =>
+                    {
+                        assert!(matches!(reason, SchedulerExitReason::Normal));
+                        if depth != 0 {
+                            result.observation = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                            if native {
+                                assert_eq!(
+                                    scheduler
+                                        .test_retained_native_integer_banks(&pid)
+                                        .unwrap()
+                                        .0,
+                                    0,
+                                    "the real frame observer consumes the attached authority once"
+                                );
+                            }
+                        }
+                    }
+                    RunResult::Exception(owner, error) if inspected.as_ref() == Some(&owner) => {
+                        panic!("frame observer: {error:?}")
+                    }
+                    _ => {}
+                }
+                if action == RetainedCallerAction::Cancel
+                    && depth != 0
+                    && acted
+                    && scheduler.process_count() == 0
+                {
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(
+                finished,
+                "retained caller exceeded its scheduler turn bound"
+            );
+            if depth != 0 {
+                let counts = execution_word_invocation::deep_external_observation::finish();
+                if native {
+                    assert!(
+                        counts.retained_calls > 0 && counts.retained_parents > 0,
+                        "{counts:?}"
+                    );
+                }
+                result.outcome = outcome;
+                result.reductions =
+                    scheduler.vm_registries().runtime_metrics.reductions_total() - before;
+                result.retained_calls = counts.retained_calls;
+                result.retained_parents = counts.retained_parents;
+                result.max_owned_controls = counts.max_owned_controls;
+            }
+        }
+        if let Some(service) = provider.and_then(|provider| provider.upgrade()) {
+            service.close();
+            await_closed(&service);
+        }
+        result
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_external_matches_interpreter() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        otp.require_canonical_beam().expect("canonical OTP runtime");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-fixtures/fixtures");
+        let eval = format!(
+            r#"code:add_patha("{}"),
+            T={{kept,{{73}},binary:copy(<<90>>,64)}},
+            T=jit_retained_external:hold(64,T),
+            T=jit_retained_external:hold_native(64,T),
+            {{'EXIT',_}}=catch jit_retained_external:hold_raise(64,T),
+            P=spawn(jit_retained_external,hold_pause,[64,T]),
+            Wait=fun W(0)->erlang:error(wait_timeout); W(N)->
+                case process_info(P,status) of {{status,waiting}}->ok;
+                    _->receive after 1->W(N-1) end end end,
+            ok=Wait(1000), {{stack_size,4228}}=process_info(P,stack_size),
+            P!continue, io:format("retained_call_oracle_ok~n"), halt()."#,
+            fixtures.display(),
+        );
+        let output = std::process::Command::new(otp.executable("erl").unwrap())
+            .args(["+S", "1:1", "+A", "0", "-noshell", "-eval", &eval])
+            .output()
+            .expect("run pinned native-call oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "retained_call_oracle_ok"
+        );
+        for (head, action) in [
+            ("hold", RetainedCallerAction::Return),
+            ("hold_native", RetainedCallerAction::Return),
+            ("hold_raise", RetainedCallerAction::Return),
+            ("hold_pause", RetainedCallerAction::Observe),
+            ("hold_pause", RetainedCallerAction::Cancel),
+            ("hold_native", RetainedCallerAction::CodeBarrier),
+        ] {
+            let native = real_scheduler_retained_external(true, head, action);
+            let control = real_scheduler_retained_external(false, head, action);
+            assert_eq!(native.outcome, control.outcome, "{head}");
+            assert_eq!(native.observation, control.observation, "{head}");
+            if action != RetainedCallerAction::Cancel {
+                assert_eq!(
+                    native.reductions, control.reductions,
+                    "{head}: exact original reductions"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_external_banks_survive_moving_gc() {
+        for (head, action) in [
+            ("hold_pause", RetainedCallerAction::MajorGc),
+            ("hold_pause", RetainedCallerAction::MinorGc),
+            ("hold_native", RetainedCallerAction::MajorGc),
+        ] {
+            let native = real_scheduler_retained_external(true, head, action);
+            let control = real_scheduler_retained_external(false, head, action);
+            assert_eq!(native.outcome, control.outcome, "{head}");
+            assert_eq!(native.observation, control.observation, "{head}");
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_external_repeated_calls_bound_controls() {
+        let native = real_scheduler_retained_external(true, "hold", RetainedCallerAction::Repeat);
+        let control = real_scheduler_retained_external(false, "hold", RetainedCallerAction::Repeat);
+        assert_eq!(native.outcome, control.outcome);
+        assert_eq!(native.reductions, control.reductions);
+        assert!(
+            native.retained_calls >= 32 && native.retained_parents >= 32 * 32,
+            "{native:?}"
+        );
+        assert!(
+            native.max_owned_controls <= 4,
+            "retired Boxes remain bounded across repeated calls: {native:?}"
+        );
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[derive(Clone, Copy)]

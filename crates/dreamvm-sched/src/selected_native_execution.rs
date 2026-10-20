@@ -243,6 +243,15 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     pub fn parked_external_caller_count(&self) -> Option<usize> {
         self.parked_native_callers
             .as_ref()
+            .map(|callers| callers.iter().filter(|control| control.is_live()).count())
+    }
+
+    /// Include marked Boxes until their original post-lease retirement drain.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn parked_external_caller_storage_count(&self) -> Option<usize> {
+        self.parked_native_callers
+            .as_ref()
             .map(|callers| callers.len())
     }
 
@@ -521,6 +530,14 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let epoch = self.epoch;
         let mut refill = self.quiet_refill.as_deref_mut();
+        // No attachment can retire inside the exclusive machine/read loan.
+        // A marked original owner must reach the existing restored slot drain
+        // rather than accumulating across indefinitely repeated quiet refills.
+        let retirement_pending = self.parked_native_callers.as_ref().is_some_and(|callers| {
+            callers
+                .iter()
+                .any(NativeExternalCallerControl::retirement_pending)
+        });
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct { process, heap, .. } => process
                 .with_native_local_call_entry(request, heap, |loan| {
@@ -540,7 +557,9 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                                     observed_epoch,
                                     stack_words,
                                     remaining| {
-                        if epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
+                        if retirement_pending
+                            || epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch
+                        {
                             return None;
                         }
                         let refill = refill.as_deref_mut()?;
@@ -637,7 +656,8 @@ fn prepare_external_caller(
     };
     callers.try_reserve(1).map_err(|_| allocation_refusal())?;
     let control = NativeExternalCallerControl(
-        triomphe::Arc::try_new(Mutex::new(NativeExternalCallerControlState::default())).map_err(|_| allocation_refusal())?,
+        triomphe::Arc::try_new(Mutex::new(NativeExternalCallerControlState::default()))
+            .map_err(|_| allocation_refusal())?,
     );
     let mut exact = Vec::new();
     exact
@@ -663,62 +683,129 @@ impl PreparedNativeExternalCaller {
         self,
         continuation: Box<dyn SelectedNativeContinuation>,
     ) -> NativeExternalCallerControl {
-        *self
-            .0
+        self.0
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).continuation = Some(continuation);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .continuation = Some(continuation);
         self.0
     }
 }
 /// Shared retirement of one original control, never an execution capability.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct NativeExternalCallerControl(
-    triomphe::Arc<Mutex<NativeExternalCallerControlState>>,
-);
+pub struct NativeExternalCallerControl(triomphe::Arc<Mutex<NativeExternalCallerControlState>>);
 #[derive(Default)]
 struct NativeExternalCallerControlState {
     continuation: Option<Box<dyn SelectedNativeContinuation>>,
     retired: bool,
 }
 impl NativeExternalCallerControl {
-    fn has_control(&self) -> bool {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .continuation.is_some()
+    fn retirement_pending(&self) -> bool {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retired && state.continuation.is_some()
     }
+    fn has_control(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .continuation
+            .is_some()
+    }
+    #[cfg(feature = "test-observability")]
     pub(crate) fn is_live(&self) -> bool {
-        let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         !state.retired && state.continuation.is_some()
     }
     pub(crate) fn matches(&self, request: &dreamvm_interp::NativeLocalCallEntryRequest) -> bool {
-        let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        !state.retired && state.continuation.as_ref()
-            .is_some_and(|control| control.invocation().same_invocation(request))
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !state.retired
+            && state
+                .continuation
+                .as_ref()
+                .is_some_and(|control| control.invocation().same_invocation(request))
     }
     pub(crate) fn take(&self) -> Option<Box<dyn SelectedNativeContinuation>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .continuation.take()
+            .continuation
+            .take()
     }
     pub(crate) fn take_retired(&self) -> Option<Box<dyn SelectedNativeContinuation>> {
-        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.retired { state.continuation.take() } else { None }
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retired {
+            state.continuation.take()
+        } else {
+            None
+        }
     }
     fn retire(&self) {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired = true;
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired = true;
+    }
+    pub(crate) fn frozen_parent_frames_at(
+        &self,
+        process: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        index: usize,
+        limit: usize,
+    ) -> Option<(Vec<String>, usize)> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let control = state.continuation.as_ref()?;
+        process
+            .retained_native_caller_matches(index, control.invocation())
+            .then(|| control.frozen_parent_frames(process, limit))
+            .flatten()
     }
     pub(crate) fn materialize_retained_for_frame_observer(
         &self,
         process: &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) {
-        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.continuation.as_ref().is_some_and(|continuation| {
+        // Materialization can consume this control's original attachment.
+        // End its mutex guard before that attachment can mark retirement.
+        let Some(continuation) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .continuation
+            .take()
+        else {
+            return;
+        };
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             continuation.materialize_retained_for_frame_observer(process, heap)
-        }) {
-            state.retired = true;
+        }));
+        {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.retired |= match &published {
+                Ok(published) => *published,
+                Err(_) => true,
+            };
+            state.continuation = Some(continuation);
+        }
+        if let Err(incident) = published {
+            std::panic::resume_unwind(incident);
         }
     }
 }
@@ -842,9 +929,9 @@ impl crate::process_kernel::ProcessKernel {
         &mut self,
         pid: &dreamvm_term::Pid,
     ) -> Result<(), Box<dyn core::any::Any + Send>> {
-        while let Some(Some(retired)) = self.with_beam_task_mut(
-            pid, |task| task.take_retired_native_caller(),
-        ) {
+        while let Some(Some(retired)) =
+            self.with_beam_task_mut(pid, |task| task.take_retired_native_caller())
+        {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired)))?;
         }
         Ok(())

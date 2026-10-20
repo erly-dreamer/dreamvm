@@ -10202,8 +10202,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.parked_resident_ets_folds
             .try_reserve(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
-        self.call_stack
-            .try_reserve(1)
+        self.try_reserve_return_frames(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         let holder = self
             .resident_ets

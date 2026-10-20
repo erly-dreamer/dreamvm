@@ -2451,7 +2451,7 @@ pub struct ReturnFrame {
     resident_ets_fold: Option<ResidentEtsFoldSentinel>,
     /// Original live X words remain in the canonical Y inventory until resume.
     debugger_saved_x: Option<DebuggerSavedX>,
-    /// Inert selected caller control; all values remain in the ordinary stacks.
+    /// Original selected caller control and, when retained, its sole typed bank.
     native_caller: Option<selected_native_entry::NativeExternalCallerAttachmentBox>,
 }
 
@@ -6295,10 +6295,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let new_top = self.y_top.saturating_add(need);
         let nil = self.nil_value();
         if self.y_stack.len() < new_top {
-            self.y_stack.reserve(
-                new_top.saturating_sub(self.y_stack.len())
-                    .saturating_add(self.native_local_call.retained_y_words),
-            );
             self.y_stack.resize(new_top, nil);
         } else {
             for slot in &mut self.y_stack[self.y_top..new_top] {
@@ -6403,7 +6399,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn push_return_frame(&mut self, mut frame: ReturnFrame) {
         self.call_stack.reserve(
-            self.native_local_call.retained_call_frames.saturating_add(1),
+            self.native_local_call
+                .retained_call_frames
+                .saturating_add(1),
         );
         let previous = self
             .call_stack
@@ -6434,18 +6432,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.call_stack.try_reserve(
-            additional.saturating_add(self.native_local_call.retained_call_frames),
-        )
+        self.call_stack
+            .try_reserve(additional.saturating_add(self.native_local_call.retained_call_frames))
     }
 
     fn try_reserve_y_words(
         &mut self,
         additional: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.y_stack.try_reserve(
-            additional.saturating_add(self.native_local_call.retained_y_words),
-        )
+        self.y_stack.try_reserve(additional)
     }
 
     fn nil_value(&self) -> ProcessWord {
@@ -7063,8 +7058,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if let Some(bank) = self.native_local_call.bank.as_mut()
             && bank.frozen
         {
-            let parents = self.native_local_call.active.as_ref()
-                .expect("frozen active bank has original state").parents;
+            let parents = self
+                .native_local_call
+                .active
+                .as_ref()
+                .expect("frozen active bank has original state")
+                .parents;
             visit_bank(bank, parents);
         }
         if let Some(attachment) = self.native_local_call.pending_external.as_mut()
@@ -9239,6 +9238,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         current: &ExecutionModuleDispatchBorrow,
         tail_call: bool,
     ) -> Result<(Option<(Atom, Atom, u32)>, Vec<u8>), InterpError> {
+        if self.has_retained_native_callers() {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.ip,
+                allocation_retry: false,
+            });
+        }
         let mfa = |module: &ExecutionModuleDispatchBorrow, ip| {
             module.function_at_ip(ip).map(|function| {
                 (
@@ -9605,8 +9610,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
         if self.retained_external_caller_requires_materialization() {
-            let request = self.reopen_retained_external_caller(None);
-            return Err(InterpError::NativeLocalCallEntryRequested(request));
+            return Err(self.request_retained_external_materialization(false));
         }
         if self
             .process
@@ -13411,6 +13415,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ),
         InterpError,
     > {
+        if self.process.has_retained_native_callers() {
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: false,
+            });
+        }
         let current = self.cur_module.owner().dispatch_borrow();
         let failure = || InterpError::SelectedTraceSemanticService {
             resume_ip: self.process.ip,
@@ -13659,8 +13669,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 let mut mark = self
                     .process
-                    .call_stack
-                    .pop()
+                    .pop_return_frame()
                     .expect("validated entry retains its native trace frame")
                     .return_trace;
                 if let Some(mark) = mark.as_mut() {
@@ -17430,6 +17439,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
+        // Callback holders can retain scalar canonical frame depths outside
+        // Process. Publish before the original funnel creates those receipts.
+        // Warm ordinary user calls remain qualified by the existing cache.
+        if self.process.has_retained_native_callers()
+            && (Self::module_may_intercept(module_name)
+                || !self
+                    .cur_module
+                    .owner()
+                    .activated_module()
+                    .is_plain_user_site(self.process.ip)
+                || self
+                    .cur_module
+                    .owner()
+                    .activated_module()
+                    .cached_remote_target(self.process.ip, self.process.code_load_epoch().load())
+                    .is_none())
+        {
+            return MfaDispatchOutcome::Handled(Err(
+                self.request_retained_external_materialization(true)
+            ));
+        }
         let is_apply_instruction = site.is_direct()
             && matches!(
                 native_entry_intercept_kind(module_name, func_name, arity),
@@ -19506,9 +19536,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
         if self.retained_external_caller_requires_materialization() {
-            let paid = P::CostModel::cost(&module.module().instructions[self.process.ip]);
-            let request = self.reopen_retained_external_caller(Some(paid));
-            return Err(InterpError::NativeLocalCallEntryRequested(request));
+            return Err(self.request_retained_external_materialization(true));
         }
         #[cfg(feature = "test-observability")]
         let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
@@ -19601,6 +19629,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 function: target_function,
             },
         );
+
+        if !matches!(
+            target_resolution,
+            DirectMfaTargetResolution::CurrentExport { .. }
+        ) && self
+            .process
+            .native_local_call
+            .pending_external
+            .as_ref()
+            .is_some_and(|attachment| attachment.frozen_bank().is_some())
+        {
+            return Err(self.request_retained_external_materialization(true));
+        }
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Fallback 3: cross-module user-code dispatch through the typed

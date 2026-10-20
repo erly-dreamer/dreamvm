@@ -340,8 +340,8 @@ warmed nonintercept user-module sites retain their caller. Cold sites, cache
 misses, changed epochs and intercepted modules materialize through the original
 path. The Dispatcher requalifies the original source, owner, epoch, positive
 target and trace/prebody gates before the call funnel can perform an effect.
-A refusal reopens the original bank and move-only Task control solely to
-materialize the unchanged source, preserving its already paid debit.
+A refusal uses the original Task control and packet to materialize the
+unchanged source before retry, preserving its already paid debit.
 
 The existing `NativeExternalCallerAttachment` is the move-only handoff. On a
 qualified non-tail external site, preadmit the ordinary return frame,
@@ -352,7 +352,7 @@ argument X prefix into the canonical interpreter registers and retire those X
 roots from the native bank. Move the frozen Y/parent bank and active state into
 the attachment. The current `pending_external` holder owns it until ordinary
 dispatch commits; the user call then moves it into the actual
-`ReturnFrame::native_caller`. A refusal before ordinary dispatch restores the
+`ReturnFrame::native_caller`. A refusal before ordinary dispatch materializes through the
 exact bank and Task control; no callee effect is replayed. `CallExtOnly`
 continues to publish its bank through the existing publisher. Its dispatch
 installs no return frame and `commit_native_external_caller` drops the pending
@@ -372,17 +372,22 @@ holds only term words, scalar coordinates, the original dispatch owner and
 the attached return custody. No `CodeBindingLease` enters `dreamvm-interp`.
 Fresh bank capacity and the return frame's place in the stack are admitted
 before the existing caller bank moves; failure leaves the caller and its
-control intact. The original native control records the exact missing
-Y and return-frame storage reserved for retained attachments. Ordinary stack
-growth preserves that slack before its existing infallible mutation; explicit
-fallible stack reservations include it as well. Pop, truncation, return and
-one-way materialization release the corresponding reservation. These storage
-counters do not add logical BEAM stack words: the sealed source already
-accounts for the retained Y and continuation words. Frame observers append
-through the original verified publisher into this admitted storage, rotate the
-published extent below the live callee, and repair the actual catch, return,
-saved-X and nested-native base indexes before any canonical walker proceeds.
- Every bank normalizes dead X to nil and inactive Y to
+control intact. The original native control records the exact missing return-frame storage
+reserved for retained attachments. Ordinary return-stack growth preserves that
+slack before its existing infallible mutation; explicit fallible reservations
+include it as well. Pop, truncation, return and one-way materialization release
+the corresponding reservation. At handoff the original physical Y extent is
+replaced by preadmitted nil holes above the surviving interpreter prefix.
+The live terms belong solely to the retained bank. These inert holes preserve
+all callee physical-Y receipts and count toward the actual stack extent. Their
+initialization still costs O(depth); this cut removes parent publication and
+resume collection, not every depth-dependent operation. Frame observers fill
+those fixed holes through the original verified publisher and splice only
+return metadata below the live callee. Catch, trace, callback and nested-native
+return depths are repaired before any canonical walker proceeds. Existing
+callback effects materialize first, before creating external scalar depth
+receipts. The logical BEAM stack words remain those of the sealed source.
+Every bank normalizes dead X to nil and inactive Y to
 NonValue before becoming a GC-visible attachment. The call's sealed
 continuation roles, not its pre-call live-X mask or every physical cell,
 select suspended caller roots. Return moves X0 from the callee's canonical
@@ -411,18 +416,22 @@ frame; the existing scheduler-owned resident-exception unwind boundary can
 service that request and retry the unchanged exception. Soft and hard purge
 inspect the original return-module owner in each attached frame and the Task's exact
 binding control. Exit, hibernate and cancelled calls retire both attached
-bank and control at their existing terminal boundary. Materialization is a
+bank and control at their existing terminal boundary. Attachment destruction
+marks its original control for retirement. Its last executable drop occurs only
+after resident and heap custody restore. A pending retirement vetoes quiet
+native refill and reaches that existing drain, bounding parked boxes across
+repeated calls without changing integer-only quiet continuation. Materialization is a
 one-way transfer; it cannot leave a second rooted copy or continue with a stale
 canonical stack after refusal.
 
 This cut is complete only when non-tail external calls, BIF and intercept
 fallback, nested native callees, moving GC, frame observation, exception
 unwind, purge, cancellation and allocation refusal consume attached banks
-correctly, while tail calls retain the existing publication path. The current
-`frozen_bank()` only sees `active`, and
-`park_external_caller` currently moves that state to `pending_external` after
-full publication. Merely retaining the bank there without the additional
-root visitors and frame consumers would lose live roots. The existing
+correctly, while tail calls retain the existing publication path. The active `frozen_bank()` selector remains specific to the current
+activation; root consumers separately visit actual pending and frame-attached
+banks. Stopped diagnostic rendering qualifies each retained extent through its
+original parked control and packet instead of assuming canonical parents.
+The existing
 attachment and parked Task control remain live after this cut; their deletion
 belongs to the later linked product.
 
