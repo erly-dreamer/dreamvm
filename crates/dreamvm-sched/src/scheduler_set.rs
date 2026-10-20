@@ -1044,6 +1044,40 @@ mod tests {
     }
 
     #[test]
+    fn online_request_rings_every_home_with_frozen_virtual_time() {
+        let mut set = SchedulerSet::build_with_online(primary(), 2, 2);
+        let clock = set.primary().enable_virtual_clock();
+        clock.freeze();
+        let requester = set.schedulers[0].test_admit_resident(Default::default());
+        let transitions = crate::offline_evacuation::SchedulerOnlineTransitions::new(
+            set.primary().vm_registries(),
+            set.notifies.clone().into_boxed_slice(),
+            set.primary().scheduler_doorbells(),
+        );
+        let bells: Vec<_> = set
+            .schedulers
+            .iter()
+            .map(Scheduler::scheduler_doorbell)
+            .collect();
+        let (request, mut completion) = transitions
+            .prepare(1, set.primary().process_state(), &requester)
+            .expect("the seated requester admits an exact online transition");
+        for bell in &bells {
+            let _ = bell.take();
+        }
+        request.publish();
+        assert!(transitions.home_request(0).is_some());
+        assert!(transitions.home_request(1).is_some());
+        assert!(
+            completion
+                .poll()
+                .expect("completion remains open")
+                .is_none()
+        );
+        assert!(bells.iter().all(|bell| bell.has_pending()));
+    }
+
+    #[test]
     fn n4_set_routes_a_sibling_owned_send_off_the_local_owner() {
         let mut set = SchedulerSet::build(primary(), 4);
         for scheduler in &mut set.schedulers {

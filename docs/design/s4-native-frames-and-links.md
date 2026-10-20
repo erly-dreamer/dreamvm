@@ -61,6 +61,13 @@ with Acquire before the existing ordered drains. Bounded queue suffixes rearm
 the same bell. The private quiet poll loads it with Acquire, then reads actual
 local Store, timer, port, profile, fiber, finalizer, code, halt and lifecycle
 owners. It does not drain, collect, retire or reenter while Scratch is private.
+The fitting effect owner reads its original ordered HostOp head and the
+kernel's retained off-VM, relationship, spawn and migration custody. The poll
+also reads the actual native-message and OS-signal queues, including messages
+that have not yet become staged local heads. An online-count transition rings
+every home after publication, and migration offers and replies ring their
+destination home after successful queue insertion. A frozen virtual clock
+cannot hide these physical acknowledgements.
 The installed VM clock supplies the timer time and next correction check;
 virtual-clock controls ring every home. An active tracing, profiling,
 monitoring or msacc observer forces a real boundary. Physical Dispatcher

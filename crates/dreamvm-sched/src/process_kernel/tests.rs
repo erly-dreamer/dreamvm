@@ -19,6 +19,8 @@ use dreamvm_term::{ErasedResource, ResourceRef};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(feature = "beam")]
+use super::send::try_dispatcher_owner_local_effect;
 use super::*;
 
 #[cfg(not(feature = "beam"))]
@@ -2277,6 +2279,28 @@ fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
 #[cfg(feature = "beam")]
 #[test]
 fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
+    fn quiet_has_retained_work(kernel: &mut ProcessKernel) -> bool {
+        let mut retained = None;
+        let effects = SelectedFittingEffects::new(
+            &mut kernel.host_attachments,
+            &mut kernel.fibers,
+            None,
+            &mut retained,
+            Some(NativeSelectedPendingWork {
+                relationship: Some(&kernel.pending_selected_host_relationship),
+                off_vm_call: &kernel.pending_selected_off_vm_call,
+                off_vm_send: &kernel.pending_selected_off_vm_send,
+                off_vm_eval: &kernel.pending_selected_off_vm_eval,
+                retained_spawn_child: &kernel.retained_spawn_child_request,
+                online_transitions: kernel.online_transitions.as_deref(),
+                migration_home: kernel.migration_home.as_deref(),
+            }),
+        );
+        let callback: &dyn dreamvm_process::FittingOwnerLocalEffects<ResidentCallbackContext<'_, '_>> =
+            &effects;
+        callback.native_quiet_has_pending()
+    }
+
     let mut kernel = claimed_kernel();
     let pid = kernel.spawn_resident(SpawnOpts::default());
     let directory = kernel
@@ -2324,6 +2348,7 @@ fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
         .unwrap_or_else(|_| panic!("the unscoped reply retains one semantic source"));
     kernel.accept_selected_rust_host_reply_source(pid.clone(), directory, target, source);
     assert!(kernel.selected_host_op_cutoff_active());
+    assert!(quiet_has_retained_work(&mut kernel));
 
     // No VM registry authority makes destination preflight terminal. The
     // send source retires, owner exit wins, and the retained callback
@@ -2332,6 +2357,7 @@ fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
     assert!(progressed);
     assert!(legacy_exits.is_empty());
     assert!(!kernel.selected_host_op_cutoff_active());
+    assert!(!quiet_has_retained_work(&mut kernel));
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
     // The original selected terminal may need complete-root preparation.
     // Advance that same owner-exit purpose, as the scheduler service does.

@@ -547,6 +547,24 @@ mod tests {
     }
 
     #[test]
+    fn raw_signal_queue_remains_visible_after_cross_thread_publication() {
+        let inbox = Arc::new(inbox());
+        assert!(!inbox.has_pending());
+        let producer = {
+            let inbox = Arc::clone(&inbox);
+            std::thread::spawn(move || inbox.push("sigwinch"))
+        };
+        producer
+            .join()
+            .expect("signal producer publishes the occurrence");
+        assert!(
+            inbox.has_pending(),
+            "the raw occurrence blocks native quiet"
+        );
+        assert!(inbox.claim_front(None).unwrap().is_some());
+    }
+
+    #[test]
     fn same_visible_foreign_and_external_pids_cannot_change_subscriptions() {
         let domain = VmIdentityDomain::new();
         let inbox = OsSignalInbox::new(domain.clone());

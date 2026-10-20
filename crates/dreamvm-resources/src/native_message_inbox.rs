@@ -287,6 +287,47 @@ impl NativeMessageInbox {
     }
 }
 
+#[cfg(test)]
+mod quiet_readiness_tests {
+    use super::*;
+    use crate::{SelectedMessageFrom, StagedToken};
+    use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+    use std::sync::Arc;
+
+    fn message(value: i64) -> OwnedMessageEnvelope {
+        OwnedMessageEnvelope::new(
+            OwnedTerm::portable_small(value).expect("small test message"),
+            StagedToken::Preserve,
+            false,
+            SelectedMessageFrom::Atom(Atom::known("system")),
+        )
+    }
+
+    #[test]
+    fn raw_native_queues_remain_visible_after_cross_thread_publication() {
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let pid = VmIdentityDomain::new().mint_pid(1, 0).expect("local pid");
+        assert!(inbox.is_empty());
+        let producer = {
+            let inbox = Arc::clone(&inbox);
+            let pid = pid.clone();
+            std::thread::spawn(move || {
+                inbox.push(pid, message(1));
+                inbox.push_registered(Atom::known("server"), message(2));
+            })
+        };
+        producer.join().expect("producer publishes both messages");
+        assert!(!inbox.is_empty(), "the live raw queue blocks native quiet");
+        assert_eq!(inbox.drain().len(), 1);
+        assert!(
+            !inbox.is_empty(),
+            "the registered suffix still blocks quiet"
+        );
+        assert_eq!(inbox.drain_registered_where(|_| true).len(), 1);
+        assert!(inbox.is_empty());
+    }
+}
+
 thread_local! {
     /// The per-VM inbox installed by the Scheduler driving the current slot.
     /// `None` outside a slot (unit tests, daemon pre-slot wiring); the
