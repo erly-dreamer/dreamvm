@@ -7173,7 +7173,14 @@ mod tests {
                                 );
                             }
                         }
-                        let function = scheduler.atom_table().intern("inspect").unwrap();
+                        let function = scheduler
+                            .atom_table()
+                            .intern(if head == "hold_chain" {
+                                "inspect_deep"
+                            } else {
+                                "inspect"
+                            })
+                            .unwrap();
                         let entry = scheduler
                             .prepare_selected_direct_entry(
                                 function,
@@ -7610,6 +7617,36 @@ mod tests {
     ))]
     #[test]
     fn real_scheduler_retained_recursive_pending_epoch_preserves_older_frames() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        otp.require_canonical_beam().expect("canonical OTP runtime");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-fixtures/fixtures");
+        let eval = r#"code:add_patha("$FIXTURES"),
+            T={kept,{73},binary:copy(<<90>>,64)},
+            Wait=fun W(_,0)->erlang:error(wait_timeout); W(P,N)->
+                case process_info(P,status) of {status,waiting}->ok;
+                    _->receive after 1->W(P,N-1) end end end,
+            P=spawn(jit_retained_recursive,hold_chain,[16,T]),R=monitor(process,P),
+            ok=Wait(P,1000),{stack_size,53}=process_info(P,stack_size),P!continue,
+            receive {'DOWN',R,process,P,normal}->ok
+                after 1000->erlang:error(exit_timeout) end,
+            Parent=self(),spawn(fun()->ok=Wait(Parent,1000),Parent!continue end),
+            T=jit_retained_recursive:hold_chain(16,T),
+            io:format("pending_splice_oracle_ok~n"),halt()."#
+            .replace("$FIXTURES", &fixtures.display().to_string());
+        let output = std::process::Command::new(otp.executable("erl").unwrap())
+            .args(["+S", "1:1", "+A", "0", "-noshell", "-eval", &eval])
+            .output()
+            .expect("run pinned pending-caller splice oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "pending_splice_oracle_ok"
+        );
         let native = real_scheduler_retained_external_from(
             true,
             "jit_retained_recursive",
@@ -7633,6 +7670,18 @@ mod tests {
         );
         assert_eq!(native.outcome, control.outcome);
         assert_eq!(native.observation, control.observation);
+        let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
+            panic!("real canonical frame observation: {native:?}");
+        };
+        let size = match observed[0] {
+            erly_etf::Term::SmallInteger(size) => i64::from(size),
+            erly_etf::Term::Integer(size) => i64::from(size),
+            _ => panic!("scalar stack size: {native:?}"),
+        };
+        assert_eq!(
+            size, 53,
+            "the exact pinned-OTP A16/B8 stack extent survives"
+        );
         native.assert_same_semantic_reductions(&control);
     }
 

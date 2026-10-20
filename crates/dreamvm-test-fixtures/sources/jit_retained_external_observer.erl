@@ -1,7 +1,7 @@
 %% The target waits at the bottom of its real interpreted stack. Read both
 %% scalar stack accounting and canonical frames before releasing its call.
 -module(jit_retained_external_observer).
--export([inspect/1, repeat/2, repeat_retire/2,
+-export([inspect/1, inspect_deep/1, repeat/2, repeat_retire/2,
          hold/2, hold_native/2, hold_raise/2, hold_badmatch/2, hold_retire/2,
          hold_pause/2,
          recursive_hold/2, recursive_hold_native/2, recursive_hold_raise/2,
@@ -48,3 +48,12 @@ recursive_hold_zero(N, T) -> jit_retained_recursive:hold_zero(N, T).
 recursive_hold_zero_pause(N, T) -> jit_retained_recursive:hold_zero_pause(N, T).
 
 recursive_hold_chain(N, T) -> jit_retained_recursive:hold_chain(N, T).
+
+%% Include older A frames beyond B's recursive prefix in the real observer.
+inspect_deep(Pid) ->
+    Old = erlang:system_flag(backtrace_depth, 64),
+    {stack_size, Size} = process_info(Pid, stack_size),
+    {current_stacktrace, Stack} = process_info(Pid, current_stacktrace),
+    _ = erlang:system_flag(backtrace_depth, Old),
+    Pid ! continue,
+    {Size, Stack}.
