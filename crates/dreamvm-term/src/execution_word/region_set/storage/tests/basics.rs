@@ -808,9 +808,10 @@ fn write_reader_scalar(
             } else {
                 scalar.to_be_bytes()
             };
+            let mut offset = start;
             for byte in encoded {
-                write_match_bits(bytes, start, 8, u128::from(byte));
-                start += 8;
+                write_match_bits(bytes, offset, 8, u128::from(byte));
+                offset += 8;
             }
         }
     }
