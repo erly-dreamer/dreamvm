@@ -1,6 +1,7 @@
 //! Resident introspection requests.
 
 use crate::*;
+use dreamvm_ir::Instruction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModuleInfoKey {
@@ -1060,7 +1061,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             break;
                         }
                     }
-                    found.unwrap_or((None, None, None))
+                    found.unwrap_or_else(|| {
+                        let mfa = current_module.function_at_ip(self.ip).map(|function| {
+                            (
+                                current_module.atom(current_module.name).atom().clone(),
+                                current_module.atom(function.name).atom().clone(),
+                                function.arity,
+                            )
+                        });
+                        (mfa, None, None)
+                    })
                 }
             } else {
                 (None, None, None)
@@ -1190,6 +1200,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         )),
                         None,
                     )
+                } else if let Some(mfa) = self.resident_yielding_bif_scheduling_mfa() {
+                    (Some((mfa.module, mfa.function, mfa.arity)), None)
+                } else if self
+                    .gates
+                    .paid_call_source()
+                    .as_ref()
+                    .is_some_and(|source| source.ip == self.ip)
+                {
+                    match current_module.instructions.get(self.ip) {
+                        Some(
+                            Instruction::CallExt { dest, .. }
+                            | Instruction::CallExtOnly { dest, .. },
+                        ) => (
+                            Some((
+                                current_module.atom(dest.module).atom().clone(),
+                                current_module.atom(dest.function).atom().clone(),
+                                dest.arity,
+                            )),
+                            None,
+                        ),
+                        _ => (current, current_location),
+                    }
                 } else {
                     (current, current_location)
                 }

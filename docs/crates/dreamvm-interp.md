@@ -2721,11 +2721,13 @@ Validated integer-native before-instruction publication still records its
 bounded source policy after restoring the original bank, source, debit and
 parents. The scalar-loop control proves actual native invocation, but cannot
 establish mixed-function native call admission. Native transport width and
-statepoint roots do not define the visible extent. Tail BIF frame/slot
-publication, remaining native dynamic-call transitions, traps, internal
-pressure and instruction-limit stops remain unfinished. Their actual
-admitted context, and the remaining native transitions, must be qualified
-before the complete inspection surface can be delivered.
+statepoint roots do not define the visible extent. Suspended execution
+inspection covers external call prebody, dynamic `apply` dispatch, trapped
+and awaiting process BIFs, yielding BIF origins, post-body settlement
+(including stateless BIF terminals and process BIF completion), inline
+allocation/GC-safe instructions, and mid-block or step-cap preemption with
+`gc_live_hint` and backward-scan live register resolution. Frame reconstruction
+distinguishes returning callsites to preserve exact callsite line attribution.
 
 An unauthored debugger X context has a precise source-free refusal result.
 The oldest original query completes with requester `system_limit`, retaining

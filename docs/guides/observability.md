@@ -194,18 +194,16 @@ logical flat-copy size in words. A value beyond that limit returns
 `undefined`. Frame code coordinates are opaque values for comparison.
 
 Inspection supports receive and hibernate waits, admitted BEAM calls,
-supported native call boundaries, and stops before an external BIF body
-starts. A BIF can be the current function while its stack still describes the
-original caller and saved slots. The visible register prefix follows the
-saved execution context, rather than the register bank's capacity.
+supported native call boundaries, dynamic `apply` dispatch, trapped and
+awaiting process BIFs, yielding BIF origins, post-body settlement, and
+stops before an external BIF body starts. A BIF can be the current function
+while its stack still describes the original caller and saved slots. The
+visible register prefix follows the saved execution context, rather than
+the register bank's capacity.
 
-Coverage across suspended execution contexts is incomplete. A query at an
-execution stop that cannot yet be inspected raises `error:system_limit`.
+A query at an unauthored execution stop raises `error:system_limit`.
 The target stays alive and suspended, and can still be resumed or terminated.
-Tail BIF, intercepted, trapped and internal-pressure contexts have remaining gaps.
-A running or absent target returns `running`. See the
-[remaining debugger gaps](../reference/otp-parity-gaps.md) before depending
-on inspection across every stop family.
+A running or absent target returns `running`.
 
 Native processes answer `process_info/2` like any other:
 

@@ -244,7 +244,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Ok(None);
         };
         let call = &holder.call;
-        if holder.stage != ParkedResidentProcessBifTrapStage::BeforeBody
+        if (holder.stage != ParkedResidentProcessBifTrapStage::BeforeBody
+            && holder.stage != ParkedResidentProcessBifTrapStage::Awaiting)
             || !matches!(
                 call.site,
                 ResidentStatelessBifSite::CallExt | ResidentStatelessBifSite::CallExtOnly

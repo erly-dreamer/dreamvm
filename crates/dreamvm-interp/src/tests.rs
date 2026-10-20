@@ -10082,3 +10082,492 @@ fn module_is_sticky_recovers_from_poisoned_code_server_mutex() {
     let mod_atom = erly_symbols::Atom::known("lists");
     assert!(!module_is_sticky(&context, &mod_atom));
 }
+
+#[test]
+fn debugger_inspection_apply_bif_prebody() {
+    let bifs = BifTable::new();
+    let process_bifs = ProcessBifTable::new();
+    let bif = bifs.lookup("erlang", "atom_to_list", 1).unwrap();
+    let module = minimal_module(vec![Instruction::Return]);
+    let mut process = make_process();
+    process.bif_table = Some(std::sync::Arc::new(bifs));
+    process.seed_activated_dispatch_module(&module);
+    let proof = dreamvm_term::execution_word_proof();
+    let value = proof.small(42).unwrap();
+    process.x_regs[0] = value;
+    let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+    let request = match process.prepare_resident_stateless_bif_x_prefix(
+        bif,
+        ResidentStatelessBifSite::CallExt,
+        Register::X(0),
+        Label::NO_FAIL,
+        false,
+        owner,
+        1,
+    ) {
+        Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+        other => panic!("expected StatelessBifDispatchRequested, got {other:?}"),
+    };
+    process.fcalls = 0;
+    process.park_stateless_bif_prebody(request).unwrap();
+
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+    heap.with_term_scope(|mut scope| {
+        let mut pins = Vec::new();
+        let _plan_count = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XCount,
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert!(pins.is_empty());
+
+        let _plan_reg0 = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 0,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert_eq!(pins.len(), 1);
+
+        let _plan_reg_oob = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 1,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert_eq!(pins.len(), 1);
+    });
+}
+
+#[test]
+fn debugger_inspection_awaiting_process_bif_trap() {
+    let process_bifs = ProcessBifTable::new();
+    let index = process_bifs
+        .lookup("erlang", "is_process_alive", 1)
+        .and_then(|idx| process_bifs.selected_index(idx))
+        .unwrap();
+    let module = minimal_module(vec![Instruction::Return]);
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+    let proof = dreamvm_term::execution_word_proof();
+    let target = proof.small(99).unwrap();
+    process.x_regs[0] = target;
+
+    let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+    let call = process
+        .prepare_direct_process_bif_call(
+            index,
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            owner,
+            1,
+        )
+        .unwrap();
+
+    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
+        call,
+        stage: ParkedResidentProcessBifTrapStage::Awaiting,
+        fallback: None,
+    });
+
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+    heap.with_term_scope(|mut scope| {
+        let mut pins = Vec::new();
+        let _plan_count = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XCount,
+                true,
+                &mut pins,
+            )
+            .unwrap();
+
+        let _plan_reg = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 0,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert_eq!(pins.len(), 1);
+    });
+}
+
+#[test]
+fn debugger_inspection_yielding_bif() {
+    let bifs = BifTable::new();
+    let process_bifs = ProcessBifTable::new();
+    let proof = dreamvm_term::execution_word_proof();
+    let wrapper_generation = core::num::NonZeroU64::new(7).unwrap();
+    let root = |slot| {
+        dreamvm_error::YieldingRootId::from_resident_parts(
+            wrapper_generation,
+            slot,
+            core::num::NonZeroU64::MIN,
+        )
+    };
+    let slot = |value: i64| {
+        ResidentYieldingRootSlot::new(
+            core::num::NonZeroU64::MIN,
+            Some(proof.small(value).unwrap()),
+        )
+    };
+    let bif = bifs.lookup("erlang", "length", 1).unwrap();
+
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    let module = activated_portable_test_module(
+        [
+            erly_symbols::Atom::from_utf8(b"yielding_test_mod").unwrap(),
+            erly_symbols::Atom::from_utf8(b"worker").unwrap(),
+        ],
+        0,
+        &[(1, 2, Label(1))],
+        |loci| {
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::FuncInfo {
+                    module: loci[0],
+                    function: loci[1],
+                    arity: 2,
+                },
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: dreamvm_ir::ExtFunc::new(loci[0], loci[1], 2),
+                },
+                Instruction::Return,
+            ]
+        },
+        label_offsets,
+    );
+
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+    process.ip = 3;
+
+    process.yielding_bif = Some(ResidentYieldingBif {
+        continuation: None,
+        roots: ResidentYieldingRootSlab::from_slots(wrapper_generation, vec![slot(10), slot(20)])
+            .unwrap(),
+        origin: Some(ResidentYieldingBifOrigin {
+            bif,
+            site: ResidentStatelessBifSite::CallExt,
+            trap_arity: None,
+            trapped: false,
+            arguments: Box::new([root(0), root(1)]),
+        }),
+        trace_origin: None,
+        match_spec_origin: None,
+        match_spec_diagnostic_origin: None,
+        map_snapshots: ResidentYieldingMapSnapshotSlab {
+            wrapper_generation,
+            slots: Vec::new(),
+        },
+        semantic_pair: ResidentYieldingSemanticPair::new(),
+        portable_hash: ResidentYieldingPortableHash::new(),
+        trace_change: None,
+        trace_admission: None,
+        trace_admission_retry: None,
+        parked_purpose: None,
+        _thread_bound: core::marker::PhantomData,
+    });
+
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 2);
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+    heap.with_term_scope(|mut scope| {
+        let mut pins = Vec::new();
+        let _plan_count = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XCount,
+                true,
+                &mut pins,
+            )
+            .unwrap();
+
+        let _plan_reg0 = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 0,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert_eq!(pins.len(), 1);
+
+        let _plan_reg1 = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::XRegister {
+                    index: 1,
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+        assert_eq!(pins.len(), 2);
+
+        let _plan_frames = process
+            .prepare_debugger_inspection(
+                &process_bifs,
+                &mut scope,
+                dreamvm_resources::DebuggerInspection::StackFrames {
+                    maximum_words: 1024,
+                },
+                true,
+                &mut pins,
+            )
+            .unwrap();
+    });
+}
+
+#[test]
+fn debugger_inspection_post_body_settlement() {
+    let bifs = BifTable::new();
+    let process_bifs = ProcessBifTable::new();
+    let proof = dreamvm_term::execution_word_proof();
+    let bif = bifs.lookup("erlang", "atom_to_list", 1).unwrap();
+    let module = minimal_module(vec![Instruction::Return]);
+
+    // Part A: gates.resident_stateless_bif with holder.terminal
+    {
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        let value = proof.small(123).unwrap();
+        process.x_regs[0] = value;
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        let mut request = match process.prepare_resident_stateless_bif_x_prefix(
+            bif,
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            owner,
+            1,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            other => panic!("expected StatelessBifDispatchRequested, got {other:?}"),
+        };
+        process
+            .publish_resident_stateless_bif_inline_admission(&mut request)
+            .unwrap();
+        let target = process.prepare_resident_stateless_bif(&request).unwrap();
+        process
+            .finish_resident_stateless_bif_return_argument(target, 0)
+            .unwrap();
+
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            let _plan_reg = process
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 0,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+        });
+    }
+
+    // Part B: pending_process_bif_completion
+    {
+        let index = process_bifs
+            .lookup("erlang", "is_process_alive", 1)
+            .and_then(|idx| process_bifs.selected_index(idx))
+            .unwrap();
+        let mut process = make_process();
+        process.seed_activated_dispatch_module(&module);
+        let target = proof.small(77).unwrap();
+        process.x_regs[0] = target;
+
+        let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
+        let call = process
+            .prepare_direct_process_bif_call(
+                index,
+                ResidentStatelessBifSite::CallExt,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                owner,
+                1,
+            )
+            .unwrap();
+
+        process.pending_process_bif_completion = Some(ResidentProcessBifCompletion {
+            call,
+            invocation: ResidentStatelessBifInvocation::NotHandled,
+            effect: None,
+        });
+
+        assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let mut pins = Vec::new();
+            let _plan_reg = process
+                .prepare_debugger_inspection(
+                    &process_bifs,
+                    &mut scope,
+                    dreamvm_resources::DebuggerInspection::XRegister {
+                        index: 0,
+                        maximum_words: 1024,
+                    },
+                    true,
+                    &mut pins,
+                )
+                .unwrap();
+            assert_eq!(pins.len(), 1);
+        });
+    }
+}
+
+#[test]
+fn debugger_inspection_instruction_and_midblock_resolution() {
+    let process_bifs = ProcessBifTable::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    let module = activated_portable_test_module(
+        [
+            erly_symbols::Atom::from_utf8(b"debugger_resolution_test").unwrap(),
+            erly_symbols::Atom::from_utf8(b"func").unwrap(),
+        ],
+        0,
+        &[(1, 2, Label(1))],
+        |loci| {
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::FuncInfo {
+                    module: loci[0],
+                    function: loci[1],
+                    arity: 2,
+                },
+                Instruction::DebugLine { index: 0, live: 4 },
+                Instruction::GcBif1 {
+                    fail: Label::NO_FAIL,
+                    live: 3,
+                    bif: dreamvm_term::BifRef(1),
+                    a: Operand::Register(Register::X(0)),
+                    dst: Register::X(0),
+                },
+                Instruction::Move {
+                    src: Operand::Register(Register::X(0)),
+                    dst: Register::X(1),
+                },
+                Instruction::Return,
+            ]
+        },
+        label_offsets,
+    );
+
+    let mut process = make_process();
+    process.seed_activated_dispatch_module(&module);
+
+    // 1. ip = 2: DebugLine { live: 4 }
+    process.ip = 2;
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 4);
+
+    // 2. ip = 3: GcBif1 { live: 3 }
+    process.ip = 3;
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 3);
+
+    // 3. ip = 4: Move with gc_live_hint = Some(5)
+    process.ip = 4;
+    process.gc_live_hint = Some(5);
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 5);
+
+    // 4. ip = 4: Move with gc_live_hint = None -> backward scan finds GcBif1 { live: 3 }
+    process.gc_live_hint = None;
+    assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 3);
+
+    // 5. Fallback to function arity when no live opcode precedes:
+    let mut label_offsets_no_live = dreamvm_ir::LabelOffsets::new();
+    label_offsets_no_live.insert(Label(1), 0);
+    let module_no_live = activated_portable_test_module(
+        [
+            erly_symbols::Atom::from_utf8(b"debugger_no_live_test").unwrap(),
+            erly_symbols::Atom::from_utf8(b"plain").unwrap(),
+        ],
+        0,
+        &[(1, 2, Label(1))],
+        |loci| {
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::FuncInfo {
+                    module: loci[0],
+                    function: loci[1],
+                    arity: 2,
+                },
+                Instruction::Move {
+                    src: Operand::Register(Register::X(0)),
+                    dst: Register::X(1),
+                },
+                Instruction::Return,
+            ]
+        },
+        label_offsets_no_live,
+    );
+    let mut process2 = make_process();
+    process2.seed_activated_dispatch_module(&module_no_live);
+    process2.ip = 2;
+    process2.gc_live_hint = None;
+    assert_eq!(process2.debugger_x_count(&process_bifs).unwrap(), 2);
+}

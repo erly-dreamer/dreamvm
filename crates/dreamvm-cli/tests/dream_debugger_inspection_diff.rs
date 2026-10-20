@@ -137,24 +137,12 @@ producer_exit=killed
         actual.combined()
     );
     assert_eq!(actual.code(), 0, "DREAM inspection: {}", actual.combined());
-    if entry == "unauthored_shape" {
-        // This is regression containment, not a parity exception: the exact
-        // missing context remains an open gap. Refusal must leave this same
-        // suspended target and its original register/stack roots intact.
-        assert_eq!(
-            actual.stdout,
-            "unauthored=context_unavailable_target_preserved\nunauthored_exit=killed\n",
-            "DREAM context refusal: {}",
-            actual.combined()
-        );
-    } else {
-        assert_eq!(
-            actual.stdout,
-            stock.stdout,
-            "DREAM inspection: {}",
-            actual.combined()
-        );
-    }
+    assert_eq!(
+        actual.stdout,
+        stock.stdout,
+        "DREAM inspection: {}",
+        actual.combined()
+    );
 }
 
 #[test]

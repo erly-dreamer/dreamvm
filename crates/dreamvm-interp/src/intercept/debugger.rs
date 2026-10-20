@@ -31,6 +31,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
         live: u32,
     ) -> Result<DispatchStep, InterpError> {
+        self.process.record_gc_live(live);
         if !module.line_breakpoint_instrumented()
             || !dreamvm_bif_erlang::debugger::attached()
             || !dreamvm_bif_erlang::debugger::any_line_breakpoint()

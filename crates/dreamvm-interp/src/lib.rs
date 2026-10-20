@@ -3097,9 +3097,9 @@ impl From<Box<[usize]>> for ResidentBuildArgumentSelection {
 #[doc(hidden)]
 #[must_use = "a completed process BIF must settle or contain its process"]
 pub struct ResidentProcessBifCompletion {
-    call: ResidentProcessBifCall,
-    invocation: ResidentStatelessBifInvocation,
-    effect: Option<dreamvm_process::SelectedProcessBifEffect>,
+    pub(crate) call: ResidentProcessBifCall,
+    pub(crate) invocation: ResidentStatelessBifInvocation,
+    pub(crate) effect: Option<dreamvm_process::SelectedProcessBifEffect>,
 }
 
 impl Drop for ResidentCompletedReturnHolder {
@@ -3120,19 +3120,19 @@ impl Drop for ResidentCompletedReturnHolder {
 /// cohort.
 #[doc(hidden)]
 pub struct ResidentProcessBifCall {
-    bif: dreamvm_process::ProcessBifIndex,
-    resume_ip: usize,
-    continuation_ip: Option<usize>,
-    failure_ip: Option<usize>,
-    site: ResidentStatelessBifSite,
-    destination: Register,
-    prepared_destination: ResidentOperandDestination,
-    fail: Label,
-    tail: bool,
-    owner: ExecutionModuleDispatchBorrow,
-    argument_count: usize,
-    materialized_target: Option<PreparedResidentStatelessBifTarget>,
-    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+    pub(crate) bif: dreamvm_process::ProcessBifIndex,
+    pub(crate) resume_ip: usize,
+    pub(crate) continuation_ip: Option<usize>,
+    pub(crate) failure_ip: Option<usize>,
+    pub(crate) site: ResidentStatelessBifSite,
+    pub(crate) destination: Register,
+    pub(crate) prepared_destination: ResidentOperandDestination,
+    pub(crate) fail: Label,
+    pub(crate) tail: bool,
+    pub(crate) owner: ExecutionModuleDispatchBorrow,
+    pub(crate) argument_count: usize,
+    pub(crate) materialized_target: Option<PreparedResidentStatelessBifTarget>,
+    pub(crate) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// Prepared code entry for OTP's inactive-monitor flush receive.
@@ -3176,9 +3176,9 @@ enum ParkedResidentProcessBifTrapStage {
 /// scalar call coordinates and the thread-bound dispatch borrow that keeps the
 /// issuing executable generation alive. It therefore adds no GC root role.
 struct ParkedResidentProcessBifTrap {
-    call: ResidentProcessBifCall,
-    stage: ParkedResidentProcessBifTrapStage,
-    fallback: Option<ProcessBifMfaFallback>,
+    pub(crate) call: ResidentProcessBifCall,
+    pub(crate) stage: ParkedResidentProcessBifTrapStage,
+    pub(crate) fallback: Option<ProcessBifMfaFallback>,
 }
 
 /// The original shared dispatch tail after an optional provider declines.
@@ -10165,7 +10165,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // budget. OTP's Move uses Goto(dis_next), not DISPATCH.
                 // Internal pressure and instruction-limit stops need their own
                 // authored context. A callsite's target arity is not its frame.
-                self.process.gates.expire_debugger_x_context();
+                if self
+                    .process
+                    .gates
+                    .debugger_x_context()
+                    .as_ref()
+                    .is_none_or(|context| context.ip != ip)
+                {
+                    self.process.gates.expire_debugger_x_context();
+                }
 
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 

@@ -514,11 +514,11 @@ impl ResidentYieldingMapSnapshotSlab {
 /// Ordinary lexical BIF identity and original arguments retained for an exact
 /// synthetic exception frame after one or more yielding slices.
 pub(crate) struct ResidentYieldingBifOrigin {
-    bif: BifRef,
-    site: ResidentStatelessBifSite,
-    trap_arity: Option<u32>,
-    trapped: bool,
-    arguments: Box<[dreamvm_error::YieldingRootId]>,
+    pub(crate) bif: BifRef,
+    pub(crate) site: ResidentStatelessBifSite,
+    pub(crate) trap_arity: Option<u32>,
+    pub(crate) trapped: bool,
+    pub(crate) arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
 /// Mutually exclusive purpose of the same yielding holder during host work.

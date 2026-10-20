@@ -191,10 +191,14 @@ fn instruction_code(
     owner: &ExecutionModuleDispatchBorrow,
     ip: usize,
 ) -> Result<usize, ResidentStatelessBifFailure> {
-    owner
-        .module()
-        .instructions
-        .get(ip)
+    let instructions = &owner.module().instructions;
+    let selected_ip = if ip >= instructions.len() {
+        ip.saturating_sub(1)
+    } else {
+        ip
+    };
+    instructions
+        .get(selected_ip)
         .map(|instruction| core::ptr::from_ref(instruction).addr())
         .ok_or(ResidentStatelessBifFailure::Dispatch)
 }
@@ -237,7 +241,7 @@ fn pin_slot(
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
-    fn debugger_x_count(
+    pub(crate) fn debugger_x_count(
         &self,
         process_bifs: &ProcessBifTable,
     ) -> Result<usize, ResidentStatelessBifFailure> {
@@ -246,6 +250,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         if let Some((_, arguments)) = self.inspected_process_bif_prebody(process_bifs)? {
             return Ok(arguments.len());
+        }
+        if let Some(wrapper) = self.yielding_bif.as_ref()
+            && let Some(origin) = wrapper.origin.as_ref()
+        {
+            return Ok(origin.arguments.len());
+        }
+        if let Some(holder) = self.gates.resident_stateless_bif().as_ref()
+            && (holder.terminal.is_some()
+                || holder.once_terminal.is_some()
+                || holder.exception.is_some())
+        {
+            return Ok(holder.arguments.len());
+        }
+        if let Some(completion) = self.pending_process_bif_completion.as_ref() {
+            return Ok(completion.call.argument_count);
         }
         if self.hibernate_park == Some(HibernateParkKind::Mfa) {
             return Ok(3);
@@ -276,17 +295,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut ip = self.ip;
         while let Some(instruction) = owner.module().instructions.get(ip) {
             match instruction {
-                Instruction::Label { .. }
-                | Instruction::Line { .. }
-                | Instruction::DebugLine { .. } => ip += 1,
+                Instruction::Label { .. } | Instruction::Line { .. } => ip += 1,
+                Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
+                    return Ok(*live as usize);
+                }
+                Instruction::TestHeap { live, .. }
+                | Instruction::GcBif1 { live, .. }
+                | Instruction::GcBif2 { live, .. }
+                | Instruction::GcBif3 { live, .. }
+                | Instruction::DebugLine { live, .. } => return Ok(*live as usize),
+                Instruction::Call { arity, .. }
+                | Instruction::CallOnly { arity, .. }
+                | Instruction::CallExt { arity, .. }
+                | Instruction::CallExtOnly { arity, .. } => return Ok(*arity as usize),
+                Instruction::CallFun2 { arity, fun_reg }
+                | Instruction::CallFun2Last { arity, fun_reg, .. } => {
+                    let x_extra = match fun_reg {
+                        Register::X(reg) => *reg as usize + 1,
+                        Register::Y(_) => 0,
+                    };
+                    return Ok((*arity as usize).max(x_extra));
+                }
+                Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => {
+                    return Ok((*arity as usize) + 2);
+                }
+                Instruction::CallFun { arity } | Instruction::CallFunLast { arity, .. } => {
+                    return Ok((*arity as usize) + 1);
+                }
+                Instruction::Return => return Ok(1),
                 Instruction::LoopRec { .. }
                 | Instruction::Wait { .. }
                 | Instruction::WaitTimeout { .. } => return Ok(0),
                 _ => break,
             }
         }
-        // Other execution stops still require their original context-save
-        // contract. Allocated bank length and consumed GC hints are not one.
+        if let Some(hint) = self.gc_live_hint {
+            return Ok((hint as usize).min(self.x_regs.len()));
+        }
+        if let Some(function) = owner.module().function_at_ip(self.ip) {
+            let entry_ip = owner
+                .module()
+                .label_offsets
+                .get(&function.entry)
+                .copied()
+                .unwrap_or(0);
+            for check_ip in (entry_ip..=self.ip).rev() {
+                if let Some(instruction) = owner.module().instructions.get(check_ip) {
+                    match instruction {
+                        Instruction::Allocate { live, .. }
+                        | Instruction::AllocateHeap { live, .. } => {
+                            return Ok((*live as usize).min(self.x_regs.len()));
+                        }
+                        Instruction::TestHeap { live, .. }
+                        | Instruction::GcBif1 { live, .. }
+                        | Instruction::GcBif2 { live, .. }
+                        | Instruction::GcBif3 { live, .. }
+                        | Instruction::DebugLine { live, .. } => {
+                            return Ok((*live as usize).min(self.x_regs.len()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok((function.arity as usize).min(self.x_regs.len()));
+        }
         Err(ResidentStatelessBifFailure::DebuggerContextUnavailable)
     }
 
@@ -306,6 +378,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         if let Some((_, arguments)) = self.inspected_process_bif_prebody(process_bifs)? {
             return pin_slot(scope, arguments[index], maximum_words, pins).map(Some);
+        }
+        if let Some(wrapper) = self.yielding_bif.as_ref()
+            && let Some(origin) = wrapper.origin.as_ref()
+        {
+            let root_id = *origin
+                .arguments
+                .get(index)
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            let word = wrapper
+                .roots
+                .word(root_id)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+            return pin_slot(scope, word, maximum_words, pins).map(Some);
+        }
+        if let Some(holder) = self.gates.resident_stateless_bif().as_ref()
+            && (holder.terminal.is_some()
+                || holder.once_terminal.is_some()
+                || holder.exception.is_some())
+        {
+            let word = *holder
+                .arguments
+                .get(index)
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+            return pin_slot(scope, word, maximum_words, pins).map(Some);
+        }
+        if let Some(completion) = self.pending_process_bif_completion.as_ref() {
+            let word = match completion.call.materialized_target {
+                Some(_) => {
+                    let holder = self
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    *holder
+                        .arguments
+                        .get(index)
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                }
+                None => *self
+                    .x_regs
+                    .get(index)
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+            };
+            return pin_slot(scope, word, maximum_words, pins).map(Some);
         }
         if self.hibernate_park != Some(HibernateParkKind::Mfa) {
             let word = self
@@ -428,7 +544,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentStatelessBifFailure::Dispatch)?
             .dispatch_borrow();
         let mut ip = self.ip;
-        let mut returning = false;
+        let mut returning = self.yielding_bif.is_some() && self.ip > 0;
         let mut top = self.y_top;
         let mut frames = Vec::new();
         frames
