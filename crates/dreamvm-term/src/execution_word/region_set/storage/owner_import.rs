@@ -212,7 +212,7 @@ impl RegionSetOwner {
         fragment_terms
             .try_reserve_exact(imported.len())
             .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
-        let mut nested_edges = Vec::<PersistentNestedStoreEdge>::new();
+        let mut nested_edges = Vec::<(PersistentNestedStoreEdge, usize)>::new();
         nested_edges
             .try_reserve_exact(imported.len())
             .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
@@ -253,15 +253,27 @@ impl RegionSetOwner {
                     PendingPersistentMapPairRoot::Fragment(ordinal)
                 }
                 PersistentMapPairRoot::NestedMap(edge) => {
-                    let ordinal = nested_edges
+                    let ordinal = if let Some((_, ordinal)) = nested_edges
                         .iter()
-                        .position(|candidate| candidate.same_store(&edge))
-                        .unwrap_or_else(|| {
-                            let ordinal = nested_edges.len();
-                            nested_edges.push(edge);
-                            ordinal
-                        });
-                    PendingPersistentMapPairRoot::NestedStore(ordinal)
+                        .find(|(candidate, _)| candidate.same_store(&edge))
+                    {
+                        *ordinal
+                    } else {
+                        // One original edge contributes one role to the same
+                        // backing cohort as every ordinary Fragment input.
+                        let (fragment, _) = seal_nested_store_owned_fragment(lease, &edge)
+                            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+                        let owned = fragment
+                            .into_detached_root(0)
+                            .map_err(|_| fail(RegionSetPersistentMapPairRejection::InvalidSource))?
+                            .into_owned()
+                            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
+                        let ordinal = fragment_terms.len();
+                        fragment_terms.push(owned);
+                        nested_edges.push((edge, ordinal));
+                        ordinal
+                    };
+                    PendingPersistentMapPairRoot::Fragment(ordinal)
                 }
             };
             prepared_imports.push(prepared);
@@ -301,9 +313,6 @@ impl RegionSetOwner {
                         _ => Err(fail(RegionSetPersistentMapPairRejection::InvalidSource)),
                     }
                 }
-                PendingPersistentMapPairRoot::NestedStore(descriptor) => {
-                    Ok(PersistentMapPairBuildRoot::NestedStore { descriptor })
-                }
             }
         };
         let mut finished_imports = prepared_imports
@@ -335,16 +344,6 @@ impl RegionSetOwner {
             return Err(fail(RegionSetPersistentMapPairRejection::InvalidSource));
         }
 
-        let mut nested_stores = Vec::new();
-        nested_stores
-            .try_reserve_exact(nested_edges.len())
-            .map_err(|_| fail(RegionSetPersistentMapPairRejection::Allocation))?;
-        for edge in nested_edges {
-            nested_stores.push(Some(
-                HamtDescriptor::fresh(edge.into_map_pair_store())
-                    .map_err(|_| fail(RegionSetPersistentMapPairRejection::InvalidSource))?,
-            ));
-        }
         let mut transits = Vec::new();
         transits
             .try_reserve_exact(shared_sources.len())
@@ -383,7 +382,6 @@ impl RegionSetOwner {
         };
         let output_plan = MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
             roots: roles.into_boxed_slice(),
-            nested_stores,
         });
         match owner.install_multi_fragment_copy_with_output(
             lease,

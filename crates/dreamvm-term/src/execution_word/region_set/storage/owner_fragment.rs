@@ -2267,10 +2267,8 @@ impl RegionSetOwner {
             MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
                 (plan.direct_words, plan.cold_descriptors)
             }
-            MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
-                (plan.direct_words(), plan.nested_stores.len())
-            }
-            MultiFragmentOutputPlan::GetMapElements(plan) => (0, plan.nested_stores.len()),
+            MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => (plan.direct_words(), 0),
+            MultiFragmentOutputPlan::GetMapElements(_) => (0, 0),
         };
         next_direct = next_direct
             .checked_add(additional_direct_words)
@@ -2997,48 +2995,16 @@ impl RegionSetOwner {
                 &plan.direct_starts
             }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
-                for (ordinal, descriptor_input) in plan.nested_stores.iter_mut().enumerate() {
-                    let index = fragment_descriptor_end
-                        .checked_add(ordinal)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let record = descriptor_input
-                        .take()
-                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                    initialize_fragment_hamt_descriptor(
-                        &mut draft,
-                        index,
-                        index
-                            .checked_sub(source.descriptor.cold_len)
-                            .and_then(|value| value.checked_add(1))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        record,
-                        copy_faults,
-                    )?;
-                }
-                first_descriptor = first_descriptor
-                    .checked_add(plan.nested_stores.len())
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
-
                 let accumulator = rewritten_existing_roots
                     .get(plan.accumulator_root_ordinal)
                     .copied()
                     .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
                 match &plan.role {
                     PersistentMapSnapshotBuildRole::Association { key, value } => {
-                        let key = persistent_map_pair_build_root_word(
-                            key,
-                            &plans,
-                            fragment_descriptor_end,
-                            &draft,
-                            &direct,
-                        )?;
-                        let value = persistent_map_pair_build_root_word(
-                            value,
-                            &plans,
-                            fragment_descriptor_end,
-                            &draft,
-                            &direct,
-                        )?;
+                        let key =
+                            persistent_map_pair_build_root_word(key, &plans, &draft, &direct)?;
+                        let value =
+                            persistent_map_pair_build_root_word(value, &plans, &draft, &direct)?;
                         let tuple_index = fragment_direct_end;
                         let cons_index = tuple_index
                             .checked_add(3)
@@ -3111,13 +3077,8 @@ impl RegionSetOwner {
                         ]
                     }
                     PersistentMapSnapshotBuildRole::Root(root) => {
-                        let root = persistent_map_pair_build_root_word(
-                            root,
-                            &plans,
-                            fragment_descriptor_end,
-                            &draft,
-                            &direct,
-                        )?;
+                        let root =
+                            persistent_map_pair_build_root_word(root, &plans, &draft, &direct)?;
                         let cons_index = fragment_direct_end;
                         let result_word = ExecutionWord::direct(
                             destination_direct_pointer(
@@ -3179,27 +3140,7 @@ impl RegionSetOwner {
                 if !has_exact_capacity(&imported_roots, imported_count) {
                     return Err(FragmentHeapCopyRejection::Allocation);
                 }
-                for (ordinal, descriptor_input) in plan.nested_stores.iter_mut().enumerate() {
-                    let index = fragment_descriptor_end
-                        .checked_add(ordinal)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let record = descriptor_input
-                        .take()
-                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                    initialize_fragment_hamt_descriptor(
-                        &mut draft,
-                        index,
-                        index
-                            .checked_sub(source.descriptor.cold_len)
-                            .and_then(|value| value.checked_add(1))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        record,
-                        copy_faults,
-                    )?;
-                }
-                first_descriptor = first_descriptor
-                    .checked_add(plan.nested_stores.len())
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+
                 for root in plan.roots.iter() {
                     let word = match root {
                         GetMapElementsBuildRoot::Resident { root_ordinal } => {
@@ -3209,13 +3150,7 @@ impl RegionSetOwner {
                                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?
                         }
                         GetMapElementsBuildRoot::Imported(root) => {
-                            persistent_map_pair_build_root_word(
-                                root,
-                                &plans,
-                                fragment_descriptor_end,
-                                &draft,
-                                &direct,
-                            )?
+                            persistent_map_pair_build_root_word(root, &plans, &draft, &direct)?
                         }
                     };
                     if matches!(root, GetMapElementsBuildRoot::Imported(_)) {
@@ -3331,24 +3266,6 @@ impl RegionSetOwner {
             };
             if !result_reachable {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
-            }
-            for ordinal in 0..plan.nested_stores.len() {
-                let index = fragment_descriptor_end
-                    .checked_add(ordinal)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                if reachability.descriptors.get(index) != Some(&1) {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
-            }
-        }
-        if let MultiFragmentOutputPlan::GetMapElements(plan) = output_plan {
-            for ordinal in 0..plan.nested_stores.len() {
-                let index = fragment_descriptor_end
-                    .checked_add(ordinal)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                if reachability.descriptors.get(index) != Some(&1) {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
             }
         }
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {

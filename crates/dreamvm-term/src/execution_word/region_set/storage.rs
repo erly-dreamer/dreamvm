@@ -6521,19 +6521,16 @@ enum PendingGetMapElementsBuildRoot {
 
 struct GetMapElementsBuildPlan {
     roots: Box<[GetMapElementsBuildRoot]>,
-    nested_stores: Vec<Option<HamtDescriptor>>,
 }
 
 enum PersistentMapPairBuildRoot {
     Inline(ExecutionWord),
     Fragment { source: usize, root: usize },
-    NestedStore { descriptor: usize },
 }
 
 enum PendingPersistentMapPairRoot {
     Inline(ExecutionWord),
     Fragment(usize),
-    NestedStore(usize),
 }
 
 enum PendingPersistentMapSnapshotRole {
@@ -6554,7 +6551,6 @@ enum PersistentMapSnapshotBuildRole {
 
 struct PersistentMapSnapshotBuildPlan {
     role: PersistentMapSnapshotBuildRole,
-    nested_stores: Vec<Option<HamtDescriptor>>,
     accumulator_root_ordinal: usize,
 }
 
@@ -19665,7 +19661,6 @@ fn append_fragment_copy_roots(
 fn persistent_map_pair_build_root_word(
     root: &PersistentMapPairBuildRoot,
     plans: &[FragmentCopyPlan],
-    first_nested_descriptor: usize,
     draft: &B5Draft,
     destination: &DirectLayout,
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
@@ -19681,19 +19676,6 @@ fn persistent_map_pair_build_root_word(
                 .and_then(|object| plan.objects().get(*object))
                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
             fragment_object_word(object, draft.base(), destination)
-        }
-        PersistentMapPairBuildRoot::NestedStore { descriptor } => {
-            let zero_based = first_nested_descriptor
-                .checked_add(*descriptor)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let one_based = u32::try_from(
-                zero_based
-                    .checked_add(1)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            )
-            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-            ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
-                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
         }
     }
 }
