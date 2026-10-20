@@ -100,3 +100,152 @@ repetitions. The raw artifact retains the complete command vectors.
 candidate that removes the observed CPU and cycle regressions under the same
 fitting and seed controls. Do not restore this array solely because it
 eliminates an allocation in source.
+
+
+## Message-copy field views and scheduler scratch
+
+**Verdict:** reject the initial combined candidate. Reusing copy metadata
+helps the isolated reuse cases, but the ordinary allocator CLI and the cold
+compound and owning-builder controls consume more CPU. Fewer allocations or
+instructions do not qualify this implementation. A simpler node-borrowing
+candidate is evaluated separately; these numbers do not qualify it.
+
+**Source and products:** measured on 2026-10-20. Control
+`988aef1b95db194225e5d60b9648efed1ec908f8` adds only the observation harness to
+common parent `f3e24a904014bf252906872e1a9ab19485bfe693`. Candidate
+`6008c5c6ef919f23217b1de2112eb98edd38a87d` adds the shared field-reference
+writer view and scheduler-local copy scratch. Both use erly
+`5f1f01c08dc2b72d8aa4e69e57e91d69a022487e` and Rust 1.95.0. The original
+candidate stays outside production. Tag
+`perf-rejected/dreamvm-term/message-copy-field-views` retains its source.
+The [raw artifact](dreamvm-term-message-copy-field-views-2026-10-20.json.zst)
+contains exact build commands, executable hashes, frozen CLI fixture hashes,
+wrapper source, every sample and CPU snapshots.
+
+The host is an AMD RYZEN AI MAX+ 395, CPU 8 with SMT sibling 24, powersave
+governor. Workers stop builds, tests, formatting and fixture compilation for
+timing. The precheck observes 1.2% whole-host activity and idle CPU 8 and 24,
+with no Cargo, rustc, nextest or OTP process. During the extended campaign,
+whole-host activity averages 4.013%, including the measured workload; sibling
+24 averages 0.084%. Per-sample CPU snapshots and an additional one-second load
+series retain the evidence. Source-only work continues.
+
+The first component comparison uses seven A/A pairs and seven interleaved A/B
+pairs per row, 65,536 operations each. Both optimized TERM test products use
+`message-copy-observation`; the candidate additionally enables the direct
+TERM-only `message-copy-scratch` feature. The existing System allocation-count
+facade observes this micro, not the CLI's default allocation provider.
+Escaping outputs retire within the workload. The immediate path and owning
+builder are controls; the latter never borrows message-copy scratch. CPU is
+wait4 child user plus system time in milliseconds. Hardware instructions and
+cycles include the observer wrapper; allocation counts cover the harness's
+explicit internal window. Whole-process CPU also includes setup and teardown.
+
+| Component | Instructions | Child CPU, ms | CPU change |
+| --- | ---: | ---: | ---: |
+| immediate cold | -0.144% | 51.240 / 50.478 | -1.487% |
+| immediate reuse | -0.128% | 51.342 / 50.744 | -1.165% |
+| ref cold | -5.976% | 98.495 / 92.976 | -5.603% |
+| ref reuse | -16.881% | 98.704 / 80.901 | -18.037% |
+| compound cold | +0.590% | 573.009 / 594.310 | +3.717% |
+| compound reuse | -13.650% | 573.195 / 489.507 | -14.600% |
+| refusal | -7.901% | 195.042 / 185.696 | -4.792% |
+| owning | +5.406% | 165.204 / 171.446 | +3.778% |
+
+Reuse reduces counted allocation requests from 589,824 to 131,077 for the
+Ref row and from 2,883,584 to 1,114,136 for the compound row. Cold compound
+allocation requests fall to 2,686,976 despite its CPU increase. The owning
+control retains 196,608 requests on both sides and executes 5.406% more
+instructions. These observations identify a cost in the combined writer
+adaptation; they do not establish the machine-level cause of the CLI loss.
+
+After the adverse controls, eleven further A/A and A/B pairs repeat the same
+input under closer load monitoring. Cold compound CPU is 572.528 / 594.375 ms
+(+3.816%), with +0.627% instructions and +0.016% A/A CPU variation. Owning
+builder CPU is 165.315 / 170.363 ms (+3.054%), with +5.400% instructions and
+-0.184% A/A CPU variation. A/B CPU ranges are disjoint for both controls.
+
+The deciding whole-runtime check freezes ordinary default-allocator CLI
+release products, with no allocation observation or test-observability.
+Control builds with `cargo build --release -p dreamvm-cli`; candidate adds
+`--features dreamvm-term/message-copy-scratch`. Both execute the same frozen
+`ping_pong_bench:run/1` at 30,000 rounds, validate exact output `30000`, and
+emit the same work digest. This is a bounded workload, including startup and
+scratch construction/retirement, not the original 300,000-round recovery row.
+
+| Ordinary CLI campaign | Instructions | Child CPU, ms | CPU change | A/A CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Seven pairs per phase | -0.130% | 6348.426 / 6516.368 | +2.645% | +0.011% |
+| Five further pairs per phase | -0.127% | 6351.385 / 6418.802 | +1.061% | -0.149% |
+
+The first A/B CPU ranges are 6338.625-6376.304 ms and
+6475.378-6597.662 ms; the follow-up ranges are 6336.647-6371.624 ms and
+6385.410-6459.874 ms. Every candidate sample exceeds its paired control.
+The repeated loss exceeds A/A variation despite its changing magnitude.
+Peak RSS also increases: first medians 143,996 / 148,296 KiB (+2.986%), then
+142,980 / 150,052 KiB (+4.946%), with disjoint A/B ranges in each campaign.
+These are process peaks, not VM-owned-byte or allocation-origin measurements.
+All correctness digests agree. The experiment establishes no current-tip
+performance standing or historical recovery.
+
+**Reopen when:** a simpler shared writer removes the cold and owning-control
+cost without restoring metadata allocation to the real copy consumers. A new
+candidate needs a new matched comparison; retain this losing campaign rather
+than substituting the favorable reuse measurements.
+
+## Initial resident binary reader
+
+**Verdict:** reject the initial combined reader. It removes temporary work
+from signed, little-endian, float and UTF reads, but regresses the existing
+aligned unsigned path and the arbitrary-width fallback. A corrected reader
+retaining the original aligned shortcut is a separate experiment and needs
+its own measurements.
+
+**Source and products:** tag
+`perf-rejected/dreamvm-term/binary-reader-initial` retains the experiment.
+The [raw artifact](dreamvm-term-binary-reader-initial-2026-10-20.json.zst)
+contains source and erly identities, build commands, executable hashes, every
+sample, per-sample CPU snapshots and the extended one-second host-load
+series. Both products are optimized default-feature TERM unit-test binaries,
+without test-observability. Only the candidate uses the private
+`dreamvm_resident_binary_reader_candidate` configuration. Both pass their
+full TERM correctness run before measurement. These are component timings,
+not ordinary CLI or historical recovery results.
+
+The 2026-10-20 campaign pins CPU 8 on the AMD RYZEN AI MAX+ 395, with sibling
+24 idle at the precheck and the powersave governor. Builds, tests and fixture
+compilation stop during timing. The runner records user-mode instructions
+and cycles, wait4 child user plus system CPU, peak RSS and correctness
+digests. Child CPU includes test-process setup and teardown; hardware counts
+also include the observation wrapper.
+
+Seven A/A and seven interleaved A/B pairs exercise each reader case with
+8,388,608 reads per sample. All digests agree. Signed/little-endian and float
+cases reduce median CPU by 74.1% to 84.4%; UTF cases reduce it by 18.9% to
+85.5%. The aligned unsigned control instead increases CPU by 64.292% and
+instructions by 132.608%. The wide-80 fallback increases CPU by 2.096%
+despite 0.545% fewer instructions. The artifact retains every case rather
+than selecting only the improved operations.
+
+Adverse controls then run twenty-one further pairs of each phase with closer
+host monitoring. The aligned control increases work to 33,554,432 reads per
+sample; wide-80 retains 8,388,608 reads.
+
+| Extended control | Instructions | Child CPU, ms | CPU change | A/A CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Aligned unsigned | +138.077% | 266.961 / 439.451 | +64.612% | +0.025% |
+| Wide-80 fallback | -0.546% | 1080.185 / 1106.686 | +2.453% | +0.042% |
+
+Aligned A/B CPU ranges are disjoint, 266.581-267.306 ms versus
+438.934-440.230 ms. Wide-80 ranges overlap, but paired CPU changes remain
+positive in a bootstrap interval: median +1.853%, 95% interval
++1.275% to +2.662% (5,000 resamples, seed 20261020). Whole-host activity
+averages 4.049% including the workload, and sibling 24 averages 0.177%
+during the extended campaign. The additional samples support rejection
+without treating an instruction decrease as a CPU win. RSS ranges overlap;
+no allocation-count, VM-owned-byte or whole-runtime saving is established.
+
+**Reopen when:** the ordinary aligned shortcut is preserved and the wider
+fallback remains competitive in a fresh matched campaign. Keep the checked
+integer, float, cursor and Unicode differentials; do not weaken correctness
+to recover the component cost.
