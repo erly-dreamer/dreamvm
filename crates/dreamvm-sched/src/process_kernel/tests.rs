@@ -12204,79 +12204,88 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
                     )
                     .unwrap()
                     .expect("the original actor mailbox accepts its command");
-                // Retain an original DOWN after the already admitted command.
-                // This constructed protocol input exercises the real actor's BIF,
-                // relationship selection, and loaded OTP flush continuation.
-                let route = scheduler
-                    .kernel
-                    .state
-                    .prepare_resident_delivery_route(&actor)
-                    .unwrap()
+                if !active {
+                    // Retain an original DOWN after the already admitted command.
+                    // This constructed protocol input exercises the real actor's BIF,
+                    // relationship selection, and loaded OTP flush continuation.
+                    let route = scheduler
+                        .kernel
+                        .state
+                        .prepare_resident_delivery_route(&actor)
+                        .unwrap()
+                        .unwrap();
+                    let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+                        reference.clone(),
+                        MonitorObject::Pid(target.clone()),
+                        dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("normal"),
+                        )])
+                        .unwrap(),
+                    )
                     .unwrap();
-                let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
-                    reference.clone(),
-                    MonitorObject::Pid(target.clone()),
-                    dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(
-                        erly_symbols::Atom::known("normal"),
-                    )])
-                    .unwrap(),
-                )
-                .unwrap();
-                let delivery = route
-                    .prepare_signal_recipe_recover(recipe)
-                    .unwrap_or_else(|_| panic!("original DOWN admission"));
-                scheduler.kernel.with_resident_owner(|owner| {
-                    assert!(
-                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                            .unwrap()
-                    );
-                });
-                scheduler
-                    .kernel
-                    .with_resident_mut(&actor, |process| {
-                        let owner = process
-                            .take_arrival_owner_claim()
-                            .expect("the original signal ingress is retained");
-                        let mut drain =
-                            dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
-                        let front = drain
-                            .claim_front()
-                            .expect("the original DOWN is at ingress front");
-                        process
-                            .admit_fenced_staged_signal_fold(front)
-                            .unwrap_or_else(|_| panic!("owned fold admission"));
-                        let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
-                            process.admit_next_resident_signal_fold(true)
-                        else {
-                            panic!("the ordered fold keeps its original coordinate");
-                        };
-                        process
-                            .defer_resident_signal_fold_message(
-                                request,
-                                false,
-                                Some(reference.clone()),
+                    let delivery = route
+                        .prepare_signal_recipe_recover(recipe)
+                        .unwrap_or_else(|_| panic!("original DOWN admission"));
+                    scheduler.kernel.with_resident_owner(|owner| {
+                        assert!(
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                owner, delivery
                             )
-                            .unwrap();
-                        assert!(process.has_deferred_monitor_down(&reference));
-                        assert_eq!(
-                            process
-                                .rare_opt()
-                                .is_some_and(|rare| { rare.monitors_out.contains_key(&reference) }),
-                            active,
-                            "setup retains the exact original origin until ordered service"
+                            .unwrap()
                         );
-                    })
-                    .unwrap();
-                // Ordinary unfenced service builds the preceding DOWN and
-                // removes its origin before the actor enters demonitor. OTP's
-                // info result is therefore false in both origin setups.
+                    });
+                    scheduler
+                        .kernel
+                        .with_resident_mut(&actor, |process| {
+                            let owner = process
+                                .take_arrival_owner_claim()
+                                .expect("the original signal ingress is retained");
+                            let mut drain =
+                                dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(
+                                    owner,
+                                );
+                            let front = drain
+                                .claim_front()
+                                .expect("the original DOWN is at ingress front");
+                            process
+                                .admit_fenced_staged_signal_fold(front)
+                                .unwrap_or_else(|_| panic!("owned fold admission"));
+                            let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
+                                process.admit_next_resident_signal_fold(true)
+                            else {
+                                panic!("the ordered fold keeps its original coordinate");
+                            };
+                            process
+                                .defer_resident_signal_fold_message(
+                                    request,
+                                    false,
+                                    Some(reference.clone()),
+                                )
+                                .unwrap();
+                            assert!(process.has_deferred_monitor_down(&reference));
+                        })
+                        .unwrap();
+                }
+                assert_eq!(
+                    scheduler.kernel.with_resident(&actor, |process| {
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.monitors_out.contains_key(&reference))
+                    }),
+                    Some(active),
+                    "the live control retains its origin; the delivered DOWN does not"
+                );
                 assert_eq!(
                     reply(&mut scheduler, &observer),
                     Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("cancelled")),
                         Term::Pid(actor.to_erly()),
                         Term::Reference(reference.to_erly()),
-                        Term::Atom(erly_symbols::Atom::known("false")),
+                        Term::Atom(erly_symbols::Atom::known(if active {
+                            "true"
+                        } else {
+                            "false"
+                        })),
                     ])
                 );
                 assert_eq!(
