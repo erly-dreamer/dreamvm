@@ -126,21 +126,62 @@ counterpart calls `erts_set_gc_state(p, 0)` before trapping: the
 `binary_to_list`, the iolist family, `++` and `--`. Other traps keep rooted
 state, as their OTP counterparts keep term arguments.
 
-The fence is set when the continuation first yields and cleared when it
-completes, raises or is dropped. While it is set:
+The first complete consumer is `term_to_binary/1,2` and
+`term_to_iovec/1,2`, together with their real movement, signal and retirement
+boundaries. A fence without that production cut is not an intermediate
+runtime authority. Other codecs below retain their existing protocol until
+their own consumer changes.
+
+Seeds retain argument root IDs, not raw words. The first qualified resume
+walks under the actual heap's immutable loan and receives the current call's
+remaining reduction budget. Only if it retains raw frames across suspension
+does the exact heap and holder arm the fence before relinquishing their
+exclusive borrow. Zero-work setup is not a trap. A first-slice completion
+remains unfenced.
+
+The heap policy owns exclusion. The existing resident yielding holder keeps
+its claim, including while its body is taken out. Reuse the holder's
+nonwrapping generation and qualify the exact weak heap publication; serial
+equality alone can join a foreign process. Each resume and whole-owner
+transfer restore checks that same join under the canonical lease. There is
+no second heap owner, shared readiness flag or token destructor that reaches
+back into the separately owned heap.
+
+While the fence is set:
 
 - every mover refuses: collection, growth, moving installs and imports, and
   tail appends by anyone but the continuation;
 - collection requests, purge scans and literal-copy requests are saved and
   run when the fence lifts, in order, before the next instruction;
-- same-owner sends append to the receiver's lane instead of its heap, and the
-  signal service leaves message arrivals staged;
-- exit drops the continuation, which clears the fence, before cleanup.
+- both same-owner direct delivery and its heap-copy fallback decline in
+  favor of detached arrival ownership;
+- signal service applies ordered control effects, retaining converted DOWN,
+  CHANGE and trapped EXIT messages in owned or deferred arrival carriers
+  without target-heap construction; existing builders and introspection must
+  not bypass that boundary;
+- queued messages and deferred system tasks do not block resumption of the
+  codec needed to lift their fence;
+- completion, cancellation, error and exit release the claim explicitly
+  through the actual heap and holder, after retiring raw frames and reads,
+  before exception construction or cleanup that may move the heap. Owning
+  continuation sources retire outside resident and heap guards.
 
 A fenced continuation's frames hold inert execution words and integer
-cursors. Only its BIF arguments are admitted as roots. Each resume checks one
-fence token and projects held words as children of the unmoved owner. Encode
-writes off heap. Decode builds its recipe off heap, claims its exact word and
+cursors. Only its BIF arguments are admitted as roots during the fenced walk.
+Each slice opens one qualified immutable owner reader and retains no Rust
+borrow across suspension. Encode writes off heap. Its output state discards
+all raw words and cursors before unfencing; result-install refusal then
+retains only host-owned output and the original argument roots. Iovec
+scattered sources become owned immutable binary ranges before that handoff,
+preserving their exact backing and resource lifetime. No ordinary moving
+`replace_root` build may run while raw encode frames remain.
+
+`external_size/1,2` is a synchronous consumer of the immutable size walker,
+not a fenced continuation. OTP 29.0.5 `external.c:2181-2231` treats a size
+yield as an internal error and charges no traversal reductions. Preserve its
+size-only options and scalar installation without encoding output bytes.
+
+Later, decode builds its recipe off heap, claims its exact word and
 cold-slot count once (as fragment-placed young words when the young block
 lacks room, B5's analogue of OTP's heap-fragment preallocation), fills the
 claim in slices and publishes it with one descriptor store. Split reserves its

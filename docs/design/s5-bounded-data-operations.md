@@ -488,6 +488,7 @@ trap state is a set of ordinary roots in OTP too.
 | BIF | OTP trap state | S5 |
 | --- | --- | --- |
 | `term_to_binary/1,2`, `term_to_iovec/1,2` | GC disabled (`external.c:1444-1474`) | fenced, raw frames (3.2.4) |
+| `external_size/1,2` | synchronous; a size-walker yield is an internal error (`external.c:2181-2231`) | synchronous immutable size walk, no fence or traversal reductions |
 | `binary_to_term/1,2` | GC disabled (`external.c:2117-2122`) | fenced, claimed tail (3.2.5) |
 | `binary:match/2,3`, `matches/2,3`, `split/2,3`, `replace/3,4` | GC disabled (`erl_bif_binary.c:1470-1535`) | fenced search, one-step build (3.2.6) |
 | `list_to_binary/1`, `iolist_to_binary/1`, `list_to_bitstring/1`, `iolist_size/1`, `iolist_to_iovec/1` | GC disabled (`erl_iolist.c:764-1265`) | fenced, raw frames |
@@ -504,16 +505,33 @@ trap state is a set of ordinary roots in OTP too.
 pub(crate) struct HeapFence(Option<NonZeroU64>);   // serial of the live fenced continuation
 ```
 
-- **Set** when a fenced continuation first returns `Yielded`, matching OTP's
-  first-trap rule, and **cleared** when it completes, raises, or is dropped. A
-  continuation that completes in its first activation never sets it.
+- **Set at real suspension.** The seed and admission retain only argument
+  root IDs, never unprotected words. The first resume captures words under
+  the actual owner's immutable read loan and does useful bounded work. If
+  that work retains frames across the callback, the heap and holder arm the
+  fence before relinquishing their exclusive borrow. Zero-work setup
+  transitions are not a reason to fence or trap. A first activation that
+  completes leaves the heap unfenced.
+- **Exact join.** Reuse the yielding wrapper's existing nonwrapping generation
+  as the serial. Its claim also names the actual heap through a weak
+  `RegionRootScanIdentity`; a serial alone can match a different process.
+  Every resume checks the current heap publication and serial under the
+  canonical lease. The heap policy owns movement exclusion. The resident
+  holder retains the claim even while its continuation body is taken out;
+  it is not a second heap owner, cached readiness flag or shared atomic.
 - **Entry points refuse while set.** Every mover named in F1 checks the fence
   first and returns `Fenced` with nothing changed: stopped collection of
   every kind, stopped growth, moving installs and imports, cold-slot
   installation outside the continuation's claim, and the nonmoving tail
-  append when the caller is not the continuation. The compiler finds them:
-  each takes `&mut ProcessTermScope`, and the fenced variants of the two
-  writers the continuation uses take a `FenceToken` that only the fence mints.
+  append when the caller is not the continuation. The encode consumer has no
+  heap writer. Gate both scoped and direct `ProcessHeap` collection, literal
+  copying, install preparation and commit, moving builds, map transactions,
+  writable-binary settlement and message imports. `with_parts` alone is not
+  a complete gate: `scope_install`, `scope_build` and `scope_map` also obtain
+  `region.owner_mut()` directly, and fitting cons/tuple appends bypass that
+  guard. Preserve original source receipts on refusal. Read-only projection,
+  observation and qualified copy-out may proceed without changing the source
+  owner. A mutable signature alone does not classify an operation as a mover.
 - **Requests are deferred, not dropped.**
   - Post-dispatch and system-task GC seats (`run_loop/mod.rs:6829-6880`,
     `PendingGc::SystemTask`) stay saved while fenced and run when the fence
@@ -525,57 +543,101 @@ pub(crate) struct HeapFence(Option<NonZeroU64>);   // serial of the live fenced 
     re-evaluated when the fence lifts.
   - Purge scans and literal-copy requests (Part E) are saved the same way
     (`beam_bif_load.c:1018`, `:1136`).
-- **Deliveries stay out of the heap.** S3's quiet-receiver predicate gains one
-  conjunct, "the receiver's heap is not fenced", so a same-owner send to a
-  fenced receiver appends to its lane instead of copying into its heap. The
-  signal service of a fenced process folds every non-message signal in order
-  but leaves message arrivals staged, as OTP leaves them in their fragment
-  (`erl_message.c:638-650`). `message_queue_len` counts staged arrivals, as it
-  does for any unfolded arrival.
-- **Exit.** A kill or exit drops the continuation first, which clears the
-  fence, then runs exit cleanup, matching `erl_process.c:14392`.
+- **Deliveries stay out of the heap.** Refuse both S3 direct publication and
+  its `commit_owner_local_send_copy` fallback, which otherwise copies into the
+  same receiver heap. Use the ordinary detached arrival producer instead.
+  Intake retains original owned message sources without importing them.
+  Message counts and arrival positions remain authoritative.
+- **Signals still progress.** A fenced owner folds control signals in order.
+  DOWN, CHANGE, trapped EXIT and PortExit currently build a message in the
+  target heap; alias payloads and deferred-message builders have their own
+  installation paths. Change these consumers together: publish their owned or
+  deferred mailbox carrier at the original position, apply relationship
+  effects once, and postpone receiver-heap materialization. Cover both already
+  resident signal roots and newly staged recipes that have not been imported.
+  Reuse the existing deferred-builder root visitor and arrival carrier rather
+  than a second inbox or unrooted retained recipe. Subsequent control service
+  may pass an already converted message, including its unfinished builder,
+  without passing an earlier unprocessed control signal.
+  The current builder admission appends a fresh signal and its final publisher
+  supplies an Undefined token on the ordinary lane. Those are not suitable
+  unchanged: preadmit replacement at the original fold position and preserve
+  priority, sequential-trace token, monitor-DOWN metadata, message counts and
+  fragment credits. Move the original rooted source into that builder once;
+  refusal preserves the original signal and effects. Its roots join the
+  existing builder census after unfencing as well as during owner transfer.
+  Introspection must likewise use an immutable snapshot and owned reply;
+  its current request import and target-heap answer build cannot run fenced.
+  A front `Retry` combined with the run loop's pending-signal veto would
+  deadlock the codec and block later kill or suspension. Pending-message and
+  deferred-GC work therefore cannot by themselves veto codec resumption.
+  OTP's message allocator chooses fragments while GC is disabled
+  (`erl_message.c:638-650`); it does not stop processing all signals.
+- **Explicit completion and cancellation.** No token destructor can clear a
+  separately owned `ProcessHeap`. The actual heap and resident holder join to
+  release the exact claim after all raw frames, map cursors and read loans
+  have retired. A body error or unwind retains that claim in the holder until
+  cancellation. Release before building an exception or beginning exit work
+  that may move the heap. Withdraw executable or owning continuation sources
+  into the existing terminal retirement custody so their destructors run
+  outside resident and heap guards. Cover active exit, parked owner close,
+  applied-child cancellation, halt and unwind recovery, not only normal
+  `Complete`. OTP re-enables GC before system-task exit cleanup
+  (`erl_process.c:14392`).
 - **Owner transfer.** A fenced resident may be transferred: transfer moves the
   `ProcessHeap` handle without copying words, so the continuation's words stay
-  valid and the fence moves with the heap. Fibers never run BIF continuations
-  (a fiber that applies BEAM parks first, interop analysis S4).
+  valid and the fence moves with the heap. The existing heap install already
+  requires the same publication. Extend the yielding holder's existing
+  custody to move its claim unchanged, validate the join on destination
+  restore and source rollback, and never project while in flight. A Fiber's
+  applied BEAM child uses this same Task boundary; the coroutine stays parked.
 
 #### 3.2.3 The protocol
 
-```rust
-// dreamvm-error
-pub trait FencedBifContinuation {
-    fn resume(&mut self, context: &mut FencedResumeContext<'_>)
-        -> Result<YieldingBifStep, YieldingResumeFailure>;
-}
+Keep the existing `ResidentYieldingBif`, Task and selected resume destination
+as the owners. Extend that boundary only for the real encode consumer; a
+separate general continuation registry or context framework is unnecessary.
+Its lexical encode reader joins the original argument roots, exact heap
+claim, current process reduction authority and existing non-heap codec
+services. Open one immutable `RegionSetTermReadLoan` for the slice. Child
+capture is qualified by that owner and source; raw bits do not independently
+grant a term view. No read loan or Rust reference survives the slice.
 
-// dreamvm-sched supplies the context
-pub struct FencedResumeContext<'slot> {
-    segment: &'slot RegionSetSegment<'slot>,   // S2, opened once per slot
-    token: FenceToken,                         // proves the fence is this continuation's
-    relations: &'slot mut RelationStack,        // Part A, for map key order while encoding
-    budget: Reductions,                        // remaining reductions, as OTP's ERTS_BIF_REDS_LEFT
-    // plus the codec services that are not heap access: atom table, export lookup,
-    // identity domain, binary lease issue, magic-ref save
-}
-```
+The work budget comes from this invocation's actual `task.interp.fcalls`,
+after the original call debit, through the selected resume destination. OTP
+uses `ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`
+(`external.c:2441`). Add the missing purpose-bound accessor at that authority;
+do not seed a continuation with an arbitrary fixed quantum or use the
+process's cumulative reductions as remaining work. A first slice invoked
+directly through `NativeCall` must receive the same original call budget,
+rather than a constant in the seed. Charge completed work once through the
+existing yielding step/accounting path. Small host-buffer chunks may remain
+implementation details inside that budget; they do not each imply a trap.
 
 A fenced continuation's frames hold `ExecutionWord`s and integer cursors, no
 `YieldingRootId`. Its seed admits the BIF arguments once into the root slab, as
 today, so that the trap arguments stay roots for error reporting
 (`ERTS_BIF_ERROR_TRAPPED*`) and for the final result install; nothing else
-enters the slab. On every resume the context checks that the heap's fence
-serial equals the token (one compare), and the continuation projects its words
+enters the slab during the fenced walk. On every resume the destination
+qualifies the heap/holder join above, and the continuation projects its words
 as children of the qualified owner (S2 range rule). This is the ADR 0041
 amendment: words held by a fenced continuation are interiors of an owner that
 has not moved since they were read.
 
-Completion lifts the fence before installing the result through the ordinary
-path. At that point the continuation holds no word except its admitted
-arguments and its result, so the install may collect.
+Completion changes the actual codec state to an output containing only owned
+bytes, immutable binary backing leases and scalar metadata. Discard every raw
+word and cursor, end the read loan, then explicitly lift the fence. The
+ordinary result/exception installer may now collect under its complete root
+inventory. Installation refusal retains that output state and the original
+argument roots, never a stale raw-word state or an encoder to replay.
+Already accepted GC, purge and literal-copy work stays in its original
+holders, runs before the next ordinary instruction and replies only after its
+real completion. Do not leave a deferred `PendingGc::SystemTask` on the normal
+resume-blocking path while the codec still owns the fence.
 
 #### 3.2.4 Encode
 
-Frames shrink to a 16-byte enum on a continuation-owned `Vec`:
+Frames retain words and integer progress on a continuation-owned `Vec`:
 
 ```rust
 enum EncodeFrame {
@@ -583,20 +645,57 @@ enum EncodeFrame {
     TupleRest { tuple: ExecutionWord, next: u32, arity: u32 },
     ListRest(ExecutionWord),                 // the remaining tail
     FlatMapRest { map: ExecutionWord, next: u32 },
-    HamtRest { cursor: HamtCursorId },       // index into the continuation's store cursors
+    HamtRest { map: ExecutionWord, cursor: HamtProgress },
     FunEnv { fun: ExecutionWord, next: u32 },
     End,
 }
 ```
+
+This is a state-shape sketch, not a selected enum size or a new cursor
+registry. A HAMT cursor must own inert traversal progress and rejoin its
+original immutable store on resume; it cannot retain a borrowed iterator.
+Canonical and deterministic map order use the actual synchronous relation
+consumer. Where key sorting needs scratch, retain raw pairs off heap under
+the same fence, not a resident map snapshot or heap cons accumulator. Preserve
+the current documented canonical output and every encoding option.
 
 The writer is unchanged: `dreamvm_etf::SelectedEtfEncodeStream` writes off
 heap, so encoding never grows the heap. Large bignum limbs are copied into the
 stream directly from the descriptor. HAMT iteration holds an immutable store
 cursor. `MapDrain` and `MapEmit` with their map snapshots, `ListScan` and its
 `Vec<YieldingRootId>`, and the per-value `etf_term_class` owner re-entry are
-deleted. Reductions use OTP's loop factor (`TERM_TO_BINARY_LOOP_FACTOR = 32`,
-`erts/emulator/beam/dist.h:250`) through the parity lane's
-`set_work_accounted` hook; S5 changes what is counted, not the rate.
+deleted for this consumer. List sizing and byte eligibility retain a source
+word, tail cursor and count, then emit from the unmoved list; they need no
+per-head root vector. Other rooted BIFs keep their own current slab/snapshot
+consumers. Reductions use OTP's loop factor (`TERM_TO_BINARY_LOOP_FACTOR =
+32`, `erts/emulator/beam/dist.h:250`) and actual completed size/encode work;
+changing storage does not authorize a new debit or fixed slice charge.
+
+`term_to_iovec` needs the whole terminal boundary. Its current whole-binary
+optimization keeps one root per scattered source, and `EncodeIovecBuild`
+repeatedly calls `replace_root`, which may move the heap. While fenced,
+convert scattered sources to the existing owned immutable binary-range
+authority and retain their exact backing, bit offsets and resource lifetime.
+Before unfencing, remove raw source aliases and traversal words. Build the
+result list afterward through the ordinary complete-root installer, preserving
+source backing sharing, small-binary behavior, magic-reference publication,
+retry and cancellation semantics. If a result stage still needs a source
+term, it must use the original rooted argument to resolve it after movement,
+not an old raw word. Prove this transition before removing its source roots.
+
+`external_size/1,2` uses the same immutable traversal rules synchronously,
+with its size-only stream and exact option validation. It retains no
+continuation, fence, output bytes or traversal debit. OTP's size functions
+pass a null work counter and reject an unexpected yield; they are not members
+of the trapping encode protocol. Its scalar result still uses the ordinary
+result installer after the immutable read ends.
+
+Fence enforcement and these production consumers form one acceptance
+boundary. Require zero per-child slab roots and resident map snapshots during
+encoding, zero movement or receiver imports while fenced, no fence for a
+first-slice completion, exact wire/options/reductions, and ordered progress
+under messages, converting signals, suspension, system GC, purge, transfer,
+exit and result-install refusal. A fence-only precursor does not close it.
 
 #### 3.2.5 Decode
 
@@ -992,8 +1091,10 @@ pub(crate) struct LiteralArea {
 }
 
 // dreamvm-gc
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FenceToken(NonZeroU64);
+pub struct FenceToken {
+    serial: NonZeroU64,
+    publication: RegionRootScanIdentity,  // weak identity, not a heap owner
+}
 
 // dreamvm-sched, beside EffectWorkspace
 pub(crate) struct MinorScratch {
@@ -1004,8 +1105,9 @@ pub(crate) struct MinorScratch {
 ```
 
 `RelationStack` and `MinorScratch` are scheduler-owned and lent for one
-operation. `FenceToken` is minted only by `ProcessTermScope::fence` and
-consumed by `unfence`; the two fenced writers take it by reference.
+operation. The exact heap/holder join mints and explicitly releases the fence
+claim. The first encode consumer is read-only; later claimed writers require
+their own consumer and take that qualified claim by reference.
 
 ## 5. Failure modes
 
@@ -1013,7 +1115,7 @@ consumed by `unfence`; the two fenced writers take it by reference.
 | --- | --- |
 | GC request while a codec is trapped | Saved, run when the fence lifts, reply sent after the collection, as OTP's delayed GC tasks. |
 | Heap pressure while fenced | No collection. Encode allocates nothing in the heap; decode and `binary_to_list` claimed their words before fencing; split reserves after its search, unfenced. |
-| Kill or exit mid-codec | The continuation drops first, clearing the fence. A decode claim was never published, so nothing to roll back. Exit cleanup then runs and may collect. |
+| Kill or exit mid-codec | The actual heap and holder explicitly cancel the claim after raw reads and frames retire. Owning continuation sources enter postlease retirement. Cleanup may then move the heap; a token destructor has no such authority. |
 | Owner transfer while fenced | The heap handle moves without copying; the fence and the continuation's words stay valid. |
 | Message to a fenced receiver | Stays staged or on the lane. S3 direct application refuses by the new conjunct. |
 | Hot purge while a process holds literals | Release epoch set; copy-literals tasks; holders copy before dropping their slot; fenced holders defer; staged carriers copy into their own Fragment. A holder the purge misses keeps the area alive through its `Arc`. |
@@ -1026,7 +1128,7 @@ consumed by `unfence`; the two fenced writers take it by reference.
 | Relation stack growth fails | `system_limit` for that call; no state to unwind. |
 | Malformed storage in a relation | `RelationRejection::Malformed`, raised as today's storage rejection. A cycle (R4 violated) is caught by a debug assertion; in release it is the same class of invariant failure as any corrupted interior. |
 | Deep or exponential relation | Runs to completion without yielding, as OTP's `eq()`. Latency equals OTP's. |
-| Trace or debugger during a fenced continuation | Trace delivery is a signal and stays staged for the fenced process; tracing the fenced process's own events needs no heap movement. |
+| Trace or debugger during a fenced continuation | Serve ordered control effects and immutable observations without target-heap imports or builds. Retain any message output in its owned/deferred arrival carrier; do not block codec progress behind that output. |
 | Hibernate | Not reachable inside a BIF continuation. |
 
 ## 6. Interop
@@ -1091,8 +1193,9 @@ section S5:
   storage within B5 is answered: B5 holds it, and only the commit changes.
 - **ADR 0060, related.** The kernel is a segment client and adds no segment
   API beyond the collector's existing accessors.
-- **ADR 0061, amended in one line.** The quiet-receiver predicate gains the
-  fenced-heap conjunct; same-owner direct copy maps literal slots.
+- **ADR 0061, amended.** A fenced receiver uses detached arrival ownership
+  for both direct publication and its heap-copy fallback. Same-owner direct
+  copy maps literal slots.
 - **ADR 0062, related.** Helper ordinal 10 is appended; the collector walks
   native frame records through S4's root inventory API.
 
@@ -1247,23 +1350,29 @@ commit 6)
    `resident/yielding.rs`; term `owner_map_semantic.rs` key compares,
    `lexical_semantic.rs` relation purposes. After S3 commit 6
    (`EffectWorkspace`).
-4. **feat(dreamvm-gc, dreamvm-sched): fence a heap against movement.**
-   `HeapFence`, `FenceToken`, refusal at every mover, deferred GC seats and
-   system tasks, the staged-arrival rule in the signal service, exit order;
+4. **feat(runtime): join the encode consumer to movement exclusion.**
+   Coupled with step 5 as one production candidate, not an inactive fence
+   precursor. Exact heap/holder claims, refusal at every mover, deferred GC
+   seats and system tasks, detached/deferred signal-message publication,
+   receiver-copy refusal, explicit cancellation and postlease retirement;
    property 8.3 (fence). Files: gc `heap.rs` (policy field), `heap/collection.rs`,
    `heap/scope_install.rs`, `heap/scope_build.rs` moving fallbacks; sched
    `run_loop/mod.rs` GC seat range (`:6829-6880`) and yielding arm
    (`:7390-7449`), `process_kernel/yielding.rs`, `process_kernel/kernel/signals.rs`
-   message fold. The S3 quiet-predicate conjunct in
-   `process_kernel/send.rs` is one line that S3 owns: S5 asks S3 to include it
-   in S3 commit 9, or edits it by range after that commit. After S2 commit 2
+   message fold, `active_scope/resident_bif.rs`, `active_scope/system.rs`,
+   `process_kernel/owner_exit.rs`; process original signal/arrival and
+   deferred-builder consumers; interp `resident/yielding.rs` and its existing
+   owner-transfer custody. Gate both direct publication and the heap-copy
+   fallback in `process_kernel/send.rs`. After S2 commit 2
    (gc `heap.rs` policy split) and S4 commit 3 (run-loop yield arm).
 5. **perf(dreamvm-bif-erlang): encode under the fence with raw frames.**
-   `FencedBifContinuation`, `FencedResumeContext`, encode frames;
-   `term_to_binary`, `term_to_iovec`, `external_size`; 3.2.4 deletions. Files:
-   bif-erlang `term_to_binary.rs`; error `yielding.rs` (new trait); sched
-   `process_kernel/yielding.rs` (context). After the reduction lane's
-   `set_work_accounted` commit.
+   Actual-budget first slice, raw encode frames, iovec owned-range handoff,
+   synchronous `external_size`; 3.2.4 deletions. Reuse the current yielding
+   wrapper and context rather than adding a general continuation framework.
+   Files: bif-erlang `term_to_binary.rs`; error `yielding.rs`; sched
+   `process_kernel/yielding.rs` and `active_scope/resident_bif.rs`; term
+   qualified immutable child/map/bignum projections. Complete together with
+   step 4 and the existing reduction-accounting authority.
 6. **perf(runtime): decode into one claimed tail.** Claim, fill, publish;
    `binary_to_term`, `binary_to_list`, `bitstring_to_list`. Files: term
    `storage/owner_term_build.rs` (claim writer, after S2 commit 4),
@@ -1358,16 +1467,17 @@ follow S2 commit 2's gc mechanical change. S5 owns the collection section of
 `storage.rs`; S2 owns the segment and append sections.
 
 **Fence against S3.** S5 uses `EffectWorkspace` for `RelationStack` (after S3
-commit 6) and adds one conjunct to the quiet predicate (with S3 commit 9 or
-after it). Commit 12 edits `direct_copy.rs` after S3 commit 7.
+commit 6) and gates both direct delivery and its heap-copy fallback after the
+S3 send cut. Commit 12 edits `direct_copy.rs` after S3 commit 7.
 
 **Fence against S4.** S5 edits no native stack code. The minor collector walks
 native frame records through the root inventory API of S4 commit 4. Commit 9
 appends one helper after S4 commit 5. Commit 11 edits `activated_module.rs`
 after S4 commit 6. Commit 4 follows S4 commit 3 in the run loop.
 
-**Fence against the reduction lane.** S5 changes what continuations count,
-never their rates; commit 5 follows `set_work_accounted`.
+**Fence against the reduction lane.** Encode uses the actual remaining call
+budget and charges completed work through the existing continuation owner.
+Synchronous `external_size` has no traversal debit, as pinned OTP specifies.
 
 ## 10. Expected gain
 
