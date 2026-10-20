@@ -933,33 +933,67 @@ fn selected_exit_system_task_census_and_commit_preserve_exact_fifo() {
     let first = proof.small(71).expect("first request identifier");
     let second = proof.small(72).expect("second request identifier");
     inbox.push_signal(Signal::SystemTask {
-        request_id: crate::signal_queue::ResidentSignalRoot::unpublished(first),
+        request_id: crate::signal_queue::ResidentSignalRoot::unpublished(first).into(),
         requester: requester.clone(),
         kind: SystemTaskKind::GarbageCollect {
             mode: crate::GcRequest::Major,
         },
     });
+    inbox.push_signal(Signal::SystemTask {
+        request_id: crate::PendingSystemTaskRequestId::Owned(OwnedTerm::portable_atom(
+            erly_symbols::Atom::known("owned_gc"),
+        )),
+        requester: requester.clone(),
+        kind: SystemTaskKind::GarbageCollect {
+            mode: crate::GcRequest::Minor,
+        },
+    });
     inbox.push_signal(Signal::link(linked.clone()));
     inbox.push_signal(Signal::SystemTask {
-        request_id: crate::signal_queue::ResidentSignalRoot::unpublished(second),
+        request_id: crate::signal_queue::ResidentSignalRoot::unpublished(second).into(),
         requester: requester.clone(),
         kind: SystemTaskKind::CheckProcessCode {
             module: dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("exit_fixture"), 0, 0),
         },
     });
 
+    inbox.push_signal(Signal::SystemTask {
+        request_id: crate::PendingSystemTaskRequestId::Owned(
+            OwnedTerm::portable_small(74).unwrap(),
+        ),
+        requester: requester.clone(),
+        kind: SystemTaskKind::CheckProcessCode {
+            module: dreamvm_term::AtomIndex::pack(
+                erly_symbols::Atom::known("owned_exit_fixture"),
+                0,
+                0,
+            ),
+        },
+    });
+    let mut resident_ids = Vec::new();
+    inbox.visit_roots_mut(|_, word| resident_ids.push(*word));
+    assert_eq!(
+        resident_ids,
+        vec![first, second],
+        "owned identifiers add no resident roots"
+    );
     let prepared = inbox
         .prepare_selected_exit_system_tasks()
         .expect("the exact queued census preallocates");
     assert_eq!(
         prepared
             .iter()
-            .map(|task| task.request_id)
+            .map(|task| task.request_id.resident_word())
             .collect::<Vec<_>>(),
-        vec![first, second]
+        vec![Some(first), None, Some(second), None]
     );
     assert!(prepared.iter().all(|task| task.requester == requester));
-    inbox.commit_selected_exit_system_tasks(&prepared);
+    let mut retired = Vec::new();
+    retired.try_reserve_exact(2).unwrap();
+    inbox.commit_selected_exit_system_tasks(&prepared, &mut retired);
+    assert_eq!(retired.len(), 2);
+    assert_eq!(retired[0].as_portable_atom().unwrap().as_str(), "owned_gc");
+    assert_eq!(retired[1].as_portable_small(), Some(74));
 
     let Some(Signal::Link { from, .. }) = inbox.next_signal(false) else {
         panic!("system-task cleanup preserves unrelated signal order")
