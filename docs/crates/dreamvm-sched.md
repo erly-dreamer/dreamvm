@@ -7259,7 +7259,10 @@ methods. The same Dispatcher-local cleanup receipt is either Prepared or
 TerminalRequired. It captures identity and attachment qualification, not a
 relationship snapshot; actual exit preparation reads current relationships.
 After result installation, a typed refusal or panic requires the original
-rootless terminal consumer and cannot re-invoke the provider. Clean preparation
+rootless terminal consumer and cannot re-invoke the provider. The BEAM terminal
+retains a caught panic until physical close, then retires its payload under
+containment rather than replaying the unwind. Original Rust-apply parents keep
+their separate incident delivery contract. Clean preparation
 retires before the slot driver performs any owning settlement.
 
 ## Dispatcher OwnerLocal send custody

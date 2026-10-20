@@ -3836,6 +3836,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             retry,
             mut terminal,
         } = containment;
+        // This BEAM terminal contains an already-durable effect. Keep the
+        // chronological incident through physical close, then retire its
+        // payload under containment instead of replaying a framework unwind.
+        // The original Rust-apply parent above retains its separate incident
+        // delivery contract after its lender has ended.
+        terminal.absorb_holder_drop_panic = true;
         match snapshot_selected_exit_trace(self.vm_registries, self.process()) {
             Ok((exit_traces, trace_incident)) => {
                 terminal.cleanup.exit_traces = exit_traces;
