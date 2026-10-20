@@ -614,10 +614,9 @@ impl PidDirectory {
 
     /// Publish one unrouted active row for a cross-crate lifecycle fixture.
     ///
-    /// This observer-only constructor lets an owning-crate test exercise an
-    /// exact close token without manufacturing a second resident in a
-    /// [`ProcessTable`](crate::ProcessTable). Ordinary builds expose no such
-    /// direct publication surface.
+    /// This observer-only constructor lets host effect tests address a live
+    /// PID without manufacturing a resident in a [`ProcessTable`](crate::ProcessTable).
+    /// Ordinary builds expose no such direct publication surface.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
     pub fn publish_observation_fixture(
@@ -626,7 +625,7 @@ impl PidDirectory {
         let mut reservation = self.reserve_fresh()?;
         let pid = reservation.pid().clone();
         let generation = reservation.prepare_publication(None, PublicationPhase::Active)?;
-        reservation.publish();
+        assert!(reservation.try_publish());
         Ok((pid, generation))
     }
 
@@ -2577,6 +2576,7 @@ mod tests {
         let generation_claim = replacement
             .take_published_generation_claim()
             .expect("replacement publication mints one resident claim");
+        drop(replacement);
         let blocked = control
             .try_reserve()
             .unwrap_or_else(|_| panic!("close exclusion"));
