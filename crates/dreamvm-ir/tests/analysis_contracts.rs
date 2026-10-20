@@ -502,7 +502,13 @@ fn lowered_real_fixture_functions_have_supported_facts_or_exact_terminal_rejecti
         shared_terminal_rejections,
         [
             "classic_descriptor_lifecycle:caller_exit/0",
+            "classic_descriptor_lifecycle:connect_inherited_alarm/0",
             "classic_descriptor_lifecycle:header/0",
+            "classic_descriptor_lifecycle:linger_flush/0",
+            "classic_descriptor_lifecycle:timeout_active/1",
+            "classic_descriptor_lifecycle:timeout_close/0",
+            "classic_descriptor_lifecycle:timeout_owned/0",
+            "get_map_elements_wide:wide_alias/1",
             "native_spawn_contract:native_graph_contract/1",
         ],
         "shared X-only failure terminals changed; update the analysis contract"
