@@ -415,3 +415,93 @@ fn real_encode_malformed_options_refuse_before_source_projection_or_fencing() {
         });
     });
 }
+
+#[test]
+fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill() {
+    use erly_etf::Term;
+    with_fixture(|scheduler, module| {
+        scheduler.test_surrender_slot_per_yielded_slice(true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Produce a real compound owned source before opening the target's
+        // fence. Its actual destination ingress must defer heap installation.
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode1_tail").unwrap(),
+                &[Term::Binary(vec![0x5a; 512])],
+            )
+            .unwrap();
+        let producer = scheduler.spawn_activated_module(module.clone(), entry, SpawnOpts::default());
+        let payload = loop {
+            assert!(Instant::now() < deadline, "compound source production deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == producer => break value,
+                crate::RunResult::Exception(exited, error) if exited == producer =>
+                    panic!("compound source production: {error:?}"),
+                _ => {}
+            }
+        };
+        let source = Term::List {
+            elements: (0..16_384).map(|value| Term::Integer(value + 256)).collect(),
+            tail: Box::new(Term::Nil),
+        };
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode1_tail").unwrap(), &[source],
+            ).unwrap();
+        let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+        PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
+        while PROBE.with(|probe| probe.borrow().fenced_slices) == 0 {
+            assert!(Instant::now() < deadline, "original fence admission deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exception(exited, error) if exited == pid =>
+                    panic!("original fence admission: {error:?}"),
+                crate::RunResult::Exited(exited, _, _) if exited == pid =>
+                    panic!("large encoding completed before its actual fence was observed"),
+                _ => {}
+            }
+        }
+        let before = scheduler.test_selected_process_heap_observation(&pid).unwrap();
+        let slices = PROBE.with(|probe| probe.borrow().fenced_slices);
+        assert!(scheduler.test_deliver_owned_message(&pid, payload));
+        assert!(scheduler.test_request_major_gc(&pid, &pid, 77));
+        let yielded = scheduler.run_one();
+        assert!(matches!(yielded, crate::RunResult::Yielded(ref yielded) if *yielded == pid));
+        assert!(PROBE.with(|probe| probe.borrow().fenced_slices) > slices,
+            "codec progress passes deferred data and collection work");
+        let after = scheduler.test_selected_process_heap_observation(&pid).unwrap();
+        assert_eq!(before.allocated_backing_bytes, after.allocated_backing_bytes);
+        assert_eq!(before.live_words, after.live_words,
+            "compound arrival does not install target heap words while fenced");
+        assert_eq!(before.total_heap_size, after.total_heap_size);
+        assert!(scheduler.test_has_resident_yielding_bif(&pid));
+        scheduler.test_with_resident_mut_preserving_membership(&pid, |process| {
+            process.push_signal(dreamvm_process::Signal::Exit {
+                from: pid.clone(),
+                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                reason: dreamvm_process::ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        }).expect("the original fenced receiver remains live");
+        loop {
+            assert!(Instant::now() < deadline, "fenced kill terminal deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Abnormal(reason), _)
+                    if exited == pid => {
+                        assert_eq!(reason.as_portable_atom().map(|atom| atom.as_str()), Some("killed"));
+                        break;
+                    }
+                crate::RunResult::Exited(exited, _, _) if exited == pid =>
+                    panic!("kill must precede encoding completion"),
+                crate::RunResult::Exception(exited, error) if exited == pid =>
+                    panic!("fenced kill terminal: {error:?}"),
+                _ => {}
+            }
+        }
+        assert!(!scheduler.test_has_resident_yielding_bif(&pid));
+        assert!(scheduler.test_selected_process_heap_observation(&pid).is_none());
+    });
+}
