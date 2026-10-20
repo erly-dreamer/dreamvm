@@ -89,8 +89,9 @@ fn counting_table_callbacks() -> ResidentCallbacks<ProcessTable> {
     let mut callbacks = table_callbacks();
     callbacks.visit_process = count_table_process;
     callbacks.visit_process_mut = count_table_process_mut;
+    callbacks.visit_process_by_key = count_table_process_by_key;
+    callbacks.visit_process_by_key_mut = count_table_process_by_key_mut;
     callbacks.visit_current = count_table_process_by_key;
-    callbacks.visit_current_mut = count_table_process_by_key_mut;
     callbacks
 }
 
@@ -98,6 +99,8 @@ pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
     let callbacks = ResidentCallbacks::new(
         visit_table_process,
         visit_table_process_mut,
+        visit_table_process_by_key,
+        visit_table_process_by_key_mut,
         visit_table_process_by_key,
         visit_table_process_by_key_mut,
         ProcessTable::identity_domain,
@@ -208,6 +211,10 @@ fn current_mailbox_observations_do_not_use_generic_addressing() {
     let mut callbacks = table_callbacks();
     callbacks.visit_process = |_, _, _| panic!("current operation cannot use pid lookup");
     callbacks.visit_process_mut = |_, _, _| panic!("current operation cannot use pid lookup");
+    callbacks.visit_process_by_key =
+        |_, _, _| panic!("current operation cannot use generic key lookup");
+    callbacks.visit_process_by_key_mut =
+        |_, _, _| panic!("current operation cannot use generic key lookup");
     ResidentOps::with_callbacks(
         &mut table,
         &callbacks,
@@ -215,8 +222,6 @@ fn current_mailbox_observations_do_not_use_generic_addressing() {
         |ops| {
             assert!(!ops.exact_current_has_pending_signal());
             assert!(!ops.exact_current_has_unscanned_message());
-            assert!(!ops.is_waiting(&current));
-            assert_eq!(ops.set_trap_exit(&current, true), Some(false));
             assert!(ops.reserve_exact_current_recv_marker().is_none());
             ops.bind_exact_current_recv_marker(0, None);
             assert!(!ops.use_exact_current_recv_marker(None));

@@ -193,8 +193,10 @@ declare_resident_semantic_callbacks! {
 pub struct ResidentCallbacks<C> {
     pub(super) visit_process: VisitProcess<C>,
     pub(super) visit_process_mut: VisitProcessMut<C>,
-    pub(super) visit_current: VisitProcessByKey<C>,
-    pub(super) visit_current_mut: VisitProcessByKeyMut<C>,
+    pub(super) visit_process_by_key: VisitProcessByKey<C>,
+    pub(super) visit_process_by_key_mut: VisitProcessByKeyMut<C>,
+    visit_current: VisitProcessByKey<C>,
+    visit_current_mut: VisitProcessByKeyMut<C>,
     identity_domain: IdentityDomain<C>,
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
@@ -223,6 +225,8 @@ impl<C> ResidentCallbacks<C> {
     pub const fn new(
         visit_process: VisitProcess<C>,
         visit_process_mut: VisitProcessMut<C>,
+        visit_process_by_key: VisitProcessByKey<C>,
+        visit_process_by_key_mut: VisitProcessByKeyMut<C>,
         visit_current: VisitProcessByKey<C>,
         visit_current_mut: VisitProcessByKeyMut<C>,
         identity_domain: IdentityDomain<C>,
@@ -236,6 +240,8 @@ impl<C> ResidentCallbacks<C> {
         Self {
             visit_process,
             visit_process_mut,
+            visit_process_by_key,
+            visit_process_by_key_mut,
             visit_current,
             visit_current_mut,
             identity_domain,
@@ -410,6 +416,18 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         (self.callbacks.visit_current_mut)(self.context, key, visit);
     }
 
+    fn visit_current(&self, key: &LocalPidKey, visit: &mut dyn for<'r> FnMut(Option<&'r Process>)) {
+        (self.callbacks.visit_current)(self.context, key, visit);
+    }
+
+    fn visit_current_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'r> FnMut(Option<&'r mut Process>),
+    ) {
+        (self.callbacks.visit_current_mut)(self.context, key, visit);
+    }
+
     fn identity_domain(&self) -> &VmIdentityDomain {
         (self.callbacks.identity_domain)(self.context)
     }
@@ -504,6 +522,18 @@ impl ResidentBackend for ProcessTable {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     ) {
         visit(ProcessTable::get_mut(self, pid));
+    }
+
+    fn visit_current(&self, key: &LocalPidKey, visit: &mut dyn for<'r> FnMut(Option<&'r Process>)) {
+        visit(ProcessTable::get_by_local_key(self, key));
+    }
+
+    fn visit_current_mut(
+        &mut self,
+        key: &LocalPidKey,
+        visit: &mut dyn for<'r> FnMut(Option<&'r mut Process>),
+    ) {
+        visit(ProcessTable::get_mut_by_local_key(self, key));
     }
 
     fn visit_current(&self, key: &LocalPidKey, visit: &mut dyn for<'r> FnMut(Option<&'r Process>)) {

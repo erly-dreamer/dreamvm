@@ -866,6 +866,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             publication_incident = publication_incident.or(Some(incident));
         }
         let cleanup = self.with_resident_ops(heap_scope, |residents| {
+            let pid = residents
+                .current_pid()
+                .expect("one current-resident operation retains its bound pid");
             residents.commit_exact_current_selected_mailbox_await(generation)
         });
         let cleanup = cleanup.expect(
