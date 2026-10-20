@@ -141,6 +141,23 @@ fn encode_fence_refuses_direct_and_scoped_collection_before_inventory() {
             "fence admission precedes writer lookup and suffix mutation"
         );
     });
+    let mut retained_tail = Some(tail);
+    heap.with_term_scope(|mut scope| {
+        let result = scope.prepare_active_writable_append(
+            &lease,
+            0,
+            &mut retained_tail,
+            dreamvm_term::RegionSetWritableAppendMode::Checked,
+            |_| -> Result<_, ()> {
+                panic!("fenced append must not enumerate roots or take its payload")
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(ProcessRegionWritableAppendPreparationFailure::EncodeFenced)
+        ));
+    });
+    let tail = retained_tail.expect("fence refusal retains the exact original suffix");
     assert_eq!(tail.bit_len(), 8);
     assert_eq!(tail.bytes(), &[0x5a]);
     assert_eq!(heap.observation(), before);

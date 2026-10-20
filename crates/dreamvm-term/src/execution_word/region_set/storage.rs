@@ -3972,6 +3972,8 @@ pub enum RegionSetWritableAppendMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetWritableAppendRejection {
+    /// The original process heap retains an active encode read claim.
+    EncodeFenced,
     /// The source ordinal lies outside the complete root inventory.
     SourceOrdinal,
     /// The source is not a binary or bitstring value.

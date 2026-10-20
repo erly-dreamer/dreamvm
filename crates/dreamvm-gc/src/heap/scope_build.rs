@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessRegionWritableAppendPreparationFailure<InventoryError> {
+    /// The original heap retains an encode read claim; the payload is untouched.
+    EncodeFenced,
     /// The scheduler lease does not name the destination process domain.
     TermDomain(TermDomainClockRejection),
     /// The caller's exact complete-root inventory rejected.
@@ -305,6 +307,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionWritableAppendPreparationFailure::EncodeFenced);
+        }
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
         let roots = build(&mut admission)
@@ -364,6 +369,12 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
+        if self.is_encode_fenced() {
+            return Err(reject(
+                tail,
+                dreamvm_term::RegionSetWritableAppendRejection::EncodeFenced,
+            ));
+        }
         let roots = match self.region.owner().combine_complete_roots_and_pin(
             &identity,
             0,
@@ -434,6 +445,9 @@ impl ProcessTermScope<'_> {
             .owner()
             .root_scan_identity(lease)
             .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionWritableAppendPreparationFailure::EncodeFenced);
+        }
         if source_root_ordinal >= roots.len() {
             return Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal);
         }
@@ -481,6 +495,9 @@ impl ProcessTermScope<'_> {
         &mut self,
         writer: ExecutionWord,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetWritableTailFinishRejection::EncodeFenced);
+        }
         self.region
             .owner_mut()
             .finalize_fresh_writable_binary(writer)
