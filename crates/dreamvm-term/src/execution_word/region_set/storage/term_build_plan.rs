@@ -1763,19 +1763,81 @@ impl PreparedTermBuildPlan {
     pub fn prepare_same_vm_owned_term_term_build<Resolve, ResolveError>(
         self,
         owned: Vec<OwnedTerm>,
-        mut resolve_atom: Resolve,
+        resolve_atom: Resolve,
+    ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
+    where
+        Resolve: AtomResolver<Error = ResolveError>,
+    {
+        self.prepare_borrowed_owned_term_term_build(&owned, resolve_atom)
+    }
+
+    /// Prepare the same canonical imported build while its actual deferred
+    /// source owner remains borrowed. Only unpublished preparation retains
+    /// immutable backing clones; it never withdraws the original input roles.
+    ///
+    /// # Errors
+    /// Returns the ordinary import or semantic-plan refusal without mutation.
+    #[doc(hidden)]
+    pub fn prepare_borrowed_owned_term_term_build<Resolve, ResolveError>(
+        self,
+        owned: &[OwnedTerm],
+        resolve_atom: Resolve,
     ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
     where
         Resolve: AtomResolver<Error = ResolveError>,
     {
         let role_count = owned.len();
+        self.prepare_borrowed_owned_term_term_build_with_binding(
+            owned,
+            resolve_atom,
+            PreparedTermBuildRootBinding::ImportedRoles(role_count),
+        )
+    }
+
+    /// Join current resident roots followed by borrowed owned roles in one
+    /// enclosing build. The root map retains the original complete-inventory
+    /// ordinals; imported roles retain their supplied order and backing cohort.
+    ///
+    /// # Errors
+    /// Returns the same import, root-binding or plan refusal as an owned-role
+    /// build, before any destination mutation or source withdrawal.
+    #[doc(hidden)]
+    pub fn prepare_same_vm_owned_term_term_build_borrowed_with_roots<Resolve, ResolveError>(
+        self,
+        owned: &[OwnedTerm],
+        resolve_atom: Resolve,
+        root_map: TermBuildRootMap,
+    ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
+    where
+        Resolve: AtomResolver<Error = ResolveError>,
+    {
+        self.prepare_borrowed_owned_term_term_build_with_binding(
+            owned,
+            resolve_atom,
+            PreparedTermBuildRootBinding::ExistingThenImported {
+                ordinals: root_map.complete_inventory_ordinals,
+                imported: owned.len(),
+            },
+        )
+    }
+
+    fn prepare_borrowed_owned_term_term_build_with_binding<Resolve, ResolveError>(
+        self,
+        owned: &[OwnedTerm],
+        mut resolve_atom: Resolve,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
+    where
+        Resolve: AtomResolver<Error = ResolveError>,
+    {
         let (roles, shared) = if owned.is_empty() {
             (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
         } else {
-            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(owned, |atom| {
-                AtomResolver::resolve(&mut resolve_atom, atom)
-            })
-            .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
+            let prepared =
+                OwnedTerm::prepare_same_vm_process_import_batch_borrowed(owned, |atom| {
+                    AtomResolver::resolve(&mut resolve_atom, atom)
+                })
+                .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
             let (roles, shared) = prepared.into_import_parts();
             let roles = prepare_owned_term_build_roles(roles).map_err(|_| {
                 OwnedTermTermBuildPreparationRejection::OwnedTerm(
@@ -1790,10 +1852,7 @@ impl PreparedTermBuildPlan {
             (roles, shared)
         };
         let plan = self
-            .prepare_with_root_binding(
-                resolve_atom,
-                PreparedTermBuildRootBinding::ImportedRoles(role_count),
-            )
+            .prepare_with_root_binding(resolve_atom, root_binding)
             .map_err(OwnedTermTermBuildPreparationRejection::Plan)?;
         Ok(PreparedOwnedTermTermBuild {
             imported: PreparedImportedTermBuild {
