@@ -1708,7 +1708,7 @@ impl<'resume> YieldingResumeContext<'resume> {
     /// # Errors
     /// Rejects a terminal context or a destination without this owner boundary.
     pub fn etf_encode_reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
-        self.require_active()?;
+        self.check_active()?;
         self.destination.etf_encode_reductions_remaining()
     }
 

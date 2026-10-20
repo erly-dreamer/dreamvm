@@ -1824,6 +1824,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         tuple: dreamvm_error::YieldingRootId,
         index: usize,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        if fenced_encode_tests::refuse_option_root(self) {
+            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+        }
         self.task
             .interp
             .retain_resident_yielding_tuple_element(self.heap_scope, tuple, index)
@@ -2056,6 +2060,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             u32,
         ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
+        fenced_encode_tests::note_reader(self);
         self.task.interp.with_resident_etf_encode_reader(
             self.heap_scope,
             self.resident.context.state.term_domain_lease(),
