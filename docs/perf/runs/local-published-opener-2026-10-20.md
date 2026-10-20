@@ -31,9 +31,10 @@ The runner supplies `DREAMVM_LOCAL_OPENER_WORKLOAD` (`map`, `binary-size` or
 `DREAMVM_LOCAL_OPENER_REPETITIONS`. It runs the test with `--exact`, `--ignored`,
 `--nocapture` and `--test-threads=1`.
 
-The map fixture has numeric base entries and resident tuple and nested-map
-overlay values. Each projection checks all five resulting pairs. It is not a
-socket address fixture or a separate resident-tuple-child benchmark. The size
+The map fixture has numeric entries and an immutable Store-backed tuple in
+its base, plus a resident nested FlatMap overlay value. Each projection checks
+all five resulting pairs. It is not a socket address fixture or a separate
+resident-tuple-child benchmark. The size
 fixture has one active writer with 128-byte capacity and a 101-bit visible
 window. The writer fixture has four such writers; each iteration constructs,
 detaches and destroys a fresh populated owner, and final validation checks
