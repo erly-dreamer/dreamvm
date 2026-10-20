@@ -31,22 +31,6 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#rust-boundary-evidence).
 
-### Module literal HAMT activation with map-valued keys
-
-`SchedulerTermLease::activate_module_literal_image` rejects a map with
-map-valued keys when it crosses the Flat-map boundary. A minimal input has
-pairs `#{I => I + 1} => {I}` for distinct integers `I`: sizes 1 and 32
-activate, while sizes 33 and 40 return `MapSemantics`. Replacing each key
-with `{I}` activates at all those sizes. The same public producer probe
-reproduces this on the structural-performance baseline, before the selected
-exact-equality cut.
-
-The refusal comes from activation HAMT import as `InvalidLineage`, before
-exact comparison begins. Narrow the rejection inside
-`prepare_module_literal_hamt_stores`, preserve the valid nested-key lineage,
-and add a pinned-BEAM literal-loading regression. Resident Store equality
-already admits this key family; that does not qualify module activation.
-
 ### Deferred-message root enumeration allocations
 
 High-priority performance follow-up: `DeferredMessageBuilder::execution_word_roots_mut`

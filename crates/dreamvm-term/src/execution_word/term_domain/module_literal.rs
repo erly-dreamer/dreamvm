@@ -3404,6 +3404,60 @@ mod tests {
     }
 
     #[test]
+    fn activated_shared_map_keys_cross_flat_hamt_boundary() {
+        let (_runtime, _owner, lease) = term_domain();
+        // OTP 29.0.5 erl_map.c: erts_map_from_ks_and_vs hashes compound
+        // keys above MAP_SMALL_MAP_LIMIT and preserves the same map values.
+        for size in [32_u8, 33, 40] {
+            for map_keys in [true, false] {
+                let literal = EtfTerm::Map(
+                    (0..size)
+                        .map(|index| {
+                            let integer = EtfTerm::SmallInteger(index);
+                            let key = if map_keys {
+                                EtfTerm::Map(vec![(
+                                    integer.clone(),
+                                    EtfTerm::SmallInteger(index + 1),
+                                )])
+                            } else {
+                                EtfTerm::Tuple(vec![integer.clone()])
+                            };
+                            (key, EtfTerm::Tuple(vec![integer]))
+                        })
+                        .collect(),
+                );
+                let inputs = [ModuleLiteralInput::etf(&literal)];
+                let first = lease
+                    .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
+                    .unwrap_or_else(|error| panic!("size {size}, map keys {map_keys}: {error:?}"));
+                let independent = lease
+                    .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
+                    .unwrap();
+                let expected_stores = usize::from(size > 32);
+                assert_eq!(
+                    first
+                        .state
+                        .hamts
+                        .as_ref()
+                        .map_or(0, |hamts| hamts.stores.len()),
+                    expected_stores
+                );
+                let first = first.select_role(&first.roles()[0]).unwrap();
+                let independent = independent.select_role(&independent.roles()[0]).unwrap();
+                first
+                    .with_term_ref(|left| {
+                        independent
+                            .with_term_ref(|right| {
+                                assert!(left.exact_equal(&right).unwrap());
+                            })
+                            .unwrap()
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn atom_identity_mismatch_rejects_without_fragment_work() {
         let (_runtime, _owner, lease) = term_domain();
         let wanted = Atom::known("module_literal_wanted_atom");
