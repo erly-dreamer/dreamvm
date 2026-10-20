@@ -3900,10 +3900,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(callback(&mut server, self.bif_table))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the original entry request, instruction coordinates, paid debit and optional prepared scope retain their distinct caller-owned meanings"
-    )]
     fn dispatch_native_call_ext(
         &mut self,
         request: &NativeLocalCallEntryRequest,

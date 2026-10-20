@@ -1479,6 +1479,10 @@ enum DispatcherSlotOutcome {
     ),
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the existing slot driver lends its dispatcher, executor, original entry and independent quiet-budget owners without replacement parameter custody"
+)]
 fn run_dispatcher_with_native_term_entry(
     dispatcher: &mut Dispatcher<'_, '_, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
@@ -3560,10 +3564,10 @@ fn settle_running_non_send_materialization<'scope>(
                 RunningResidentMaterialization::Installed => {
                     let _ = active_kernel.complete_receive_removal_service();
                     let observation = heap_scope.observation();
-                    if active_kernel.process().is_gc_desired(
-                        &observation,
-                        task.interp.stack_words,
-                    ) {
+                    if active_kernel
+                        .process()
+                        .is_gc_desired(&observation, task.interp.stack_words)
+                    {
                         task.interp.bump_leave_reductions(5);
                     }
                     PendingResidentMaterializationAttempt::Installed
@@ -9566,10 +9570,10 @@ impl Scheduler {
                                 ) {
                                     RunningResidentMaterialization::Installed => {
                                         let observation = heap_scope.observation();
-                                        if active_kernel.process().is_gc_desired(
-                                            &observation,
-                                            task.interp.stack_words,
-                                        ) {
+                                        if active_kernel
+                                            .process()
+                                            .is_gc_desired(&observation, task.interp.stack_words)
+                                        {
                                             task.interp.bump_leave_reductions(5);
                                         }
                                         continue;
@@ -9793,8 +9797,8 @@ impl Scheduler {
                                     operand_materialization_elapsed += elapsed;
                                 }
                                 let (call, invocation, effect) = completion.into_parts();
-                                let is_non_tail_call_ext =
-                                    call.site() == dreamvm_interp::ResidentStatelessBifSite::CallExt;
+                                let is_non_tail_call_ext = call.site()
+                                    == dreamvm_interp::ResidentStatelessBifSite::CallExt;
                                 match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,

@@ -44,7 +44,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) {
         let pending = self.native_quiet_pending.map(|mut pending| {
             pending.relationship = self.port_birth_trace_head.as_deref();
-            pending.online_transitions = self.online_transitions.as_deref().map(Arc::as_ref);
+            pending.online_transitions = self.online_transitions.map(Arc::as_ref);
             pending.migration_home = self.migration_home.as_deref();
             pending
         });
