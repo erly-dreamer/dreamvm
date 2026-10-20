@@ -2954,6 +2954,7 @@ impl Drop for ProcessKernel {
 
 impl ProcessKernel {
     /// Bind off-thread host effects to this physical home's slot-head notice.
+    #[cfg(feature = "beam")]
     pub(crate) fn install_scheduler_doorbell(
         &mut self,
         doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,

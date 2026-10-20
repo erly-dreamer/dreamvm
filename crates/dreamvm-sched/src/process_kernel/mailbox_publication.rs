@@ -727,6 +727,7 @@ pub(crate) fn contain_failed_resident_staged_front(
 
 /// A fatal containment that retires no staged arrival, so no sender is owed
 /// an answer.
+#[cfg(feature = "beam")]
 pub(crate) fn contain_unstaged_resident_failure() -> ResidentRootlessStagedFatalContainment {
     ResidentRootlessStagedFatalContainment {
         target: None,

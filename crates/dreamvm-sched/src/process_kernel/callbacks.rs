@@ -359,6 +359,7 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
     pub(crate) current_disposition: Cell<CurrentLeaseDisposition>,
     /// The actual removed timer FIFO head during a selected BEAM slice.
     /// Boundary contexts cannot admit a private native continuation.
+    #[cfg_attr(not(feature = "beam"), allow(dead_code))]
     pub(crate) pending_selected_timer_delivery:
         Option<&'context Option<PendingSelectedTimerDelivery>>,
 }
