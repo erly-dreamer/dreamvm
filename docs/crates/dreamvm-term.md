@@ -1654,9 +1654,10 @@ the existing preparation path; arbitrary root maps retain their explicit
 ordinals. The fitting and moving writers consume the same prepared values.
 
 
-Portable-hash traversal collects each resident map's entries into inventoried
-Descendant roles before visiting its children. The collect-to-entry transition
-clears that frame's temporary semantic roots. Earlier frames therefore have no
+Portable-hash traversal collects resident-origin map entries into inventoried
+Descendant roles before visiting their children. Hybrid base entries retain
+their persistent pair roles. The collect-to-entry transition clears that
+frame's temporary semantic roots. Earlier frames therefore have no
 semantic-root prefix when a nested or later map requests a placeholder. Tiny
 work slices, collection refresh and seated/detached custody conversion preserve
 the phase and the existing root order; frame, pending-role and checked ordinal
