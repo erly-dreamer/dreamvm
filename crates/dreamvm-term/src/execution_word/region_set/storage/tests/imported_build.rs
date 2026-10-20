@@ -7195,6 +7195,7 @@ fn etf_raw_ownerless_fragment_map_keeps_original_array_order() {
         .collect::<Vec<_>>();
     let shared = fragments.sealed_hamt_map(&pairs).0.into_shared().unwrap();
     let fragment = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();
+    drop(shared);
     let store = Arc::new(
         PersistentMapStore::from_hamt_pairs_last_wins(
             domain.vm.clone(),
