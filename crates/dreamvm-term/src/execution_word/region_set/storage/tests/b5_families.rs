@@ -2491,7 +2491,11 @@ fn collection_lease_receipts_keep_store_identity_and_retry_refusal() {
     assert!(totals.observe(&second).is_err());
     assert_eq!(totals.observe(&second).unwrap(), expected);
 
-    let scratch_attempts = first.external_lease_census().unwrap().scratch.reserve_attempts;
+    let scratch_attempts = first
+        .external_lease_census()
+        .unwrap()
+        .scratch
+        .reserve_attempts;
     for ordinal in 0..scratch_attempts {
         let mut totals = B5CollectionLeaseTotals::default();
         let fault = PersistentMapFault::BeforeTransitiveCensusReserve { ordinal };
@@ -2648,15 +2652,23 @@ fn measure_collection_lease_census() {
         .unwrap()
     };
     let store = if nested {
-        let inner = make_store(&value).into_nested_root(&domain.vm).unwrap();
+        let inner = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::new(make_store(&value))),
+        );
         Arc::new(make_store(&inner))
     } else {
         Arc::new(make_store(&value))
     };
     let version = if versions == 2 {
-        Some(Arc::new(store.persistent_term_put(
-            persistent_small(i64::try_from(entries).unwrap()), value.clone(),
-        ).unwrap().0))
+        Some(Arc::new(
+            store
+                .persistent_term_put(
+                    persistent_small(i64::try_from(entries).unwrap()),
+                    value.clone(),
+                )
+                .unwrap()
+                .0,
+        ))
     } else {
         None
     };
