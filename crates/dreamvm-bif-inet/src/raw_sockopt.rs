@@ -836,6 +836,14 @@ pub(crate) fn raw_getsockopt_into_ordinal(
     }
 }
 
+/// Adopt a newly minted descriptor (such as from `sctp_peeloff`) into an owned `socket2::Socket`.
+pub(crate) fn adopt_raw_socket(fd: i32) -> socket2::Socket {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: the descriptor was newly created by the kernel (e.g. getsockopt SCTP_SOCKOPT_PEELOFF)
+    // and is not owned by any other Rust object.
+    unsafe { socket2::Socket::from_raw_fd(fd) }
+}
+
 /// Read the platform linger structure without inventing a descriptor borrow.
 pub(crate) fn read_linger_ordinal(fd: i32) -> io::Result<(bool, i32)> {
     let mut value = libc::linger {

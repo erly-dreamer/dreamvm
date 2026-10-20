@@ -547,3 +547,99 @@ fn dream_rejects_unencodable_sifflags_where_otp_crashes() {
          `enc_ioctl_flags` error and survive the call"
     );
 }
+
+/// The multihoming and native-options driver.
+const MULTIHOMING_AND_NATIVE_OPS_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, S} = socket:open(inet, stream, tcp),
+    p("setopt_reuseaddr", fun() -> socket:setopt_native(S, {socket, reuseaddr}, 1) end),
+    p("getopt_reuseaddr", fun() -> socket:getopt_native(S, {socket, reuseaddr}, boolean) end),
+    p("setopt_nodelay", fun() -> socket:setopt_native(S, {tcp, nodelay}, 1) end),
+    p("getopt_nodelay", fun() -> socket:getopt_native(S, {tcp, nodelay}, boolean) end),
+    p("setopt_raw", fun() -> socket:setopt_native(S, {6, 1}, 1) end),
+    p("getopt_raw", fun() -> socket:getopt_native(S, {6, 1}, integer) end),
+    p("setopt_bad_opt", fun() -> socket:setopt_native(S, {bad_level, bad_opt}, 1) end),
+    p("getopt_bad_opt", fun() -> socket:getopt_native(S, {bad_level, bad_opt}, boolean) end),
+    p("setopt_bad_val", fun() -> socket:setopt_native(S, {socket, reuseaddr}, bad_val) end),
+    p("getopt_bad_spec", fun() -> socket:getopt_native(S, {socket, reuseaddr}, bad_spec) end),
+    p("bind_tcp", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], add) end),
+    p("bind_tcp_rem", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], remove) end),
+    p("bind_empty", fun() -> socket:bind(S, [], add) end),
+    p("bind_not_list", fun() -> socket:bind(S, not_a_list, add) end),
+    p("bind_bad_action", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], bad_action) end),
+    p("bind_bad_elem_map", fun() -> socket:bind(S, [#{family => inet, addr => {999,999,999,999}, port => 0}], add) end),
+    p("bind_bad_elem_fam", fun() -> socket:bind(S, [#{family => inet6, addr => loopback, port => 0}], add) end),
+    p("bind_bad_elem_local", fun() -> socket:bind(S, [#{family => local, path => "/tmp/x"}], add) end),
+    p("bind_bad_elem_not_map", fun() -> socket:bind(S, [not_a_map], add) end),
+    p("bind_improper", fun() -> socket:bind(S, [#{family => inet, addr => loopback, port => 0} | improper], add) end),
+    p("peeloff_tcp", fun() -> socket:peeloff(S, 0) end),
+    p("peeloff_bad_assoc", fun() -> socket:peeloff(S, bad_assoc) end),
+    p("socknames_tcp", fun() -> socket:socknames(S, 0) end),
+    p("socknames_tcp_1", fun() -> socket:socknames(S, 1) end),
+    p("socknames_bad_assoc", fun() -> socket:socknames(S, bad_assoc) end),
+    p("peernames_tcp", fun() -> socket:peernames(S, 0) end),
+    p("peernames_tcp_1", fun() -> socket:peernames(S, 1) end),
+    p("peernames_bad_assoc", fun() -> socket:peernames(S, bad_assoc) end),
+    socket:close(S),
+    p("setopt_closed", fun() -> socket:setopt_native(S, {socket, reuseaddr}, 1) end),
+    p("getopt_closed", fun() -> socket:getopt_native(S, {socket, reuseaddr}, boolean) end),
+    p("bind_closed", fun() -> socket:bind(S, [#{family => inet, addr => any, port => 0}], add) end),
+    p("peeloff_closed", fun() -> socket:peeloff(S, 0) end),
+    p("socknames_closed", fun() -> socket:socknames(S, 0) end),
+    p("peernames_closed", fun() -> socket:peernames(S, 0) end),
+    {ok, SCTP} = socket:open(inet, seqpacket, sctp),
+    p("bind_sctp_add", fun() -> socket:bind(SCTP, [#{family => inet, addr => loopback, port => 0}], add) end),
+    p("socknames_sctp", fun() ->
+        case socket:socknames(SCTP, 0) of
+            {ok, L} -> [{maps:get(family, A), maps:get(addr, A), is_integer(maps:get(port, A))} || A <- L];
+            Other -> Other
+        end
+    end),
+    p("peernames_sctp", fun() -> socket:peernames(SCTP, 0) end),
+    p("peeloff_sctp_zero", fun() -> socket:peeloff(SCTP, 0) end),
+    p("peeloff_sctp_invalid", fun() -> socket:peeloff(SCTP, 99999) end),
+    socket:close(SCTP),
+    p("socknames_sctp_closed", fun() -> socket:socknames(SCTP, 0) end),
+    p("peernames_sctp_closed", fun() -> socket:peernames(SCTP, 0) end),
+    p("peeloff_sctp_closed", fun() -> socket:peeloff(SCTP, 0) end),
+    p("bind_sctp_closed", fun() -> socket:bind(SCTP, [#{family => inet, addr => loopback, port => 0}], add) end),
+    halt(0).
+
+p(Tag, F) ->
+    R = try F() catch Cl:E -> {caught, Cl, E} end,
+    io:format("~s|~0p~n", [Tag, R]).
+"#;
+
+const MULTIHOMING_AND_NATIVE_PROBE_LINES: usize = 43;
+
+/// Modern `socket` multihoming entry points (`bind/3`, `peeloff/2`, `socknames/2`,
+/// `peernames/2`) and native options (`setopt_native/3`, `getopt_native/3`) produce
+/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+#[test]
+fn dream_socket_modern_multihoming_and_native_ops_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = executable_tempfile(
+        "socket-multihoming-native-ops",
+        ".escript",
+        MULTIHOMING_AND_NATIVE_OPS_DRIVER,
+    );
+
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines.len(),
+        MULTIHOMING_AND_NATIVE_PROBE_LINES,
+        "sanity: OTP 29.0.5 multihoming/native-ops driver emitted {} lines (want \
+         {MULTIHOMING_AND_NATIVE_PROBE_LINES}); output:\n{}",
+        otp_lines.len(),
+        otp_lines.join("\n")
+    );
+
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM's modern socket multihoming and native ops diverged from OTP 29.0.5"
+    );
+}

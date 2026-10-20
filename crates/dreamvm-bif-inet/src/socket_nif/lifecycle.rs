@@ -1,5 +1,7 @@
 //! Open, close, listen, accept, connect, bind, shutdown, sockname and peername.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -1741,4 +1743,505 @@ pub fn bif_ps_nif_peername_1_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_endpoint_query(call, args, true)
+}
+
+/// Helper for modern `bind/3` and `nif_bind/3`.
+pub(super) fn selected_bind_3<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = registry.get(&key);
+    let closed_info = registry.closed_info(&key);
+    if slot.is_none() && closed_info.is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let domain = slot
+        .as_ref()
+        .map(|s| s.domain)
+        .or_else(|| closed_info.as_ref().map(|c| c.domain))
+        .expect("slot or closed_info is Some");
+
+    let is_list = match args.with_term_ref(1, |value| {
+        Ok(matches!(
+            value.class()?,
+            dreamvm_term::LexicalTermClass::ListCell | dreamvm_term::LexicalTermClass::Nil
+        ))
+    }) {
+        Ok(Ok(is_list)) => is_list,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !is_list {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+
+    if domain == SockDomain::Local {
+        return selected_open_result(call, args, "invalid", "sockaddr");
+    }
+
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    let mut decode_error = false;
+    let visit_result = args.with_term_ref(1, |value| {
+        if value.is_nil() {
+            return Ok(false);
+        }
+        let visited = value.visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(item) = item else {
+                decode_error = true;
+                return false;
+            };
+            match selected_endpoint_ref(item) {
+                Ok(Some(SocketEndpoint::Inet(addr))) => match (domain, addr) {
+                    (SockDomain::Inet, SocketAddr::V4(_)) => {
+                        addrs.push(addr);
+                        true
+                    }
+                    (SockDomain::Inet6, SocketAddr::V4(_) | SocketAddr::V6(_)) => {
+                        addrs.push(addr);
+                        true
+                    }
+                    _ => {
+                        decode_error = true;
+                        false
+                    }
+                },
+                _ => {
+                    decode_error = true;
+                    false
+                }
+            }
+        });
+        match visited {
+            Ok(RegionSetListVisit::Proper { elements }) if elements > 0 && !decode_error => {
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    });
+
+    match visit_result {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return selected_open_result(call, args, "invalid", "sockaddr"),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    }
+
+    let action = match selected_socket_atom_arg(args, 2) {
+        Ok(Some(atom)) if atom.as_str() == "add" => Some(100),
+        Ok(Some(atom)) if atom.as_str() == "remove" => Some(101),
+        Ok(_) => return selected_open_result(call, args, "invalid", "action"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(optname) = action else {
+        return selected_open_result(call, args, "invalid", "action");
+    };
+
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    let mut state = slot.state.lock().expect("slot lock");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+
+    for addr in addrs {
+        let res = match addr {
+            SocketAddr::V4(v4) => {
+                let mut bytes = [0u8; 16];
+                bytes[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+                bytes[2..4].copy_from_slice(&v4.port().to_be_bytes());
+                bytes[4..8].copy_from_slice(&v4.ip().octets());
+                crate::raw_sockopt::raw_setsockopt_ordinal(
+                    slot.primary_fd,
+                    libc::IPPROTO_SCTP,
+                    optname,
+                    &bytes,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let mut bytes = [0u8; 28];
+                bytes[0..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+                bytes[2..4].copy_from_slice(&v6.port().to_be_bytes());
+                bytes[4..8].copy_from_slice(&v6.flowinfo().to_ne_bytes());
+                bytes[8..24].copy_from_slice(&v6.ip().octets());
+                bytes[24..28].copy_from_slice(&v6.scope_id().to_ne_bytes());
+                crate::raw_sockopt::raw_setsockopt_ordinal(
+                    slot.primary_fd,
+                    libc::IPPROTO_SCTP,
+                    optname,
+                    &bytes,
+                )
+            }
+        };
+        if let Err(error) = res {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+    }
+
+    if let SockState::Raw(socket) = &mut *state
+        && slot.typ.is_message_oriented()
+    {
+        if let Err(error) = socket.set_nonblocking(true) {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+        if let Err(error) = register_raw_datagram(&mut state, slot.domain) {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+    }
+    slot.bound.store(true, Ordering::Release);
+    drop(state);
+
+    call.return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        })
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_bind",
+    arity = 3,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_bind_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_bind_3(call, args)
+}
+
+/// Helper for modern `peeloff/2` and `nif_peeloff/2`.
+pub(super) fn selected_peeloff<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = registry.get(&key);
+    let closed_info = registry.closed_info(&key);
+    if slot.is_none() && closed_info.is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let protocol = slot
+        .as_ref()
+        .map(|s| s.protocol)
+        .or_else(|| closed_info.as_ref().map(|c| c.protocol))
+        .expect("slot or closed_info is Some");
+    if protocol != IPPROTO_SCTP {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let assoc_id = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
+            u32::try_from(value).map_err(|_| ())
+        }
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+            .ok()
+            .and_then(|value| i32::try_from(-value).ok())
+            .map(|v| v as u32)
+            .ok_or(()),
+        Ok(Ok(
+            RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
+        )) => return selected_socket_integer_range(call, args, 1),
+        Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let assoc_id = match assoc_id {
+        Ok(id) => id as i32,
+        Err(()) => return selected_socket_integer_range(call, args, 1),
+    };
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    let state = slot.state.lock().expect("slot lock");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    drop(state);
+
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&assoc_id.to_ne_bytes());
+    buf[4..8].copy_from_slice(&0_i32.to_ne_bytes());
+    match crate::raw_sockopt::raw_getsockopt_into_ordinal(
+        slot.primary_fd,
+        libc::IPPROTO_SCTP,
+        102,
+        &mut buf,
+    ) {
+        Err(error) => selected_open_result(call, args, "error", io_reason(&error)),
+        Ok(_) => {
+            let new_fd = i32::from_ne_bytes(buf[4..8].try_into().unwrap());
+            let raw = crate::raw_sockopt::adopt_raw_socket(new_fd);
+            if let Err(error) = raw.set_nonblocking(true) {
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let raw = match probe_reactor_registration(raw) {
+                Ok(raw) => raw,
+                Err((_, error)) => {
+                    return selected_open_result(call, args, "error", io_reason(&error));
+                }
+            };
+            let stream = match tokio::net::TcpStream::from_std(raw.into()) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    return selected_open_result(call, args, "error", io_reason(&error));
+                }
+            };
+            let stream = ModernStream::Tcp(stream);
+            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+            let reference = registry
+                .identity_domain
+                .mint_ref(words)
+                .expect("socket reference words satisfy OTP bounds");
+            let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
+            let inbox = Arc::clone(&slot.registry.registry_inbox);
+            let owner = async_bif::owning_pid_attribution()
+                .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
+            let inherited = {
+                let otp = slot.otp.lock().expect("socket otp options poisoned");
+                (
+                    otp.rbufsz,
+                    otp.rnum,
+                    otp.rctrlsz,
+                    otp.wctrlsz,
+                    otp.iow,
+                    otp.debug,
+                )
+            };
+            let peeled = Arc::new(Slot::new(
+                SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
+                slot.domain,
+                SockType::Stream,
+                IPPROTO_SCTP,
+                owner,
+                make_stream_state(stream),
+            ));
+            {
+                let mut otp = peeled.otp.lock().expect("socket otp options poisoned");
+                (
+                    otp.rbufsz,
+                    otp.rnum,
+                    otp.rctrlsz,
+                    otp.wctrlsz,
+                    otp.iow,
+                    otp.debug,
+                ) = inherited;
+            }
+            let returned = reference.clone();
+            let outcome = call.return_built(args, &[], move |builder| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                let reference = builder.reference(returned)?;
+                let result = builder.tuple(&[ok, reference])?;
+                builder.select(result)
+            });
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    return selected_socket_raise(call, selected_socket_install_failure(failure));
+                }
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                registry.insert(words, peeled);
+                if use_registry {
+                    notify_socket_registry(&inbox, "add", &reference);
+                }
+            }
+            outcome
+        }
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_peeloff",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_peeloff_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_peeloff(call, args)
+}
+
+/// Helper for modern `socknames/2`, `nif_socknames/2`, `peernames/2`, `nif_peernames/2`.
+pub(super) fn selected_multihoming_query<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    peer: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = registry.get(&key);
+    let closed_info = registry.closed_info(&key);
+    if slot.is_none() && closed_info.is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let assoc_id = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(RegionSetIntegerSignMagnitude::Nonnegative(value))) => {
+            u32::try_from(value).map_err(|_| ())
+        }
+        Ok(Ok(RegionSetIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+            .ok()
+            .and_then(|value| i32::try_from(-value).ok())
+            .map(|v| v as u32)
+            .ok_or(()),
+        Ok(Ok(
+            RegionSetIntegerSignMagnitude::PositiveOverflow
+            | RegionSetIntegerSignMagnitude::NegativeOverflow,
+        )) => return selected_socket_integer_range(call, args, 1),
+        Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let assoc_id = match assoc_id {
+        Ok(id) => id as i32,
+        Err(()) => return selected_socket_integer_range(call, args, 1),
+    };
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "ebadf");
+    };
+    let state = slot.state.lock().expect("slot lock");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "ebadf");
+    }
+    drop(state);
+
+    let optname = if peer { 108 } else { 109 };
+    let mut buf_size = 4096;
+    let mut buf = vec![0u8; buf_size];
+    let len = loop {
+        buf[0..4].copy_from_slice(&assoc_id.to_ne_bytes());
+        buf[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        match crate::raw_sockopt::raw_getsockopt_into_ordinal(
+            slot.primary_fd,
+            libc::IPPROTO_SCTP,
+            optname,
+            &mut buf,
+        ) {
+            Ok(len) => break Ok(len),
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) && buf_size < 0x21000 => {
+                buf_size += 4096;
+                buf.resize(buf_size, 0);
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let _len = match len {
+        Ok(len) => len,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+
+    let addr_num = u32::from_ne_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let mut endpoints = Vec::with_capacity(addr_num);
+    let mut offset = 8;
+    while endpoints.len() < addr_num && offset < buf.len() {
+        if offset + 2 > buf.len() {
+            break;
+        }
+        let family = i32::from(u16::from_ne_bytes(
+            buf[offset..offset + 2].try_into().unwrap(),
+        ));
+        if family == libc::AF_INET {
+            if offset + 16 > buf.len() {
+                break;
+            }
+            let port = u16::from_be_bytes(buf[offset + 2..offset + 4].try_into().unwrap());
+            let ip_bytes: [u8; 4] = buf[offset + 4..offset + 8].try_into().unwrap();
+            endpoints.push(SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(ip_bytes),
+                port,
+            ))));
+            offset += 16;
+        } else if family == libc::AF_INET6 {
+            if offset + 28 > buf.len() {
+                break;
+            }
+            let port = u16::from_be_bytes(buf[offset + 2..offset + 4].try_into().unwrap());
+            let flowinfo = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+            let ip_bytes: [u8; 16] = buf[offset + 8..offset + 24].try_into().unwrap();
+            let scope_id = u32::from_ne_bytes(buf[offset + 24..offset + 28].try_into().unwrap());
+            endpoints.push(SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(ip_bytes),
+                port,
+                flowinfo,
+                scope_id,
+            ))));
+            offset += 28;
+        } else {
+            break;
+        }
+    }
+
+    call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let mut list = builder.nil()?;
+        for ep in endpoints.into_iter().rev() {
+            let elem = selected_endpoint_map(builder, ep)?;
+            list = builder.cons(elem, list)?;
+        }
+        let result = builder.tuple(&[ok, list])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_socknames",
+    arity = 2,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_socknames_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_multihoming_query(call, args, false)
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_peernames",
+    arity = 2,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_peernames_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_multihoming_query(call, args, true)
 }

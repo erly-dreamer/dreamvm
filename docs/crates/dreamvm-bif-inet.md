@@ -1839,11 +1839,16 @@ claims that the behavior is permanently out of scope.
   destination-owned binary construction after the host syscall. Buffer
   reservation is fallible, and native invalid-value results retain OTP's
   distinct setter and getter shapes.
-- `prim_socket:bind/3`, `peeloff/2`, `socknames/2`, and `peernames/2` are not
-  intercepted, so they reach `prim_socket.erl`'s stubs and raise `error:notsup`.
-  On this host OTP answers `{error, enoprotoopt}` for `bind/3` on a TCP socket,
-  `error:badarg` for `peeloff/2`, and `{error, enotsup}` for the two multihoming
-  name queries.
+- `prim_socket:bind/3`, `peeloff/2`, `socknames/2`, and `peernames/2` (and their
+  private NIF counterparts `nif_bind/3`, `nif_peeloff/2`, `nif_socknames/2`, and
+  `nif_peernames/2`) are intercepted and implemented directly over platform SCTP
+  socket options (`SCTP_SOCKOPT_BINDX_ADD`/`REM`, `SCTP_SOCKOPT_PEELOFF`,
+  `SCTP_GET_LOCAL_ADDRS`, and `SCTP_GET_PEER_ADDRS`). They match OTP's contract,
+  parameter validation, and error shapes across live SCTP, closed, and non-SCTP
+  descriptors: `{error, enoprotoopt}` for `bind/3` on TCP/UDP, `error:badarg` for
+  `peeloff/2` on non-SCTP descriptors, `{error, closed}` on closed SCTP sockets,
+  `{error, enotsup}` for multihoming name queries on non-SCTP sockets, and
+  `{error, ebadf}` on closed sockets.
 - `recvmsg`, `recvmmsg`, and `sendmsg` are implemented for datagram sockets,
   including the IPv6 ancillary-control delivery and encoding above, the `#{iov,
   ctrl, addr, flags}` message map, and the same select-handle protocol as
