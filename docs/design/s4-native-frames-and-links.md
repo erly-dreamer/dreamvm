@@ -362,6 +362,25 @@ target and trace/prebody gates before the call funnel can perform an effect.
 A refusal uses the original Task control and packet to materialize the
 unchanged source before retry, preserving its already paid debit.
 
+When that exact callee already has a bound-ready integer product, the current
+scoped Rust driver can commit the same ordinary user call and reopen a fresh
+callee loan without returning to generic `CallExt` dispatch or repeating cold
+nomination. Preferred prepared or term products must already have an exact
+final refusal in their existing cold-entry rows; unobserved and warming
+products still use the original probe. No generated link-cell ABI is added.
+
+The transient entry permit retains only the original source, epoch and next
+invocation proof. The candidate owns the singular entry request and binding.
+Bank, frame, attachment and Task-vector reservations precede the original
+unpaid call debit and shared user-call commit. Its local continuation uses the
+existing `Box::new` abort-on-allocation-failure contract before effects; this
+Box does not claim recoverable allocation refusal. A late qualification
+refusal leaves the original source unpaid and ends the scope with the actual
+candidate in the existing post-lease retirement seat. Only a successful
+transfer parks the old control in the existing Task vector and iterates with
+that retirement seat empty. Return and every decline end the scope, preserving
+bounded Rust driver depth and the existing executable-retirement boundary.
+
 The existing `NativeExternalCallerAttachment` is the move-only handoff. On a
 qualified non-tail external site, preadmit the ordinary return frame,
 attachment and bank storage before changing the native bank. Reuse

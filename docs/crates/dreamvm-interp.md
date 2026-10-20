@@ -3859,6 +3859,14 @@ undef and registry-free resolution preserve their existing paths.
 
 ## External generated caller attachment
 
+The ordinary external user-call path and the ready integer scoped driver share
+one resolved frame, owner and IP commit. A ready transfer prepares its exact
+entry and all fallible storage before effects, then charges the original
+unpaid `CallExt` source once. Final refusal preserves that original source for
+ordinary dispatch. The existing pending attachment moves into the same real
+return frame; the driver parks the caller in its original Task vector and
+opens a fresh callee loan. It creates no alternate resolution or frame owner.
+
 The selected integer producer admits non-tail `CallExt` in acyclic heads
 and admitted recursive members. Recursive selection reuses SCC and frame-depth
 analysis while the existing integer lowerer and sealed statepoints prove

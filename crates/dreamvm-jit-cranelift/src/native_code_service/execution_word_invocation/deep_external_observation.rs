@@ -4,6 +4,9 @@ use super::*;
 #[derive(Debug, Default)]
 pub(in crate::native_code_service) struct Counts {
     pub fresh: usize,
+    pub integer_nominations: usize,
+    pub ready_transfers: usize,
+    pub ready_refusals: usize,
     pub resumed: usize,
     pub max_parked: usize,
     pub max_owned_controls: usize,
@@ -53,6 +56,29 @@ pub(super) fn watches(request: &NativeLocalCallEntryRequest) -> bool {
                 BeamSourceIdentity::RawBeam(source) if watch.sources.contains(&source))
         })
     })
+}
+
+pub(super) fn record_integer_nomination(callable: &dreamvm_code_server::CallableGenerationLease) {
+    WATCH.with_borrow_mut(|watch| {
+        if let Some(watch) = watch.as_mut()
+            && matches!(callable.module().module().metadata.source_identity,
+                BeamSourceIdentity::RawBeam(source) if watch.sources.contains(&source))
+        {
+            watch.counts.integer_nominations += 1;
+        }
+    });
+}
+
+pub(super) fn record_ready_transfer(request: &NativeLocalCallEntryRequest) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| watch.as_mut().unwrap().counts.ready_transfers += 1);
+    }
+}
+
+pub(super) fn record_ready_refusal(request: &NativeLocalCallEntryRequest) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| watch.as_mut().unwrap().counts.ready_refusals += 1);
+    }
 }
 
 pub(super) fn record(

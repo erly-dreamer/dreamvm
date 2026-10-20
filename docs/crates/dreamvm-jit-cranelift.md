@@ -474,8 +474,11 @@ Calls use several native shapes:
   as a strongly connected component with explicit yield and unwind state;
 - the selected integer producer admits recursive non-tail `CallExt` through
   its source-bound handoff. Qualified warmed user-module sites retain the
-  current bank and native parents while the original interpreter dispatcher
-  resolves the callee. Direct native links remain a later boundary;
+  current bank and native parents. An already ready integer callee can enter
+  through a fresh loan in the same iterative scoped driver, using the shared
+  ordinary user-call commit without generic dispatch or cold nomination.
+  Unready or higher-priority product observation keeps the original path.
+  Generated link-cell ABI changes remain a later boundary;
 - cold, unsupported or unqualified external sites and `CallExtOnly` retain
   publication and ordinary bytecode dispatch. Historical compiler wrappers
   still reject recursive external calls because their call-out argument

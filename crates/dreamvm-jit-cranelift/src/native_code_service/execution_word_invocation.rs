@@ -197,6 +197,8 @@ impl NativeLocalCallEntryProbe for Executor {
         bifs: &BifTable,
         needs_word_transport: bool,
     ) -> bool {
+        #[cfg(test)]
+        deep_external_observation::record_integer_nomination(callable);
         if !(1..=2).contains(&arity) {
             return false;
         }
@@ -409,7 +411,6 @@ impl SelectedNativeExecutor for Executor {
                 let continuation = scope.take_returned_caller(&request)?;
                 return Some(continuation.resume_in_scope(scope));
             }
-            let mut storage = continuation_storage()?;
             let service = self.service.upgrade()?;
             let binding = scope.with_native_binding(|server, bifs| {
                 bind_requested_entry(&service, server, bifs, &request)
@@ -428,7 +429,7 @@ impl SelectedNativeExecutor for Executor {
                 None
             };
             let scalar_calls = prepare_scalar_calls_in_scope(&mut scope, &binding);
-            storage.push(Continuation {
+            let continuation = Box::new(Continuation {
                 service: self.service.clone(),
                 request,
                 binding,
@@ -438,10 +439,6 @@ impl SelectedNativeExecutor for Executor {
                 external,
                 scalar_calls,
             });
-            let continuation: Box<[Continuation; 1]> = storage
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("one preadmitted continuation"));
             return Some(continuation.resume_in_scope(scope));
         }
         #[cfg(feature = "prepared-effect-loop-jit")]
@@ -498,14 +495,6 @@ struct Continuation {
     scratch: Option<Scratch>,
     external: Option<PreparedNativeExternalCaller>,
     scalar_calls: Option<ScalarCalls>,
-}
-
-// The original singleton control uses the same admitted allocation for its
-// Box. Exact capacity avoids a shrinking allocation after binding acquisition.
-fn continuation_storage() -> Option<Vec<Continuation>> {
-    let mut storage = Vec::new();
-    storage.try_reserve_exact(1).ok()?;
-    (storage.capacity() == 1).then_some(storage)
 }
 
 // Data projections of current exported arithmetic leaves, never callable owners.
@@ -745,9 +734,9 @@ fn materialize_frozen_integer_bank(
     .map_err(|_| ())
 }
 
-impl SelectedNativeContinuation for [Continuation; 1] {
+impl SelectedNativeContinuation for Continuation {
     fn invocation(&self) -> &NativeLocalCallEntryRequest {
-        &self[0].request
+        &self.request
     }
     fn requires_process_term_context(&self) -> bool {
         true
@@ -757,16 +746,11 @@ impl SelectedNativeContinuation for [Continuation; 1] {
         process: &dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
         limit: usize,
     ) -> Option<(Vec<String>, usize)> {
-        let packet = self[0]
-            .binding
-            .binding
-            .artifact
-            .as_ref()?
-            .integer_packet()?;
-        let owner = self[0].request.callable().module();
+        let packet = self.binding.binding.artifact.as_ref()?.integer_packet()?;
+        let owner = self.request.callable().module();
         let module = owner.module();
         process
-            .with_frozen_native_integer_parents(&self[0].request, |parents, active| {
+            .with_frozen_native_integer_parents(&self.request, |parents, active| {
                 packet
                     .verify_parent_records(
                         parents,
@@ -801,14 +785,14 @@ impl SelectedNativeContinuation for [Continuation; 1] {
         process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> bool {
-        let packet = self[0]
+        let packet = self
             .binding
             .binding
             .artifact
             .as_ref()
             .and_then(|artifact| artifact.integer_packet())
             .expect("integer continuation retains its original packet");
-        process.materialize_retained_native_caller(&self[0].request, packet, heap)
+        process.materialize_retained_native_caller(&self.request, packet, heap)
     }
     fn materialize_for_frame_observer(
         &self,
@@ -819,8 +803,8 @@ impl SelectedNativeContinuation for [Continuation; 1] {
             return;
         }
         process
-            .with_native_local_call_entry(&self[0].request, heap, |mut loan| {
-                materialize_frozen_integer_bank(&self[0].binding, &mut loan)
+            .with_native_local_call_entry(&self.request, heap, |mut loan| {
+                materialize_frozen_integer_bank(&self.binding, &mut loan)
                     .expect("frozen bank has preadmitted canonical materialization");
             })
             .expect("frozen bank remains bound to the original resident source");
@@ -834,21 +818,21 @@ impl SelectedNativeContinuation for [Continuation; 1] {
         // Box, so no executable owner is overwritten or dropped under a loan.
         loop {
             #[cfg(test)]
-            let resumed = std::mem::replace(&mut self[0].deep_entered, true);
+            let resumed = std::mem::replace(&mut self.deep_entered, true);
             // Each returned external caller consumed the prior attachment. Admit
             // the next one before reopening the original executable loan.
-            let external_calls = self[0]
+            let external_calls = self
                 .binding
                 .binding
                 .artifact
                 .as_ref()
                 .and_then(|artifact| artifact.integer_packet())
                 .is_some_and(|packet| packet.has_external_calls());
-            if external_calls && self[0].external.is_none() {
-                let Ok(prepared) = scope.prepare_external_caller(&self[0].request) else {
+            if external_calls && self.external.is_none() {
+                let Ok(prepared) = scope.prepare_external_caller(&self.request) else {
                     let outcome = if scope.frozen_native_integer_bank_pending() {
-                        match scope.with_native_local_call_entry(&self[0].request, |mut loan, _| {
-                            materialize_frozen_integer_bank(&self[0].binding, &mut loan)
+                        match scope.with_native_local_call_entry(&self.request, |mut loan, _| {
+                            materialize_frozen_integer_bank(&self.binding, &mut loan)
                         }) {
                             Ok(Ok(())) => SelectedNativeOutcome::ContinueBytecode,
                             _ => SelectedNativeOutcome::ProtocolFailure { displaced: None },
@@ -858,12 +842,12 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                     };
                     return SelectedNativeScopedRunResult::new(outcome, Some(self));
                 };
-                self[0].external = Some(prepared);
+                self.external = Some(prepared);
             }
             #[cfg(test)]
-            if deep_external_observation::watches(&self[0].request) {
+            if deep_external_observation::watches(&self.request) {
                 deep_external_observation::record(
-                    &self[0].request,
+                    &self.request,
                     resumed,
                     scope
                         .parked_external_caller_count()
@@ -880,7 +864,7 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                     scratch,
                     scalar_calls,
                     ..
-                } = &mut self[0];
+                } = self.as_mut();
                 let Some(scratch) = scratch.as_mut() else {
                     return SelectedNativeScopedRunResult::new(
                         SelectedNativeOutcome::ContinueBytecode,
@@ -963,8 +947,7 @@ impl SelectedNativeContinuation for [Continuation; 1] {
             #[cfg(test)]
             if matches!(result, Ok(Ok(_))) {
                 observation::record_scoped_entry(
-                    self[0]
-                        .request
+                    self.request
                         .callable()
                         .module()
                         .module()
@@ -972,13 +955,11 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                         .source_identity,
                 );
             }
-            if matches!(result, Ok(Ok(NativeExit::External))) && self[0].external.is_some() {
+            if matches!(result, Ok(Ok(NativeExit::External))) && self.external.is_some() {
                 if let Some((request, mut permit)) =
-                    scope.prepare_ready_native_external_call(&self[0].request)
+                    scope.prepare_ready_native_external_call(&self.request)
                 {
-                    if let Some(mut storage) = continuation_storage()
-                        && let Some(service) = self[0].service.upgrade()
-                    {
+                    if let Some(service) = self.service.upgrade() {
                         let binding = scope.with_native_binding(|server, _| {
                         service.bind_callable_product_head(server, request.callable(),
                             Some((request.entry_ip(), request.arity())),
@@ -991,8 +972,8 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                             // call effect. If anything later refuses, its Box owns
                             // the sole post-lease retirement seat and we stop.
                             let scratch = Scratch::new(&binding);
-                            storage.push(Continuation {
-                                service: self[0].service.clone(),
+                            let mut candidate = Box::new(Continuation {
+                                service: self.service.clone(),
                                 request,
                                 binding,
                                 #[cfg(test)]
@@ -1001,12 +982,8 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                                 external: None,
                                 scalar_calls: None,
                             });
-                            let mut candidate: Box<[Continuation; 1]> = storage
-                                .into_boxed_slice()
-                                .try_into()
-                                .unwrap_or_else(|_| unreachable!("one preadmitted candidate"));
-                            let prepared = candidate[0].scratch.as_ref().and_then(|scratch| {
-                                let packet = candidate[0]
+                            let prepared = candidate.scratch.as_ref().and_then(|scratch| {
+                                let packet = candidate
                                     .binding
                                     .binding
                                     .artifact
@@ -1021,18 +998,18 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                                     .ok()
                             });
                             if let Some(external) = prepared {
-                                candidate[0].external = external;
-                                candidate[0].scalar_calls = prepare_scalar_calls_in_scope(
-                                    &mut scope,
-                                    &candidate[0].binding,
-                                );
+                                candidate.external = external;
+                                candidate.scalar_calls =
+                                    prepare_scalar_calls_in_scope(&mut scope, &candidate.binding);
                                 if scope.commit_ready_native_external_call(
-                                    &self[0].request,
-                                    &candidate[0].request,
+                                    &self.request,
+                                    &candidate.request,
                                     permit,
                                 ) {
+                                    #[cfg(test)]
+                                    deep_external_observation::record_ready_transfer(&self.request);
                                     let prepared =
-                                        self[0].external.take().expect("ready caller attachment");
+                                        self.external.take().expect("ready caller attachment");
                                     scope.park_ready_native_caller(prepared.park(self));
                                     // No retirement seat is occupied on this sole
                                     // continuation edge. Reopen a fresh loan only
@@ -1041,6 +1018,8 @@ impl SelectedNativeContinuation for [Continuation; 1] {
                                     continue;
                                 }
                             }
+                            #[cfg(test)]
+                            deep_external_observation::record_ready_refusal(&self.request);
                             let outcome = finish_invocation(self, result);
                             return SelectedNativeScopedRunResult::new(outcome, Some(candidate));
                         }
@@ -1076,7 +1055,7 @@ impl SelectedNativeContinuation for [Continuation; 1] {
     }
 }
 fn finish_invocation(
-    mut continuation: Box<[Continuation; 1]>,
+    mut continuation: Box<Continuation>,
     result: Result<Result<NativeExit, ()>, dreamvm_sched::SelectedNativeLoanRefusal>,
 ) -> SelectedNativeOutcome {
     match result {
@@ -1084,7 +1063,7 @@ fn finish_invocation(
         Ok(Ok(NativeExit::External)) => {
             // Canonical stacks own every value. Scratch contains scalar slots
             // and return coordinates only; reentry reloads every active word.
-            let prepared = continuation[0]
+            let prepared = continuation
                 .external
                 .take()
                 .expect("preadmitted external control");

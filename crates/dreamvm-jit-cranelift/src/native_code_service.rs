@@ -6351,6 +6351,31 @@ mod tests {
                 source
             };
             let sources = [raw_source(&first), raw_source(&second)];
+            let entry = first
+                .resolve_exported_function(&erly_symbols::Atom::known("descend"), 1)
+                .expect("actual exported recursive head");
+            let function = first.function_at_ip(entry).expect("actual head");
+            let offset = first.instructions.iter().position(|instruction| matches!(instruction,
+                dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if first.atom_image.get(dest.module).unwrap().as_str() == "jit_nested_external_b"))
+                .expect("actual non-tail external call");
+            let selector = dreamvm_native_code::NativeBoundarySelector::new(
+                dreamvm_native_code::SharedNativeDefinitionIdentity::new(
+                    first.metadata.source_identity,
+                    dreamvm_native_code::NativeFunctionIdentity::new(
+                        function.entry.0,
+                        dreamvm_native_code::NativeFunctionRole::Entry,
+                    ),
+                ),
+                dreamvm_native_code::NativeSourceLocation::BeamInstruction {
+                    offset: offset as u64,
+                },
+                "jit_nested_external_b",
+                "descend",
+                1,
+            );
+            let probe = dreamvm_native_code::NativeBoundaryProbe::install(selector)
+                .expect("exact original CallExt observer");
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
@@ -6436,6 +6461,28 @@ mod tests {
                 counts.max_parked, depth,
                 "actual live parked bank, not input depth: {counts:?}"
             );
+
+            assert_eq!(
+                counts.ready_refusals, 0,
+                "ready candidate admission succeeds: {counts:?}"
+            );
+            assert_eq!(
+                counts.integer_nominations + counts.ready_transfers,
+                counts.fresh,
+                "only ready transfers bypass the original nomination: {counts:?}"
+            );
+            if depth >= 16 {
+                assert!(
+                    counts.ready_transfers > 0,
+                    "actual ready driver transfers: {counts:?}"
+                );
+                assert_eq!(
+                    probe.snapshot().interpreter_callsite_hits,
+                    1,
+                    "only the original cold A site uses generic CallExt"
+                );
+            }
+            drop(probe);
 
             let service = provider.upgrade().expect("original live service");
             let bindings: Vec<_> = lock(&service.inner.state)
