@@ -370,7 +370,9 @@ final refusal in their existing cold-entry rows; unobserved and warming
 products still use the original probe. No generated link-cell ABI is added.
 
 The transient entry permit retains only the original source, epoch and next
-invocation proof. The candidate owns the singular entry request and binding.
+invocation proof. The candidate owns the singular entry request and binding. Shared private
+qualification returns only the current callable and proof; its final recheck
+constructs neither another request nor another dispatch-owner wrapper.
 Bank, frame, attachment and Task-vector reservations precede the original
 unpaid call debit and shared user-call commit. Its local continuation uses the
 existing `Box::new` abort-on-allocation-failure contract before effects; this
@@ -798,7 +800,7 @@ Three widenings are required by the targets; nothing else is.
 2. **External calls.** `call_ext`, `call_ext_only` and `call_ext_last` lower
    to link-cell calls in any admitted body, including inside a recursion SCC.
    The current integer producer already admits recursive non-tail `CallExt`
-   through the original dispatcher, retaining its bank at qualified warmed
+   through the shared original user-call authority, retaining its bank at qualified warmed
    user-module sites. Direct links and tail-call retention remain later work;
    historical compiler wrappers still reject recursive external calls.
 3. **Helper ops.** `bif`, `gc_bif`, `test_heap`, `put_list`, `put_tuple2`,

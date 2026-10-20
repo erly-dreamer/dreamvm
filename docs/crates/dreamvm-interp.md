@@ -3865,7 +3865,11 @@ entry and all fallible storage before effects, then charges the original
 unpaid `CallExt` source once. Final refusal preserves that original source for
 ordinary dispatch. The existing pending attachment moves into the same real
 return frame; the driver parks the caller in its original Task vector and
-opens a fresh callee loan. It creates no alternate resolution or frame owner.
+opens a fresh callee loan. Shared private qualification serves initial
+preparation and the final borrowed-request recheck. Only preparation creates
+the singular entry request; rechecking reads the existing positive target
+cache without allocating another dispatch owner. It creates no alternate
+resolution or frame owner.
 
 The selected integer producer admits non-tail `CallExt` in acyclic heads
 and admitted recursive members. Recursive selection reuses SCC and frame-depth
@@ -3879,8 +3883,9 @@ Nested native callees own an independent active bank. External calls carry
 zero through three arguments; zero arguments publish no canonical X inputs,
 so opaque caller terms can remain solely in retained Y and parent roots.
 Tail external calls, unsupported source shapes and failed qualification keep
-their original publication and bytecode paths. This producer adds no direct
-native link, helper execution or wider bank ABI.
+their original publication and bytecode paths. The ready driver uses the
+existing ABI; generated link cells, helper execution and a wider bank ABI
+remain separate boundaries.
 
 Cold external publication parks original native scalar control and its exact
 source/debit. Warmed nonintercept non-tail user-module sites can instead move

@@ -290,6 +290,13 @@ pub struct NativeReadyExternalCall {
     source: InstructionSource,
     capacity: Option<usize>,
 }
+struct QualifiedNativeExternalCall {
+    callable: CallableGenerationLease,
+    entry_ip: usize,
+    arity: u32,
+    caller_source: InstructionSource,
+    commit: NativeLocalCallEntryCommit,
+}
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeLocalCallEntryRequest")
@@ -2643,6 +2650,37 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         &self,
         caller: &NativeLocalCallEntryRequest,
     ) -> Option<(NativeLocalCallEntryRequest, NativeReadyExternalCall)> {
+        let qualified = self.qualify_ready_native_external_call(caller)?;
+        let target = ExecutionModuleOwner::callable(qualified.callable);
+        let request = NativeLocalCallEntryRequest {
+            owner: target.dispatch_borrow(),
+            generation: self
+                .process
+                .native_local_call
+                .next
+                .unwrap_or(core::num::NonZeroU64::MIN),
+            entry_ip: qualified.entry_ip,
+            arity: qualified.arity,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: NativeLocalCallEntryMode::Direct,
+            return_resume: false,
+            slot_steps: self.slot_steps.saturating_add(1),
+        };
+        Some((
+            request,
+            NativeReadyExternalCall {
+                commit: qualified.commit,
+                caller_generation: caller.generation,
+                source: qualified.caller_source,
+                capacity: None,
+            },
+        ))
+    }
+
+    fn qualify_ready_native_external_call(
+        &self,
+        caller: &NativeLocalCallEntryRequest,
+    ) -> Option<QualifiedNativeExternalCall> {
         if self.retained_external_caller_requires_materialization()
             || self.process.native_local_call.active.is_some()
             || self.process.gates.paid_call_source().is_some()
@@ -2674,55 +2712,40 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         {
             return None;
         }
-        let ctx = self.proc_ctx.as_ref()?;
-        let resolution = resolve_direct_mfa_target(
-            &self.cur_module,
-            self.process.ip,
-            ctx.module_table.as_ref(),
-            self.process.code_load_epoch(),
-            ctx.code_server.as_deref(),
-            DirectCallTarget {
-                dest,
-                module: owner.atom(dest.module),
-                function: owner.atom(dest.function),
-            },
-        );
-        let DirectMfaTargetResolution::CurrentExport {
-            owner: target,
-            entry_ip,
-        } = resolution
-        else {
-            return None;
-        };
-        let function_name = owner.atom(dest.function);
-        if target
+        // This is the same existing positive cache consumed by ordinary
+        // direct resolution. The sealed retained source and epoch qualify its
+        // immutable MFA; a miss never resolves or warms a second route here.
+        let (callable, entry_ip) = self
+            .cur_module
+            .owner()
             .activated_module()
+            .cached_remote_target(self.process.ip, state.observed)?;
+        let function_name = owner.atom(dest.function);
+        if callable
+            .module()
             .nif_descriptors()
             .iter()
             .any(|nif| nif.name() == function_name && nif.arity() == dest.arity)
         {
             return None;
         }
-        let PreparedNativeLocalCallEntry {
-            mut request,
-            commit,
-        } = self.prepare_native_local_call_entry(
-            &target,
+        let (entry_mode, commit) = self.qualify_native_local_call_entry(
+            &callable,
             dest.arity,
             entry_ip,
-            NativeLocalCallKind::Call,
             NativeEntrySelection::ReadyInteger,
         )?;
-        request.slot_steps = self.slot_steps.saturating_add(1);
-        Some((
-            request,
-            NativeReadyExternalCall {
-                commit,
-                caller_generation: caller.generation,
-                source,
-                capacity: None,
-            },
-        ))
+        debug_assert_eq!(entry_mode, NativeLocalCallEntryMode::Direct);
+        if commit.observed != state.observed {
+            return None;
+        }
+        Some(QualifiedNativeExternalCall {
+            callable,
+            entry_ip,
+            arity: dest.arity,
+            caller_source: source,
+            commit,
+        })
     }
 
     /// Preadmit the actual next bank, return record and materialization slack.
@@ -2807,22 +2830,28 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(capacity) = permit.capacity else {
             return false;
         };
-        let Some((current, checked)) = self.prepare_ready_native_external_call(caller) else {
+        let Some(current) = self.qualify_ready_native_external_call(caller) else {
             return false;
         };
-        // Resolution may wrap the same cached callable in a fresh dispatch
-        // owner. Requalify its actual generation, retaining the candidate's
-        // original request owner for the frame and binding commit.
-        if current.generation != request.generation
-            || !current.callable().observe().matches(request.callable())
+        // Keep the singular candidate request and owner. The recheck observes
+        // only the original next nonce, exact callable and source proof.
+        if self
+            .process
+            .native_local_call
+            .next
+            .unwrap_or(core::num::NonZeroU64::MIN)
+            != request.generation
+            || !current.callable.observe().matches(request.callable())
             || current.entry_ip != request.entry_ip
             || current.arity != request.arity
-            || current.slot_steps != request.slot_steps
-            || checked.caller_generation != permit.caller_generation
-            || checked.source != permit.source
-            || checked.commit.source != permit.commit.source
-            || checked.commit.next != permit.commit.next
-            || checked.commit.observed != permit.commit.observed
+            || request.entry_mode != NativeLocalCallEntryMode::Direct
+            || request.kind != NativeLocalCallKind::Call
+            || self.slot_steps.saturating_add(1) != request.slot_steps
+            || caller.generation != permit.caller_generation
+            || current.caller_source != permit.source
+            || current.commit.source != permit.commit.source
+            || current.commit.next != permit.commit.next
+            || current.commit.observed != permit.commit.observed
         {
             return false;
         }
@@ -3008,13 +3037,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 resume_ip: target_ip,
             });
         }
-        let Some(entry) = self.prepare_native_local_call_entry(
-            self.cur_module.owner(),
-            arity,
-            target_ip,
-            kind,
-            NativeEntrySelection::Nominate,
-        ) else {
+        let Some(entry) =
+            self.prepare_native_local_call_entry(self.cur_module.owner(), arity, target_ip, kind)
+        else {
             return Ok(DispatchStep::Continue);
         };
         let PreparedNativeLocalCallEntry { request, commit } = entry;
@@ -3028,10 +3053,46 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         arity: u32,
         target_ip: usize,
         kind: NativeLocalCallKind,
-        selection: NativeEntrySelection,
     ) -> Option<PreparedNativeLocalCallEntry> {
-        let owner = target.dispatch_borrow();
-        if target.activated_module().is_coverage_instrumented() {
+        let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
+            return None;
+        };
+        let (entry_mode, commit) = self.qualify_native_local_call_entry(
+            callable,
+            arity,
+            target_ip,
+            NativeEntrySelection::Nominate,
+        )?;
+        Some(PreparedNativeLocalCallEntry {
+            request: NativeLocalCallEntryRequest {
+                owner: target.dispatch_borrow(),
+                generation: self
+                    .process
+                    .native_local_call
+                    .next
+                    .unwrap_or(core::num::NonZeroU64::MIN),
+                entry_ip: target_ip,
+                arity,
+                kind,
+                entry_mode,
+                return_resume: false,
+                slot_steps: 0,
+            },
+            commit,
+        })
+    }
+
+    // Shared entry eligibility returns proof only. Rechecking a ready candidate
+    // never constructs another request or dispatch-owner wrapper.
+    fn qualify_native_local_call_entry(
+        &self,
+        callable: &CallableGenerationLease,
+        arity: u32,
+        target_ip: usize,
+        selection: NativeEntrySelection,
+    ) -> Option<(NativeLocalCallEntryMode, NativeLocalCallEntryCommit)> {
+        let owner = callable.module().module();
+        if callable.module().is_coverage_instrumented() {
             return None;
         }
         let Some(ctx) = self.proc_ctx.as_deref() else {
@@ -3042,9 +3103,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         #[cfg(feature = "prepared-effect-loop-jit")]
         let prepared_effect_ready = {
-            let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
-                return None;
-            };
             let Some(function) = owner.function_at_ip(target_ip) else {
                 return None;
             };
@@ -3066,9 +3124,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let term_ready = if prepared_effect_ready {
             false
         } else {
-            let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
-                return None;
-            };
             let Some(function) = owner.function_at_ip(target_ip) else {
                 return None;
             };
@@ -3111,9 +3166,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         } else if ctx.term_context.is_none() {
             return None;
         }
-        let ExecutionModuleOwnerKind::Callable(callable) = &target.record.kind else {
-            return None;
-        };
         let Some(function) = owner.function_at_ip(target_ip) else {
             return None;
         };
@@ -3193,28 +3245,19 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         let source = InstructionSource {
             function: FunctionSourceIdentity {
-                module: owner.module().semantic_identity(),
+                module: owner.semantic_identity(),
                 entry: function.entry,
             },
             offset: InstructionOffset::new(target_ip),
         };
-        Some(PreparedNativeLocalCallEntry {
-            request: NativeLocalCallEntryRequest {
-                owner,
-                generation,
-                entry_ip: target_ip,
-                arity,
-                kind,
-                entry_mode,
-                return_resume: false,
-                slot_steps: 0,
-            },
-            commit: NativeLocalCallEntryCommit {
+        Some((
+            entry_mode,
+            NativeLocalCallEntryCommit {
                 source,
                 observed,
                 next,
             },
-        })
+        ))
     }
 
     pub(super) fn commit_native_local_call_entry(
