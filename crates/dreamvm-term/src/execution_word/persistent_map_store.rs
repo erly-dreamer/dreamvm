@@ -8590,10 +8590,24 @@ impl PersistentSemanticForest {
         root: &PersistentRoot,
         locus: ResolvedFragmentRoot,
     ) -> Result<Option<&PersistentMapStore>, PersistentMapRejection> {
-        let identity = root.fragment_storage_identity().ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let owner = *self.plan.fragment_edge_indices.get(&identity).ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
-        let Some(index) = self.fragment_map_store_overrides.get(&(SemanticFragmentOwnerLocus(owner), locus)) else { return Ok(None); };
-        self.nested_stores.get(*index).map(|edge| Some(edge.store())).ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        let identity = root
+            .fragment_storage_identity()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let owner = *self
+            .plan
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let Some(index) = self
+            .fragment_map_store_overrides
+            .get(&(SemanticFragmentOwnerLocus(owner), locus))
+        else {
+            return Ok(None);
+        };
+        self.nested_stores
+            .get(*index)
+            .map(|edge| Some(edge.store()))
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
     pub(super) fn semantic_plan(&self) -> &Arc<PersistentSemanticPlan> {
@@ -17489,7 +17503,9 @@ impl PersistentMapStore {
                     has_more,
                 })
             }
-            PersistentMapOrderLineage::HamtDynamic => self.physical_hamt_snapshot_borrowed_entry(checkpoint, direction),
+            PersistentMapOrderLineage::HamtDynamic => {
+                self.physical_hamt_snapshot_borrowed_entry(checkpoint, direction)
+            }
         }
     }
 
@@ -17502,100 +17518,93 @@ impl PersistentMapStore {
     ) -> Result<PersistentMapSnapshotBorrowedSelection<'_>, PersistentMapRejection> {
         let end = self.len();
 
-                enum Cursor<K, V> {
-                    Initial(OtpHamtCursor<K, V>),
-                    Resumed(crate::otp_hamt::OtpHamtResumedCursor<K, V>),
+        enum Cursor<K, V> {
+            Initial(OtpHamtCursor<K, V>),
+            Resumed(crate::otp_hamt::OtpHamtResumedCursor<K, V>),
+        }
+        impl<K, V> Cursor<K, V> {
+            fn current(&self) -> Option<&OtpHamtEntry<K, V>> {
+                match self {
+                    Self::Initial(cursor) => cursor.current(),
+                    Self::Resumed(cursor) => cursor.current(),
                 }
-                impl<K, V> Cursor<K, V> {
-                    fn current(&self) -> Option<&OtpHamtEntry<K, V>> {
-                        match self {
-                            Self::Initial(cursor) => cursor.current(),
-                            Self::Resumed(cursor) => cursor.current(),
-                        }
-                    }
+            }
 
-                    fn advance(&mut self) -> Result<bool, PersistentMapRejection> {
-                        match self {
-                            Self::Initial(cursor) => cursor.advance().map_err(map_cursor_error),
-                            Self::Resumed(cursor) => {
-                                cursor.advance().map_err(map_snapshot_resume_error)
-                            }
-                        }
-                    }
-
-                    fn checkpoint(&self) -> Option<OtpHamtCursorCheckpoint> {
-                        match self {
-                            Self::Initial(cursor) => cursor.checkpoint(),
-                            Self::Resumed(cursor) => cursor.checkpoint(),
-                        }
-                    }
+            fn advance(&mut self) -> Result<bool, PersistentMapRejection> {
+                match self {
+                    Self::Initial(cursor) => cursor.advance().map_err(map_cursor_error),
+                    Self::Resumed(cursor) => cursor.advance().map_err(map_snapshot_resume_error),
                 }
+            }
 
-                let mut cursor = match checkpoint {
-                    PersistentMapSnapshotCheckpoint::Initial => Cursor::Initial(
-                        match direction {
-                            PersistentMapSnapshotDirection::Forward => self.map.cursor(),
-                            PersistentMapSnapshotDirection::Reverse => self.map.cursor_rev(),
-                        }
-                        .map_err(map_cursor_error)?,
-                    ),
-                    PersistentMapSnapshotCheckpoint::Hamt(checkpoint) => Cursor::Resumed(
-                        self.map
-                            .cursor_from_checkpoint(checkpoint)
-                            .map_err(map_snapshot_resume_error)?,
-                    ),
-                    PersistentMapSnapshotCheckpoint::Complete { expected_len }
-                        if expected_len == end =>
-                    {
-                        return Ok(PersistentMapSnapshotBorrowedSelection::End { end });
-                    }
-                    PersistentMapSnapshotCheckpoint::Flat { .. }
-                    | PersistentMapSnapshotCheckpoint::Complete { .. } => {
-                        return Err(PersistentMapRejection::InvalidHamtInvariant {
-                            message: "HAMT snapshot checkpoint does not match the Store",
-                        });
-                    }
-                };
-                if cursor.current().is_none() {
-                    return if end == 0
-                        && matches!(checkpoint, PersistentMapSnapshotCheckpoint::Initial)
-                    {
-                        Ok(PersistentMapSnapshotBorrowedSelection::End { end })
-                    } else {
-                        Err(PersistentMapRejection::InvalidHamtInvariant {
-                            message: "HAMT snapshot checkpoint has no current entry",
-                        })
-                    };
+            fn checkpoint(&self) -> Option<OtpHamtCursorCheckpoint> {
+                match self {
+                    Self::Initial(cursor) => cursor.checkpoint(),
+                    Self::Resumed(cursor) => cursor.checkpoint(),
                 }
-                let current =
-                    cursor
-                        .checkpoint()
-                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
-                            message: "HAMT snapshot current entry has no checkpoint",
-                        })?;
-                let has_more = cursor.advance()?;
-                let next_checkpoint = if has_more {
-                    PersistentMapSnapshotCheckpoint::Hamt(cursor.checkpoint().ok_or(
-                        PersistentMapRejection::InvalidHamtInvariant {
-                            message: "advanced HAMT snapshot has no checkpoint",
-                        },
-                    )?)
-                } else {
-                    PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
-                };
-                let entry = self
-                    .map
-                    .entry_from_checkpoint(current)
-                    .map_err(map_snapshot_resume_error)?;
-                Ok(PersistentMapSnapshotBorrowedSelection::Selected {
-                    hash: entry.hash(),
-                    key: entry.key(),
-                    value: entry.value(),
-                    checkpoint: PersistentMapSnapshotCheckpoint::Hamt(current),
-                    next_checkpoint,
-                    has_more,
+            }
+        }
+
+        let mut cursor = match checkpoint {
+            PersistentMapSnapshotCheckpoint::Initial => Cursor::Initial(
+                match direction {
+                    PersistentMapSnapshotDirection::Forward => self.map.cursor(),
+                    PersistentMapSnapshotDirection::Reverse => self.map.cursor_rev(),
+                }
+                .map_err(map_cursor_error)?,
+            ),
+            PersistentMapSnapshotCheckpoint::Hamt(checkpoint) => Cursor::Resumed(
+                self.map
+                    .cursor_from_checkpoint(checkpoint)
+                    .map_err(map_snapshot_resume_error)?,
+            ),
+            PersistentMapSnapshotCheckpoint::Complete { expected_len } if expected_len == end => {
+                return Ok(PersistentMapSnapshotBorrowedSelection::End { end });
+            }
+            PersistentMapSnapshotCheckpoint::Flat { .. }
+            | PersistentMapSnapshotCheckpoint::Complete { .. } => {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "HAMT snapshot checkpoint does not match the Store",
+                });
+            }
+        };
+        if cursor.current().is_none() {
+            return if end == 0 && matches!(checkpoint, PersistentMapSnapshotCheckpoint::Initial) {
+                Ok(PersistentMapSnapshotBorrowedSelection::End { end })
+            } else {
+                Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "HAMT snapshot checkpoint has no current entry",
                 })
-                }
+            };
+        }
+        let current = cursor
+            .checkpoint()
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "HAMT snapshot current entry has no checkpoint",
+            })?;
+        let has_more = cursor.advance()?;
+        let next_checkpoint = if has_more {
+            PersistentMapSnapshotCheckpoint::Hamt(cursor.checkpoint().ok_or(
+                PersistentMapRejection::InvalidHamtInvariant {
+                    message: "advanced HAMT snapshot has no checkpoint",
+                },
+            )?)
+        } else {
+            PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
+        };
+        let entry = self
+            .map
+            .entry_from_checkpoint(current)
+            .map_err(map_snapshot_resume_error)?;
+        Ok(PersistentMapSnapshotBorrowedSelection::Selected {
+            hash: entry.hash(),
+            key: entry.key(),
+            value: entry.value(),
+            checkpoint: PersistentMapSnapshotCheckpoint::Hamt(current),
+            next_checkpoint,
+            has_more,
+        })
+    }
 
     pub(super) fn borrowed_entries(
         &self,

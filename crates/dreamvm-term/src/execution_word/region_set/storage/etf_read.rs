@@ -168,7 +168,12 @@ fn capture_store_entry(
         .try_reserve_exact(original.len().checked_add(1).ok_or_else(invalid)?)
         .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
     route.extend_from_slice(original);
-    route.push(StoreStep { map, entry, value, physical });
+    route.push(StoreStep {
+        map,
+        entry,
+        value,
+        physical,
+    });
     Ok(RegionSetEtfEncodeValue {
         place: EncodePlace::Persistent {
             anchor,
@@ -192,7 +197,10 @@ pub struct RegionSetEtfEncodeMapCursor {
 #[derive(Clone, Copy)]
 enum MapPhase {
     Store(PersistentMapSnapshotCheckpoint),
-    Hamt { store: PersistentMapSnapshotCheckpoint, origin: OriginProgress },
+    Hamt {
+        store: PersistentMapSnapshotCheckpoint,
+        origin: OriginProgress,
+    },
     Indexed(usize),
     Complete,
 }
@@ -236,9 +244,14 @@ fn store_next(
         return Err(invalid());
     };
     match store
-        .representation_snapshot_borrowed_entry(checkpoint, if store.len() > 32 {
-            PersistentMapSnapshotDirection::Reverse
-        } else { PersistentMapSnapshotDirection::Forward })
+        .representation_snapshot_borrowed_entry(
+            checkpoint,
+            if store.len() > 32 {
+                PersistentMapSnapshotDirection::Reverse
+            } else {
+                PersistentMapSnapshotDirection::Forward
+            },
+        )
         .map_err(|_| invalid())?
     {
         PersistentMapSnapshotBorrowedSelection::End { .. } => Ok(None),
@@ -269,10 +282,15 @@ fn resident_hamt_next(
     descriptor: &HamtDescriptor,
     parent: &RegionSetEtfEncodeValue,
     cursor: &mut RegionSetEtfEncodeMapCursor,
-) -> Result<Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>, RegionSetTermProjectionRejection> {
+) -> Result<
+    Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>,
+    RegionSetTermProjectionRejection,
+> {
     let (store, origin) = match cursor.phase {
-        MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) =>
-            (PersistentMapSnapshotCheckpoint::Initial, OriginProgress::Initial),
+        MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => (
+            PersistentMapSnapshotCheckpoint::Initial,
+            OriginProgress::Initial,
+        ),
         MapPhase::Hamt { store, origin } => (store, origin),
         MapPhase::Complete => return Ok(None),
         _ => return Err(invalid()),
@@ -280,9 +298,10 @@ fn resident_hamt_next(
     // The two original providers have disjoint keys and already carry the
     // same canonical HAMT routes. Merge their reverse DFS heads; never sort
     // the complete map or rehash a key to manufacture an iteration order.
-    let base = descriptor.store.physical_hamt_snapshot_borrowed_entry(
-        store, PersistentMapSnapshotDirection::Reverse,
-    ).map_err(|_| invalid())?;
+    let base = descriptor
+        .store
+        .physical_hamt_snapshot_borrowed_entry(store, PersistentMapSnapshotDirection::Reverse)
+        .map_err(|_| invalid())?;
     let overlay = match origin {
         OriginProgress::Complete => None,
         OriginProgress::Initial => {
@@ -291,25 +310,40 @@ fn resident_hamt_next(
                 let selected = (*entry.key(), *entry.value(), entry.hash());
                 let next = if scan.advance().map_err(|_| invalid())? {
                     OriginProgress::At(scan.checkpoint().ok_or_else(invalid)?)
-                } else { OriginProgress::Complete };
+                } else {
+                    OriginProgress::Complete
+                };
                 Some((selected, next))
-            } else { None }
+            } else {
+                None
+            }
         }
         OriginProgress::At(checkpoint) => {
-            let mut scan = descriptor.origins.map.cursor_from_checkpoint(checkpoint).map_err(|_| invalid())?;
+            let mut scan = descriptor
+                .origins
+                .map
+                .cursor_from_checkpoint(checkpoint)
+                .map_err(|_| invalid())?;
             let entry = scan.current().ok_or_else(invalid)?;
             let selected = (*entry.key(), *entry.value(), entry.hash());
             let next = if scan.advance().map_err(|_| invalid())? {
                 OriginProgress::At(scan.checkpoint().ok_or_else(invalid)?)
-            } else { OriginProgress::Complete };
+            } else {
+                OriginProgress::Complete
+            };
             Some((selected, next))
         }
     };
     let role_word = |token, role| {
-        let qualified = term.source.ok_or_else(invalid)?
+        let qualified = term
+            .source
+            .ok_or_else(invalid)?
             .qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
             .map_err(|_| invalid())?;
-        qualified.descriptor.child(qualified.offset).ok_or_else(invalid)
+        qualified
+            .descriptor
+            .child(qualified.offset)
+            .ok_or_else(invalid)
     };
     let take_base = match (&base, &overlay) {
         (PersistentMapSnapshotBorrowedSelection::End { .. }, None) => {
@@ -318,31 +352,58 @@ fn resident_hamt_next(
         }
         (PersistentMapSnapshotBorrowedSelection::End { .. }, Some(_)) => false,
         (_, None) => true,
-        (PersistentMapSnapshotBorrowedSelection::Selected { hash, checkpoint, .. }, Some(((key, _, other_hash), _))) => {
+        (
+            PersistentMapSnapshotBorrowedSelection::Selected {
+                hash, checkpoint, ..
+            },
+            Some(((key, _, other_hash), _)),
+        ) => {
             let order = crate::otp_hamt::nibble_reversed_route(*hash)
                 .cmp(&crate::otp_hamt::nibble_reversed_route(*other_hash));
             if order == Ordering::Equal {
                 let left = capture_store_entry(parent, None, *checkpoint, false, true)?;
-                let right = RegionSetEtfEncodeValue::resident(role_word(*key, ResidentMapOriginRole::Key)?);
+                let right =
+                    RegionSetEtfEncodeValue::resident(role_word(*key, ResidentMapOriginRole::Key)?);
                 reader.etf_encode_compare(&left, &right)? == Ordering::Greater
-            } else { order == Ordering::Greater }
+            } else {
+                order == Ordering::Greater
+            }
         }
     };
     if take_base {
-        let PersistentMapSnapshotBorrowedSelection::Selected { checkpoint, next_checkpoint, .. } = base else { return Err(invalid()); };
-        let pair = (capture_store_entry(parent, None, checkpoint, false, true)?,
-            capture_store_entry(parent, None, checkpoint, true, true)?);
+        let PersistentMapSnapshotBorrowedSelection::Selected {
+            checkpoint,
+            next_checkpoint,
+            ..
+        } = base
+        else {
+            return Err(invalid());
+        };
+        let pair = (
+            capture_store_entry(parent, None, checkpoint, false, true)?,
+            capture_store_entry(parent, None, checkpoint, true, true)?,
+        );
         if let PersistentMapSnapshotCheckpoint::Hamt(current) = checkpoint {
-            cursor.entered_internal_bitmaps = current.new_internal_bitmap_containers(cursor.previous).map_err(|_| invalid())?;
+            cursor.entered_internal_bitmaps = current
+                .new_internal_bitmap_containers(cursor.previous)
+                .map_err(|_| invalid())?;
             cursor.previous = Some(current);
         }
-        cursor.phase = MapPhase::Hamt { store: next_checkpoint, origin };
+        cursor.phase = MapPhase::Hamt {
+            store: next_checkpoint,
+            origin,
+        };
         Ok(Some(pair))
     } else {
         let ((key, value, _), next) = overlay.ok_or_else(invalid)?;
-        let pair = (RegionSetEtfEncodeValue::resident(role_word(key, ResidentMapOriginRole::Key)?),
-            RegionSetEtfEncodeValue::resident(role_word(value, ResidentMapOriginRole::Value)?));
-        cursor.phase = MapPhase::Hamt { store, origin: next };
+        let pair = (
+            RegionSetEtfEncodeValue::resident(role_word(key, ResidentMapOriginRole::Key)?),
+            RegionSetEtfEncodeValue::resident(role_word(value, ResidentMapOriginRole::Value)?),
+        );
+        cursor.phase = MapPhase::Hamt {
+            store,
+            origin: next,
+        };
         Ok(Some(pair))
     }
 }
@@ -459,12 +520,17 @@ fn select_root(
     step: StoreStep,
 ) -> Result<&PersistentRoot, RegionSetTermProjectionRejection> {
     let selected = if step.physical {
-        store.physical_hamt_snapshot_borrowed_entry(step.entry, PersistentMapSnapshotDirection::Reverse)
+        store.physical_hamt_snapshot_borrowed_entry(
+            step.entry,
+            PersistentMapSnapshotDirection::Reverse,
+        )
     } else {
-        store.representation_snapshot_borrowed_entry(step.entry, PersistentMapSnapshotDirection::Forward)
+        store.representation_snapshot_borrowed_entry(
+            step.entry,
+            PersistentMapSnapshotDirection::Forward,
+        )
     };
-    match selected.map_err(|_| invalid())?
-    {
+    match selected.map_err(|_| invalid())? {
         PersistentMapSnapshotBorrowedSelection::Selected { key, value, .. } => {
             Ok(if step.value { value } else { key })
         }
@@ -478,7 +544,10 @@ fn nested_store<'a>(
     forest: Option<&'a crate::execution_word::persistent_map_store::PersistentSemanticForest>,
 ) -> Result<&'a PersistentMapStore, RegionSetTermProjectionRejection> {
     if let (Some(map), Some(forest)) = (map, forest) {
-        if let Some(store) = forest.borrowed_fragment_map_store(root, map).map_err(|_| invalid())? {
+        if let Some(store) = forest
+            .borrowed_fragment_map_store(root, map)
+            .map_err(|_| invalid())?
+        {
             return Ok(store);
         }
     }
@@ -1246,9 +1315,14 @@ impl RegionSetTermReadLoan<'_> {
                     }
                     SocketPersistentObject::Fragment { root, resolved } => {
                         if let Some(forest) = source.forest {
-                            if let Some(store) = forest.borrowed_fragment_map_store(root, resolved).map_err(|_| invalid())? {
+                            if let Some(store) = forest
+                                .borrowed_fragment_map_store(root, resolved)
+                                .map_err(|_| invalid())?
+                            {
                                 let pair = store_next(value, store, Some(resolved), cursor)?;
-                                if pair.is_none() { cursor.phase = MapPhase::Complete; }
+                                if pair.is_none() {
+                                    cursor.phase = MapPhase::Complete;
+                                }
                                 return Ok(pair);
                             }
                         }
