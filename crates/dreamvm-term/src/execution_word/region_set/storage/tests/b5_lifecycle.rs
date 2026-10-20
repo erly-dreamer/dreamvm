@@ -6378,25 +6378,49 @@ fn collection_young_floor_preserves_live_capacity_and_releases_dead_highwater() 
         (true, RegionSetCollectionKind::Minor, 256),
         (true, RegionSetCollectionKind::Hibernate, 2),
     ] {
-        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
-            young: direct_input_with_capacity(2, 256, DirectStartShape::Cons),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]), hamt_descriptors: Box::new([]),
-            descriptor_capacity: 0,
-        }).unwrap();
-        let mut roots = if live {
-            vec![owner.direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons).unwrap()]
-        } else { Vec::new() };
-        let mut selected = None;
-        owner.compact_stopped_roots_with_retained_admission(
-            &domain.lease, kind, &mut roots, None, |facts| {
-                selected = Some(facts);
-                RegionSetCollectionLayoutAdmission { allow: true, young_capacity_floor: 7 }
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 256, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
             },
-        ).unwrap().unwrap();
+        )
+        .unwrap();
+        let mut roots = if live {
+            vec![
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+                    .unwrap(),
+            ]
+        } else {
+            Vec::new()
+        };
+        let mut selected = None;
+        owner
+            .compact_stopped_roots_with_retained_admission(
+                &domain.lease,
+                kind,
+                &mut roots,
+                None,
+                |facts| {
+                    selected = Some(facts);
+                    RegionSetCollectionLayoutAdmission {
+                        allow: true,
+                        young_capacity_floor: 7,
+                    }
+                },
+            )
+            .unwrap()
+            .unwrap();
         let source = LiveB5Source::open(&owner).unwrap();
         assert_eq!(source.descriptor.young_capacity, expected_capacity);
-        assert_eq!(selected.unwrap().destination_young_words, source.descriptor.young_len);
+        assert_eq!(
+            selected.unwrap().destination_young_words,
+            source.descriptor.young_len
+        );
         if !live {
             assert_eq!(source.unused_record_reserve().unwrap(), 0);
         }
@@ -6410,18 +6434,35 @@ fn empty_deferred_collection_retains_positive_floor_without_early_publication() 
     let before = owner_projection_state(&owner);
     let mut roots = [];
     reset_test_lifecycle();
-    let deferred = owner.compact_stopped_roots_with_retained_admission(
-        &domain.lease, RegionSetCollectionKind::Full, &mut roots, None,
-        |facts| {
-            assert_eq!(facts.destination_young_words, 0);
-            RegionSetCollectionLayoutAdmission { allow: false, young_capacity_floor: 31 }
-        },
-    ).unwrap().unwrap_err();
+    let deferred = owner
+        .compact_stopped_roots_with_retained_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            None,
+            |facts| {
+                assert_eq!(facts.destination_young_words, 0);
+                RegionSetCollectionLayoutAdmission {
+                    allow: false,
+                    young_capacity_floor: 31,
+                }
+            },
+        )
+        .unwrap()
+        .unwrap_err();
     assert_eq!(owner_projection_state(&owner), before);
     assert_eq!(test_lifecycle().allocation_attempts, 0);
     assert!(deferred.trace.is_none());
-    owner.resume_deferred_collection(&domain.lease, &mut roots, deferred).unwrap();
-    assert_eq!(LiveB5Source::open(&owner).unwrap().descriptor.young_capacity, 31);
+    owner
+        .resume_deferred_collection(&domain.lease, &mut roots, deferred)
+        .unwrap();
+    assert_eq!(
+        LiveB5Source::open(&owner)
+            .unwrap()
+            .descriptor
+            .young_capacity,
+        31
+    );
     assert_eq!(test_lifecycle().relocation_commits, 1);
 }
 
@@ -6429,16 +6470,32 @@ fn empty_deferred_collection_retains_positive_floor_without_early_publication() 
 fn collection_young_floor_faults_preserve_source_and_roots() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
-    let roots = [owner.direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed).unwrap()];
+    let roots = [owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap()];
     let before = owner_projection_state(&owner);
-    for fault in [RelocationFaultPoint::BeforeAllocation, RelocationFaultPoint::BeforeCandidateValidation] {
+    for fault in [
+        RelocationFaultPoint::BeforeAllocation,
+        RelocationFaultPoint::BeforeCandidateValidation,
+    ] {
         let prepared = owner.prepare_stopped_collection_with_admission(
-            Some(&domain.lease), &roots, B5CollectionMode::Full, None,
+            Some(&domain.lease),
+            &roots,
+            B5CollectionMode::Full,
+            None,
             &RelocationFaultSelector::selected(fault),
-            |_| RegionSetCollectionLayoutAdmission { allow: true, young_capacity_floor: 1024 },
+            |_| RegionSetCollectionLayoutAdmission {
+                allow: true,
+                young_capacity_floor: 1024,
+            },
         );
         assert!(prepared.is_err());
         assert_eq!(owner_projection_state(&owner), before);
-        assert_eq!(roots[0], owner.direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed).unwrap());
+        assert_eq!(
+            roots[0],
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap()
+        );
     }
 }

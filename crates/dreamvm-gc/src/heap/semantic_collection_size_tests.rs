@@ -1064,31 +1064,43 @@ fn collection_prepares_physical_tail_for_its_selected_semantic_reservation() {
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let item = builder.small(7)?;
         let mut list = builder.nil()?;
-        for _ in 0..64 { list = builder.cons(item, list)?; }
+        for _ in 0..64 {
+            list = builder.cons(item, list)?;
+        }
         builder.select_result(list)
-    }).unwrap();
+    })
+    .unwrap();
     let mut root = build(&mut heap, &lease, plan);
     let commit = heap.with_term_scope(|mut scope| {
-        scope.collect_with_region_root_inventory_and_max_heap_semantics(
-            &lease, RegionSetCollectionKind::Full, INITIAL_HEAP_SIZE,
-            ProcessRegionCollectionCapacity::new(0, 1000, 1000),
-            |admission| {
-                admission.admit(root).unwrap();
-                let mut roots = Rootset::with_capacity(1);
-                roots.push(&mut root);
-                Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none(), None))
-            },
-        ).unwrap()
+        scope
+            .collect_with_region_root_inventory_and_max_heap_semantics(
+                &lease,
+                RegionSetCollectionKind::Full,
+                INITIAL_HEAP_SIZE,
+                ProcessRegionCollectionCapacity::new(0, 1000, 1000),
+                |admission| {
+                    admission.admit(root).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut root);
+                    Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none(), None))
+                },
+            )
+            .unwrap()
     });
     assert_eq!(commit.stats.young_kept, 128);
     assert_eq!(heap.observation().minor_gcs, 0);
     let semantic_limit = heap.observation().young_limit;
     assert!(semantic_limit >= 1128);
     heap.with_term_scope(|mut scope| {
-        let fields = [ExecutionWord::small(1).unwrap(), ExecutionWord::small(2).unwrap()];
+        let fields = [
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+        ];
         for _ in 0..300 {
-            assert!(scope.try_put_tuple(&fields).unwrap().is_some(),
-                "the selected reservation fits the original nonmoving tuple tail");
+            assert!(
+                scope.try_put_tuple(&fields).unwrap().is_some(),
+                "the selected reservation fits the original nonmoving tuple tail"
+            );
         }
     });
     assert_eq!(heap.observation().young_limit, semantic_limit);
@@ -1102,30 +1114,56 @@ fn empty_admitted_collection_publishes_selected_limits_only_after_resume() {
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let before = heap.observation();
     let request = ProcessRegionCollectionRequest {
-        kind: RegionSetCollectionKind::Full, min_heap_size: INITIAL_HEAP_SIZE,
+        kind: RegionSetCollectionKind::Full,
+        min_heap_size: INITIAL_HEAP_SIZE,
         capacity: ProcessRegionCollectionCapacity::new(0, 1000, 1000),
         max_heap: ProcessRegionMaxHeapPolicy {
-            limit: Some(1), kill: false, include_shared_binaries: false,
-            off_heap_mailbox: false, check_minor_before_full: false,
+            limit: Some(1),
+            kill: false,
+            include_shared_binaries: false,
+            off_heap_mailbox: false,
+            check_minor_before_full: false,
         },
     };
     let mut roots = Rootset::with_capacity(0);
-    let outcome = heap.parts().collect_region_set_roots_admitted(
-        &lease, ProcessRegionCollectionAdmission::Prepare(request), &mut roots,
-        ProcessRegionPostCollection::none(), None, None,
-    ).unwrap();
+    let outcome = heap
+        .parts()
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Prepare(request),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
     let ProcessRegionCollectionOutcome::Deferred(deferred) = outcome else {
         panic!("the original max event defers empty collection before allocation");
     };
     assert_eq!(heap.observation(), before);
-    let outcome = heap.parts().collect_region_set_roots_admitted(
-        &lease, ProcessRegionCollectionAdmission::Resume(deferred), &mut roots,
-        ProcessRegionPostCollection::none(), None, None,
-    ).unwrap();
-    assert!(matches!(outcome, ProcessRegionCollectionOutcome::Completed(_)));
+    let outcome = heap
+        .parts()
+        .collect_region_set_roots_admitted(
+            &lease,
+            ProcessRegionCollectionAdmission::Resume(deferred),
+            &mut roots,
+            ProcessRegionPostCollection::none(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ProcessRegionCollectionOutcome::Completed(_)
+    ));
     assert!(heap.observation().young_limit >= 1000);
     heap.with_term_scope(|mut scope| {
-        let fields = [ExecutionWord::small(1).unwrap(), ExecutionWord::small(2).unwrap()];
-        for _ in 0..300 { assert!(scope.try_put_tuple(&fields).unwrap().is_some()); }
+        let fields = [
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+        ];
+        for _ in 0..300 {
+            assert!(scope.try_put_tuple(&fields).unwrap().is_some());
+        }
     });
 }

@@ -2331,7 +2331,10 @@ pub struct RegionSetCollectionLayoutAdmission {
 }
 impl From<bool> for RegionSetCollectionLayoutAdmission {
     fn from(allow: bool) -> Self {
-        Self { allow, young_capacity_floor: 0 }
+        Self {
+            allow,
+            young_capacity_floor: 0,
+        }
     }
 }
 
@@ -10651,9 +10654,10 @@ impl RegionSetOwner {
         excluded: Option<RegionSetCollectionRootRange>,
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
     ) -> Result<Option<RegionSetCollectionCommit>, RegionSetCollectionRejection> {
-        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded,
-            |facts| admit(facts.excluded).into())
-            .map(Result::ok)
+        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded, |facts| {
+            admit(facts.excluded).into()
+        })
+        .map(Result::ok)
     }
 
     /// Retain the original trace on admission refusal so the same collection
@@ -10834,18 +10838,29 @@ impl RegionSetOwner {
                 ));
             }
             if deferred.young_capacity_floor != 0
-                && matches!(deferred.kind, RegionSetCollectionKind::Minor | RegionSetCollectionKind::Full)
+                && matches!(
+                    deferred.kind,
+                    RegionSetCollectionKind::Minor | RegionSetCollectionKind::Full
+                )
             {
                 match self.prepare_stopped_collection_with_admission(
-                    Some(lease), roots, deferred.kind.into(), None,
+                    Some(lease),
+                    roots,
+                    deferred.kind.into(),
+                    None,
                     &RelocationFaultSelector::default(),
                     |_| RegionSetCollectionLayoutAdmission {
-                        allow: true, young_capacity_floor: deferred.young_capacity_floor,
+                        allow: true,
+                        young_capacity_floor: deferred.young_capacity_floor,
                     },
                 ) {
                     Ok(PreparedB5CollectionAttempt::Ready(prepared)) => Some(prepared),
-                    Ok(PreparedB5CollectionAttempt::Deferred(_, _)) => unreachable!("the original empty collection is admitted"),
-                    Err(error) => return Err((deferred, map_production_collection_rejection(error))),
+                    Ok(PreparedB5CollectionAttempt::Deferred(_, _)) => {
+                        unreachable!("the original empty collection is admitted")
+                    }
+                    Err(error) => {
+                        return Err((deferred, map_production_collection_rejection(error)));
+                    }
                 }
             } else {
                 None

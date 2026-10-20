@@ -57,30 +57,58 @@ fn select_collection_limits(
     facts: dreamvm_term::RegionSetCollectionMarkedFacts,
 ) -> SelectedCollectionLimits {
     let excluded = facts.excluded;
-    let young_before = before.words.young_words.checked_sub(excluded.young_heap_words_before)
+    let young_before = before
+        .words
+        .young_words
+        .checked_sub(excluded.young_heap_words_before)
         .expect("exclusive young roots are a subset of the original heap");
-    let old_before = before.words.old_words.checked_sub(excluded.old_heap_words_before)
+    let old_before = before
+        .words
+        .old_words
+        .checked_sub(excluded.old_heap_words_before)
         .expect("exclusive old roots are a subset of the original heap");
-    let young_after = facts.heap_words_after.young_words.checked_sub(excluded.young_heap_words_after)
+    let young_after = facts
+        .heap_words_after
+        .young_words
+        .checked_sub(excluded.young_heap_words_after)
         .expect("exclusive young roots are a subset of the marked heap");
-    let old_after = facts.heap_words_after.old_words.checked_sub(excluded.old_heap_words_after)
+    let old_after = facts
+        .heap_words_after
+        .old_words
+        .checked_sub(excluded.old_heap_words_after)
         .expect("exclusive old roots are a subset of the marked heap");
     let request = before.request;
-    let mut limits = SelectedCollectionLimits { young: policy.young_limit, old: policy.old_limit };
+    let mut limits = SelectedCollectionLimits {
+        young: policy.young_limit,
+        old: policy.old_limit,
+    };
     match request.kind {
         RegionSetCollectionKind::Minor => size_limits_after_minor(
-            young_before, &mut limits.young, &mut limits.old, young_after,
-            old_before, old_after,
-            before.words.young_survivor_words.saturating_sub(excluded.young_survivor_words_before),
-            request.min_heap_size, request.capacity,
+            young_before,
+            &mut limits.young,
+            &mut limits.old,
+            young_after,
+            old_before,
+            old_after,
+            before
+                .words
+                .young_survivor_words
+                .saturating_sub(excluded.young_survivor_words_before),
+            request.min_heap_size,
+            request.capacity,
         ),
         RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
             limits.old = 0;
             limits.young = if request.kind == RegionSetCollectionKind::Hibernate {
                 hibernate_region_set_young_limit(young_after)
             } else {
-                full_collection_young_limit(young_before, old_before, young_after,
-                    request.min_heap_size, request.capacity)
+                full_collection_young_limit(
+                    young_before,
+                    old_before,
+                    young_after,
+                    request.min_heap_size,
+                    request.capacity,
+                )
             };
         }
     }
@@ -100,10 +128,14 @@ impl SelectedCollectionLimits {
         if kind == RegionSetCollectionKind::Hibernate {
             return 0;
         }
-        let semantic_after = facts.heap_words_after.young_words
+        let semantic_after = facts
+            .heap_words_after
+            .young_words
             .checked_sub(facts.excluded.young_heap_words_after)
             .expect("exclusive young roots are a subset of the marked heap");
-        facts.destination_young_words.saturating_add(self.young.saturating_sub(semantic_after))
+        facts
+            .destination_young_words
+            .saturating_add(self.young.saturating_sub(semantic_after))
     }
 }
 
@@ -1549,24 +1581,40 @@ impl HeapParts<'_> {
         let policy = &*self.policy;
         let before = ProcessRegionCollectionBefore {
             request: ProcessRegionCollectionRequest {
-                kind, min_heap_size, capacity,
+                kind,
+                min_heap_size,
+                capacity,
                 max_heap: ProcessRegionMaxHeapPolicy {
-                    limit: None, kill: false, include_shared_binaries: false,
-                    off_heap_mailbox: false, check_minor_before_full: false,
+                    limit: None,
+                    kill: false,
+                    include_shared_binaries: false,
+                    off_heap_mailbox: false,
+                    check_minor_before_full: false,
                 },
             },
-            observation: before_observation, words: heap_before, excluded_roots, started,
+            observation: before_observation,
+            words: heap_before,
+            excluded_roots,
+            started,
         };
         let mut selected_limits = None;
-        let commit = self.region_set.compact_stopped_roots_with_retained_admission(
-            lease, kind, &mut words, excluded_roots, |facts| {
-                let limits = select_collection_limits(policy, before, facts);
-                selected_limits = Some(limits);
-                dreamvm_term::RegionSetCollectionLayoutAdmission {
-                    allow: true, young_capacity_floor: limits.physical_young_floor(kind, facts),
-                }
-            },
-        )?.expect("unconditional original collection admission cannot defer");
+        let commit = self
+            .region_set
+            .compact_stopped_roots_with_retained_admission(
+                lease,
+                kind,
+                &mut words,
+                excluded_roots,
+                |facts| {
+                    let limits = select_collection_limits(policy, before, facts);
+                    selected_limits = Some(limits);
+                    dreamvm_term::RegionSetCollectionLayoutAdmission {
+                        allow: true,
+                        young_capacity_floor: limits.physical_young_floor(kind, facts),
+                    }
+                },
+            )?
+            .expect("unconditional original collection admission cannot defer");
         let limits = selected_limits.expect("the original marks select collection geometry once");
         self.finish_region_set_collection(
             lease,
@@ -1655,12 +1703,16 @@ impl HeapParts<'_> {
         self.policy.old_limit = limits.old;
         match kind {
             RegionSetCollectionKind::Minor => {
-                self.policy.binary_vheap_policy = self.policy.binary_vheap_policy
+                self.policy.binary_vheap_policy = self
+                    .policy
+                    .binary_vheap_policy
                     .after_minor(report.young_binary_words, report.promoted_binary_words);
                 self.policy.minor_gc_count = self.policy.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
-                self.policy.binary_vheap_policy = self.policy.binary_vheap_policy
+                self.policy.binary_vheap_policy = self
+                    .policy
+                    .binary_vheap_policy
                     .after_full_sweep(binary_young_before, report.young_binary_words);
                 self.policy.minor_gc_count = 0;
             }
@@ -1806,13 +1858,15 @@ impl HeapParts<'_> {
                             original_excluded = Some(excluded);
                             dreamvm_term::RegionSetCollectionLayoutAdmission {
                                 allow,
-                                young_capacity_floor: limits.physical_young_floor(request.kind, facts),
+                                young_capacity_floor: limits
+                                    .physical_young_floor(request.kind, facts),
                             }
                         },
                     ) {
                     Ok(Ok(commit)) => (
                         commit,
-                        selected_limits.expect("the original marks select collection geometry once"),
+                        selected_limits
+                            .expect("the original marks select collection geometry once"),
                         admission.expect("the original trace selects admission once"),
                     ),
                     Ok(Err(term)) => {
@@ -1820,7 +1874,8 @@ impl HeapParts<'_> {
                             ProcessRegionDeferredCollection {
                                 term,
                                 before,
-                                limits: selected_limits.expect("the deferred marks retain selected geometry"),
+                                limits: selected_limits
+                                    .expect("the deferred marks retain selected geometry"),
                                 admission: admission
                                     .expect("the deferred trace selects admission once"),
                                 stage: if preliminary {
