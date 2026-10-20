@@ -224,7 +224,12 @@ pub fn bif_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    equality(call, args, TermRef::equivalent_equal, false)
+    equality(
+        call,
+        args,
+        |left, right| left.equivalent_equal(right),
+        false,
+    )
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=:=", arity = 2, cost = 1)]
@@ -232,7 +237,7 @@ pub fn bif_exact_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    equality(call, args, TermRef::exact_equal, false)
+    equality(call, args, |left, right| left.exact_equal(right), false)
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "/=", arity = 2, cost = 1)]
@@ -240,7 +245,7 @@ pub fn bif_ne_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    equality(call, args, TermRef::equivalent_equal, true)
+    equality(call, args, |left, right| left.equivalent_equal(right), true)
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=/=", arity = 2, cost = 1)]
@@ -248,7 +253,7 @@ pub fn bif_exact_ne_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    equality(call, args, TermRef::exact_equal, true)
+    equality(call, args, |left, right| left.exact_equal(right), true)
 }
 
 #[dreamvm_bif_macro::bif(
