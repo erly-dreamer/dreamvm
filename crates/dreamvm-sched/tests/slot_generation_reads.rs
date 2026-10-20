@@ -21,6 +21,7 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
     let _entered = runtime.enter();
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
     let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -28,6 +29,7 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
     // scheduler. Keep every spawned actor on this driven owner.
     let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
     let scheduler = &mut schedulers[0];
+    scheduler.init_otp_logger_ets();
     let mut entry_module = None;
     for name in [
         "otp/erlang",
