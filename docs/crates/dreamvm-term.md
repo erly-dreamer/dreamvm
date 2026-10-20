@@ -1654,6 +1654,14 @@ the existing preparation path; arbitrary root maps retain their explicit
 ordinals. The fitting and moving writers consume the same prepared values.
 
 
+Portable-hash traversal collects each resident map's entries into inventoried
+Descendant roles before visiting its children. The collect-to-entry transition
+clears that frame's temporary semantic roots. Earlier frames therefore have no
+semantic-root prefix when a nested or later map requests a placeholder. Tiny
+work slices, collection refresh and seated/detached custody conversion preserve
+the phase and the existing root order; frame, pending-role and checked ordinal
+qualification remain at the original admission boundary.
+
 Each resumable session (lexical workspace, candidate map-update workspace,
 GetMapElements batch, Fragment detach, portable hash) is one generic type over
 seated or detached pin custody, defined in `execution_word/region_set/storage/custody.rs`.

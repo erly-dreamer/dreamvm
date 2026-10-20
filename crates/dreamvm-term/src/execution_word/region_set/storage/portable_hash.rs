@@ -321,16 +321,18 @@ impl RegionSetPortableHashSession {
     }
 
     fn semantic_root_ordinal(&self, frame: usize, role: usize) -> Option<usize> {
-        let preceding = self
-            .maps
-            .get(..frame)?
-            .iter()
-            .try_fold(0usize, |total, map| {
-                total.checked_add(map.semantic_roots.len())
-            })?;
+        let preceding = self.maps.get(..frame)?;
+        // Collect owns semantic roots until it has copied every map entry to
+        // descendants. It clears them before queuing any child traversal, so
+        // every earlier frame is ready and contributes no inventory prefix.
+        // Yield, collection refresh and custody conversion preserve that phase.
+        debug_assert!(
+            preceding
+                .iter()
+                .all(|map| map.ready && map.semantic_roots.is_empty())
+        );
         1usize
             .checked_add(self.descendants.len())?
-            .checked_add(preceding)?
             .checked_add(role.checked_sub(1)?)
     }
 

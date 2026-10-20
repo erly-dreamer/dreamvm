@@ -358,14 +358,14 @@ fn resident_portable_hash_hybrid_survives_collection_and_reuses_snapshot_state()
 }
 
 #[test]
-fn resident_portable_hash_visits_a_shared_nested_hybrid_for_each_occurrence() {
+fn resident_portable_hash_nested_occurrences_keep_root_roles_across_collection_and_transfer() {
     let domain = Domain::new();
     let child_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
     let child_hash = child_base
         .map_update_hash_for_test(&persistent_small(3))
         .unwrap();
     let parent_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
@@ -395,7 +395,78 @@ fn resident_portable_hash_visits_a_shared_nested_hybrid_for_each_occurrence() {
     let mut session = owner
         .start_portable_hash_session(&domain.lease, source, RegionSetPortableHashAlgorithm::Hash2)
         .unwrap();
-    let actual = finish_resident_portable_hash_for_test(&owner, &domain.lease, &mut session);
+    let mut fulfilled_frames = std::collections::BTreeSet::new();
+    let actual = loop {
+        match owner
+            .advance_portable_hash_session(&domain.lease, &mut session, 1)
+            .unwrap()
+        {
+            RegionSetPortableHashProgress::Pending { work_charged } => assert!(work_charged <= 1),
+            RegionSetPortableHashProgress::NeedCapacity { need, .. } => {
+                let roots = session.root_count();
+                assert!(
+                    matches!(owner.advance_portable_hash_session(&domain.lease, &mut session, 1).unwrap(),
+                    RegionSetPortableHashProgress::NeedCapacity { need: repeated, .. } if repeated == need)
+                );
+                assert_eq!(session.root_count(), roots);
+                session.try_reserve_capacity(need).unwrap();
+            }
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot {
+                placeholder_prepared: false,
+                ..
+            } => {}
+            RegionSetPortableHashProgress::NeedResidentSemanticRoot {
+                frame,
+                need,
+                placeholder_prepared: true,
+                ..
+            } => {
+                collect_resident_portable_hash_for_test(&mut owner, &domain.lease, &mut session);
+                let forward = session
+                    .prepare_owner_transfer_storage(&owner, &domain.lease)
+                    .unwrap();
+                let transfer = session.into_prepared_owner_transfer(forward);
+                transfer
+                    .validate_owner_restore(&owner, &domain.lease)
+                    .unwrap();
+                let inverse = transfer
+                    .prepare_owner_restore_storage(&owner, &domain.lease)
+                    .unwrap();
+                session = transfer.into_prepared_owner_restore(inverse);
+
+                // Fulfill through the real complete-inventory ordinals, rather
+                // than the direct frame helper, so a misplaced prefix would
+                // overwrite a live descendant and change the final hash.
+                let admission = session
+                    .prepare_semantic_root_admission(frame, &need)
+                    .unwrap();
+                let mut roots = Vec::with_capacity(session.root_count());
+                session.visit_roots_mut(|root| roots.push(*root));
+                let source = roots[admission.source_ordinal()];
+                owner
+                    .fulfill_map_update_resident_semantic_root(
+                        &domain.lease,
+                        source,
+                        admission.generation(),
+                        0,
+                        admission.need(),
+                        &mut roots[admission.target_ordinal()],
+                    )
+                    .unwrap();
+                let mut roots = roots.into_iter();
+                session.visit_roots_mut(|root| *root = roots.next().unwrap());
+                assert!(roots.next().is_none());
+                session.finish_semantic_root_admission(admission).unwrap();
+                fulfilled_frames.insert(frame);
+            }
+            RegionSetPortableHashProgress::Ready { hash, .. } => break hash,
+        }
+    };
+    assert_eq!(
+        fulfilled_frames.len(),
+        3,
+        "parent and both repeated child occurrences request real roots"
+    );
     assert_eq!(
         session.maps.len(),
         3,
@@ -417,7 +488,11 @@ fn resident_portable_hash_visits_a_shared_nested_hybrid_for_each_occurrence() {
         ],
     );
     assert_eq!(actual, expected);
-    assert_eq!(session.into_source(), source);
+    assert!(
+        owner
+            .with_term_ref(&domain.lease, session.into_source(), |_| ())
+            .is_ok()
+    );
     owner.close();
 }
 
