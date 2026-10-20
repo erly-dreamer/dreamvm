@@ -653,7 +653,6 @@ fn fixed_width_binary_match_handles_leased_unaligned_windows_and_signed_extrema(
                 },
             )
             .unwrap();
-        #[cfg(dreamvm_resident_binary_reader_candidate)]
         assert!(matches!(
             value,
             PreparedResidentBinaryMatchValue::Integer(_)
@@ -1096,7 +1095,6 @@ fn fixed_width_binary_match_reads_preserve_sign_endian_and_cursor_bounds() {
     ] {
         let mut source = unaligned_binary_match_source(&payload, 3);
         let value = source.get_integer(8, flags).unwrap();
-        #[cfg(dreamvm_resident_binary_reader_candidate)]
         assert!(matches!(value, PreparedResidentBinaryMatchValue::Small(_)));
         assert_eq!(match_integer_value(value), NumBigInt::from(expected));
     }
