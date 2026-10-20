@@ -451,7 +451,9 @@ pub(crate) fn try_dispatcher_owner_local_send(
         #[cfg(feature = "test-observability")]
         crate::effect_counters::record_fitting_send_containment_preparation();
     }
-    let containment = retained.as_mut().expect("the dispatcher prepared containment");
+    let containment = retained
+        .as_mut()
+        .expect("the dispatcher prepared containment");
     match commit_owner_local_send_copy(
         context,
         containment,

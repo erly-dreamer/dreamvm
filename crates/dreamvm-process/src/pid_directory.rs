@@ -2384,11 +2384,17 @@ mod tests {
         let (pid, generation, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let before = directory.lifecycle_observation().generation_reads();
         assert_eq!(directory.directory_generation(&pid), Some(generation));
-        assert_eq!(directory.lifecycle_observation().generation_reads(), before + 1);
+        assert_eq!(
+            directory.lifecycle_observation().generation_reads(),
+            before + 1
+        );
         assert!(directory.begin_close(&pid).unwrap().finish());
         let before = directory.lifecycle_observation().generation_reads();
         assert!(directory.directory_generation(&pid).is_none());
-        assert_eq!(directory.lifecycle_observation().generation_reads(), before + 1);
+        assert_eq!(
+            directory.lifecycle_observation().generation_reads(),
+            before + 1
+        );
     }
 
     #[cfg(feature = "test-observability")]

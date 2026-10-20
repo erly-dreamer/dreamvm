@@ -15606,7 +15606,13 @@ mod tests {
                 };
                 close.finish();
                 fixture.store.audit_directory_mirror();
-                assert!(fixture.store.directory.directory_generation(old_pid).is_none());
+                assert!(
+                    fixture
+                        .store
+                        .directory
+                        .directory_generation(old_pid)
+                        .is_none()
+                );
                 for (index, (pid, address)) in live.iter().enumerate() {
                     if index != victim {
                         let mut lease = fixture.store.lease(*address).unwrap();

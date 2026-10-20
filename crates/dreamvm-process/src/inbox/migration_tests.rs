@@ -2686,7 +2686,10 @@ fn resident_claim_observes_remote_first_ingress_install_and_staging() {
     assert!(!claim.has_staged_arrival());
     assert_eq!(directory.directory_generation(&target), Some(generation));
     assert_eq!(route.state(), phase);
-    assert!(matches!(directory.re_resolve_route(&route), crate::PidRouteRelation::Current));
+    assert!(matches!(
+        directory.re_resolve_route(&route),
+        crate::PidRouteRelation::Current
+    ));
     for stage in stages {
         stage.send(()).unwrap();
     }
@@ -2695,7 +2698,10 @@ fn resident_claim_observes_remote_first_ingress_install_and_staging() {
         .into_iter()
         .map(|producer| producer.join().expect("the bounded producer completes"))
         .collect::<Vec<_>>();
-    assert_eq!(published.iter().filter(|(_, wake)| wake.is_some()).count(), 1);
+    assert_eq!(
+        published.iter().filter(|(_, wake)| wake.is_some()).count(),
+        1
+    );
     assert!(claim.has_staged_arrival());
     assert!(route.has_staged_arrival().unwrap());
     assert_eq!(claim.generation(), generation);
@@ -2703,5 +2709,8 @@ fn resident_claim_observes_remote_first_ingress_install_and_staging() {
     assert_eq!(claim.home(), home);
     assert_eq!(directory.directory_generation(&target), Some(generation));
     assert_eq!(route.state(), phase);
-    assert!(matches!(directory.re_resolve_route(&route), crate::PidRouteRelation::Current));
+    assert!(matches!(
+        directory.re_resolve_route(&route),
+        crate::PidRouteRelation::Current
+    ));
 }

@@ -29,16 +29,29 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
     let scheduler = &mut schedulers[0];
     let mut entry_module = None;
     for name in [
-        "otp/erlang", "otp/gen_server", "otp/gen", "otp/proc_lib", "otp/sys",
-        "otp/logger", "otp/logger_config", "otp/logger_backend", "otp/logger_filters",
-        "otp/error_logger", "otp/maps", "otp/lists", "g1_counter", module_name,
+        "otp/erlang",
+        "otp/gen_server",
+        "otp/gen",
+        "otp/proc_lib",
+        "otp/sys",
+        "otp/logger",
+        "otp/logger_config",
+        "otp/logger_backend",
+        "otp/logger_filters",
+        "otp/error_logger",
+        "otp/maps",
+        "otp/lists",
+        "g1_counter",
+        module_name,
     ] {
-        let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
-        let lowered = dreamvm_ir::lower(
-            &parsed,
-            scheduler.arc_environment().bifs.bif_table.as_ref(),
-        ).unwrap();
-        let activated = scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
+        let parsed =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+        let lowered =
+            dreamvm_ir::lower(&parsed, scheduler.arc_environment().bifs.bif_table.as_ref())
+                .unwrap();
+        let activated = scheduler
+            .activate_portable_module(Arc::new(lowered))
+            .unwrap();
         if name == module_name {
             entry_module = Some(activated);
         }
@@ -49,14 +62,23 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
     } else {
         vec![Term::Integer(rounds)]
     };
-    let entry = scheduler.prepare_selected_direct_entry(function, &args).unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &args)
+        .unwrap();
     let before = scheduler.test_generation_reads();
     let pid = scheduler.spawn_activated_module(entry_module.unwrap(), entry, SpawnOpts::default());
     for _ in 0..500_000 {
         match scheduler.run_one() {
             RunResult::Exited(exited, _, value) if exited == pid => {
-                let expected = if module_name == "ring" { rounds / 4 } else { rounds };
-                assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), Term::Integer(expected));
+                let expected = if module_name == "ring" {
+                    rounds / 4
+                } else {
+                    rounds
+                };
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(value).unwrap(),
+                    Term::Integer(expected)
+                );
                 return scheduler.test_generation_reads() - before;
             }
             RunResult::Exception(exited, error) if exited == pid => {
