@@ -744,7 +744,7 @@ fn run_pinned_otp() -> Option<String> {
          L={{literal_marker,maps:from_list([{{I,#{{inner=>I}}}} || I<-lists:seq(0,39)])}}, \
          io:format(\"~0p~n\", [{{comparison_bif_sites:literal_right_exact_guard(L), \
           comparison_bif_sites:literal_left_exact_guard(L), \
-          comparison_bif_sites:literal_right_exact_guard(nil)}}]), halt().",
+          comparison_bif_sites:literal_right_exact_guard([])}}]), halt().",
         fixture_stem.display(),
         site_fixture_stem.display(),
     );
