@@ -317,6 +317,68 @@ mod end_to_end {
         assert_eq!(dream_b.stop_blocking(), ShutdownOutcome::Drained);
     }
 
+    #[derive(Clone, Debug, Decode, Encode, Request)]
+    #[reply((u64, Vec<u64>))]
+    enum FiberEcho {
+        Payload { sequence: u64, words: Vec<u64> },
+    }
+
+    #[test]
+    fn fiber_replies_survive_collection_with_queued_concurrent_calls() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("start caller runtime");
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .tokio_handle(runtime.handle().clone())
+                .thread_ceiling(1),
+        )
+        .expect("start Fiber VM");
+        let process = vm.node().spawn_process_blocking(
+            ProcessSpec::fiber(|fiber| loop {
+                if let Delivery::Call {
+                    msg: FiberEcho::Payload { sequence, words },
+                    from,
+                } = fiber.recv::<FiberEcho>() {
+                    fiber.reply(from, (sequence, words)).expect("publish reply");
+                }
+            }).stack_size(128 * 1024),
+        ).expect("start Fiber echo");
+        let gc_count = || {
+            let (collections, _, _): (u64, u64, u64) = vm.node().eval_blocking(
+                "erlang", "statistics", &[atom("garbage_collection")], CALL_TIMEOUT,
+            ).expect("read collection count");
+            collections
+        };
+        let before = gc_count();
+        runtime.block_on(async {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+            let mut callers = tokio::task::JoinSet::new();
+            for caller in 0_u64..8 {
+                let process = process.clone();
+                let barrier = barrier.clone();
+                callers.spawn(async move {
+                    for round in 0_u64..4 {
+                        let sequence = caller * 4 + round;
+                        let words = vec![sequence; 48];
+                        barrier.wait().await;
+                        let reply = process.call(
+                            FiberEcho::Payload { sequence, words: words.clone() }, CALL_TIMEOUT,
+                        ).await.expect("queued Fiber call completes");
+                        assert_eq!(reply, (sequence, words));
+                    }
+                });
+            }
+            while let Some(result) = callers.join_next().await {
+                result.expect("caller completes");
+            }
+        });
+        assert!(gc_count() > before, "queued request and reply graphs cause collection");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
     // A prelude-defined async process can answer a typed call through its
     // context and be addressed by its registered name.
     #[test]
