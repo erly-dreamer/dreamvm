@@ -8,6 +8,13 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [claim-backed custody and Dispatcher-send batch](runs/custody-and-dispatcher-effects-2026-10-20.md)
+uses 9.1% fewer instructions and 6.0% less child CPU on ring, and 1.9% fewer
+instructions and 4.4% less CPU on gen_server. These matched ordinary CLI runs
+include startup and teardown. They qualify the combined source batch, without
+individual-change attribution, historical recovery or later monitor/demonitor
+evidence. RSS ranges overlap.
+
 The selected [scoped published-source consumers](runs/local-published-opener-2026-10-20.md)
 avoid repeated unrelated cold-directory scans. Extended small-owner tests use
 6% less child CPU for bounded map projection, 12% less for referenced byte size

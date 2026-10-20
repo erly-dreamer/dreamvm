@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Custody and Dispatcher effects, 2026-10-20](custody-and-dispatcher-effects-2026-10-20.md)
+
 - [Scoped published-source opening, 2026-10-20](local-published-opener-2026-10-20.md)
 
 - [Shifted-byte binary copying, 2026-10-20](binary-copy-shifted-2026-10-20.md)
