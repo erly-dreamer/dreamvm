@@ -419,8 +419,7 @@ fn actual_deterministic_flat_sort_debit_matches_pinned_otp() {
         String::from_utf8_lossy(&output.stderr)
     );
     let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
-    let Term::List { elements: rows, .. } = &oracle
-    else {
+    let Term::List { elements: rows, .. } = &oracle else {
         panic!("reduction rows");
     };
     fn integer(term: &Term) -> i64 {
