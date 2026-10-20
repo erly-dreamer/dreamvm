@@ -6,13 +6,22 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_roundtrip/2, encode_reductions/2]).
 
 size(Term) -> erlang:external_size(Term).
 size(Term, Options) -> erlang:external_size(Term, Options).
 encode(Term) -> term_to_binary(Term).
 encode(Term, Options) -> term_to_binary(Term, Options).
-encode_updated(Map, Key, Value, Options) -> term_to_binary(Map#{Key := Value}, Options).
+encode_updated(Map, Key, Value, Options) ->
+    Updated = Map#{Key := Value},
+    Bytes = term_to_binary(Updated, Options),
+    {Bytes, binary_to_term(Bytes) =:= Updated}.
+encode_roundtrip(Term, Options) -> binary_to_term(term_to_binary(Term, Options)) =:= Term.
+encode_reductions(Term, Options) ->
+    {reductions, Before} = process_info(self(), reductions),
+    Bytes = term_to_binary(Term, Options),
+    {reductions, After} = process_info(self(), reductions),
+    {After - Before, Bytes}.
 iovec(Term) -> term_to_iovec(Term).
 iovec(Term, Options) -> term_to_iovec(Term, Options).
 
@@ -287,4 +296,5 @@ encode_nested_literal(Options) ->
 61 => 61,
 62 => 62,
 63 => 63},
-    term_to_binary(Map, Options).
+    Bytes = term_to_binary(Map, Options),
+    {Bytes, binary_to_term(Bytes) =:= Map}.

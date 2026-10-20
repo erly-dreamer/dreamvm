@@ -54,7 +54,6 @@ pub(super) enum Frame {
     },
     MapSort {
         sort: sort::MapSort,
-        charged: bool,
     },
     Map {
         pairs: Vec<(Value, Value)>,
@@ -638,7 +637,6 @@ pub(super) fn advance(
                 } else {
                     frames.push(Frame::MapSort {
                         sort: sort::MapSort::new(pairs)?,
-                        charged: true,
                     });
                 }
             }
@@ -647,10 +645,8 @@ pub(super) fn advance(
 
         Frame::MapSort {
             sort: mut sorting,
-            charged,
         } => {
-            let mut host_units = 256;
-            if sorting.advance(reader, if charged { units } else { &mut host_units })? {
+            if sorting.advance(reader, units)? {
                 frames.push(Frame::Map {
                     pairs: sorting.into_pairs(),
                     next: 0,
@@ -660,13 +656,8 @@ pub(super) fn advance(
             } else {
                 frames.push(Frame::MapSort {
                     sort: sorting,
-                    charged,
                 });
-                Ok(if charged {
-                    SelectedEtfEncodeAdvance::Trapped
-                } else {
-                    SelectedEtfEncodeAdvance::Retained
-                })
+                Ok(SelectedEtfEncodeAdvance::Trapped)
             }
         }
         Frame::Map { pairs, next, value } => {

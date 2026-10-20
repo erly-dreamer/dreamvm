@@ -1076,6 +1076,9 @@ Ordinary map encoding follows flat key-array order or reverse physical HAMT
 traversal. Disjoint resident and retained HAMT providers merge by their
 original routes. The `deterministic` option alone sorts map keys, including
 flat maps, and retains the pinned OTP sort work across real yields.
+Ordinary HAMT bytes follow the current runtime's physical key routes and are
+not a cross-runtime representation guarantee. Use `deterministic` when the
+encoded map representation must be independent of those routes.
 Ordinary nonlocal, uncompressed encoding consumes the lower stage's completed
 version-prefixed buffer directly. The continuation retains that allocation and
 its deferred MagicRef cursor while accounting the same two logical segment

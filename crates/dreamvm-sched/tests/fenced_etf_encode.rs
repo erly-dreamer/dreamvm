@@ -35,7 +35,10 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
     let entry = scheduler
         .prepare_selected_direct_entry(scheduler.atom_table().intern(function).unwrap(), arguments)
         .unwrap();
-    let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+    let options = if function == "encode_reductions" {
+        SpawnOpts { min_heap_size: Some(100_000), ..SpawnOpts::default() }
+    } else { SpawnOpts::default() };
+    let pid = scheduler.spawn_activated_module(module, entry, options);
     // Argument import, module loading and result projection lie outside this
     // bracket. Only the real BIF traversal can call the counted ETF read sites.
     storage_access_observation::reset();
@@ -317,8 +320,19 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         .into_iter()
         .enumerate()
         {
-            let (encoded, _) = run_fixture("encode", &[map.clone(), options.clone()]);
-            assert_eq!(encoded, elements[map_index * 4 + option_index]);
+            let (encoded, reads) = run_fixture("encode", &[map.clone(), options.clone()]);
+            if option_index == 1 {
+                assert_eq!(encoded, elements[map_index * 4 + option_index]);
+                assert!(reads.order_comparisons > 0, "deterministic sorting reaches the real comparator");
+            } else {
+                // Ordinary HAMT order is not portable across runtime route hashes.
+                // The original WideFlat direct-entry provider is forward; no key
+                // comparator may silently canonicalize its ordinary output.
+                assert_eq!(reads.order_comparisons, 0);
+                if width == 16 { assert_eq!(encoded, elements[map_index * 4]); }
+            }
+            let (equal, _) = run_fixture("encode_roundtrip", &[map.clone(), options.clone()]);
+            assert_boolean(&equal, true);
             let (updated, _) = run_fixture(
                 "encode_updated",
                 &[
@@ -328,7 +342,13 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
                     options,
                 ],
             );
-            assert_eq!(updated, elements[map_index * 4 + option_index + 2]);
+            let Term::Tuple(fields) = &updated else { panic!("updated roundtrip result"); };
+            assert_boolean(&fields[1], true);
+            if option_index == 1 || width == 16 {
+                assert_eq!(fields[0], elements[map_index * 4 + option_index + 2]);
+            }
+            let Term::Binary(wire) = &fields[0] else { panic!("updated ETF bytes"); };
+            assert!(matches!(erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == usize::from(width)));
         }
     }
     for (index, options) in [
@@ -342,6 +362,50 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
     .enumerate()
     {
         let (encoded, _) = run_fixture("encode_nested_literal", &[options]);
-        assert_eq!(encoded, elements[8 + index]);
+        let Term::Tuple(fields) = &encoded else { panic!("nested roundtrip result"); };
+        assert_boolean(&fields[1], true);
+        if index == 1 { assert_eq!(fields[0], elements[8 + index]); }
+        let Term::Binary(wire) = &fields[0] else { panic!("nested ETF bytes"); };
+        assert!(matches!(erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64));
+    }
+}
+
+
+#[test]
+fn actual_deterministic_flat_sort_debit_matches_pinned_otp() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let output = std::process::Command::new("timeout").arg("20s")
+        .arg(otp.executable("erl").unwrap())
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg("process_flag(min_heap_size,100000),garbage_collect(), \
+            Maps=[maps:from_list([{I,V(I)} || I<-lists:seq(0,15)]) || \
+            V<-[fun(I)->I+1000 end,fun(I)->{I,I} end]], \
+            F=fun(M,O)->{reductions,B}=process_info(self(),reductions), \
+                _=term_to_binary(M,O),{reductions,A}=process_info(self(),reductions),A-B end, \
+            Rows=[{F(M,[]),F(M,[deterministic])} || M<-Maps], \
+            ok=file:write_file(\"/dev/stdout\",term_to_binary(Rows)),halt().")
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let Term::List { elements: rows, .. } = erly_etf::decode_with_prefix(&output.stdout).unwrap() else { panic!("reduction rows"); };
+    fn integer(term: &Term) -> i64 {
+        match term { Term::SmallInteger(value) => i64::from(*value), Term::Integer(value) => i64::from(*value), _ => panic!("reduction integer: {term:?}") }
+    }
+    for (compound, row) in [false, true].into_iter().zip(rows) {
+        let Term::Tuple(otp) = &row else { panic!("reduction pair"); };
+        let map = Term::Map((0..16).map(|key| (Term::SmallInteger(key), if compound {
+            Term::Tuple(vec![Term::SmallInteger(key), Term::SmallInteger(key)])
+        } else { Term::Integer(i32::from(key)+1000) })).collect());
+        let mut measured = Vec::new();
+        for options in [Term::Nil, Term::List { elements: vec![Term::Atom(erly_symbols::Atom::known("deterministic"))], tail: Box::new(Term::Nil) }] {
+            let (value, _) = run_fixture("encode_reductions", &[map.clone(), options]);
+            let Term::Tuple(fields) = &value else { panic!("actual reduction result"); };
+            measured.push(integer(&fields[0]));
+        }
+        // Identical bytecode brackets cancel process_info and call overhead.
+        // At 16 pairs pinned qsort's insertion branch has a fixed work debit;
+        // no address-dependent partition seed or topology estimate is involved.
+        assert!(integer(&otp[1]) > integer(&otp[0]));
+        assert_eq!(measured[1]-measured[0], integer(&otp[1])-integer(&otp[0]), "compound={compound}, actual={measured:?}, OTP={otp:?}");
     }
 }

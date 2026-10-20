@@ -5124,7 +5124,8 @@ fn encode_checkpoint_work_counts_each_actual_internal_bitmap_once() {
         expected > 0,
         "fixture includes real internal bitmap containers"
     );
-    let mut checkpoint = map.cursor().unwrap().checkpoint();
+    for reverse in [false, true] {
+    let mut checkpoint = if reverse { map.cursor_rev() } else { map.cursor() }.unwrap().checkpoint();
     let mut previous = None;
     let mut charged = 0;
     let mut visited = 0;
@@ -5144,4 +5145,5 @@ fn encode_checkpoint_work_counts_each_actual_internal_bitmap_once() {
     }
     assert_eq!(visited, map.len());
     assert_eq!(charged, expected);
+    }
 }
