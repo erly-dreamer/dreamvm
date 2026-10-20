@@ -3121,6 +3121,27 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     second_shape.origins.content_fingerprint = 0;
     assert_eq!(first_shape, second_shape);
     let mut roots = vec![first_commit.exported_roots[0]];
+    {
+        let live = LiveB5Source::open(&first_owner).unwrap();
+        let reference = first_owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let map = first_owner.project_hamt_descriptor(reference).unwrap();
+        for (index, entry) in map.origins.entries().enumerate() {
+            for (token, role) in [
+                (*entry.key(), ResidentMapOriginRole::Key),
+                (*entry.value(), ResidentMapOriginRole::Value),
+            ] {
+                let qualified = live
+                    .qualify_resident_map_origin(map, token, role, RelocationWordLocation::Root(0))
+                    .unwrap_or_else(|error| panic!("origin {index}: {error:?}"));
+                let word = qualified.descriptor.child(qualified.offset).unwrap();
+                first_owner
+                    .validate_owner_term_word(word)
+                    .unwrap_or_else(|error| panic!("child {index} {role:?} {word:?}: {error:?}"));
+            }
+        }
+    }
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
         .with_owner_term_ref(roots[0], |map| {
