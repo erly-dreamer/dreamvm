@@ -114,8 +114,9 @@ The implementation lands with:
 - a test-only audit that every seated slot and claim equals the directory row,
   run after every step of a property model covering spawn, same-owner send,
   links, monitors, exit, staged kill, halt, transfer, and panic recovery;
-- compile-fail tests for a directory close without a claim, a cloned claim,
-  and a current-resident binding without a claim;
+- compile-fail tests for pid-only close, cloned or forged claims, and runtime
+  publication without claim handoff; current binding validates its identity
+  against the actual leased Process rather than retaining another claim;
 - counter laws of zero directory reads per yield round trip, per ring hop, and
   per gen_server call inside the slot;
 - the pinned-OTP differential corpus plus cross-scheduler kill, trace,

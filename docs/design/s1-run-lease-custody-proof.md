@@ -28,7 +28,7 @@ binaries, instructions:u):
 | `ActiveBeamResidentScope::prevalidate`, gen_server call | 0 | 20.1 | 0 (local debug assertion) |
 | directory generation reads, ring hop | 0 | 5.8 | 0 |
 | route resolutions, `erlang:yield/0` round trip | 0 | 2 | 0 |
-| `Pid::local_parts`, gen_server call | 68.8 | 99.4 | at most 69 |
+| `Pid::local_parts`, gen_server call | 68.8 | 99.4 | at most 70 |
 | custody instructions, gen_server call | 2.2k | 142.8k | under 10k |
 | custody instructions, ring hop | 87 | 11.7k | under 1k |
 
