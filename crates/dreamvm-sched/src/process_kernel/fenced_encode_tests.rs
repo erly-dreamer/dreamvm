@@ -458,6 +458,7 @@ fn produce_compound_owned_source(
 #[test]
 fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill() {
     use erly_etf::Term;
+    use erly_symbols::Atom;
     with_fixture(|scheduler, module| {
         scheduler.test_surrender_slot_per_yielded_slice(true);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -517,6 +518,13 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
         );
         assert_eq!(before.total_heap_size, after.total_heap_size);
         assert!(scheduler.test_has_resident_yielding_bif(&pid));
+        let watcher = scheduler.test_admit_resident(SpawnOpts::default());
+        let monitor_ref = scheduler.vm_identity_domain().mint_ref([91, 0, 0]).unwrap();
+        scheduler.test_with_resident_ops(|residents| {
+            residents
+                .monitor(&watcher, &pid, monitor_ref.clone())
+                .unwrap();
+        });
         scheduler
             .test_with_resident_mut_preserving_membership(&pid, |process| {
                 process.push_signal(dreamvm_process::Signal::Exit {
@@ -530,7 +538,9 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
                 });
             })
             .expect("the original fenced receiver remains live");
-        loop {
+        // A parked control-service exit need not return a dispatch result.
+        // Observe the ordinary monitor fanout to prove its exact reason.
+        let down = loop {
             assert!(Instant::now() < deadline, "fenced kill terminal deadline");
             match scheduler.run_one() {
                 crate::RunResult::Exited(
@@ -542,7 +552,6 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
                         reason.as_portable_atom().map(|atom| atom.as_str()),
                         Some("killed")
                     );
-                    break;
                 }
                 crate::RunResult::Exited(exited, _, _) if exited == pid => {
                     panic!("kill must precede encoding completion")
@@ -552,7 +561,26 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
                 }
                 _ => {}
             }
-        }
+            match scheduler.test_take_mailbox_message(&watcher) {
+                Ok(Some(down)) => break down,
+                Ok(None)
+                | Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                )) => {}
+                Err(error) => panic!("fenced kill monitor: {error:?}"),
+            }
+        };
+        assert_eq!(
+            dreamvm_etf::owned_to_etf(down).unwrap(),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("DOWN")),
+                Term::Reference(monitor_ref.to_erly()),
+                Term::Atom(Atom::known("process")),
+                Term::Pid(pid.to_erly()),
+                Term::Atom(Atom::known("killed")),
+            ]),
+        );
+        assert!(!scheduler.is_alive(&pid));
         assert!(!scheduler.test_has_resident_yielding_bif(&pid));
         assert!(
             scheduler
