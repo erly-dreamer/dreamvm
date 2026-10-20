@@ -2052,12 +2052,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     fn with_etf_encode_reader(
         &mut self,
         source: dreamvm_error::YieldingRootId,
-        visit: &mut dyn FnMut(
-            &dreamvm_term::RegionSetTermReadLoan<'_>,
-            dreamvm_term::ExecutionWord,
-            u32,
-            &mut dreamvm_error::YieldingEtfOutputRootAdmission<'_>,
-        ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
+        visit: &mut dreamvm_error::YieldingEtfEncodeReader<'_>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         #[cfg(all(test, feature = "beam", feature = "test-observability"))]
         fenced_encode_tests::note_reader(self);
