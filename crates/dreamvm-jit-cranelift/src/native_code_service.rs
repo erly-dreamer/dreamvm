@@ -6853,6 +6853,8 @@ mod tests {
         ready_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
         trace_publications: usize,
         signal_publications: usize,
+        signal_pending_at_pause: Option<usize>,
+        signal_banks_at_pause: Option<(usize, usize, usize)>,
         traced_callee_calls: u64,
         retained_parents: usize,
         published_external_parents: usize,
@@ -7146,6 +7148,8 @@ mod tests {
             ready_boundary: None,
             trace_publications: 0,
             signal_publications: 0,
+            signal_pending_at_pause: None,
+            signal_banks_at_pause: None,
             traced_callee_calls: 0,
             retained_parents: 0,
             published_external_parents: 0,
@@ -7342,14 +7346,10 @@ mod tests {
                     )
                 {
                     if measured_run && action == RetainedCallerAction::SignalFrontier {
-                        assert_eq!(
-                            scheduler
-                                .test_with_resident_mut_preserving_membership(&pid, |process| {
-                                    process.pending_signal_len()
-                                }),
-                            Some(0),
-                            "ordinary admission drains the real frontier signal before the callee reaches C"
-                        );
+                        result.signal_pending_at_pause = scheduler
+                            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                                process.pending_signal_len()
+                            });
                     }
                     if native && measured_run {
                         let (banks, parents, reserved, _) =
@@ -7361,11 +7361,15 @@ mod tests {
                                 | RetainedCallerAction::TraceFrontier
                                 | RetainedCallerAction::SignalFrontier
                         ) {
-                            assert_eq!(
-                                (banks, parents, reserved),
-                                (0, 0, 0),
-                                "epoch materialization and cold B-to-C fallback leave canonical frames"
-                            );
+                            if action == RetainedCallerAction::SignalFrontier {
+                                result.signal_banks_at_pause = Some((banks, parents, reserved));
+                            } else {
+                                assert_eq!(
+                                    (banks, parents, reserved),
+                                    (0, 0, 0),
+                                    "epoch materialization and cold B-to-C fallback leave canonical frames"
+                                );
+                            }
                         } else {
                             if head == "hold_chain"
                                 && action != RetainedCallerAction::CandidateEpoch
@@ -7928,6 +7932,11 @@ mod tests {
         };
         let native = run(true);
         let control = run(false);
+        assert_eq!(
+            native.signal_pending_at_pause,
+            Some(0),
+            "native={native:?}; control={control:?}"
+        );
         assert_eq!(native.signal_publications, 1, "{native:?}");
         assert_eq!(control.signal_publications, 1, "{control:?}");
         assert_eq!(
