@@ -9578,6 +9578,13 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollback() {
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+
     // Comparisons now complete synchronously. Use the real append provider
     // to exercise transfer of an original continuation seed instead.
     fn resume_original_seed(
@@ -9612,6 +9619,16 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             .unwrap()
             .vm_identity_domain()
             .clone();
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain.clone(),
+            )
+            .expect("the real append call's VM registry"),
+        );
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
         let portable = lower_test_module(
             dreamvm_test_fixtures::fixture_bytes("call_ext_append_probe"),
             &bifs,
@@ -9813,6 +9830,8 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
         let target_module = Arc::clone(&module);
         let target_bifs = Arc::clone(&bifs);
         let returned = std::thread::spawn(move || {
+            let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+            dreamvm_bif_erlang::set_current_vm(vm);
             let (mut heap, receipt) = heap_transfer
                 .install(&target_lease)
                 .unwrap_or_else(|_| panic!("original heap installs on target"));
