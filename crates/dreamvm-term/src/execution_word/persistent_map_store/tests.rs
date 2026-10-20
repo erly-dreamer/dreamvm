@@ -9168,6 +9168,23 @@ fn persistent_map_fragment_structural_map_semantics_are_iterative_in_128k_debug_
 }
 
 #[test]
+fn inline_literal_cohort_never_reserves_fragment_schedule_roots() {
+    let root = small(7);
+    let roots = vec![&root; 8_192];
+    let mut workspace = PersistentSemanticWorkspace::default();
+    arm_semantic_reserve_fault(0);
+    let result = workspace.prepare_module_literal_fragment_schedule(&roots, &[], None);
+    let fault = clear_semantic_reserve_fault();
+    result.unwrap();
+    assert_eq!(
+        fault,
+        (true, 0),
+        "inline roots must not attempt a Fragment reserve"
+    );
+    assert_eq!(workspace.work().fragment_schedule_count, 0);
+}
+
+#[test]
 fn selected_module_literal_hash_ignores_unrelated_cohort_maps() {
     let domains = TestDomains::new();
     let (building, _, _, leaf) = domains.module_literal_nested_map_building();
@@ -9468,8 +9485,8 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
         store_production
             .matches("PersistentMapBulkCohortPolicy::ModuleLiteralShared {")
             .count(),
-        3,
-        "shared literal cohorts have one mint, qualification, and schedule preparation"
+        2,
+        "the shared literal cohort policy has one mint and one qualification role"
     );
     assert_eq!(
         store_production

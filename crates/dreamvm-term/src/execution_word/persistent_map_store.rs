@@ -9019,13 +9019,6 @@ impl PersistentSemanticWorkspace {
         let mut first = None;
         let mut identity = None;
         let mut resolved = Vec::new();
-        Self::reserve_vec(
-            &mut resolved,
-            roots.len(),
-            true,
-            "activated semantic Fragment cohort roots",
-            budget,
-        )?;
         for &root in roots {
             let Some(root_identity) = root.fragment_storage_identity() else {
                 continue;
@@ -9037,6 +9030,13 @@ impl PersistentSemanticWorkspace {
             }
             first.get_or_insert(root);
             identity = Some(root_identity);
+            Self::reserve_vec(
+                &mut resolved,
+                1,
+                true,
+                "activated semantic Fragment cohort roots",
+                budget,
+            )?;
             resolved.push(
                 root.resolve_fragment()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
@@ -17718,6 +17718,7 @@ impl PersistentMapStore {
                     }
                 })?;
             }
+            let mut shared_fragment_roots = Vec::new();
             for (key, value) in &pairs {
                 if !key.belongs_to_vm(&vm) || !value.belongs_to_vm(&vm) {
                     return Err(PersistentMapRejection::ForeignRoot);
@@ -17737,32 +17738,28 @@ impl PersistentMapStore {
                                 if declared_root_count == 0 || identity != expected {
                                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                                 }
+                                PersistentSemanticWorkspace::reserve_vec(
+                                    &mut shared_fragment_roots,
+                                    1,
+                                    true,
+                                    "module literal bulk Fragment roots",
+                                    None,
+                                )?;
+                                shared_fragment_roots.push(root);
                             }
                         }
                     }
                 }
             }
-            if matches!(
-                cohort_policy,
-                PersistentMapBulkCohortPolicy::ModuleLiteralShared { .. }
-            ) {
+            if !shared_fragment_roots.is_empty() {
                 // Hashing one key at a time shares a backing-identity cache.
-                // Prepare its complete selected pair cohort before the first
-                // hash so later sibling map keys have canonical schedules.
-                let mut roots = Vec::new();
-                let count = pairs
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                roots
-                    .try_reserve_exact(count)
-                    .map_err(|_| PersistentMapRejection::Storage {
-                        stage: "module literal bulk semantic roots",
-                    })?;
-                for (key, value) in &pairs {
-                    roots.extend([key, value]);
-                }
-                workspace.prepare_module_literal_fragment_schedule(&roots, &[], None)?;
+                // Prepare only the qualified Fragment operands before the
+                // first hash; immediate and nested Store roots need no slot.
+                workspace.prepare_module_literal_fragment_schedule(
+                    &shared_fragment_roots,
+                    &[],
+                    None,
+                )?;
                 workspace.finish_nested_operation()?;
             }
             let mut key_hashes = Vec::new();
