@@ -10617,7 +10617,9 @@ impl<'store> RunLease<'store> {
     }
 
     fn addresses_pid(&self, pid: &Pid) -> bool {
-        ResidentKey::from_pid(&self.store().identity_domain, pid) == Some(self.address.key)
+        // Use the Store's retained runtime owner when present, just as arena
+        // lookup does. Unbound stores retain full lifecycle qualification.
+        self.store().pid_key(pid) == Some(self.address.key)
     }
 
     #[cfg(test)]
@@ -15288,6 +15290,35 @@ mod tests {
         let lease = fixture.store.dequeue().unwrap().unwrap();
         assert_eq!(lease.body().process.pid, first);
         lease.finish_parked();
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn run_lease_pid_matching_reuses_bound_owner_and_rejects_foreign_domain() {
+        use dreamvm_term::storage_access_observation::snapshot;
+
+        for bound in [false, true] {
+            let mut fixture = Fixture::new();
+            let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+            if bound {
+                let owner = dreamvm_term::VmIdentityRuntimeOwner::new(
+                    fixture.store.identity_domain.clone(),
+                );
+                fixture.store.retain_identity_runtime_owner(&owner);
+            }
+            let foreign = VmIdentityDomain::new()
+                .mint_pid(pid.id(), pid.serial())
+                .unwrap();
+            let lease = fixture.store.lease(address).unwrap();
+            let before = snapshot().pid_local_parts_calls;
+            assert!(lease.addresses_pid(&pid));
+            assert!(!lease.addresses_pid(&foreign));
+            assert_eq!(
+                snapshot().pid_local_parts_calls - before,
+                if bound { 0 } else { 2 }
+            );
+            lease.finish_parked();
+        }
     }
 
     #[test]
