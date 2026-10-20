@@ -1581,6 +1581,49 @@ impl ProcessKernel {
         self.complete_taskless_selected_system_tasks(pid)
     }
 
+    /// Reply to internal code checks on opaque owners with no BEAM frames.
+    ///
+    /// These requests carry prebuilt root-free replies. They need no access to
+    /// the Rust host or fiber heap, and must not request taskless root authority.
+    #[cfg(feature = "beam")]
+    pub(crate) fn complete_native_internal_code_checks(
+        &mut self,
+        pid: &DreamPid,
+    ) -> SelectedSystemTaskService {
+        assert!(matches!(
+            self.resident_execution_kind(pid),
+            Some(ResidentExecutionKind::RustHost | ResidentExecutionKind::Fiber)
+        ));
+        let requests = self.with_resident_mut(pid, |process| {
+            let mut prepared = process.prepare_internal_system_code_check_modules().ok()?;
+            if prepared.is_empty()
+                || process.has_pending_system_gc()
+                || prepared.iter().any(|(_, predecessors)| *predecessors != 0)
+            {
+                return None;
+            }
+            Some(process.drain_pending_internal_system_code_checks(&mut prepared))
+        });
+        let Some(Some(requests)) = requests else {
+            return SelectedSystemTaskService::Retry;
+        };
+        let mut first = None;
+        for request in requests {
+            let publication = self.with_resident_owner(|context| {
+                ResidentCallbackContext::publish_process_liveness_reply(
+                    context,
+                    request.reply,
+                    false,
+                )
+            });
+            retain_first_panic(publication.map(|_| ()), &mut first);
+        }
+        match first {
+            Some(incident) => SelectedSystemTaskService::Contained(incident),
+            None => SelectedSystemTaskService::Completed,
+        }
+    }
+
     /// Complete every accepted taskless system task under exact taskless roots.
     #[cfg(feature = "beam")]
     pub(crate) fn complete_taskless_selected_system_tasks(

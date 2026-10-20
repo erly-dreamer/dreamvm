@@ -4611,6 +4611,9 @@ VM accounting is updated before a successful result is delivered. Processing
 the same unified signal stream means an older fatal exit wins and the
 unfinished task replies `false`; a taskless code check returns `false` because
 there are no BEAM frames to inspect.
+Rust hosts and native fibers settle internal purge code checks through their
+prebuilt root-free replies for the same reason. This path preserves accepted
+public code-check predecessors and never requests taskless heap authority.
 Parked BEAM owners instead reserve and accept the boxed internal code-check
 request at its arrival position into the existing pending system-task holder.
 The saved-task service scans that owner's exact current and continuation

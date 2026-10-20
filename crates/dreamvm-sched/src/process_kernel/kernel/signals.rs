@@ -2439,6 +2439,36 @@ impl ProcessKernel {
             if allow_selected_system_task_service
                 && matches!(
                     self.resident_execution_kind(pid),
+                    Some(ResidentExecutionKind::RustHost | ResidentExecutionKind::Fiber)
+                )
+                && self
+                    .with_resident(pid, |process| {
+                        process.has_pending_system_code_checks()
+                            && process.has_pending_internal_system_code_checks()
+                    })
+                    .unwrap_or(false)
+            {
+                match self.complete_native_internal_code_checks(pid) {
+                    SelectedSystemTaskService::Completed => {
+                        progressed = true;
+                        continue;
+                    }
+                    SelectedSystemTaskService::Retry => break,
+                    SelectedSystemTaskService::Contained(incident) => {
+                        self.exit_process_with_contained_incident(
+                            &resident_pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            #[cfg(feature = "beam")]
+            if allow_selected_system_task_service
+                && matches!(
+                    self.resident_execution_kind(pid),
                     Some(ResidentExecutionKind::Taskless | ResidentExecutionKind::RustHost)
                 )
             {
@@ -2604,7 +2634,13 @@ impl ProcessKernel {
                     Ok(false) => {}
                     Err(()) => break,
                 }
-                match self.complete_taskless_selected_system_tasks(pid) {
+                let completion =
+                    if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless) {
+                        self.complete_taskless_selected_system_tasks(pid)
+                    } else {
+                        self.complete_native_internal_code_checks(pid)
+                    };
+                match completion {
                     SelectedSystemTaskService::Completed => continue,
                     SelectedSystemTaskService::Retry => break,
                     SelectedSystemTaskService::Contained(incident) => {
