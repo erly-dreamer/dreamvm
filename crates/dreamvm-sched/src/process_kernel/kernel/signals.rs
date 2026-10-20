@@ -3960,7 +3960,6 @@ impl ProcessKernel {
                 observer,
                 cleanup_target.as_ref(),
                 reference,
-                false,
             )
         }))
     }

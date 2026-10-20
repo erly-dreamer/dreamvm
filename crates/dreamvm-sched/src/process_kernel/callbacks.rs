@@ -1849,18 +1849,60 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    /// Commit one selected process-monitor origin after its target teardown.
+    /// Preadmit deferred source retirement before selected monitor teardown.
     ///
     /// Every selected caller has already reserved and published the sibling or
     /// distributed demonitor before entering this allocation-free terminal.
     /// A same-home target is removed directly first. Passing no target records
     /// that the remote, sibling, or dead-target half has already settled.
+    pub(crate) fn prepare_selected_process_demonitor_flush(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+    ) -> Result<
+        Option<(
+            dreamvm_process::PreparedDeferredMonitorFlush,
+            dreamvm_process::DeferredMonitorFlushRetirement,
+        )>,
+        (),
+    > {
+        self.write_process(observer, |process| {
+            process
+                .map(|process| process.prepare_deferred_monitor_flush(monitor_ref))
+                .transpose()
+        })
+    }
+
     pub(crate) fn commit_selected_process_demonitor(
         &mut self,
         observer: &DreamPid,
         target: Option<&DreamPid>,
         monitor_ref: &DreamRef,
-        flush: bool,
+    ) -> bool {
+        self.commit_process_demonitor_with(observer, target, monitor_ref, |process| {
+            process.commit_selected_process_demonitor_origin(monitor_ref)
+        })
+    }
+
+    pub(crate) fn commit_prepared_selected_process_demonitor(
+        &mut self,
+        observer: &DreamPid,
+        target: Option<&DreamPid>,
+        monitor_ref: &DreamRef,
+        prepared: dreamvm_process::PreparedDeferredMonitorFlush,
+        retirement: &mut dreamvm_process::DeferredMonitorFlushRetirement,
+    ) -> bool {
+        self.commit_process_demonitor_with(observer, target, monitor_ref, |process| {
+            process.commit_prepared_process_demonitor_origin(monitor_ref, prepared, retirement)
+        })
+    }
+
+    fn commit_process_demonitor_with(
+        &mut self,
+        observer: &DreamPid,
+        target: Option<&DreamPid>,
+        monitor_ref: &DreamRef,
+        finish: impl FnOnce(&mut dreamvm_process::Process) -> bool,
     ) -> bool {
         if monitor_ref
             .local_parts(self.state.identity_domain())
@@ -1879,36 +1921,25 @@ impl ResidentCallbackContext<'_, '_> {
                 })
                 .unwrap_or((false, false))
         });
-        if active {
-            if target == Some(observer) {
-                self.write_process(observer, |process| {
-                    let Some(process) = process else {
-                        return;
-                    };
-                    process.remove_incoming_monitor(monitor_ref);
-                    process.commit_selected_process_demonitor_origin(monitor_ref, flush);
-                });
-            } else {
-                if let Some(target) = target {
-                    self.write_process(target, |process| {
-                        if let Some(process) = process {
-                            process.remove_incoming_monitor(monitor_ref);
-                        }
-                    });
-                }
-                self.write_process(observer, |process| {
-                    if let Some(process) = process {
-                        process.commit_selected_process_demonitor_origin(monitor_ref, flush);
-                    }
-                });
-            }
-        } else if flush {
-            self.write_process(observer, |process| {
+        if active
+            && let Some(target) = target
+            && target != observer
+        {
+            self.write_process(target, |process| {
                 if let Some(process) = process {
-                    process.commit_selected_process_demonitor_origin(monitor_ref, true);
+                    process.remove_incoming_monitor(monitor_ref);
                 }
             });
         }
+        self.write_process(observer, |process| {
+            if let Some(process) = process {
+                if active && target == Some(observer) {
+                    process.remove_incoming_monitor(monitor_ref);
+                }
+                let observed = finish(process);
+                debug_assert_eq!(observed, active);
+            }
+        });
         if active {
             // OTP bif.c::demonitor keeps explicit_unalias aliases, but
             // demonitor and reply_demonitor aliases cease to accept sends.
@@ -2975,7 +3006,6 @@ impl ResidentCallbackContext<'_, '_> {
                         &observer,
                         target.as_ref(),
                         &reference,
-                        false,
                     );
                 }
                 Ok(())

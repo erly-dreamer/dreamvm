@@ -1901,7 +1901,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &observer,
                             None,
                             &reference,
-                            false,
                         );
                         drop(cohort);
                         drop(locator);
@@ -1936,7 +1935,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &observer,
                             None,
                             &reference,
-                            false,
                         );
                         RunningResidentFiberRelationshipSettlement::Ready(
                             FiberDeliver::Demonitored(active),
@@ -1970,7 +1968,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &observer,
                             None,
                             &reference,
-                            false,
                         );
                         RunningResidentFiberRelationshipSettlement::Ready(
                             FiberDeliver::Demonitored(active),
@@ -1985,7 +1982,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 &observer,
                                 Some(&target),
                                 &reference,
-                                false,
                             );
                             return RunningResidentFiberRelationshipSettlement::Ready(
                                 FiberDeliver::Demonitored(active),
@@ -2001,7 +1997,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             &observer,
                                             None,
                                             &reference,
-                                            false,
                                         );
                                     return RunningResidentFiberRelationshipSettlement::Ready(
                                         FiberDeliver::Demonitored(active),
@@ -2035,7 +2030,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &observer,
                             None,
                             &reference,
-                            false,
                         );
                         RunningResidentFiberRelationshipSettlement::Ready(
                             FiberDeliver::Demonitored(active),
@@ -2047,7 +2041,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &observer,
                             None,
                             &reference,
-                            false,
                         );
                         RunningResidentFiberRelationshipSettlement::Ready(
                             FiberDeliver::Demonitored(active),

@@ -5839,8 +5839,7 @@ fn store_name_monitor_reassignment_demonitors_the_exact_original_ref() {
         &mut context,
         &observer,
         Some(&original),
-        &original_ref,
-        false,
+        &original_ref
     ));
     context.read_process(&observer, |process| {
         let rare = process
@@ -9516,7 +9515,6 @@ fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
             &observer,
             Some(&target),
             &monitor.0,
-            false,
         )
     }));
     let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
@@ -12066,12 +12064,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
     // Exercise the owning consumer after the active heap lender has returned,
     // including last-owner arbitrary-resource retirement.
     kernel.with_resident_owner(|context| {
-        assert!(context.commit_selected_process_demonitor(
-            &observer,
-            Some(&target),
-            &reference,
-            false
-        ));
+        assert!(context.commit_selected_process_demonitor(&observer, Some(&target), &reference));
     });
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     kernel

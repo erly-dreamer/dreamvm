@@ -10345,25 +10345,32 @@ impl Process {
     ///
     /// The scheduler prepares and publishes any target-side or distributed
     /// teardown before calling this terminal. The terminal is allocation-free:
-    /// it removes the exact origin and its scalar overlays, then optionally
-    /// scrubs both delivered and not-yet-folded `DOWN` forms without exposing a
-    /// mailbox word.
+    /// it removes the exact origin and its scalar overlays without exposing
+    /// a mailbox word. Message flushing uses the separately preadmitted
+    /// terminal and its original post-lease retirement carrier.
     #[doc(hidden)]
-    pub fn commit_selected_process_demonitor_origin(
-        &mut self,
-        monitor_ref: &DreamRef,
-        flush: bool,
-    ) -> bool {
-        let active = self.rare_opt_mut().is_some_and(|rare| {
+    pub fn commit_selected_process_demonitor_origin(&mut self, monitor_ref: &DreamRef) -> bool {
+        self.rare_opt_mut().is_some_and(|rare| {
             let active = rare.monitors_out.remove(monitor_ref).is_some();
             rare.priority_monitors_out.remove(monitor_ref);
             rare.alias_monitors_out.remove(monitor_ref);
             active
-        });
-        if flush {
-            self.inbox.remove_delivered_monitor_down(monitor_ref);
-            self.inbox.flush_down_signal(monitor_ref);
-        }
+        })
+    }
+
+    /// Commit one preadmitted monitor withdrawal and message flush.
+    /// The original source carrier is seated outside the heap loan already.
+    #[doc(hidden)]
+    pub fn commit_prepared_process_demonitor_origin(
+        &mut self,
+        monitor_ref: &DreamRef,
+        prepared: PreparedDeferredMonitorFlush,
+        retirement: &mut DeferredMonitorFlushRetirement,
+    ) -> bool {
+        self.commit_deferred_monitor_flush(prepared, retirement);
+        let active = self.commit_selected_process_demonitor_origin(monitor_ref);
+        self.inbox.remove_delivered_monitor_down(monitor_ref);
+        self.inbox.flush_down_signal(monitor_ref);
         active
     }
 
@@ -13747,14 +13754,14 @@ mod migration_tests {
             .alias_monitors_out
             .insert(monitor_ref.clone(), AliasMonitorMode::Demonitor);
 
-        assert!(process.commit_selected_process_demonitor_origin(&monitor_ref, false));
+        assert!(process.commit_selected_process_demonitor_origin(&monitor_ref));
         let rare = process
             .rare_opt()
             .expect("the monitor state remains materialised");
         assert!(!rare.monitors_out.contains_key(&monitor_ref));
         assert!(!rare.priority_monitors_out.contains(&monitor_ref));
         assert!(!rare.alias_monitors_out.contains_key(&monitor_ref));
-        assert!(!process.commit_selected_process_demonitor_origin(&monitor_ref, false));
+        assert!(!process.commit_selected_process_demonitor_origin(&monitor_ref));
     }
 
     #[test]

@@ -798,7 +798,6 @@ impl ProcessKernel {
                 observer,
                 None,
                 reference,
-                false,
             );
             drop(cohort);
             drop(locator);
@@ -879,7 +878,6 @@ impl ProcessKernel {
             observer,
             cleanup_target.as_ref(),
             reference,
-            false,
         ))
     }
 
