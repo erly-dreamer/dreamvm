@@ -1071,6 +1071,14 @@ impl ProcessKernel {
             let _ = lease.restore_origin_pinned_activation(&activation);
             return SelectedPendingBeamActivation::Stale;
         }
+        // Admit the final Task allocation before taking the intent or writing
+        // its imported arguments. The successful commit only fills this exact
+        // allocation; refusal leaves the pending birth unchanged.
+        let mut task_storage = Vec::new();
+        if task_storage.try_reserve_exact(1).is_err() || task_storage.capacity() != 1 {
+            let _ = lease.restore_origin_pinned_activation(&activation);
+            return SelectedPendingBeamActivation::Retry;
+        }
         let mut claim = lease
             .claim_pending_beam_intent()
             .expect("an exact pending-spawn lease claims its current FIFO front");
@@ -1316,7 +1324,10 @@ impl ProcessKernel {
                     ProcessStatus::Runnable
                 };
                 let task = Task::new(pid.clone(), interp, module);
-                claim.commit(task);
+                claim.commit(crate::resident_store::BeamTaskOwner::refill(
+                    task_storage,
+                    task,
+                ));
                 publish_external(activation, &lease.process().status);
                 if lease.process().status == ProcessStatus::Suspended {
                     lease.finish_parked();

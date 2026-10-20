@@ -510,7 +510,7 @@ impl BeamTaskOwner {
         (task, storage)
     }
 
-    fn refill(
+    pub(crate) fn refill(
         mut storage: Vec<Task<crate::LatencyPolicy>>,
         task: Task<crate::LatencyPolicy>,
     ) -> Self {
@@ -8698,14 +8698,14 @@ impl PendingBeamIntentClaim<'_, '_> {
             .expect("a pinned pending-spawn claim installs the exact zero-task shape")
     }
 
-    pub(crate) fn commit(mut self, task: Task<crate::LatencyPolicy>) {
+    pub(crate) fn commit(mut self, task: BeamTaskOwner) {
         assert!(
             self.intent.is_none(),
             "a committed pending-spawn claim consumed its move-only intent"
         );
         let prior = std::mem::replace(
             &mut self.lease.body_mut().execution,
-            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task))),
+            ResidentExecution::Active(ActiveExecution::Beam(task)),
         );
         assert!(
             matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),

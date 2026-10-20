@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Pending BEAM activation reserves its final Task allocation before consuming
+the spawn intent or importing child arguments. Reservation refusal restores
+the same pending seat for retry. Successful activation fills that exact
+allocation and installs the prepared execution owner without allocating at
+the pending-intent commit boundary.
+
 Portable-hash capacity preparation reports no hash work when its exact
 reservation succeeds before the first event. It still restores the same
 continuation and returns a yielded slice to the scheduler. Allocation refusal,
