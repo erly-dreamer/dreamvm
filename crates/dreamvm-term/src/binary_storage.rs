@@ -133,23 +133,11 @@ impl WritableBinaryAlloc {
 /// MSB-first within each byte, clearing the rest of the destination's final
 /// partial byte.
 ///
-/// Whole-byte moves take the block path. The test-only candidate uses a
-/// shifted-byte loop for unaligned extents, matching OTP's
-/// `erts_copy_bits_fwd` structure.
+/// Aligned whole bytes use a block copy. Unaligned extents peel destination
+/// boundaries and combine adjacent source bytes for each complete output
+/// byte, matching the bounded structure of OTP's `erts_copy_bits_fwd`.
 #[inline]
 pub(crate) fn copy_bits(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
-    #[cfg(all(test, dreamvm_copy_bits_candidate))]
-    {
-        copy_bits_shifted(dst, dst_bit, src, src_bit, bit_len);
-    }
-    #[cfg(not(all(test, dreamvm_copy_bits_candidate)))]
-    {
-        copy_bits_reference(dst, dst_bit, src, src_bit, bit_len);
-    }
-}
-
-#[inline]
-fn copy_bits_reference(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
     if bit_len == 0 {
         clear_trailing_bits(dst, dst_bit);
         return;
@@ -164,30 +152,6 @@ fn copy_bits_reference(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, b
             let mask = (0xFFu16 << (8 - rest)) as u8;
             dst[dst_start + whole] = src[src_start + whole] & mask;
         }
-        return;
-    }
-    for i in 0..bit_len {
-        let from = src_bit + i;
-        let bit = (src[(from / 8) as usize] >> (7 - (from % 8))) & 1;
-        let to = dst_bit + i;
-        let shift = 7 - (to % 8);
-        let byte = &mut dst[(to / 8) as usize];
-        *byte = (*byte & !(1 << shift)) | (bit << shift);
-    }
-    clear_trailing_bits(dst, dst_bit + bit_len);
-}
-
-/// Test-only shifted-byte candidate for unaligned copies.
-///
-/// The first and last partial destination bytes remain bounded bit peels. Once
-/// the destination is byte-aligned, each full output byte combines the two
-/// source bytes that contain its bits. Every neighboring read contributes to
-/// a requested output bit, so exact source extents need no readable padding.
-#[cfg(test)]
-#[inline]
-fn copy_bits_shifted(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
-    if bit_len == 0 || (dst_bit.is_multiple_of(8) && src_bit.is_multiple_of(8)) {
-        copy_bits_reference(dst, dst_bit, src, src_bit, bit_len);
         return;
     }
 
@@ -237,6 +201,25 @@ fn copy_bits_shifted(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit
         *byte = (*byte & !(1 << shift)) | (bit << shift);
     }
     clear_trailing_bits(dst, dst_bit + bit_len);
+}
+
+#[cfg(test)]
+fn copy_bits_oracle(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
+    for offset in 0..bit_len {
+        let source = src_bit + offset;
+        let bit = (src[(source / 8) as usize] >> (7 - (source % 8))) & 1;
+        let destination = dst_bit + offset;
+        let shift = 7 - (destination % 8);
+        let byte = &mut dst[(destination / 8) as usize];
+        *byte = (*byte & !(1 << shift)) | (bit << shift);
+    }
+
+    let bit_end = dst_bit + bit_len;
+    let trailing_bits = bit_end % 8;
+    if trailing_bits > 0 {
+        let mask = (0xFFu16 << (8 - trailing_bits)) as u8;
+        dst[(bit_end / 8) as usize] &= mask;
+    }
 }
 
 /// Zero the bits after `bit_end` in the byte `bit_end` falls inside, keeping
@@ -1324,14 +1307,13 @@ impl std::fmt::Debug for BinaryStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn bit_at(bytes: &[u8], bit: u64) -> u8 {
         (bytes[(bit / 8) as usize] >> (7 - (bit % 8))) & 1
     }
 
     #[test]
-    fn shifted_copy_matches_reference_for_all_offsets_and_exact_extents() {
+    fn copy_bits_matches_bitwise_oracle_for_all_offsets_and_exact_extents() {
         for source_len in 0..=5 {
             let source: Vec<_> = (0..source_len)
                 .map(|index| (index as u8).wrapping_mul(73).wrapping_add(29))
@@ -1352,24 +1334,24 @@ mod tests {
                                 .map(|index| (index as u8).wrapping_mul(37).wrapping_add(0x5b))
                                 .collect();
                             let mut expected = initial.clone();
-                            let mut candidate = initial.clone();
+                            let mut actual = initial.clone();
 
-                            copy_bits_reference(
+                            copy_bits_oracle(
                                 &mut expected,
                                 destination_bit,
                                 &source,
                                 source_offset,
                                 bit_len,
                             );
-                            copy_bits_shifted(
-                                &mut candidate,
+                            copy_bits(
+                                &mut actual,
                                 destination_bit,
                                 &source,
                                 source_offset,
                                 bit_len,
                             );
                             assert_eq!(
-                                candidate, expected,
+                                actual, expected,
                                 "src_len={source_len}, src={source_offset}, dst={destination_offset}, len={bit_len}, suffix={trailing_bytes}"
                             );
 
@@ -1385,7 +1367,7 @@ mod tests {
                                     bit_at(&initial, bit)
                                 };
                                 assert_eq!(
-                                    bit_at(&candidate, bit),
+                                    bit_at(&actual, bit),
                                     want,
                                     "src_len={source_len}, src={source_offset}, dst={destination_offset}, len={bit_len}, suffix={trailing_bytes}, bit={bit}"
                                 );
@@ -1398,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn active_writable_shifted_appends_preserve_fitting_growth_and_cow_extents() {
+    fn active_writable_appends_preserve_fitting_growth_and_cow_extents() {
         let first = [0b1010_0000];
         let chunks: [(&[u8], u64); 3] = [
             (&[0b1101_0101], 7),
@@ -1408,11 +1390,11 @@ mod tests {
         let mut fitting = BinaryOwnerLease::try_active_writable(8).unwrap();
         assert_eq!(fitting.append_active_writable(&first, 3, None), Ok(0));
         let mut expected = vec![0; 8];
-        copy_bits_reference(&mut expected, 0, &first, 0, 3);
+        copy_bits_oracle(&mut expected, 0, &first, 0, 3);
         let mut used_bits = 3;
         for (tail, tail_bits) in chunks {
             assert_eq!(fitting.append_active_writable(tail, tail_bits, None), Ok(0));
-            copy_bits_reference(&mut expected, used_bits, tail, 0, tail_bits);
+            copy_bits_oracle(&mut expected, used_bits, tail, 0, tail_bits);
             used_bits += tail_bits;
         }
         assert_eq!(fitting.accessible_bit_len(), Some(used_bits));
@@ -1437,8 +1419,8 @@ mod tests {
         );
         let expected_bits = 3 + growing_bits;
         let mut expected = vec![0; growing.accessible_bytes().len()];
-        copy_bits_reference(&mut expected, 0, &first, 0, 3);
-        copy_bits_reference(&mut expected, 3, &growing_tail, 0, growing_bits);
+        copy_bits_oracle(&mut expected, 0, &first, 0, 3);
+        copy_bits_oracle(&mut expected, 3, &growing_tail, 0, growing_bits);
         assert_eq!(growing.accessible_bit_len(), Some(expected_bits));
         assert_eq!(
             growing.accessible_bytes(),
@@ -1466,8 +1448,8 @@ mod tests {
             Ok(3)
         );
         let mut expected = vec![0; cow.accessible_bytes().len()];
-        copy_bits_reference(&mut expected, 0, &first, 0, 3);
-        copy_bits_reference(&mut expected, 3, &cow_tail, 0, cow_bits);
+        copy_bits_oracle(&mut expected, 0, &first, 0, 3);
+        copy_bits_oracle(&mut expected, 3, &cow_tail, 0, cow_bits);
         assert_eq!(cow.accessible_bit_len(), Some(3 + cow_bits));
         assert_eq!(
             cow.accessible_bytes(),
@@ -1477,243 +1459,6 @@ mod tests {
         assert_eq!(snapshot.root_identity(), snapshot_root);
         cow.validate_active_writable().unwrap();
         snapshot.validate_active_writable().unwrap();
-    }
-
-    #[test]
-    #[ignore = "manual baseline/candidate performance measurement"]
-    fn measure_copy_bits_baseline_or_candidate() {
-        const COPY_WORK_BYTES: usize = 16 * 1024 * 1024;
-        const OWNER_WORK_BYTES: usize = 8 * 1024 * 1024;
-        const ALIGNED_CONTROL_REPEATS: usize = 4 * 1024;
-
-        let configuration = if cfg!(dreamvm_copy_bits_candidate) {
-            "candidate"
-        } else {
-            "baseline"
-        };
-        let workload_filter =
-            std::env::var("DREAMVM_COPY_BITS_WORKLOAD").unwrap_or_else(|_| "all".to_owned());
-        let size_filter =
-            std::env::var("DREAMVM_COPY_BITS_SIZE").unwrap_or_else(|_| "all".to_owned());
-        let repeat_scale = std::env::var("DREAMVM_COPY_BITS_REPEATS")
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .expect("DREAMVM_COPY_BITS_REPEATS must be a positive integer")
-            })
-            .unwrap_or(1);
-        assert!(
-            repeat_scale > 0,
-            "DREAMVM_COPY_BITS_REPEATS must be positive"
-        );
-
-        let selected = |workload: &str, byte_count: usize| {
-            (workload_filter == "all" || workload_filter == workload)
-                && (size_filter == "all" || size_filter == byte_count.to_string())
-        };
-        let mut work_digest = 0xcbf2_9ce4_8422_2325u64;
-        let mut measured_rows = 0usize;
-
-        for byte_count in [64usize, 4 * 1024, 1024 * 1024] {
-            let source: Vec<_> = (0..byte_count + 1)
-                .map(|index| (index as u8).wrapping_mul(53).wrapping_add(17))
-                .collect();
-            if selected("direct", byte_count) {
-                let mut destination = vec![0; byte_count + 1];
-                let iterations = (COPY_WORK_BYTES / byte_count) * repeat_scale;
-                let started = Instant::now();
-                for _ in 0..iterations {
-                    copy_bits(&mut destination, 1, &source, 3, (byte_count as u64) * 8);
-                    std::hint::black_box(&destination);
-                }
-                let elapsed = started.elapsed();
-                let digest = sampled_byte_digest(&destination);
-                add_work_digest(&mut work_digest, "direct", byte_count, iterations, digest);
-                measured_rows += 1;
-                println!(
-                    "copy_bits mode={configuration} workload=direct bytes={byte_count} iterations={iterations} elapsed_ns={} digest={digest:016x}",
-                    elapsed.as_nanos(),
-                );
-            }
-
-            if byte_count == 1024 * 1024 && selected("aligned_control", byte_count) {
-                let mut destination = vec![0; byte_count];
-                let aligned_repeats = ALIGNED_CONTROL_REPEATS * repeat_scale;
-                let started = Instant::now();
-                for _ in 0..aligned_repeats {
-                    copy_bits(&mut destination, 0, &source, 0, (byte_count as u64) * 8);
-                    std::hint::black_box(&destination);
-                }
-                let elapsed = started.elapsed();
-                let digest = sampled_byte_digest(&destination);
-                add_work_digest(
-                    &mut work_digest,
-                    "aligned_control",
-                    byte_count,
-                    aligned_repeats,
-                    digest,
-                );
-                measured_rows += 1;
-                println!(
-                    "copy_bits mode={configuration} workload=aligned_control bytes={byte_count} iterations={aligned_repeats} elapsed_ns={} digest={digest:016x}",
-                    elapsed.as_nanos(),
-                );
-            }
-
-            if selected("fitting_append", byte_count) {
-                let iterations = (COPY_WORK_BYTES / byte_count) * repeat_scale;
-                let capacity = iterations * byte_count + 2;
-                let tail = vec![0x6d; byte_count];
-                let mut fitting = BinaryOwnerLease::try_active_writable(capacity).unwrap();
-                assert_eq!(fitting.append_active_writable(&[0x80], 1, None), Ok(0));
-                let started = Instant::now();
-                for _ in 0..iterations {
-                    assert_eq!(
-                        fitting.append_active_writable(&tail, (byte_count as u64) * 8, None),
-                        Ok(0)
-                    );
-                    std::hint::black_box(&fitting);
-                }
-                let elapsed = started.elapsed();
-                assert_eq!(
-                    fitting.accessible_bit_len(),
-                    Some(1 + (iterations * byte_count * 8) as u64)
-                );
-                fitting.validate_active_writable().unwrap();
-                let digest = sampled_byte_digest(fitting.accessible_bytes());
-                add_work_digest(
-                    &mut work_digest,
-                    "fitting_append",
-                    byte_count,
-                    iterations,
-                    digest,
-                );
-                measured_rows += 1;
-                println!(
-                    "copy_bits mode={configuration} workload=fitting_append bytes={byte_count} iterations={iterations} elapsed_ns={} digest={digest:016x}",
-                    elapsed.as_nanos(),
-                );
-            }
-
-            for workload in ["growth", "cow"] {
-                if !selected(workload, byte_count) {
-                    continue;
-                }
-                let iterations = (OWNER_WORK_BYTES / byte_count) * repeat_scale;
-                let prefix = (0..byte_count + 1)
-                    .map(|index| (index as u8).wrapping_mul(29).wrapping_add(7))
-                    .collect::<Vec<_>>();
-                let prefix_bits = (byte_count as u64) * 8 + 1;
-                let tail_bits = (byte_count as u64) * 8;
-                let total_bits = prefix_bits + tail_bits;
-                let tail = vec![0x93; byte_count];
-                let capacity = if workload == "growth" {
-                    byte_count + 1
-                } else {
-                    (byte_count * 2) + 2
-                };
-                let mut cases = Vec::with_capacity(iterations);
-                for _ in 0..iterations {
-                    let mut owner = BinaryOwnerLease::try_active_writable(capacity).unwrap();
-                    assert_eq!(
-                        owner.append_active_writable(&prefix, prefix_bits, None),
-                        Ok(0)
-                    );
-                    let snapshot = (workload == "cow").then(|| owner.clone_exact());
-                    cases.push((owner, snapshot));
-                }
-                let case_slot_bytes = cases.capacity() * std::mem::size_of_val(&cases[0]);
-                let setup_backing_capacity_bytes = iterations * capacity;
-
-                let started = Instant::now();
-                for (owner, _) in &mut cases {
-                    let replacement = owner
-                        .prepare_active_writable_growth(&tail, tail_bits)
-                        .unwrap()
-                        .expect("growth and shared ownership both require a replacement");
-                    assert_eq!(
-                        owner.append_active_writable(&tail, tail_bits, Some(replacement)),
-                        Ok(prefix_bits)
-                    );
-                    std::hint::black_box(owner);
-                }
-                let elapsed = started.elapsed();
-
-                let expected_prefix_bytes =
-                    usize::try_from(prefix_bits.div_ceil(8)).expect("prefix fits usize");
-                let expected_bytes =
-                    usize::try_from(total_bits.div_ceil(8)).expect("append result fits usize");
-                let mut expected_prefix = vec![0; expected_prefix_bytes];
-                copy_bits_reference(&mut expected_prefix, 0, &prefix, 0, prefix_bits);
-                let mut expected = vec![0; expected_bytes];
-                copy_bits_reference(&mut expected, 0, &prefix, 0, prefix_bits);
-                copy_bits_reference(&mut expected, prefix_bits, &tail, 0, tail_bits);
-                let mut digest = 0xcbf2_9ce4_8422_2325u64;
-                for (index, (owner, snapshot)) in cases.iter().enumerate() {
-                    assert_eq!(owner.accessible_bit_len(), Some(total_bits));
-                    owner.validate_active_writable().unwrap();
-                    assert_eq!(owner.accessible_bytes(), expected.as_slice());
-                    if let Some(snapshot) = snapshot {
-                        assert_eq!(snapshot.accessible_bit_len(), Some(prefix_bits));
-                        assert_eq!(snapshot.accessible_bytes(), expected_prefix.as_slice());
-                    }
-                    if index == 0 || index == cases.len() / 2 || index + 1 == cases.len() {
-                        digest = fold_digest(digest, sampled_byte_digest(owner.accessible_bytes()));
-                        if let Some(snapshot) = snapshot {
-                            digest = fold_digest(
-                                digest,
-                                sampled_byte_digest(snapshot.accessible_bytes()),
-                            );
-                        }
-                    }
-                }
-                add_work_digest(&mut work_digest, workload, byte_count, iterations, digest);
-                measured_rows += 1;
-                println!(
-                    "copy_bits mode={configuration} workload={workload} bytes={byte_count} iterations={iterations} elapsed_ns={} case_slot_bytes={case_slot_bytes} setup_backing_capacity_bytes={setup_backing_capacity_bytes} digest={digest:016x}",
-                    elapsed.as_nanos(),
-                );
-            }
-        }
-
-        assert!(
-            measured_rows > 0,
-            "the selected benchmark filters matched no rows"
-        );
-        println!(
-            "work_digest={work_digest:016x} mode={configuration} workload={workload_filter} size={size_filter} repeats={repeat_scale} rows={measured_rows}"
-        );
-    }
-
-    fn sampled_byte_digest(bytes: &[u8]) -> u64 {
-        let stride = (bytes.len() / 1024).max(1);
-        let mut digest = 0xcbf2_9ce4_8422_2325u64;
-        for (index, byte) in bytes.iter().enumerate().step_by(stride) {
-            digest = fold_digest(digest, (index as u64) ^ u64::from(*byte));
-        }
-        if let Some(last) = bytes.last() {
-            digest = fold_digest(digest, (bytes.len() as u64) ^ u64::from(*last));
-        }
-        digest
-    }
-
-    fn fold_digest(digest: u64, value: u64) -> u64 {
-        (digest ^ value).wrapping_mul(0x0000_0100_0000_01b3)
-    }
-
-    fn add_work_digest(
-        digest: &mut u64,
-        workload: &str,
-        byte_count: usize,
-        iterations: usize,
-        row_digest: u64,
-    ) {
-        for byte in workload.bytes() {
-            *digest = fold_digest(*digest, u64::from(byte));
-        }
-        *digest = fold_digest(*digest, byte_count as u64);
-        *digest = fold_digest(*digest, iterations as u64);
-        *digest = fold_digest(*digest, row_digest);
     }
 
     fn writable_with_bits(capacity: usize, bit_len: u64) -> BinaryStorage {

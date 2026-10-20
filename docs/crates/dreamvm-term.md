@@ -71,6 +71,11 @@ captured byte charge without retaining intermediate canonical buffers.
 `BinaryStorage` retains ordinary, native-resource and writable allocations;
 it has no separate fixture-only repacking protocol or byte-buffer dependency.
 
+MSB-first bit-range copies use a bulk copy for aligned whole bytes. Unaligned
+copies peel destination-byte boundaries, synthesize complete bytes from only
+the source bytes that overlap the requested range, and clear trailing bits in
+the final partial destination byte. Exact source extents need no padding.
+
 Normalized complete binary bytes copy through the existing checked source
 and reserved builder boundaries. Joined inline words and aligned leased
 windows read full chunks directly. Partial or unaligned chunks retain their
