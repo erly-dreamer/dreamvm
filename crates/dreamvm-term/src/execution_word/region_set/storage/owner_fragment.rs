@@ -2222,24 +2222,18 @@ impl RegionSetOwner {
             ))?;
             source_index += 1;
         }
-        // Map children use later sources of this same transaction. Resolve
-        // their exact object placements while every original export is still
-        // present, then remove only auxiliary caller outputs. Both writers
-        // retain the same child bindings and actual copied objects.
+        // All source layouts are sealed before scalar child bindings are
+        // installed. A child can therefore name an earlier, same, or later
+        // source without projecting an unpublished destination object.
         for index in 0..plans.len() {
-            let (before, after) = plans.split_at_mut(index + 1);
-            before[index].bind_copied_map_fields(|source, root| {
-                let plan = source
-                    .checked_sub(index + 1)
-                    .and_then(|source| after.get(source))
+            let mut inputs = plans[index].take_descriptor_inputs();
+            FragmentCopyPlan::bind_copied_map_fields(&mut inputs, |source, root| {
+                let plan = plans
+                    .get(source)
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                let object = plan
-                    .exported()
-                    .get(root)
-                    .and_then(|index| plan.objects().get(*index))
-                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                Ok((object.placement, object.reused))
+                Ok((plan.placement(root)?, plan.reused_coordinate(root)?))
             })?;
+            plans[index].restore_descriptor_inputs(inputs)?;
         }
         for plan in &mut plans[original_source_count..] {
             plan.retain_only_auxiliary_objects();

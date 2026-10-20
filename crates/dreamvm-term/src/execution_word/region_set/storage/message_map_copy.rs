@@ -280,9 +280,14 @@ impl RegionSetOwner {
             })?;
         let ordinal = sources.len();
         sources.push(source);
+        // The source is registered before this fallible projection. Map-only
+        // roots name their actual locus, independently of caller export roles.
+        let root = sources[ordinal]
+            .resolve_root(0)
+            .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
         Ok(PreparedCopiedMapField::Source {
             source: ordinal,
-            root: 0,
+            root,
         })
     }
 }

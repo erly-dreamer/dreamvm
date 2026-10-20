@@ -647,7 +647,7 @@ pub(super) enum PreparedCopiedMapField {
     Inline(ExecutionWord),
     Source {
         source: usize,
-        root: usize,
+        root: ResolvedFragmentRoot,
     },
     Placed {
         placement: FragmentCopyPlacement,
@@ -3892,16 +3892,16 @@ impl FragmentCopyPlan {
     }
 
     pub(super) fn bind_copied_map_fields(
-        &mut self,
+        inputs: &mut [Option<PreparedFragmentDescriptor>],
         mut select: impl FnMut(
             usize,
-            usize,
+            ResolvedFragmentRoot,
         ) -> Result<
             (FragmentCopyPlacement, Option<LiteralResidentCoordinate>),
             FragmentHeapCopyRejection,
         >,
     ) -> Result<(), FragmentHeapCopyRejection> {
-        for input in self.descriptor_inputs.iter_mut().flatten() {
+        for input in inputs.iter_mut().flatten() {
             let fields: &mut [PreparedCopiedMapField] = match input {
                 PreparedFragmentDescriptor::CopiedFlatMap(map) => &mut map.fields,
                 PreparedFragmentDescriptor::CopiedMapOrigin(fields) => fields,
@@ -4016,6 +4016,16 @@ impl FragmentCopyPlan {
             .and_then(|index| self.objects.get(*index))
             .map(|object| object.placement)
             .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+
+    pub(super) fn restore_descriptor_inputs(
+        &mut self,
+        inputs: PlanVec<Option<PreparedFragmentDescriptor>>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let count = inputs.len();
+        self.descriptor_inputs = finish_exact_plan_box(inputs, count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        Ok(())
     }
 
     pub(super) fn take_descriptor_inputs(&mut self) -> PlanVec<Option<PreparedFragmentDescriptor>> {
