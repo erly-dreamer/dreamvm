@@ -5453,6 +5453,7 @@ where
     exact_semantic_hash_using_budget(&FixedMapKeyState, &operation.prepared, &operation.budget)
 }
 
+#[cfg(test)]
 pub(in crate::execution_word) fn semantic_equal_prepared_operation<Left, Right>(
     operation: &PreparedSemanticOperation<(Left, Right)>,
     relation: SemanticEquality,

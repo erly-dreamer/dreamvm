@@ -117,7 +117,11 @@ fn decide_fallible(
                 pair.with_tuple_element(1, |right| {
                     let inline = left.exact_equal(&right);
                     let engine = left
-                        .semantic_equal(&right, SemanticEquality::Exact)
+                        .semantic_equal_with_limit(
+                            &right,
+                            SemanticEquality::Exact,
+                            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                        )
                         .unwrap();
                     assert_eq!(
                         inline,

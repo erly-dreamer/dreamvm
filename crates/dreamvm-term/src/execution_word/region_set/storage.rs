@@ -211,14 +211,14 @@ use super::super::persistent_map_store::{
     lexical_project_persistent_iodata, lexical_socket_address, lexical_socket_controls,
     lexical_socket_iov_prefix, lexical_visit_persistent_list, lexical_visit_projected_list,
     scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_container_copy_words, semantic_equal_prepared_operation,
-    semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
-    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
+    semantic_container_copy_words, semantic_hash_prepared_operation,
+    semantic_scalar_flat_copy_words, socket_persistent_field, socket_persistent_header,
+    socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
     PersistentMapFault, arm_fault as arm_persistent_map_fault, arm_semantic_reserve_fault,
-    clear_semantic_reserve_fault,
+    clear_semantic_reserve_fault, semantic_equal_prepared_operation,
 };
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
