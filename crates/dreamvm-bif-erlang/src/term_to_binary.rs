@@ -146,7 +146,9 @@ enum SelectedEtfEncodeBudget {
         trap_reductions: u32,
     },
     Remainder(u8),
-    Compression { remaining: u32 },
+    Compression {
+        remaining: u32,
+    },
 }
 
 impl SelectedEtfEncodeBudget {
@@ -166,7 +168,9 @@ impl SelectedEtfEncodeBudget {
             return if current == 0 {
                 Err((0, Self::Remainder(0)))
             } else {
-                Ok(Self::Compression { remaining: remaining.min(current) })
+                Ok(Self::Compression {
+                    remaining: remaining.min(current),
+                })
             };
         }
         let capacity = i64::from(current) * 32;
@@ -218,12 +222,17 @@ impl SelectedEtfEncodeBudget {
     fn begin_compression(self, current: u32) -> (u32, Option<Self>) {
         let reductions = self.completed_reductions();
         let cap = match self {
-            Self::Active { trap_reductions, .. } => trap_reductions,
+            Self::Active {
+                trap_reductions, ..
+            } => trap_reductions,
             Self::Remainder(_) => current,
             Self::Compression { remaining } => remaining,
         };
         let remaining = cap.min(current).saturating_sub(reductions);
-        (reductions, (remaining != 0).then_some(Self::Compression { remaining }))
+        (
+            reductions,
+            (remaining != 0).then_some(Self::Compression { remaining }),
+        )
     }
 
     fn compression_allowance(&self) -> Option<u32> {
@@ -941,19 +950,30 @@ impl SelectedEtfContinuation {
                 };
                 Ok(YieldingBifStep::Yielded { reductions })
             }
-            SelectedEtfRuntime::EncodeFinish { session, budget, simple } => {
+            SelectedEtfRuntime::EncodeFinish {
+                session,
+                budget,
+                simple,
+            } => {
                 use dreamvm_etf::SelectedEtfEncodeFinishWork as Work;
                 let kind = session.work_kind();
                 // The destination query can unwind too. Keep all original
                 // finalizer owners in the body until that boundary returns.
-                self.runtime = SelectedEtfRuntime::EncodeFinish { session, budget, simple };
+                self.runtime = SelectedEtfRuntime::EncodeFinish {
+                    session,
+                    budget,
+                    simple,
+                };
                 let mut remaining = 0;
                 context.with_etf_encode_reader(self.source, &mut |_reader, _word, current| {
                     remaining = current;
                     Ok(false)
                 })?;
-                let SelectedEtfRuntime::EncodeFinish { mut session, mut budget, simple } =
-                    core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New)
+                let SelectedEtfRuntime::EncodeFinish {
+                    mut session,
+                    mut budget,
+                    simple,
+                } = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New)
                 else {
                     unreachable!("the budget query preserves the original finalizer")
                 };
@@ -983,9 +1003,9 @@ impl SelectedEtfContinuation {
                 // external.c settles (initial_reds - reds) / 32 before
                 // compression's independent produced-output-byte formula.
                 if kind == Work::Compression {
-                    let loop_receipt = budget.as_ref().is_some_and(|receipt| {
-                        receipt.compression_allowance().is_none()
-                    });
+                    let loop_receipt = budget
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.compression_allowance().is_none());
                     if loop_receipt {
                         let receipt = budget.take().expect("the loop receipt was inspected");
                         let (reductions, compression) = receipt.begin_compression(remaining);
@@ -1001,7 +1021,11 @@ impl SelectedEtfContinuation {
                     }
                     if !simple && budget.is_none() {
                         if remaining == 0 {
-                            self.runtime = SelectedEtfRuntime::EncodeFinish { session, budget, simple };
+                            self.runtime = SelectedEtfRuntime::EncodeFinish {
+                                session,
+                                budget,
+                                simple,
+                            };
                             return Ok(YieldingBifStep::Yielded { reductions: 0 });
                         }
                         budget = Some(SelectedEtfEncodeBudget::Compression { remaining });
@@ -1018,11 +1042,12 @@ impl SelectedEtfContinuation {
                             .saturating_mul(128)
                     }
                     Work::Compression if simple => usize::MAX,
-                    Work::Compression => {
-                        budget.as_ref().and_then(|receipt| {
+                    Work::Compression => budget
+                        .as_ref()
+                        .and_then(|receipt| {
                             receipt.compression_byte_budget(session.compression_output_remaining())
-                        }).ok_or(YieldingResumeFailure::BackendInvariant)?
-                    }
+                        })
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?,
                 };
                 let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     session.resume_in_place(byte_budget)
@@ -1068,7 +1093,8 @@ impl SelectedEtfContinuation {
                                     budget = None;
                                     reductions
                                 } else {
-                                    let reductions = budget.as_ref()
+                                    let reductions = budget
+                                        .as_ref()
                                         .and_then(SelectedEtfEncodeBudget::compression_allowance)
                                         .ok_or(YieldingResumeFailure::BackendInvariant)?;
                                     budget = None;
@@ -2616,17 +2642,27 @@ mod selected_tests {
         };
         let receipt = receipt.rejoin(4000).ok().unwrap();
         let (settled, receipt) = receipt.begin_compression(4000);
-        assert_eq!(settled, 0, "the loop fraction does not become compression work");
+        assert_eq!(
+            settled, 0,
+            "the loop fraction does not become compression work"
+        );
         let receipt = receipt.unwrap();
         assert_eq!(receipt.compression_allowance(), Some(7));
         assert_eq!(receipt.compression_byte_budget(1 << 20), Some(459));
         let receipt = receipt.rejoin(4000).ok().unwrap();
         assert_eq!(receipt.compression_allowance(), Some(7));
-        assert_eq!(receipt.completed_reductions(), 0, "the loop is already settled");
+        assert_eq!(
+            receipt.completed_reductions(),
+            0,
+            "the loop is already settled"
+        );
         let receipt = receipt.rejoin(3).ok().unwrap();
         assert_eq!(receipt.compression_allowance(), Some(3));
         assert_eq!(receipt.compression_byte_budget(1 << 20), Some(197));
-        assert_eq!(SelectedEtfEncodeBudget::compression_completed_reductions(100), 1);
+        assert_eq!(
+            SelectedEtfEncodeBudget::compression_completed_reductions(100),
+            1
+        );
         let (settled, spent) = receipt.rejoin(0).err().unwrap();
         assert_eq!(settled, 0, "controls already pay their actual costs");
         let (_, fresh) = spent.begin_compression(4000);
@@ -2637,19 +2673,26 @@ mod selected_tests {
     fn encode_compression_real_pending_uses_original_cap_after_host_copy() {
         use dreamvm_etf::{SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishWork as Work};
         let options = dreamvm_etf::SelectedEtfEncodeOptions::new(
-            dreamvm_etf::MinorVersion::V2, false, None,
+            dreamvm_etf::MinorVersion::V2,
+            false,
+            None,
             dreamvm_etf::SelectedEtfCompression::Level(6),
-        ).unwrap();
+        )
+        .unwrap();
         let mut stream = dreamvm_etf::SelectedEtfEncodeStream::new(options, usize::MAX);
         stream.push(Event::BeginString { byte_len: 65535 }).unwrap();
         let mut seed = 0x1234_5678_9abc_def0_u64;
-        let bytes = (0..65535).map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as u8
-        }).collect::<Vec<_>>();
-        stream.push(Event::StringChunk(bytes.into_boxed_slice())).unwrap();
+        let bytes = (0..65535)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect::<Vec<_>>();
+        stream
+            .push(Event::StringChunk(bytes.into_boxed_slice()))
+            .unwrap();
         stream.push(Event::EndString).unwrap();
         let mut finish = stream.finish_in_place().unwrap();
         let mut receipt = SelectedEtfEncodeBudget::new(7);
@@ -2660,23 +2703,41 @@ mod selected_tests {
             receipt = receipt.rejoin(4000).ok().unwrap();
             copies += 1;
         }
-        assert!(copies > 1, "actual host-only copy retention precedes compression");
+        assert!(
+            copies > 1,
+            "actual host-only copy retention precedes compression"
+        );
         let (settled, receipt) = receipt.begin_compression(4000);
         assert_eq!(settled, 0);
         let receipt = receipt.unwrap();
-        let budget = receipt.compression_byte_budget(finish.compression_output_remaining()).unwrap();
+        let budget = receipt
+            .compression_byte_budget(finish.compression_output_remaining())
+            .unwrap();
         let (output, produced) = finish.resume_in_place(budget).unwrap();
-        assert!(output.is_none(), "real output-budget exhaustion retains the compressor");
+        assert!(
+            output.is_none(),
+            "real output-budget exhaustion retains the compressor"
+        );
         assert_eq!(produced, budget);
-        assert_eq!(receipt.compression_allowance(), Some(7), "pending pays only the original invocation cap");
+        assert_eq!(
+            receipt.compression_allowance(),
+            Some(7),
+            "pending pays only the original invocation cap"
+        );
         assert!(receipt.compression_allowance().unwrap() < 4000);
         let fresh = SelectedEtfEncodeBudget::Compression { remaining: 4000 };
-        let (output, produced) = finish.resume_in_place(
-            fresh.compression_byte_budget(finish.compression_output_remaining()).unwrap(),
-        ).unwrap();
+        let (output, produced) = finish
+            .resume_in_place(
+                fresh
+                    .compression_byte_budget(finish.compression_output_remaining())
+                    .unwrap(),
+            )
+            .unwrap();
         assert!(output.is_some());
-        assert_eq!(SelectedEtfEncodeBudget::compression_completed_reductions(produced),
-            (produced * 4000 / (1 << 18)) as u32);
+        assert_eq!(
+            SelectedEtfEncodeBudget::compression_completed_reductions(produced),
+            (produced * 4000 / (1 << 18)) as u32
+        );
     }
 
     #[test]
