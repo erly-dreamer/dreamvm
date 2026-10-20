@@ -1860,7 +1860,7 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        if self.is_encode_fenced() {
+        if self.policy.encode_fence.is_some() {
             return Err(ProcessRegionCollectionFailure::Collection(
                 RegionSetCollectionRejection::EncodeFenced,
             ));
@@ -1907,7 +1907,7 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        if self.is_encode_fenced() {
+        if self.policy.encode_fence.is_some() {
             return Err(ProcessRegionCollectionFailure::Collection(
                 RegionSetCollectionRejection::EncodeFenced,
             ));
@@ -1944,7 +1944,7 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
-        if self.is_encode_fenced() {
+        if self.policy.encode_fence.is_some() {
             return Err(ProcessRegionCollectionFailure::Collection(
                 RegionSetCollectionRejection::EncodeFenced,
             ));

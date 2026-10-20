@@ -3854,8 +3854,6 @@ pub struct CanonicalMapBuildBudget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetTermBuildRejection {
-    /// Retained raw encode frames exclude mutation of this process heap.
-    EncodeFenced,
     /// The scheduler lease belongs to another term domain.
     TermDomain(TermDomainClockRejection),
     /// One complete-inventory root did not belong to the destination owner.
@@ -5900,8 +5898,6 @@ enum PreparedTermBuildRootBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetFragmentInstallRejection {
-    /// Retained raw encode frames exclude mutation of this process heap.
-    EncodeFenced,
     /// The scheduler lease belongs to another term domain.
     TermDomain(TermDomainClockRejection),
     /// One existing root does not belong to this exact owner.
