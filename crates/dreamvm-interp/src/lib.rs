@@ -687,14 +687,13 @@ impl RunningSlotContext {
 /// The safe-Rust analog of OTP's `c_p`: the scheduler installs the running
 /// pid plus its packed local key once at slot construction, and the hot
 /// receive/send ops read current-process state through short ResidentOps
-/// borrows keyed off this identity instead of re-deriving the pid and
-/// re-hashing the node atom on every op.
+/// borrows of the validated current projection.
 ///
 /// No `&mut Process`, `&mut Inbox`, `NonNull`, or raw process pointer is
 /// cached here: the scheduler's scoped resident capability owns the mutable
 /// borrow, so only the identity is stable here. Every access re-borrows the
-/// process through ResidentOps by key (see `ProcessBifCtx::with_current_process`
-/// and friends).
+/// process through the scheduler's current resident scope. Generic pid
+/// operations retain ordinary routing for peers.
 ///
 /// The pid is held as a per-slot borrow, not an owned clone: the scheduler
 /// already owns the running pid for the slot's duration, so borrowing it avoids
