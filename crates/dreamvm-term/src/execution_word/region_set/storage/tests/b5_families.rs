@@ -2652,15 +2652,21 @@ fn measure_collection_lease_census() {
         .unwrap()
     };
     let store = if nested {
-        let inner = PersistentRoot::from_nested_store_edge(
-            PersistentNestedStoreEdge::from_shared(Arc::new(make_store(&value))),
-        );
+        let inner = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+            Arc::new(make_store(&value)),
+        ));
         // Keep outer construction bounded while the transitive physical
         // census still visits the complete large inner Store once.
-        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(0), inner.clone()), (persistent_small(1), inner)],
-        ).unwrap())
+        Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![
+                    (persistent_small(0), inner.clone()),
+                    (persistent_small(1), inner),
+                ],
+            )
+            .unwrap(),
+        )
     } else {
         Arc::new(make_store(&value))
     };
@@ -2693,8 +2699,12 @@ fn measure_collection_lease_census() {
         .map(|slot| external_word(u32::try_from(slot).unwrap()))
         .collect();
     if descriptors == 0 {
-        roots.push(LiveB5Source::open(&owner).unwrap()
-            .direct_root_word(DirectSpace::Young, 0).unwrap());
+        roots.push(
+            LiveB5Source::open(&owner)
+                .unwrap()
+                .direct_root_word(DirectSpace::Young, 0)
+                .unwrap(),
+        );
     }
     let started = std::time::Instant::now();
     let mut digest = 0usize;
