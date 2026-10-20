@@ -11828,4 +11828,10 @@ fn empty_fiber_membership_skips_pid_projection_and_populated_checks_provenance()
     assert!(!kernel.fibers.contains(&foreign));
     assert!(!kernel.fibers.has_terminal_entry(&foreign));
     assert_eq!(snapshot().pid_local_parts_calls - before, 4);
+
+    // This test exercises registry membership without joining a Fiber home.
+    // Retire that synthetic entry before the taskless resident closes.
+    let key = kernel.fibers.exact_key(&pid).unwrap();
+    let fiber = kernel.fibers.take_exact(&pid, directory, key).unwrap();
+    drop(fiber);
 }

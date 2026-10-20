@@ -68,7 +68,9 @@ fn run_checked_probe(
     let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
     let scheduler = &mut schedulers[0];
     let table = scheduler.arc_environment().bifs.bif_table.clone();
-    if module_name == "eep76_priority_msg_test" {
+    if module_name == "eep76_priority_msg_test"
+        || matches!(entry, "self_heap_gc" | "self_offheap_gc")
+    {
         for dependency in ["otp/erlang", "otp/erts_internal"] {
             let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(dependency))
                 .unwrap();

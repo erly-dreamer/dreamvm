@@ -520,11 +520,11 @@ pub struct InboxMessageInsertionReservation {
     pub(super) root_count: usize,
 }
 
-/// One routes-disabled copied message reserved for direct final Inbox entry.
+/// One owner-local message reserved for direct final Inbox publication.
 ///
-/// The payload stays inline in this carrier while the receiver graph copy is
-/// prepared. Its exact Inbox lane, counters, and publication epoch are already
-/// reserved, so consuming the built root publishes without another allocation.
+/// The payload stays inline in this carrier until a copied or existing owner
+/// word is installed. Its exact Inbox lane, counters, and publication epoch are
+/// already reserved, so publication needs no additional allocation.
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a prepared owner-local message must publish or cancel"]
@@ -537,7 +537,7 @@ pub struct PreparedOwnerLocalDirectMessage {
 }
 
 impl PreparedOwnerLocalDirectMessage {
-    /// Exact bookmark available before the receiver graph copy commits.
+    /// Exact bookmark available before the message is published.
     #[doc(hidden)]
     pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
         self.reservation.selected_message_bookmark()
@@ -3090,7 +3090,10 @@ impl Inbox {
             fragment_words,
             _thread_bound: _,
         } = prepared;
-        assert!(installed, "a direct Inbox message retains its copied root");
+        assert!(
+            installed,
+            "a direct Inbox message retains its installed root"
+        );
         let bookmark = reservation.selected_message_bookmark();
         let InboxMessageInsertionReservation {
             credit,
