@@ -1012,8 +1012,14 @@ loses nested Fragment-map qualification.
   Activated literal pairs use the same kernel. Tail traversal and fallible remainder frames
   have no fixed work or depth cutoff, child-root admissions, or seen table.
   Stack reservation refusal returns the typed allocation rejection.
-  Canonical arrays compare directly. HAMT and Hybrid maps enumerate borrowed
-  entries and reuse their hashes to probe the opposite overlay and base;
+  Ordinary remainder frames exclude map cursor storage. Only actual map
+  traversals retain iterators in separate fallible LIFO scratch; Hybrid maps
+  exhaust the base cursor before opening the overlay cursor. Canonical arrays
+  compare directly. A resident Flat wider than the inline atom-order scratch
+  prepares its atom-name permutation once, fallibly, and reads selected physical
+  child words under the same qualified source loan. Non-atom ranges retain their
+  canonical-at-build order. HAMT and Hybrid maps enumerate borrowed entries
+  and reuse their hashes to probe the opposite overlay and base;
   mixed maps hash each array key once. Collision retries use explicit frames.
   Persistent Fragment descendants retain their actual borrowed root and its
   enclosing publication plan, whose canonical pair schedule certifies order.

@@ -46,6 +46,7 @@ impl Hash for ExactObject<'_> {
 #[derive(Clone, Copy)]
 enum ExactNode<'a> {
     Root,
+    ResidentWord(ExecutionWord),
     Field(ExactObject<'a>, usize),
     Persistent(&'a PersistentRoot, &'a PersistentSemanticPlan),
     Origin(
@@ -56,7 +57,7 @@ enum ExactNode<'a> {
 }
 
 enum ExactSource<'a> {
-    Resident(SocketMessageSource<'a>),
+    Resident(&'a SocketMessageSource<'a>),
     Activated(&'a ActivatedModuleLiteralTermRef<'a>),
 }
 
@@ -79,6 +80,17 @@ impl<'a> ExactSource<'a> {
     ) -> Result<SemanticValue<'_, ExactObject<'a>>, PersistentMapRejection> {
         match node {
             ExactNode::Root => self.root_value(),
+            ExactNode::ResidentWord(word) => {
+                let Self::Resident(source) = self else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                Ok(match source.word_value(word)? {
+                    SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(ExactObject::Live(object))
+                    }
+                })
+            }
             ExactNode::Field(object, index) => self.object_field_value(object, index),
             ExactNode::Persistent(root, plan) => Self::persistent(root, plan),
             ExactNode::Origin(descriptor, token, role) => {
@@ -100,6 +112,11 @@ impl<'a> ExactSource<'a> {
         object: ExactObject<'a>,
         count: usize,
     ) -> Result<ExactMap<'_>, PersistentMapRejection> {
+        if let Some(flat) = self.resident_flat_map(object)?
+            && flat.pair_count > 32
+        {
+            return Ok(ExactMap::WideFlat(flat));
+        }
         match object {
             ExactObject::Persistent(SocketPersistentObject::Map(store), plan) => {
                 Ok(ExactMap::Store(store, plan))
@@ -129,6 +146,33 @@ impl<'a> ExactSource<'a> {
             }
             _ => Ok(ExactMap::Indexed(object, count)),
         }
+    }
+
+    fn resident_flat_map(
+        &self,
+        object: ExactObject<'a>,
+    ) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
+        let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
+            LiveResidentSemanticObject::Descriptor(reference),
+        ))) = object
+        else {
+            return Ok(None);
+        };
+        if reference.kind != DescriptorRecordKind::ResidentFlatMap {
+            return Ok(None);
+        }
+        let Self::Resident(source) = self else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let ResidentDescriptorView::FlatMap(flat) = source
+            .live
+            .owner
+            .project_descriptor_in_source(reference, Some(&source.live.source))
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(Some(flat))
     }
 
     fn same_source(&self, other: &Self) -> bool {
@@ -244,28 +288,73 @@ impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
 #[derive(Clone, Copy)]
 enum ExactMap<'a> {
     Indexed(ExactObject<'a>, usize),
+    WideFlat(&'a ResidentFlatMapDescriptor),
     Store(&'a PersistentMapStore, &'a PersistentSemanticPlan),
     Hybrid(&'a HamtDescriptor),
 }
 
 impl<'a> ExactMap<'a> {
-    fn entries(self) -> ExactEntries<'a> {
+    fn is_indexed(self) -> bool {
+        matches!(self, Self::Indexed(..) | Self::WideFlat(..))
+    }
+
+    fn indexed_entries(self) -> Result<IndexedEntries<'a>, PersistentMapRejection> {
         match self {
-            Self::Indexed(object, count) => ExactEntries::Indexed {
-                object,
+            Self::Indexed(object, count) => Ok(IndexedEntries {
+                source: IndexedSource::Object(object),
                 count,
                 next: 0,
-            },
+                atom_order: Vec::new(),
+                atom_start: 0,
+            }),
+            Self::WideFlat(flat) => {
+                #[cfg(test)]
+                WIDE_FLAT_PREPARATIONS.with(|count| count.set(count.get() + 1));
+                // Only the atom run differs between canonical-at-build order
+                // and semantic order. Retain its permutation for this map,
+                // rather than sorting again for each projected field.
+                let mut atom_order = Vec::new();
+                for pair in 0..flat.pair_count {
+                    let word = LiveRegionSemanticSource::flat_map_loader_field_word(flat, pair)?;
+                    if let DecodedExecutionWord::Atom(index) = word
+                        .decode()
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+                    {
+                        let entry = atom_registry::resolve(index)
+                            .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+                        push(&mut atom_order, (pair, entry))?;
+                    }
+                }
+                let atom_start = atom_order.first().map_or(0, |(pair, _)| *pair);
+                atom_order.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
+                Ok(IndexedEntries {
+                    source: IndexedSource::Flat(flat),
+                    count: flat.pair_count,
+                    next: 0,
+                    atom_start,
+                    atom_order,
+                })
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn entries(self) -> Result<ExactEntries<'a>, PersistentMapRejection> {
+        Ok(match self {
+            Self::Indexed(..) | Self::WideFlat(..) => {
+                ExactEntries::Indexed(self.indexed_entries()?)
+            }
             Self::Store(store, plan) => ExactEntries::Store {
                 entries: store.borrowed_entries(),
                 plan,
+                overlay: None,
             },
-            Self::Hybrid(descriptor) => ExactEntries::Hybrid {
-                descriptor,
-                base: descriptor.store.borrowed_entries(),
-                overlay: descriptor.origins.map.iter(),
+            Self::Hybrid(descriptor) => ExactEntries::Store {
+                entries: descriptor.store.borrowed_entries(),
+                plan: descriptor.semantic_plan(),
+                overlay: Some(descriptor),
             },
-        }
+        })
     }
 
     fn candidates(self, hash: MapKeyHash64) -> Result<ExactCandidates<'a>, PersistentMapRejection> {
@@ -289,78 +378,117 @@ impl<'a> ExactMap<'a> {
                 )),
                 next: 0,
             },
-            Self::Indexed(..) => return Err(PersistentMapRejection::InvalidFragmentProjection),
+            Self::Indexed(..) | Self::WideFlat(..) => {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
         })
     }
 }
 
 type ExactEntry<'a> = (ExactNode<'a>, ExactNode<'a>, Option<MapKeyHash64>);
 
+#[derive(Clone, Copy)]
+enum IndexedSource<'a> {
+    Object(ExactObject<'a>),
+    Flat(&'a ResidentFlatMapDescriptor),
+}
+
+struct IndexedEntries<'a> {
+    source: IndexedSource<'a>,
+    count: usize,
+    next: usize,
+    atom_order: Vec<(usize, &'static crate::atom_registry::AtomEntry)>,
+    atom_start: usize,
+}
+
+impl<'a> IndexedEntries<'a> {
+    fn next(&mut self) -> Result<Option<ExactEntry<'a>>, PersistentMapRejection> {
+        if self.next == self.count {
+            return Ok(None);
+        }
+        let pair = self.next;
+        self.next += 1;
+        if let IndexedSource::Flat(flat) = self.source {
+            let physical =
+                if pair >= self.atom_start && pair - self.atom_start < self.atom_order.len() {
+                    self.atom_order[pair - self.atom_start].0
+                } else {
+                    pair
+                };
+            return Ok(Some((
+                ExactNode::ResidentWord(LiveRegionSemanticSource::flat_map_loader_field_word(
+                    flat, physical,
+                )?),
+                ExactNode::ResidentWord(LiveRegionSemanticSource::flat_map_loader_field_word(
+                    flat,
+                    physical + self.count,
+                )?),
+                None,
+            )));
+        }
+        let IndexedSource::Object(object) = self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(Some((
+            ExactNode::Field(object, pair),
+            ExactNode::Field(object, pair + self.count),
+            None,
+        )))
+    }
+}
+
+// The fixed HAMT cursor contains its bounded route stack. This enum is used
+// only by actual map traversals, separately from ordinary remainder frames.
+// Keeping the cursor inline avoids an allocation for each visited map.
+#[allow(clippy::large_enum_variant)]
 enum ExactEntries<'a> {
-    Indexed {
-        object: ExactObject<'a>,
-        count: usize,
-        next: usize,
-    },
+    Indexed(IndexedEntries<'a>),
     Store {
         entries: OtpHamtIter<'a, PersistentRoot, PersistentRoot>,
         plan: &'a PersistentSemanticPlan,
+        overlay: Option<&'a HamtDescriptor>,
     },
-    Hybrid {
+    Overlay {
         descriptor: &'a HamtDescriptor,
-        base: OtpHamtIter<'a, PersistentRoot, PersistentRoot>,
-        overlay: OtpHamtIter<'a, ResidentMapOriginToken, ResidentMapOriginToken>,
+        entries: OtpHamtIter<'a, ResidentMapOriginToken, ResidentMapOriginToken>,
     },
 }
 
-impl<'a> Iterator for ExactEntries<'a> {
-    type Item = ExactEntry<'a>;
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'a> ExactEntries<'a> {
+    fn next(&mut self) -> Result<Option<ExactEntry<'a>>, PersistentMapRejection> {
         match self {
-            Self::Indexed {
-                object,
-                count,
-                next,
-            } => {
-                if *next == *count {
-                    return None;
-                }
-                let pair = *next;
-                *next += 1;
-                Some((
-                    ExactNode::Field(*object, pair),
-                    ExactNode::Field(*object, pair + *count),
-                    None,
-                ))
-            }
-            Self::Store { entries, plan } => entries.next().map(|entry| {
-                (
-                    ExactNode::Persistent(entry.key(), plan),
-                    ExactNode::Persistent(entry.value(), plan),
-                    Some(entry.hash()),
-                )
-            }),
-            Self::Hybrid {
-                descriptor,
-                base,
+            Self::Indexed(entries) => entries.next(),
+            Self::Store {
+                entries,
+                plan,
                 overlay,
             } => {
-                if let Some(entry) = base.next() {
-                    let plan = descriptor.semantic_plan();
-                    return Some((
+                if let Some(entry) = entries.next() {
+                    return Ok(Some((
                         ExactNode::Persistent(entry.key(), plan),
                         ExactNode::Persistent(entry.value(), plan),
                         Some(entry.hash()),
-                    ));
+                    )));
                 }
-                overlay.next().map(|entry| {
-                    (
-                        ExactNode::Origin(descriptor, *entry.key(), ResidentMapOriginRole::Key),
-                        ExactNode::Origin(descriptor, *entry.value(), ResidentMapOriginRole::Value),
-                        Some(entry.hash()),
-                    )
-                })
+                let Some(descriptor) = *overlay else {
+                    return Ok(None);
+                };
+                *self = Self::Overlay {
+                    descriptor,
+                    entries: descriptor.origins.map.iter(),
+                };
+                self.next()
             }
+            Self::Overlay {
+                descriptor,
+                entries,
+            } => Ok(entries.next().map(|entry| {
+                (
+                    ExactNode::Origin(descriptor, *entry.key(), ResidentMapOriginRole::Key),
+                    ExactNode::Origin(descriptor, *entry.value(), ResidentMapOriginRole::Value),
+                    Some(entry.hash()),
+                )
+            })),
         }
     }
 }
@@ -404,6 +532,7 @@ impl<'a> Iterator for ExactCandidates<'a> {
 #[cfg(test)]
 thread_local! {
     static REFUSE_STACK_RESERVATION: Cell<bool> = const { Cell::new(false) };
+    static WIDE_FLAT_PREPARATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -449,14 +578,19 @@ enum HashChildren<'a> {
         next: usize,
         count: usize,
     },
-    Map {
-        entries: ExactEntries<'a>,
-        value: Option<ExactNode<'a>>,
-    },
+    Map,
+}
+
+struct HashMapChildren<'a> {
+    entries: ExactEntries<'a>,
+    value: Option<ExactNode<'a>>,
 }
 
 impl<'a> HashChildren<'a> {
-    fn next(&mut self) -> Option<ExactNode<'a>> {
+    fn next(
+        &mut self,
+        maps: &mut Vec<HashMapChildren<'a>>,
+    ) -> Result<Option<ExactNode<'a>>, PersistentMapRejection> {
         match self {
             Self::Fields {
                 object,
@@ -464,19 +598,25 @@ impl<'a> HashChildren<'a> {
                 count,
             } => {
                 if *next == *count {
-                    return None;
+                    return Ok(None);
                 }
                 let index = *next;
                 *next += 1;
-                Some(ExactNode::Field(*object, index))
+                Ok(Some(ExactNode::Field(*object, index)))
             }
-            Self::Map { entries, value } => {
-                if let Some(value) = value.take() {
-                    return Some(value);
+            Self::Map => {
+                let map = maps
+                    .last_mut()
+                    .expect("the map marker retains its iterator");
+                if let Some(value) = map.value.take() {
+                    return Ok(Some(value));
                 }
-                let (key, next_value, _) = entries.next()?;
-                *value = Some(next_value);
-                Some(key)
+                let Some((key, value, _)) = map.entries.next()? else {
+                    maps.pop();
+                    return Ok(None);
+                };
+                map.value = Some(value);
+                Ok(Some(key))
             }
         }
     }
@@ -497,6 +637,7 @@ fn key_hash<'a>(
     let routing = FixedMapKeyState;
     let mut work = SemanticWork::default();
     let mut frames: Vec<HashFrame<'a>> = Vec::new();
+    let mut maps = Vec::new();
     let mut digests = Vec::new();
     let mut next = Some(root);
     loop {
@@ -508,10 +649,16 @@ fn key_hash<'a>(
                 SemanticValue::Object(object) => {
                     let header = source.object_header(object)?;
                     let children = match header {
-                        SemanticObjectHeader::Map { pair_count, .. } => HashChildren::Map {
-                            entries: source.map(object, pair_count)?.entries(),
-                            value: None,
-                        },
+                        SemanticObjectHeader::Map { pair_count, .. } => {
+                            push(
+                                &mut maps,
+                                HashMapChildren {
+                                    entries: source.map(object, pair_count)?.entries()?,
+                                    value: None,
+                                },
+                            )?;
+                            HashChildren::Map
+                        }
                         _ => HashChildren::Fields {
                             object,
                             next: 0,
@@ -537,7 +684,7 @@ fn key_hash<'a>(
                     .pop()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection);
             };
-            if let Some(child) = frame.children.next() {
+            if let Some(child) = frame.children.next(&mut maps)? {
                 next = Some(child);
                 break;
             }
@@ -561,22 +708,27 @@ enum EqualityFrame<'a> {
         next: usize,
         count: usize,
         relation: SemanticEquality,
-        exact_keys: usize,
     },
-    Map {
-        entries: ExactEntries<'a>,
-        target: ExactMap<'a>,
-        from_left: bool,
-        relation: SemanticEquality,
-    },
-    Candidates {
-        key: ExactNode<'a>,
-        value: ExactNode<'a>,
-        from_left: bool,
-        relation: SemanticEquality,
-        candidates: ExactCandidates<'a>,
-        candidate_value: ExactNode<'a>,
-    },
+    Map,
+    Candidates,
+}
+
+struct EqualityCandidateFrame<'a> {
+    key: ExactNode<'a>,
+    value: ExactNode<'a>,
+    from_left: bool,
+    relation: SemanticEquality,
+    candidates: ExactCandidates<'a>,
+    candidate_value: ExactNode<'a>,
+}
+
+struct EqualityMapFrame<'a> {
+    entries: ExactEntries<'a>,
+    target: ExactMap<'a>,
+    indexed_target: Option<IndexedEntries<'a>>,
+    values: Option<(ExactNode<'a>, ExactNode<'a>)>,
+    from_left: bool,
+    relation: SemanticEquality,
 }
 
 fn orient<'a>(
@@ -599,6 +751,10 @@ fn equal<'a>(
     #[cfg(feature = "test-observability")]
     crate::storage_access_observation::note_exact_comparison();
     let mut stack: Vec<EqualityFrame<'a>> = Vec::new();
+    // Each Map marker owns the top iterator. Nested maps push and retire
+    // their own iterators before the containing marker resumes.
+    let mut maps: Vec<EqualityMapFrame<'a>> = Vec::new();
+    let mut candidate_frames = Vec::new();
     let mut next = Some((ExactNode::Root, ExactNode::Root, relation));
     let mut equal = true;
     loop {
@@ -628,37 +784,29 @@ fn equal<'a>(
                                 SemanticObjectHeader::Map { pair_count, .. } => {
                                     let a_map = left.map(a, pair_count)?;
                                     let b_map = right.map(b, pair_count)?;
-                                    match (a_map, b_map) {
-                                        (ExactMap::Indexed(..), ExactMap::Indexed(..)) => push(
-                                            &mut stack,
-                                            EqualityFrame::Fields {
-                                                left: a,
-                                                right: b,
-                                                next: 0,
-                                                count,
-                                                relation,
-                                                exact_keys: pair_count,
-                                            },
-                                        )?,
-                                        (_, ExactMap::Indexed(..)) => push(
-                                            &mut stack,
-                                            EqualityFrame::Map {
-                                                entries: b_map.entries(),
-                                                target: a_map,
-                                                from_left: false,
-                                                relation,
-                                            },
-                                        )?,
-                                        _ => push(
-                                            &mut stack,
-                                            EqualityFrame::Map {
-                                                entries: a_map.entries(),
-                                                target: b_map,
-                                                from_left: true,
-                                                relation,
-                                            },
-                                        )?,
-                                    }
+                                    let (source, target, from_left) =
+                                        if b_map.is_indexed() && !a_map.is_indexed() {
+                                            (b_map, a_map, false)
+                                        } else {
+                                            (a_map, b_map, true)
+                                        };
+                                    let indexed_target = if target.is_indexed() {
+                                        Some(target.indexed_entries()?)
+                                    } else {
+                                        None
+                                    };
+                                    push(
+                                        &mut maps,
+                                        EqualityMapFrame {
+                                            entries: source.entries()?,
+                                            target,
+                                            indexed_target,
+                                            values: None,
+                                            from_left,
+                                            relation,
+                                        },
+                                    )?;
+                                    push(&mut stack, EqualityFrame::Map)?;
                                 }
                                 _ => push(
                                     &mut stack,
@@ -668,7 +816,6 @@ fn equal<'a>(
                                         next: 0,
                                         count,
                                         relation,
-                                        exact_keys: 0,
                                     },
                                 )?,
                             }
@@ -690,7 +837,6 @@ fn equal<'a>(
                     next: index,
                     count,
                     relation,
-                    exact_keys,
                 } => {
                     if !equal || index == count {
                         continue;
@@ -704,55 +850,58 @@ fn equal<'a>(
                                 next: index + 1,
                                 count,
                                 relation,
-                                exact_keys,
                             },
                         )?;
                     }
                     next = Some((
                         ExactNode::Field(left, index),
                         ExactNode::Field(right, index),
-                        if index < exact_keys {
-                            SemanticEquality::Exact
-                        } else {
-                            relation
-                        },
+                        relation,
                     ));
                     break;
                 }
-                EqualityFrame::Map {
-                    mut entries,
-                    target,
-                    from_left,
-                    relation,
-                } => {
+                EqualityFrame::Map => {
+                    let mut map = maps.pop().expect("the map marker retains its iterator");
                     if !equal {
                         continue;
                     }
-                    let Some((key, value, hash)) = entries.next() else {
+                    let relation = map.relation;
+                    if let Some((left, right)) = map.values.take() {
+                        push(&mut maps, map)?;
+                        push(&mut stack, EqualityFrame::Map)?;
+                        next = Some((left, right, relation));
+                        break;
+                    }
+                    let Some((key, value, hash)) = map.entries.next()? else {
                         continue;
                     };
+                    let from_left = map.from_left;
+                    if let Some(target) = &mut map.indexed_target {
+                        let Some((candidate_key, candidate_value, _)) = target.next()? else {
+                            return Err(PersistentMapRejection::InvalidFragmentProjection);
+                        };
+                        map.values = Some(orient(from_left, value, candidate_value));
+                        push(&mut maps, map)?;
+                        push(&mut stack, EqualityFrame::Map)?;
+                        let (left, right) = orient(from_left, key, candidate_key);
+                        next = Some((left, right, SemanticEquality::Exact));
+                        break;
+                    }
                     let source = if from_left { left } else { right };
                     let hash = match hash {
                         Some(hash) => hash,
                         None => MapKeyHash64::from_raw(key_hash(source, key)?),
                     };
-                    let mut candidates = target.candidates(hash)?;
+                    let mut candidates = map.target.candidates(hash)?;
                     let Some((candidate_key, candidate_value)) = candidates.next() else {
                         equal = false;
                         continue;
                     };
+                    push(&mut maps, map)?;
+                    push(&mut stack, EqualityFrame::Map)?;
                     push(
-                        &mut stack,
-                        EqualityFrame::Map {
-                            entries,
-                            target,
-                            from_left,
-                            relation,
-                        },
-                    )?;
-                    push(
-                        &mut stack,
-                        EqualityFrame::Candidates {
+                        &mut candidate_frames,
+                        EqualityCandidateFrame {
                             key,
                             value,
                             from_left,
@@ -761,18 +910,22 @@ fn equal<'a>(
                             relation,
                         },
                     )?;
+                    push(&mut stack, EqualityFrame::Candidates)?;
                     let (left, right) = orient(from_left, key, candidate_key);
                     next = Some((left, right, SemanticEquality::Exact));
                     break;
                 }
-                EqualityFrame::Candidates {
-                    key,
-                    value,
-                    from_left,
-                    mut candidates,
-                    candidate_value,
-                    relation,
-                } => {
+                EqualityFrame::Candidates => {
+                    let EqualityCandidateFrame {
+                        key,
+                        value,
+                        from_left,
+                        mut candidates,
+                        candidate_value,
+                        relation,
+                    } = candidate_frames
+                        .pop()
+                        .expect("the candidate marker retains its route");
                     if equal {
                         let (left, right) = orient(from_left, value, candidate_value);
                         next = Some((left, right, relation));
@@ -780,8 +933,8 @@ fn equal<'a>(
                     }
                     if let Some((candidate_key, candidate_value)) = candidates.next() {
                         push(
-                            &mut stack,
-                            EqualityFrame::Candidates {
+                            &mut candidate_frames,
+                            EqualityCandidateFrame {
                                 key,
                                 value,
                                 from_left,
@@ -790,6 +943,7 @@ fn equal<'a>(
                                 relation,
                             },
                         )?;
+                        push(&mut stack, EqualityFrame::Candidates)?;
                         let (left, right) = orient(from_left, key, candidate_key);
                         next = Some((left, right, SemanticEquality::Exact));
                         break;
@@ -809,16 +963,18 @@ impl RegionSetTermRef<'_> {
         if core::ptr::eq(self.owner, other.owner) && self.word == other.word {
             return Ok(true);
         }
-        let left = ExactSource::Resident(SocketMessageSource {
+        let left_source = SocketMessageSource {
             live: self
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
-        let right = ExactSource::Resident(SocketMessageSource {
+        };
+        let right_source = SocketMessageSource {
             live: other
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
+        };
+        let left = ExactSource::Resident(&left_source);
+        let right = ExactSource::Resident(&right_source);
         equal(&left, &right, relation).map_err(term_ref::map_live_semantic_rejection)
     }
 
@@ -827,11 +983,12 @@ impl RegionSetTermRef<'_> {
         other: &ActivatedModuleLiteralTermRef<'_>,
         relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        let left = ExactSource::Resident(SocketMessageSource {
+        let left_source = SocketMessageSource {
             live: self
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
+        };
+        let left = ExactSource::Resident(&left_source);
         let right = ExactSource::Activated(other);
         equal(&left, &right, relation).map_err(term_ref::map_live_semantic_rejection)
     }
@@ -874,5 +1031,31 @@ impl ActivatedModuleLiteralTermRef<'_> {
         let right = ExactSource::Activated(other);
         equal(&left, &right, SemanticEquality::Equivalent)
             .map_err(term_ref::map_live_semantic_rejection)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn wide_flat_preparations() -> usize {
+    WIDE_FLAT_PREPARATIONS.with(Cell::get)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_frames_exclude_map_cursor_storage() {
+        assert!(core::mem::size_of::<ExactSource<'_>>() <= 2 * core::mem::size_of::<usize>());
+        assert!(
+            core::mem::size_of::<EqualityFrame<'_>>()
+                <= 4 * core::mem::size_of::<ExactObject<'_>>()
+        );
+        assert!(
+            core::mem::size_of::<HashFrame<'_>>() <= 2 * core::mem::size_of::<ExactObject<'_>>()
+        );
+        assert!(
+            core::mem::size_of::<ExactEntries<'_>>()
+                < 2 * core::mem::size_of::<OtpHamtIter<'_, PersistentRoot, PersistentRoot>>()
+        );
     }
 }

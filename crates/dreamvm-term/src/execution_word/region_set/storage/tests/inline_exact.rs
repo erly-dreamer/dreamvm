@@ -1016,3 +1016,139 @@ pub(super) mod properties {
         }
     }
 }
+
+#[test]
+fn wide_flat_equality_prepares_each_atom_permutation_once() {
+    let domain = Domain::new();
+    let keys = (0..96)
+        .map(|index| Atom::known(&format!("wide_equal_key_{index:03}")))
+        .collect::<Vec<_>>();
+    // Canonical-at-build atom indices deliberately disagree with names.
+    for key in keys.iter().rev() {
+        atom_registry::intern_atom(key);
+    }
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut maps = Vec::new();
+        for (flat, loose, changed) in [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let fields = keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    let value = if changed && index == 95 {
+                        -1
+                    } else {
+                        index as i64
+                    };
+                    let value = if loose {
+                        builder.float(value as f64)?
+                    } else {
+                        builder.small(value)?
+                    };
+                    Ok((key.clone(), value))
+                })
+                .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
+            let map = if flat {
+                builder.ordered_atom_map(&fields)?
+            } else {
+                let pairs = fields
+                    .into_iter()
+                    .map(|(key, value)| Ok((builder.atom(key)?, value)))
+                    .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
+                builder.canonical_map(
+                    &pairs,
+                    CanonicalMapBuildBudget::new(
+                        96,
+                        96 * 96 + 8,
+                        100_000_000,
+                        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                    ),
+                )?
+            };
+            maps.push(map);
+        }
+        let outer_key = builder.atom(Atom::known("wide_equal_outer"))?;
+        let value = builder.small(7)?;
+        let nested = builder.singleton_map(outer_key, maps[0])?;
+        let nested_loose = builder.singleton_map(outer_key, maps[1])?;
+        let exact_key = builder.singleton_map(maps[0], value)?;
+        let loose_key = builder.singleton_map(maps[1], value)?;
+        maps.extend([nested, nested_loose, exact_key, loose_key]);
+        let result = builder.tuple(&maps)?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    owner
+        .with_owner_term_ref(root, |tuple| {
+            for (left_index, right_index, expected, preparations) in [
+                (0, 1, true, 2),
+                (1, 0, true, 2),
+                (0, 2, false, 2),
+                (0, 3, true, 1),
+                (3, 0, true, 1),
+                (0, 4, true, 1),
+                (4, 0, true, 1),
+            ] {
+                tuple
+                    .with_tuple_element(left_index, |left| {
+                        tuple
+                            .with_tuple_element(right_index, |right| {
+                                let before = super::super::exact_equality::wide_flat_preparations();
+                                assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
+                                assert_eq!(
+                                    super::super::exact_equality::wide_flat_preparations() - before,
+                                    preparations
+                                );
+                                let exact = left_index == 0 && right_index == 3
+                                    || left_index == 3 && right_index == 0;
+                                assert_eq!(left.exact_equal(&right).unwrap(), exact);
+                            })
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+            tuple
+                .with_tuple_element(0, |left| {
+                    tuple
+                        .with_tuple_element(1, |right| {
+                            {
+                                let _fault =
+                                    super::super::exact_equality::refuse_stack_reservations();
+                                assert_eq!(
+                                    left.equivalent_equal(&right),
+                                    Err(RegionSetTermProjectionRejection::Allocation)
+                                );
+                            }
+                            assert!(left.equivalent_equal(&right).unwrap());
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
