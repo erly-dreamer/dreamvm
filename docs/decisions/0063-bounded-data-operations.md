@@ -360,9 +360,37 @@ not represent OTP's single changed path with original literal subtrees.
 The complete cut needs one logical root retaining those original handles,
 owned path/entry ages and bounded stopping even in zero-charge collision-rope
 nodes. Original-source forwarding must preserve aliases across direct literal
-roots, grafted children, copies and release. Current DREAM-local routing and
-the separately OTP-rehashed copied-size helper additionally leave exact
-hash/topology geometry unproved. No second accounting trie is selected.
+roots, grafted children, copies and release. Source-qualified Fragment heads
+remain distinct from semantic Store overrides; only module lineage or an
+original manifest owner proves that Store entries project the original
+children. Interior sharing uses the actual original node within one binding,
+not equal payloads or an arbitrary semantic Entry. Raw persistent literal maps
+need the existing postorder Store preparation generalized before original
+area publication, without copying/resealing their child graph. Design 3.5.1
+specifies the producer and head/interior identity law; the kernel conversion
+and complete copy/release proof remain unaccepted. Same-VM carrier maps must
+copy owned paths into closed carrier payloads while retaining original literal
+handles and area ownership. They cannot flatten those subtrees or retain
+sender execution words/anchors; receiver import establishes its own anchors,
+and staged release consumes the same typed topology.
+Node age alone also leaves a retirement gap: a young head can be the only
+parent of a promoted old interior. Dropping that head must not free or walk
+the old child. Actual owner custody through Full is necessary. Reusing private
+typed cold records and their existing age/retirement authority is a concrete
+option, subject to the full producer cut, slot bounds and density evidence;
+this audit does not select it or a new per-node registry. Young dead-slot
+reclamation work must remain explicit, never conceal an Old census.
+
+One routing producer starts from the existing `otp_internal_hash` projection,
+using pinned algorithms over canonical local identities. The current
+DREAM-local routing and sizing's separate rehash disappear together. The
+helper still needs actual HAMT topology traversal for map-valued keys and
+agreement with bounded lexical/inline producers on every supported family.
+Pinned OTP hashes tagged atom indexes, not stable atom-name hashes, and
+explicitly declares its internal hash instance-local. Exact occupancy and GC
+transitions follow the runtime's actual canonical graph; portable-key topology
+is compared directly with OTP. Neither startup atom-table mirroring nor
+canonical identity forks are required. No second accounting trie is selected.
 
 Flat maps must own the actual keys tuple rather than deduplicate equal key
 sequences. Ordinary tuple ownership can supply that authority when resident

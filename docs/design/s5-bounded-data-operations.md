@@ -1266,30 +1266,94 @@ cover heads, bitmap children, entries and collision sequences. A replacement
 collision shell path-copies its Rust rope; untouched rope branches can cover
 arbitrarily many old entries. Those zero-charge owned rope nodes need the
 same shallow age stopping rule as charged nodes. Literal handles retain their
-original immutable backing and canonical area/binding qualification, not a
-rebuilt graph or an address registry. Proving that qualification without
-splitting genuine shared originals remains necessary.
+original immutable backing and the source-qualified head/interior identity
+law of 3.5.1, not a rebuilt graph or an address registry.
+
+Age metadata alone does not close ownership. A fresh map head may be the only
+parent of a mature interior node. Minor can promote that interior while the
+head stays young; retiring the dead young head at the next Minor must not
+free or traverse its now-old child. Old descriptor roots alone do not retain
+this case. The actual owner must keep promoted node custody until Full.
+One concrete option reuses the existing typed cold directory: every committed
+owned node gets its private, root-ineligible owner record at construction,
+which retains its actual `Arc` through the node's collecting generation.
+The existing origin record can own an Entry and its actual pair extent;
+non-entry nodes, including zero-charge rope nodes, need corresponding private
+custody. The young index then supplies age, generation, marking and retirement
+without a new address registry or an old-vector growth during promotion.
+This option still needs its complete constructor/reader/copy cut, slot-bound
+and density evidence; it is not selected by this source audit. A node-birth
+alternative must provide equally bounded custody, not just a stop predicate.
+Young-directory reclamation also visits dead young slot metadata; that work
+must be stated and counted separately from root/live-young graph traversal,
+with no Old payload or directory census hidden in retirement.
 
 This is a complete producer/consumer change, not a descriptor-age field.
 Every `HamtDescriptor::fresh`/`activated` fallback, point update, complete copy,
 semantic/physical reader and detach must use the one root. Cross-owner copies
 establish destination-owned nodes and origin slots; retained literal edges
-establish the destination area's release-qualified anchor. Full and literal
-release must share one original-source forwarding authority with direct
-literal roots, including roots and grafted subtrees reached by different map
-versions. The existing topology rewrite memo only rewrites same-payload
+establish the destination area's release-qualified anchor. A same-VM carrier
+needs a typed closed-payload rewrite of that same kernel: copy the owned paths
+and field owners while retaining qualified original literal node handles.
+It must not flatten the whole map, retain sender execution words or carry a
+sender's cohort anchor past release. Receiver import creates its own origin
+slots and anchors. Public egress and persistent-put copy purposes instead
+copy the literal nodes through the same qualified memo. Existing Store-backed
+carrier manifests, detach/import and staged literal release must consume this
+actual mixed topology; another importer or hidden area holder is insufficient.
+Full and literal release must share one original-source forwarding authority
+with direct literal roots, including roots and grafted subtrees reached by
+different map versions. The existing topology rewrite memo only rewrites same-payload
 overlays. Contained consuming visitors must retire original and owned edges
 without leaving hidden area holders. These boundaries are not yet proved.
 
-Routing is a separate correctness gate. The kernel explicitly uses
+Routing must converge with those actual producers. The kernel currently uses
 `MapKeyHasher64` over DREAM's semantic stream, not ERTS hash bits.
 `PersistentMapStore::materialize_resident_copy_rows` keeps those routes, while
 `flat_copy_hamt_words` separately rehashes keys with `otp_internal_hash`.
-Consequently, summing current node extents, even with exact ages, does not
-establish pinned OTP geometry on the same inputs. The sole routing producer
-must establish that hash/topology contract, including runtime-local atom and
-identity inputs, before node extents can be the geometry input. Building a
-second OTP-shaped accounting graph is not the selected solution.
+Summing current node extents with exact ages would still not reconcile those
+two topologies. The proposed cut uses the existing `otp_internal_hash`
+projection as the starting authority for one pinned-algorithm route over
+canonical local identities. Original literal and detached Store construction,
+resident construction, point probes/updates, inline equality probes and
+bounded lexical hash sessions must all produce or consume those same stored
+entry routes. Relocation retains routes; cross-VM decoding constructs routes
+using destination identities. The `MapKeyHasher64` routing path and sizing's
+alternative rehash disappear together. Portable `phash` algorithms retain
+their separate specified purposes. No second accounting trie is selected.
+All actual map builders must publish the same logical representation rule,
+Flat through the pinned small-map limit and HAMT above it, including today's
+large Flat-descriptor cases. Otherwise equal map-valued keys could hash
+differently by representation. Original physical head coordinates remain
+original coordinates; their logical topology is the qualified source's.
+
+The existing helper is not proof that this cut is complete. In particular,
+its generic `SemanticObjectHeader::Map` branch hashes every map as a Flat map;
+pinned `make_internal_hash` has separate array-head, bitmap-head and internal
+node markers and visits the actual HAMT children. Map-valued keys therefore
+need the original typed topology projection, including collision tuple order,
+in that same hash state. This is a real producer/reader conversion, not merely
+changing a hash function call. Scalar and representation-neutral traversal
+code can be reused where it matches pinned source; construction and bounded
+continuations must publish the same digest on every supported key family.
+
+Exact geometry means the exact occupied graph of this runtime, with pinned
+OTP's node extents and collection arithmetic. Pinned `erts_internal_hash`
+hashes an immediate atom's tagged table index via `ihash_mix64(term)`;
+nested atoms use the same bits through `IHASH_MIX_IMMEDIATE`. It does not use
+the atom table's stable name hash. DREAM's `otp_immediate_word` already uses
+`(atom_index << 6) | 0x0b` over the canonical registry. OTP explicitly says
+internal hashes are not portable between VM instances; external-node pointers
+are another instance-local input. Different startup atom tables need not have
+the same trie shape, heap occupancy or GC timing. The existing term scope's
+portable-key copied-size contract and parity register's private map-path
+distinction apply here. Keep canonical erly identities, one stable local
+projection per identity and literal-zero accounting. Do not mirror another
+VM's startup identities or require equality of its private hash bits. Compare
+portable-key topology directly with pinned OTP and test local-identity route
+consistency, exact sharing and geometry transitions against the runtime's
+actual graph. This resolves instance variability; the actual routing cut and
+its key-family proof still need implementation evidence.
 
 Flat maps have a simpler existing object authority to reuse: a canonical
 keys-tuple execution word and the map's values. Today's interleaved
@@ -1414,6 +1478,65 @@ maps reached through map fields as well as tuples and lists. Generic Store
 identity alone does not prove that two physical map descriptors are one
 original object. The existing forest's map override selects semantic reads;
 it must not collapse distinct physical loci for word identity.
+
+Original node binding has two concrete source proofs. For modules,
+`prepare_module_literal_hamt_stores` reads each original structural pair and
+`module_literal_persistent_root` resolves its exact Local child in the same
+backing. A nested HAMT selects the postorder Store for that child's lineage
+state; `large_map` supplies the inverse physical locus. Reject-duplicate bulk
+construction and `SourceBackedRows::commit` clone those exact roots, not equal
+reconstructed values. For generic Fragments, opaque-map capture obtains a
+Store only from a validated `PersistentMap` manifest lease. The marker/lease
+payload contains no competing inline child fields; `persistent_map_owner`
+checks the original segment,
+lease offset, kind and VM before returning its actual Store. Ordinary raw
+Fragment pairs do not receive such an override. A semantic Store supplied by
+some other route is not sufficient original-source evidence.
+
+The identity law follows these proofs. A literal map head is qualified by the
+area/binding and its original Fragment locus, or its original Store-only seat
+when no physical inverse exists. Proven module projections canonicalize to
+the same head. An interior node is qualified by that area/binding, node kind
+and original immutable `Arc`, without adding the enclosing map's locus.
+Thus distinct physical heads stay distinct even when a joined Store supplies
+both reads, while genuinely shared interior nodes remain shared. This rule
+applies only to original-source Stores established by the above producers.
+An Entry's immutable `PersistentRoot` fields must project their original
+Fragment loci or Store seats before semantic scalarization; neither equal
+payloads nor a shared arbitrary semantic Entry merges Fragment children.
+Distinct persistent bindings retain distinct area qualification even if Rust
+backing is shared, matching their `copy_literals=1` purpose. Within one binding,
+same-backing roles retain the existing `same_shared_import_binding` law.
+
+Raw maps admitted by a new persistent binding need the same original producer
+cut before area publication. Generalize the existing module postorder Store
+preparation to the complete retained forest, using its original map schedules
+and exact child selections. Existing joined Stores retain their original
+nodes; each raw large map obtains its sole routing topology once, with the
+existing `fragment_map_store_overrides` binding its original locus. Nested
+maps used as keys are prepared before the containing route is hashed. All
+semantic, physical and point readers then use that topology and its exact
+original payload projection. This is activation/put work, never a fetch or
+point-update rebuild. It copies no child graph and reseals no Fragment merely
+to obtain offsets. The area owns the immutable Store/Fragment cohort; newly
+prepared Store entries retain original Fragment children and lower postorder
+Stores, never the enclosing area. Inserting that Store into the same Fragment's
+manifest would form an ownership cycle and is not this representation. The
+existing discovery/closure authority must supply this complete postorder;
+a second retained graph or independent map registry is not introduced.
+
+Full and release use these qualified head and interior keys in the existing
+transient topology rewrite memo, shared across all reachable versions. A
+direct literal map and a process map grafting its original subtrees must reach
+the same interior memo entries. Nested payload roots use the same canonical
+root forwarding authority as tuple/list roots. Every literal handle in a
+process-owned node retains a visitable receiver-qualified cohort anchor;
+young marking ages that cohort with the node before an old parent can stop.
+Point publication and carrier commit check the area release epoch before
+creating the edge. These are actual root/edge owners, not extra process roots
+per source descendant. The new typed kernel, producer conversion and shared
+rewrite consumers remain unaccepted until identity, fault, retirement and
+bounded-work evidence qualify this whole cut.
 
 The source cohort must close over original ownership, not only a selected
 value. Structural sealing rejects `UnreachableObject`: every physical object
@@ -1540,6 +1663,14 @@ not a sender slot or a compressed area offset. Module Store roots canonicalize
 through the same lineage rule as operand and child reads. Imports use the
 existing exact-source cohort transaction, including aliases shared with other
 roles; a per-field import would lose that identity.
+
+A carried process map may also own changed paths above original literal
+subtrees. Its typed Store payload retains those original node handles and
+their area, while its copied fields have carrier ownership (3.4.6). These are
+literal holders inside the existing map manifest, even without a top-level
+literal word. Import establishes receiver anchors; staged release copies the
+same original nodes before dropping the area. A sender word or process-local
+anchor is never the carrier's source identity.
 
 A literal entry is created only after checking the area's release epoch under
 the receiver's ingress mutex or owner-local loan, the commit point the
@@ -1869,6 +2000,19 @@ keys, branching HAMT versions across collection generations, cross-owner map
 copies and partially dead versions. Compare actual occupancy after each
 transition; cumulative construction words are not the oracle. The shared-map
 ownership blocker must be resolved before these acceptance laws can pass.
+
+Map cases retain a literal base and changed versions sharing off-path nodes,
+including full-hash collisions with old rope branches. Preserve distinct
+physical map heads backed by one joined Store, shared original interiors and
+exact key/value loci; reject an equal Store as physical-source evidence. Copy,
+send, import, nested-map lookup and release must preserve those selections
+without flattening untouched literal subtrees or retaining sender coordinates.
+Exercise raw-map topology preparation at original put, including maps used as
+keys through tuples/lists and composed Fragments. Compare portable-key node
+geometry and actual map-valued-key hash traversal with pinned OTP. For atoms
+and other instance-local identities, assert one canonical local digest across
+all producers and exact local occupancy/transitions rather than mirroring
+another VM's startup table. Literal source nodes always contribute zero.
 
 A model over one `ProcessHeap` interleaves construction, every mutation point
 of 3.4.5, imports, literal uses and forced minor, major and hibernate
