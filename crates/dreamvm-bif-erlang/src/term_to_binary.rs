@@ -473,6 +473,7 @@ impl SelectedEtfContinuation {
             };
             match reader
                 .etf_encode_output_source(raw)
+                .map_err(|error| { eprintln!("ETF completed source: {error:?}"); error })
                 .map_err(|error| match error {
                     dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
                         YieldingResumeFailure::Allocation
@@ -512,6 +513,7 @@ impl SelectedEtfContinuation {
     fn encode_event_result(
         result: Result<(), dreamvm_etf::SelectedEtfEncodeFailure>,
     ) -> SelectedEtfEncodeAdvance {
+        if let Err(error) = &result { eprintln!("ETF writer: {error:?}"); }
         match result {
             Ok(()) => SelectedEtfEncodeAdvance::Advanced,
             Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => SelectedEtfEncodeAdvance::Retry,

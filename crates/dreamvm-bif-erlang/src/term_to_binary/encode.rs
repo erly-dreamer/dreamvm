@@ -71,10 +71,14 @@ pub(super) enum Frame {
     End,
 }
 
+#[track_caller]
 fn project<T>(result: Result<T, Projection>) -> Result<T, YieldingResumeFailure> {
-    result.map_err(|error| match error {
-        Projection::Allocation => YieldingResumeFailure::Allocation,
-        _ => YieldingResumeFailure::Projection,
+    result.map_err(|error| {
+        eprintln!("ETF projection at {}: {error:?}", core::panic::Location::caller());
+        match error {
+            Projection::Allocation => YieldingResumeFailure::Allocation,
+            _ => YieldingResumeFailure::Projection,
+        }
     })
 }
 
