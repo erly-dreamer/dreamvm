@@ -217,13 +217,22 @@ fn actual_iovec_nested_map_preserves_original_value_and_output_leaf_across_gc() 
 
 #[test]
 fn actual_iovec_activated_literal_reuses_original_qualified_fragment_leaf_across_gc() {
-    let expected = Term::Map((0..64).map(|key| {
-        let value = if key == 42 { Term::Binary(vec![b'Z'; 128]) }
-            else { Term::SmallInteger(key) };
-        (Term::SmallInteger(key), value)
-    }).collect());
+    let expected = Term::Map(
+        (0..64)
+            .map(|key| {
+                let value = if key == 42 {
+                    Term::Binary(vec![b'Z'; 128])
+                } else {
+                    Term::SmallInteger(key)
+                };
+                (Term::SmallInteger(key), value)
+            })
+            .collect(),
+    );
     let (result, reads) = run_fixture("iovec_literal_map_identity", &[]);
-    let Term::Tuple(fields) = &result else { panic!("expected literal identity result"); };
+    let Term::Tuple(fields) = &result else {
+        panic!("expected literal identity result");
+    };
     assert_eq!(fields.len(), 4);
     assert_boolean(&fields[0], true);
     assert_boolean(&fields[1], true);

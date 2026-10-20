@@ -292,8 +292,8 @@ fn with_named_fixture(
             let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
             let mut bifs = dreamvm_bif_erlang::BifTable::new();
             bifs.extend_process_bif_resolver();
-            let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
-            .unwrap();
+            let parsed =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
             let lowered = dreamvm_ir::lower(&parsed, &bifs).unwrap();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
             let module = scheduler
@@ -429,18 +429,27 @@ fn produce_compound_owned_source(
     function: &str,
     deadline: Instant,
 ) -> dreamvm_term::OwnedTerm {
-    let entry = scheduler.prepare_selected_direct_entry(
-        scheduler.atom_table().intern(function).unwrap(),
-        &[erly_etf::Term::Binary(vec![0x5a; 512])],
-    ).unwrap();
+    let entry = scheduler
+        .prepare_selected_direct_entry(
+            scheduler.atom_table().intern(function).unwrap(),
+            &[erly_etf::Term::Binary(vec![0x5a; 512])],
+        )
+        .unwrap();
     let producer = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
     loop {
-        assert!(Instant::now() < deadline, "compound source production deadline");
+        assert!(
+            Instant::now() < deadline,
+            "compound source production deadline"
+        );
         match scheduler.run_one() {
             crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
-                if exited == producer => return value,
-            crate::RunResult::Exception(exited, error) if exited == producer =>
-                panic!("compound source production: {error:?}"),
+                if exited == producer =>
+            {
+                return value;
+            }
+            crate::RunResult::Exception(exited, error) if exited == producer => {
+                panic!("compound source production: {error:?}")
+            }
             _ => {}
         }
     }
@@ -452,69 +461,104 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
     with_fixture(|scheduler, module| {
         scheduler.test_surrender_slot_per_yielded_slice(true);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let payload = produce_compound_owned_source(scheduler, module.clone(), "encode1_tail", deadline);
+        let payload =
+            produce_compound_owned_source(scheduler, module.clone(), "encode1_tail", deadline);
         let source = Term::List {
-            elements: (0..16_384).map(|value| Term::Integer(value + 256)).collect(),
+            elements: (0..16_384)
+                .map(|value| Term::Integer(value + 256))
+                .collect(),
             tail: Box::new(Term::Nil),
         };
         let entry = scheduler
             .prepare_selected_direct_entry(
-                scheduler.atom_table().intern("encode1_tail").unwrap(), &[source],
-            ).unwrap();
+                scheduler.atom_table().intern("encode1_tail").unwrap(),
+                &[source],
+            )
+            .unwrap();
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
         PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
         while PROBE.with(|probe| probe.borrow().fenced_slices) == 0 {
-            assert!(Instant::now() < deadline, "original fence admission deadline");
+            assert!(
+                Instant::now() < deadline,
+                "original fence admission deadline"
+            );
             match scheduler.run_one() {
-                crate::RunResult::Exception(exited, error) if exited == pid =>
-                    panic!("original fence admission: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == pid =>
-                    panic!("large encoding completed before its actual fence was observed"),
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("original fence admission: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == pid => {
+                    panic!("large encoding completed before its actual fence was observed")
+                }
                 _ => {}
             }
         }
-        let before = scheduler.test_selected_process_heap_observation(&pid).unwrap();
+        let before = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
         let slices = PROBE.with(|probe| probe.borrow().fenced_slices);
         assert!(scheduler.test_deliver_owned_message(&pid, payload));
         assert!(scheduler.test_request_major_gc(&pid, &pid, 77));
         let yielded = scheduler.run_one();
         assert!(matches!(yielded, crate::RunResult::Yielded(ref yielded) if *yielded == pid));
-        assert!(PROBE.with(|probe| probe.borrow().fenced_slices) > slices,
-            "codec progress passes deferred data and collection work");
-        let after = scheduler.test_selected_process_heap_observation(&pid).unwrap();
-        assert_eq!(before.allocated_backing_bytes, after.allocated_backing_bytes);
-        assert_eq!(before.live_words, after.live_words,
-            "compound arrival does not install target heap words while fenced");
+        assert!(
+            PROBE.with(|probe| probe.borrow().fenced_slices) > slices,
+            "codec progress passes deferred data and collection work"
+        );
+        let after = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
+        assert_eq!(
+            before.allocated_backing_bytes,
+            after.allocated_backing_bytes
+        );
+        assert_eq!(
+            before.live_words, after.live_words,
+            "compound arrival does not install target heap words while fenced"
+        );
         assert_eq!(before.total_heap_size, after.total_heap_size);
         assert!(scheduler.test_has_resident_yielding_bif(&pid));
-        scheduler.test_with_resident_mut_preserving_membership(&pid, |process| {
-            process.push_signal(dreamvm_process::Signal::Exit {
-                from: pid.clone(),
-                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                reason: dreamvm_process::ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        }).expect("the original fenced receiver remains live");
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.push_signal(dreamvm_process::Signal::Exit {
+                    from: pid.clone(),
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                    reason: dreamvm_process::ExitReason::Kill,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .expect("the original fenced receiver remains live");
         loop {
             assert!(Instant::now() < deadline, "fenced kill terminal deadline");
             match scheduler.run_one() {
-                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Abnormal(reason), _)
-                    if exited == pid => {
-                        assert_eq!(reason.as_portable_atom().map(|atom| atom.as_str()), Some("killed"));
-                        break;
-                    }
-                crate::RunResult::Exited(exited, _, _) if exited == pid =>
-                    panic!("kill must precede encoding completion"),
-                crate::RunResult::Exception(exited, error) if exited == pid =>
-                    panic!("fenced kill terminal: {error:?}"),
+                crate::RunResult::Exited(
+                    exited,
+                    crate::SchedulerExitReason::Abnormal(reason),
+                    _,
+                ) if exited == pid => {
+                    assert_eq!(
+                        reason.as_portable_atom().map(|atom| atom.as_str()),
+                        Some("killed")
+                    );
+                    break;
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == pid => {
+                    panic!("kill must precede encoding completion")
+                }
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("fenced kill terminal: {error:?}")
+                }
                 _ => {}
             }
         }
         assert!(!scheduler.test_has_resident_yielding_bif(&pid));
-        assert!(scheduler.test_selected_process_heap_observation(&pid).is_none());
+        assert!(
+            scheduler
+                .test_selected_process_heap_observation(&pid)
+                .is_none()
+        );
     });
 }
 
@@ -526,72 +570,126 @@ fn real_fenced_encoder_preserves_original_custody_through_suspend_and_resume() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let payload = produce_compound_owned_source(scheduler, module.clone(), "encode", deadline);
         let source = Term::List {
-            elements: (0..16_384).map(|value| Term::Integer(value + 256)).collect(),
+            elements: (0..16_384)
+                .map(|value| Term::Integer(value + 256))
+                .collect(),
             tail: Box::new(Term::Nil),
         };
         let expected = erly_etf::encode_with_prefix(&source);
-        let entry = scheduler.prepare_selected_direct_entry(
-            scheduler.atom_table().intern("encode").unwrap(), &[source],
-        ).unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode").unwrap(),
+                &[source],
+            )
+            .unwrap();
         let pid = scheduler.spawn_activated_module(module.clone(), entry, SpawnOpts::default());
         PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
         while PROBE.with(|probe| probe.borrow().fenced_slices) == 0 {
-            assert!(Instant::now() < deadline, "suspension source fence deadline");
+            assert!(
+                Instant::now() < deadline,
+                "suspension source fence deadline"
+            );
             match scheduler.run_one() {
-                crate::RunResult::Exception(exited, error) if exited == pid =>
-                    panic!("suspension source: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == pid =>
-                    panic!("large source completed before suspension fence"),
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("suspension source: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == pid => {
+                    panic!("large source completed before suspension fence")
+                }
                 _ => {}
             }
         }
-        let before_arrival = scheduler.test_selected_process_heap_observation(&pid).unwrap();
+        let before_arrival = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
         assert!(scheduler.test_deliver_owned_message(&pid, payload));
-        let controller_entry = scheduler.prepare_selected_direct_entry(
-            scheduler.atom_table().intern("suspend_then_resume").unwrap(), &[Term::Pid(pid.to_erly())],
-        ).unwrap();
-        let controller = scheduler.spawn_activated_module(module, controller_entry, SpawnOpts::default());
-        while scheduler.test_with_resident(&pid, |process|
-            process.status == dreamvm_process::ProcessStatus::Suspended) != Some(true) {
-            assert!(Instant::now() < deadline, "actual suspension control deadline");
+        let controller_entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler
+                    .atom_table()
+                    .intern("suspend_then_resume")
+                    .unwrap(),
+                &[Term::Pid(pid.to_erly())],
+            )
+            .unwrap();
+        let controller =
+            scheduler.spawn_activated_module(module, controller_entry, SpawnOpts::default());
+        while scheduler.test_with_resident(&pid, |process| {
+            process.status == dreamvm_process::ProcessStatus::Suspended
+        }) != Some(true)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "actual suspension control deadline"
+            );
             match scheduler.run_one() {
-                crate::RunResult::Exception(exited, error) if exited == controller || exited == pid =>
-                    panic!("actual suspension control: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == controller || exited == pid =>
-                    panic!("controller and raw source must remain live during hold"),
+                crate::RunResult::Exception(exited, error)
+                    if exited == controller || exited == pid =>
+                {
+                    panic!("actual suspension control: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == controller || exited == pid => {
+                    panic!("controller and raw source must remain live during hold")
+                }
                 _ => {}
             }
         }
         assert!(scheduler.test_has_resident_yielding_bif(&pid));
-        let held_heap = scheduler.test_selected_process_heap_observation(&pid).unwrap();
-        assert_eq!(before_arrival.live_words, held_heap.live_words,
-            "owned data remains uninstalled while suspension controls pass it");
-        assert_eq!(before_arrival.allocated_backing_bytes, held_heap.allocated_backing_bytes);
+        let held_heap = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
+        assert_eq!(
+            before_arrival.live_words, held_heap.live_words,
+            "owned data remains uninstalled while suspension controls pass it"
+        );
+        assert_eq!(
+            before_arrival.allocated_backing_bytes,
+            held_heap.allocated_backing_bytes
+        );
         let held_slices = PROBE.with(|probe| probe.borrow().fenced_slices);
         for _ in 0..8 {
             let _ = scheduler.run_one();
         }
-        assert_eq!(PROBE.with(|probe| probe.borrow().fenced_slices), held_slices,
-            "a suspended encoder retains custody without running codec slices");
-        assert!(scheduler.test_deliver_owned_message(&controller,
-            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("resume"))));
+        assert_eq!(
+            PROBE.with(|probe| probe.borrow().fenced_slices),
+            held_slices,
+            "a suspended encoder retains custody without running codec slices"
+        );
+        assert!(scheduler.test_deliver_owned_message(
+            &controller,
+            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("resume"))
+        ));
         let mut encoded = false;
         let mut resumed = false;
         while !encoded || !resumed {
             assert!(Instant::now() < deadline, "resumed original codec deadline");
             match scheduler.run_one() {
-                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value) if exited == pid => {
-                    assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), Term::Binary(expected.clone()));
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == pid =>
+                {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        Term::Binary(expected.clone())
+                    );
                     encoded = true;
                 }
-                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value) if exited == controller => {
-                    assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("resumed"));
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == controller =>
+                {
+                    assert_eq!(
+                        value.as_portable_atom().map(|atom| atom.as_str()),
+                        Some("resumed")
+                    );
                     resumed = true;
                 }
-                crate::RunResult::Exception(exited, error) if exited == controller || exited == pid =>
-                    panic!("resumed original codec: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == controller || exited == pid =>
-                    panic!("resumed controller and codec must complete normally"),
+                crate::RunResult::Exception(exited, error)
+                    if exited == controller || exited == pid =>
+                {
+                    panic!("resumed original codec: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == controller || exited == pid => {
+                    panic!("resumed controller and codec must complete normally")
+                }
                 _ => {}
             }
         }
@@ -609,69 +707,105 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
         let payload = produce_compound_owned_source(scheduler, module.clone(), "encode", deadline);
         let first = dreamvm_etf::owned_to_etf(payload.clone()).unwrap();
         let source = Term::List {
-            elements: (0..16_384).map(|value| Term::Integer(value + 256)).collect(),
+            elements: (0..16_384)
+                .map(|value| Term::Integer(value + 256))
+                .collect(),
             tail: Box::new(Term::Nil),
         };
         let expected_bytes = erly_etf::encode_with_prefix(&source);
-        let entry = scheduler.prepare_selected_direct_entry(
-            scheduler.atom_table().intern("encode_receive_order").unwrap(),
-            &[source, Term::SmallInteger(3)],
-        ).unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler
+                    .atom_table()
+                    .intern("encode_receive_order")
+                    .unwrap(),
+                &[source, Term::SmallInteger(3)],
+            )
+            .unwrap();
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
         PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
         while PROBE.with(|probe| probe.borrow().fenced_slices) == 0 {
             assert!(Instant::now() < deadline, "ordered source fence deadline");
             match scheduler.run_one() {
-                crate::RunResult::Exception(exited, error) if exited == pid =>
-                    panic!("ordered source fence: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == pid =>
-                    panic!("ordered source must retain an actual raw encode slice"),
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("ordered source fence: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == pid => {
+                    panic!("ordered source must retain an actual raw encode slice")
+                }
                 _ => {}
             }
         }
-        let before = scheduler.test_selected_process_heap_observation(&pid).unwrap();
+        let before = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
         assert!(scheduler.test_deliver_owned_message(&pid, payload));
-        scheduler.test_with_resident_mut_preserving_membership(&pid, |process| {
-            assert!(process.flags.trap_exit);
-            process.push_signal(dreamvm_process::Signal::Exit {
-                from: pid.clone(),
-                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                reason: dreamvm_process::ExitReason::Normal,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-        }).unwrap();
-        assert!(scheduler.test_deliver_owned_message(&pid,
-            dreamvm_term::OwnedTerm::portable_small(88).unwrap()));
-        assert!(matches!(scheduler.run_one(), crate::RunResult::Yielded(ref yielded) if *yielded == pid));
-        let after = scheduler.test_selected_process_heap_observation(&pid).unwrap();
-        assert_eq!(before.live_words, after.live_words,
-            "converting exit and owned arrivals do not import into the fenced heap");
-        assert_eq!(before.allocated_backing_bytes, after.allocated_backing_bytes);
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                assert!(process.flags.trap_exit);
+                process.push_signal(dreamvm_process::Signal::Exit {
+                    from: pid.clone(),
+                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                    reason: dreamvm_process::ExitReason::Normal,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            })
+            .unwrap();
+        assert!(scheduler.test_deliver_owned_message(
+            &pid,
+            dreamvm_term::OwnedTerm::portable_small(88).unwrap()
+        ));
+        assert!(
+            matches!(scheduler.run_one(), crate::RunResult::Yielded(ref yielded) if *yielded == pid)
+        );
+        let after = scheduler
+            .test_selected_process_heap_observation(&pid)
+            .unwrap();
+        assert_eq!(
+            before.live_words, after.live_words,
+            "converting exit and owned arrivals do not import into the fenced heap"
+        );
+        assert_eq!(
+            before.allocated_backing_bytes,
+            after.allocated_backing_bytes
+        );
         let expected = Term::Tuple(vec![
             Term::Atom(Atom::known("true")),
             Term::Binary(expected_bytes),
             Term::List {
-                elements: vec![first, Term::Tuple(vec![
-                    Term::Atom(Atom::known("EXIT")), Term::Pid(pid.to_erly()),
-                    Term::Atom(Atom::known("normal")),
-                ]), Term::SmallInteger(88)],
+                elements: vec![
+                    first,
+                    Term::Tuple(vec![
+                        Term::Atom(Atom::known("EXIT")),
+                        Term::Pid(pid.to_erly()),
+                        Term::Atom(Atom::known("normal")),
+                    ]),
+                    Term::SmallInteger(88),
+                ],
                 tail: Box::new(Term::Nil),
             },
         ]);
         loop {
-            assert!(Instant::now() < deadline, "ordered original mailbox completion deadline");
+            assert!(
+                Instant::now() < deadline,
+                "ordered original mailbox completion deadline"
+            );
             match scheduler.run_one() {
-                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value) if exited == pid => {
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == pid =>
+                {
                     assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), expected);
                     break;
                 }
-                crate::RunResult::Exception(exited, error) if exited == pid =>
-                    panic!("ordered original mailbox: {error:?}"),
-                crate::RunResult::Exited(exited, _, _) if exited == pid =>
-                    panic!("converting normal exit must remain a mailbox message"),
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("ordered original mailbox: {error:?}")
+                }
+                crate::RunResult::Exited(exited, _, _) if exited == pid => {
+                    panic!("converting normal exit must remain a mailbox message")
+                }
                 _ => {}
             }
         }
