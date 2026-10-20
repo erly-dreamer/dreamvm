@@ -14791,6 +14791,15 @@ mod tests {
     #[test]
     fn lazy_beam_execution_does_not_inline_a_task_in_every_body() {
         #[cfg(feature = "beam")]
+        eprintln!(
+            "semantic layout: InterpreterProcess={} Task={} Process={} ResidentBody={}",
+            size_of::<InterpreterProcess<crate::LatencyPolicy>>(),
+            size_of::<Task<crate::LatencyPolicy>>(),
+            size_of::<Process>(),
+            size_of::<ResidentBody>()
+        );
+
+        #[cfg(feature = "beam")]
         assert!(
             size_of::<ResidentBody>()
                 < size_of::<Process>() + size_of::<Task<crate::LatencyPolicy>>(),

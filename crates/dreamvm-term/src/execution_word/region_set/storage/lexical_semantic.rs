@@ -447,11 +447,20 @@ impl PreparedLexicalSemanticWorkspace {
                 values
                     .try_reserve_exact(total)
                     .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
-                let mut matches = Vec::new();
-                matches
-                    .try_reserve_exact(total)
-                    .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
-                if values.capacity() != total || matches.capacity() != total {
+                #[cfg(feature = "single-map-match")]
+                let matches = None;
+                #[cfg(not(feature = "single-map-match"))]
+                let matches = {
+                    let mut matches = Vec::new();
+                    matches
+                        .try_reserve_exact(total)
+                        .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+                    if matches.capacity() != total {
+                        return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
+                    }
+                    matches
+                };
+                if values.capacity() != total {
                     return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
                 }
                 self.get_map_elements = Some(PreparedGetMapElementsSelectionState {
@@ -488,6 +497,11 @@ impl PreparedLexicalSemanticWorkspace {
             }
             (Some(observed), Some(_)) if !observed.same_publication(identity) => {
                 state.values.clear();
+                #[cfg(feature = "single-map-match")]
+                {
+                    state.matches = None;
+                }
+                #[cfg(not(feature = "single-map-match"))]
                 state.matches.clear();
                 state.identity = Some(identity.clone());
                 state.qualification = Some(Arc::clone(qualification));
@@ -498,6 +512,11 @@ impl PreparedLexicalSemanticWorkspace {
             }
             (Some(_), Some(_)) => {
                 state.values.clear();
+                #[cfg(feature = "single-map-match")]
+                {
+                    state.matches = None;
+                }
+                #[cfg(not(feature = "single-map-match"))]
                 state.matches.clear();
                 state.identity = Some(identity.clone());
                 state.qualification = Some(Arc::clone(qualification));
@@ -518,11 +537,23 @@ impl PreparedLexicalSemanticWorkspace {
             .get_map_elements
             .as_mut()
             .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
-        if state.matches.len() >= state.expected || state.matches.len() == state.matches.capacity()
-        {
+        if state.matches.as_slice().len() >= state.expected {
             return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
         }
-        state.matches.push(value);
+        #[cfg(feature = "single-map-match")]
+        {
+            if state.matches.is_some() {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+            }
+            state.matches = Some(value);
+        }
+        #[cfg(not(feature = "single-map-match"))]
+        {
+            if state.matches.len() == state.matches.capacity() {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch);
+            }
+            state.matches.push(value);
+        }
         Ok(())
     }
 
@@ -534,7 +565,8 @@ impl PreparedLexicalSemanticWorkspace {
             .get_map_elements
             .take()
             .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
-        if state.matches.len() != state.expected || state.values.len() != state.expected {
+        if state.matches.as_slice().len() != state.expected || state.values.len() != state.expected
+        {
             return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
         }
         let identity = state
@@ -2799,12 +2831,13 @@ impl RegionSetOwner {
             .as_ref()
             .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?
             .matches
+            .as_slice()
             .len();
         for index in 0..count {
             let matched = workspace
                 .get_map_elements
                 .as_ref()
-                .and_then(|state| state.matches.get(index))
+                .and_then(|state| state.matches.as_slice().get(index))
                 .copied()
                 .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
             let value = source

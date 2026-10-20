@@ -3729,7 +3729,7 @@ impl RegionSetOwner {
             .take()
             .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
         if state.expected != 1
-            || !state.matches.is_empty()
+            || !state.matches.as_slice().is_empty()
             || !state.values.is_empty()
             || state.values.capacity() == 0
         {
@@ -3886,7 +3886,7 @@ impl RegionSetOwner {
             .as_ref()
             .and_then(|state| {
                 (state.expected == 1 && state.values.is_empty())
-                    .then(|| state.matches.first().copied())
+                    .then(|| state.matches.as_slice().first().copied())
                     .flatten()
             })
             .ok_or_else(|| {

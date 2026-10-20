@@ -5368,7 +5368,7 @@ fn custody_selection(
         expected: 2,
         identity: Some(owner.root_scan_identity(lease).unwrap()),
         qualification: Some(Arc::clone(qualification)),
-        matches: Vec::new(),
+        matches: Default::default(),
         values: vec![PreparedGetMapElementsValueSelection::Resident(pin)],
     }
 }

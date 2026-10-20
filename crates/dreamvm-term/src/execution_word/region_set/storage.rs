@@ -4156,6 +4156,9 @@ struct PreparedGetMapElementsSelection<C: PinCustody> {
     expected: usize,
     identity: Option<RegionRootScanIdentity>,
     qualification: Option<Arc<()>>,
+    #[cfg(feature = "single-map-match")]
+    matches: Option<PreparedGetMapElementsMatchedValue>,
+    #[cfg(not(feature = "single-map-match"))]
     matches: Vec<PreparedGetMapElementsMatchedValue>,
     values: Vec<PreparedGetMapElementsValue<C>>,
 }
