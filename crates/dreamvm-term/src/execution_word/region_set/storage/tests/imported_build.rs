@@ -6934,11 +6934,20 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
         let image = domain
             .lease
             .activate_module_literal_image(
-                &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
-                    EtfTerm::Binary(vec![7; 1024]),
-                    EtfTerm::Binary(vec![7; 1024]),
-                    EtfTerm::Map(vec![]),
-                ]))],
+                &[ModuleLiteralInput::etf(&EtfTerm::Map(
+                    (0_u8..40)
+                        .map(|key| {
+                            (
+                                EtfTerm::SmallInteger(key),
+                                if key < 2 {
+                                    EtfTerm::Binary(vec![7; 1024])
+                                } else {
+                                    EtfTerm::SmallInteger(key)
+                                },
+                            )
+                        })
+                        .collect(),
+                ))],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
@@ -6961,8 +6970,8 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
             };
             source.storage().resolve_reference(reference).unwrap()
         };
-        let root = child(0);
-        let distinct = child(1);
+        let root = child(1);
+        let distinct = child(3);
         let field = |root| {
             crate::execution_word::persistent_map_store::module_literal_fragment_persistent_root(
                 &source, root,
