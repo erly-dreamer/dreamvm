@@ -20,11 +20,61 @@ use crate::live_set::LifecycleObservation;
 #[cfg(feature = "test-observability")]
 use crate::live_set::RouteMigrationAbandonment;
 use crate::live_set::{
-    ClosingProcessPublication, DirectoryGeneration, PreparedInitialRoute,
+    ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim, PreparedInitialRoute,
     PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
     PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
     RouteEpoch, SharedLiveSet, StartedRouteMigration, new_shared,
 };
+
+/// The owning resident's unique authority over one published PID generation.
+///
+/// Cross-owner readers retain the directory cell for routing and staging, but
+/// only this move-only value may authorize its lifecycle transition.
+#[doc(hidden)]
+pub struct ResidentGenerationClaim {
+    owner: Arc<PidDirectory>,
+    pid: Pid,
+    cell: GenerationCellClaim,
+}
+
+impl ResidentGenerationClaim {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn generation(&self) -> DirectoryGeneration {
+        self.cell.generation()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn route_epoch(&self) -> RouteEpoch {
+        self.cell.epoch()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn home(&self) -> Option<usize> {
+        self.cell.home()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn belongs_to_directory(&self, directory: &Arc<PidDirectory>) -> bool {
+        Arc::ptr_eq(&self.owner, directory)
+    }
+
+    /// Read the retained ingress without re-proving an owner-held route.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_staged_arrival(&self) -> bool {
+        self.cell.has_staged_arrival()
+    }
+}
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
 
@@ -235,6 +285,7 @@ impl PidDirectory {
             admission: Some(admission),
             publication: Some(publication),
             lifecycle: lifecycle.take(),
+            generation_claim: None,
         })
     }
 
@@ -271,6 +322,7 @@ impl PidDirectory {
             admission: Some(admission),
             publication: Some(publication),
             lifecycle,
+            generation_claim: None,
         })
     }
 
@@ -1714,6 +1766,7 @@ pub struct FreshPidReservation {
     admission: Option<ProcessAdmissionReservation>,
     publication: Option<PreparedProcessPublication>,
     lifecycle: Option<TraceLifecyclePermit>,
+    generation_claim: Option<ResidentGenerationClaim>,
 }
 
 impl FreshPidReservation {
@@ -1763,17 +1816,43 @@ impl FreshPidReservation {
     }
 
     pub(crate) fn try_publish_with(&mut self, commit: &mut impl FnMut()) -> Option<bool> {
-        self.try_publish_if_then(&mut || true, commit)
+        let mut claim = None;
+        let result = self.try_publish_if_then(&mut || true, &mut |minted| {
+            claim = Some(minted);
+            commit();
+        });
+        if let Some(claim) = claim {
+            assert!(self.generation_claim.replace(claim).is_none());
+        }
+        result
     }
 
     pub(crate) fn try_publish_if(&mut self, ready: &mut impl FnMut() -> bool) -> bool {
-        self.try_publish_if_then(ready, &mut || {}).unwrap_or(false)
+        let mut claim = None;
+        let result = self.try_publish_if_then(ready, &mut |minted| claim = Some(minted));
+        if let Some(claim) = claim {
+            assert!(self.generation_claim.replace(claim).is_none());
+        }
+        result.unwrap_or(false)
+    }
+
+    /// Publish and hand the generation authority to the concrete resident in
+    /// the original lifecycle admission closure.
+    pub(crate) fn try_publish_with_claim(
+        &mut self,
+        commit: &mut impl FnMut(ResidentGenerationClaim),
+    ) -> Option<bool> {
+        self.try_publish_if_then(&mut || true, commit)
+    }
+
+    pub(crate) fn take_published_generation_claim(&mut self) -> Option<ResidentGenerationClaim> {
+        self.generation_claim.take()
     }
 
     fn try_publish_if_then(
         &mut self,
         ready: &mut impl FnMut() -> bool,
-        commit: &mut impl FnMut(),
+        commit: &mut impl FnMut(ResidentGenerationClaim),
     ) -> Option<bool> {
         let admission = &mut self.admission;
         let publication = &mut self.publication;
@@ -1791,7 +1870,14 @@ impl FreshPidReservation {
                 .take()
                 .expect("publication retains its +P reservation")
                 .commit();
-            commit();
+            let cell = publication
+                .take_generation_claim()
+                .expect("a published generation mints one owner claim");
+            commit(ResidentGenerationClaim {
+                owner: Arc::clone(&self.owner),
+                pid: self.pid.clone(),
+                cell,
+            });
             true
         };
         match self.lifecycle.as_ref() {

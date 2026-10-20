@@ -678,6 +678,7 @@ impl ProcessPublication {
             phase: None,
             route: None,
             published: false,
+            generation_claim: None,
         })
     }
 
@@ -1746,6 +1747,37 @@ pub(crate) struct PreparedProcessPublication {
 
     route: Option<u16>,
     published: bool,
+    generation_claim: Option<GenerationCellClaim>,
+}
+
+/// The owner's unique pin on one published generation. The directory keeps
+/// the other pin for cross-owner routing and arrival staging.
+pub(crate) struct GenerationCellClaim {
+    key: LocalLivePidKey,
+    cell: Arc<ArrivalCell>,
+    generation: DirectoryGeneration,
+    epoch: RouteEpoch,
+    home: Option<u16>,
+}
+
+impl GenerationCellClaim {
+    pub(crate) fn generation(&self) -> DirectoryGeneration {
+        self.generation
+    }
+
+    pub(crate) fn epoch(&self) -> RouteEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn home(&self) -> Option<usize> {
+        self.home.map(usize::from)
+    }
+
+    pub(crate) fn has_staged_arrival(&self) -> bool {
+        self.cell
+            .ingress()
+            .is_some_and(|ingress| ingress.has_staged())
+    }
 }
 
 /// Capacity-free initial route publication pinned to one live directory row.
@@ -1906,6 +1938,10 @@ impl PreparedProcessPublication {
         self.cell.generation
     }
 
+    pub(crate) fn take_generation_claim(&mut self) -> Option<GenerationCellClaim> {
+        self.generation_claim.take()
+    }
+
     pub(crate) fn configure(
         &mut self,
         route: Option<DirectoryEntry>,
@@ -1991,10 +2027,18 @@ impl PreparedProcessPublication {
             return false;
         }
 
-        if let Some(home) = self.route.take() {
+        let home = self.route.take();
+        if let Some(home) = home {
             state.install_route(home);
         }
         state.control = state.control.with_phase(phase);
+        self.generation_claim = Some(GenerationCellClaim {
+            key: self.key,
+            cell: Arc::clone(&self.cell),
+            generation: self.cell.generation,
+            epoch: RouteEpoch::INITIAL,
+            home,
+        });
         self.published = true;
         #[cfg(feature = "test-observability")]
         self.owner
