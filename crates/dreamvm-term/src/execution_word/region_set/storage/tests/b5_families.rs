@@ -2685,10 +2685,17 @@ fn measure_collection_lease_census() {
             }
         }
     }
+    if descriptors == 0 {
+        input.young = direct_input(2, DirectStartShape::Boxed);
+    }
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
-    let roots: Vec<_> = (1..=descriptors)
+    let mut roots: Vec<_> = (1..=descriptors)
         .map(|slot| external_word(u32::try_from(slot).unwrap()))
         .collect();
+    if descriptors == 0 {
+        roots.push(LiveB5Source::open(&owner).unwrap()
+            .direct_root_word(DirectSpace::Young, 0).unwrap());
+    }
     let started = std::time::Instant::now();
     let mut digest = 0usize;
     for _ in 0..repetitions {
