@@ -8141,6 +8141,66 @@ impl PersistentSemanticPlan {
         Ok((plan, fragment_edges, nested_stores, dense_nested_schedule))
     }
 
+    /// Resolve a map pair through the immutable publication schedule while
+    /// retaining the actual root's borrowed backing and manifest authority.
+    pub(super) fn borrowed_fragment_map_pair(
+        &self,
+        root: &PersistentRoot,
+        object: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
+        let identity = root
+            .fragment_storage_identity()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let owner = *self
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        if self
+            .fragment_bindings
+            .get(owner)
+            .is_none_or(|binding| binding.identity() != identity)
+        {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        let schedule = self
+            .fragment_owner_schedule_indices
+            .get(owner)
+            .copied()
+            .flatten()
+            .and_then(|index| self.fragment_schedules.get(index))
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if schedule.identity != identity {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        let view = FragmentMapScheduleView::from_canonical(schedule);
+        let map = view
+            .map_index(object)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = view
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let physical = *view
+            .pair_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let PersistentRootProjection::Fragment { backing, .. } = root.project()? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        backing
+            .structural_map_projection(object)?
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn prepared_source<'source>(
         &'source self,
         root: &'source PersistentRoot,
