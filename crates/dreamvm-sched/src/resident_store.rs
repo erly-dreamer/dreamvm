@@ -15581,6 +15581,51 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    #[test]
+    fn random_resident_close_and_reuse_conserves_other_live_claims() {
+        const RESIDENTS: usize = 8;
+        for seed in 1..=16_u64 {
+            let mut random = seed;
+            let mut fixture = Fixture::with_limit(RESIDENTS as u32);
+            let mut live = (0..RESIDENTS)
+                .map(|_| fixture.seat(ProcessPriority::Normal, InitialMembership::Parked))
+                .collect::<Vec<_>>();
+            route_fixture_residents(&mut fixture);
+            for (pid, address) in &mut live {
+                *address = fixture.store.observe(pid).unwrap().unwrap();
+            }
+            fixture.store.audit_directory_mirror();
+            for _ in 0..64 {
+                let victim = next_random(&mut random) as usize % RESIDENTS;
+                let (old_pid, old_address) = &live[victim];
+                let old_address = *old_address;
+                let close = match fixture.store.lease(old_address).unwrap().begin_close() {
+                    Ok(close) => close,
+                    Err(_) => panic!("the selected live generation admits close"),
+                };
+                close.finish();
+                fixture.store.audit_directory_mirror();
+                assert!(fixture.store.directory.directory_generation(old_pid).is_none());
+                for (index, (pid, address)) in live.iter().enumerate() {
+                    if index != victim {
+                        let mut lease = fixture.store.lease(*address).unwrap();
+                        lease.with_exact_resident(|resident, _| {
+                            assert_eq!(&resident.process().pid, pid);
+                        });
+                        lease.finish_parked();
+                        fixture.store.audit_directory_mirror();
+                    }
+                }
+                live[victim] = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+                fixture.store.audit_directory_mirror();
+                assert!(fixture.store.lease(old_address).is_err());
+                assert_ne!(live[victim].1.resident, old_address.resident);
+                assert_eq!(fixture.store.stopped_len(), RESIDENTS);
+            }
+        }
+    }
+
     #[cfg(feature = "test-observability")]
     #[test]
     fn refused_close_restores_the_generation_claim_for_exact_retry() {
