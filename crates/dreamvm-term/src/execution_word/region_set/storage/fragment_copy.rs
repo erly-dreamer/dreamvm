@@ -87,6 +87,7 @@ enum VisitState {
 
 #[derive(Clone, Copy)]
 struct VisitFrame {
+    source: usize,
     root: ResolvedFragmentRoot,
     exit: bool,
 }
@@ -928,6 +929,7 @@ struct FragmentCopyDiscovery {
     discovered: PlanVec<ResolvedFragmentRoot>,
     states: PlanMap<FragmentLocus, VisitState>,
     stack: PlanVec<VisitFrame>,
+    origin_results: PlanMap<FragmentLocus, Option<DiscoveredFragmentOrigin>>,
     reused_by_locus: PlanMap<FragmentLocus, DiscoveredFragmentOrigin>,
     binary_by_locus: PlanMap<FragmentLocus, UnplacedFragmentBinary>,
     binary_lease_by_carrier: PlanMap<FragmentLocus, ResidentBinaryLeaseDescriptor>,
@@ -1175,6 +1177,7 @@ impl FragmentCopyPlan {
             discovered,
             states: _states,
             stack: _stack,
+            origin_results: _origin_results,
             reused_by_locus,
             mut binary_by_locus,
             mut binary_lease_by_carrier,
@@ -2283,6 +2286,45 @@ impl FragmentCopyPlan {
         charge: &mut Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
     ) -> Result<Option<FragmentCopyDiscovery>, FragmentHeapCopyRejection> {
+        let mut discovery = Self::open_discovery(source, map_mode, reuse)?;
+        let allocator = discovery.allocator.clone();
+        let mut stack = core::mem::replace(&mut discovery.stack, PlanVec::new_in(allocator));
+        while let Some(frame) = stack.pop() {
+            if !Self::discover_frame(
+                &mut discovery,
+                source,
+                frame,
+                &mut stack,
+                copy_faults,
+                map_mode,
+                reuse,
+                charge,
+                resident_miss,
+            )? {
+                return Ok(None);
+            }
+        }
+        discovery.stack = stack;
+        Self::finish_discovery(
+            source,
+            map_mode,
+            reuse,
+            charge,
+            &mut discovery,
+            resident_miss,
+        )?;
+        Ok(Some(discovery))
+    }
+
+    fn open_discovery(
+        source: &FragmentHeapCopySource,
+        map_mode: FragmentCopyMapMode,
+        reuse: Option<(
+            &LiveB5Source<'_>,
+            &crate::vm_identity::VmIdentityDomain,
+            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        )>,
+    ) -> Result<FragmentCopyDiscovery, FragmentHeapCopyRejection> {
         source
             .prepare_persistent_literal_borrowing(
                 reuse.and_then(|(_, _, previous)| previous.map(|(sources, _)| sources)),
@@ -2390,120 +2432,183 @@ impl FragmentCopyPlan {
             .try_reserve(root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for root in roots.iter().rev().copied() {
-            stack.push(VisitFrame { root, exit: false });
+            stack.push(VisitFrame {
+                source: 0,
+                root,
+                exit: false,
+            });
         }
         // Each family reserves fallibly at its actual insertion. Tuple/cons
         // graphs need none of these descriptor tables.
-        let mut binary_by_locus = plan_map(&allocator);
-        let mut binary_lease_by_carrier = plan_map(&allocator);
-        let mut resource_by_locus = plan_map(&allocator);
-        let mut magic_by_locus = plan_map(&allocator);
+        let binary_by_locus = plan_map(&allocator);
+        let binary_lease_by_carrier = plan_map(&allocator);
+        let resource_by_locus = plan_map(&allocator);
+        let magic_by_locus = plan_map(&allocator);
 
-        while let Some(frame) = stack.pop() {
-            if let Some(charge) = charge.as_mut() {
-                // Includes repeated edges, cycle checks, and refusing frames.
-                charge(128);
+        let reused_by_locus = plan_map(&allocator);
+        Ok(FragmentCopyDiscovery {
+            allocator,
+            roots,
+            discovered,
+            states,
+            stack,
+            origin_results,
+            reused_by_locus,
+            binary_by_locus,
+            binary_lease_by_carrier,
+            resource_by_locus,
+            magic_by_locus,
+            map_schedule,
+            #[cfg(test)]
+            map_schedule_report,
+            #[cfg(test)]
+            module_literal_hamt_report,
+        })
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        clippy::too_many_arguments,
+        reason = "one graph step retains the original source and qualified reuse inputs"
+    )]
+    fn discover_frame(
+        discovery: &mut FragmentCopyDiscovery,
+        source: &FragmentHeapCopySource,
+        frame: VisitFrame,
+        stack: &mut PlanVec<VisitFrame>,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        map_mode: FragmentCopyMapMode,
+        reuse: Option<(
+            &LiveB5Source<'_>,
+            &crate::vm_identity::VmIdentityDomain,
+            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        )>,
+        charge: &mut Option<&mut dyn FnMut(usize)>,
+        resident_miss: Option<ResolvedFragmentRoot>,
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        let module_literal_lineage = match map_mode {
+            FragmentCopyMapMode::Canonical => None,
+            FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly => {
+                source.module_literal_map_lineage()
             }
-            if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
-                && !matches!(
-                    frame.root.shape(),
-                    FragmentObjectShape::Tuple | FragmentObjectShape::Cons
-                )
-            {
-                if matches!(
-                    frame.root.shape(),
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        };
+        let FragmentCopyDiscovery {
+            origin_results,
+            states,
+            discovered,
+            binary_by_locus,
+            binary_lease_by_carrier,
+            resource_by_locus,
+            magic_by_locus,
+            ..
+        } = discovery;
+
+        if let Some(charge) = charge.as_mut() {
+            // Includes repeated edges, cycle checks, and refusing frames.
+            charge(128);
+        }
+        if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
+            && !matches!(
+                frame.root.shape(),
+                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+            )
+        {
+            if matches!(
+                frame.root.shape(),
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+            ) {
+                // Inline payloads need only direct words. Carrier-backed
+                // windows retain the ordinary moving import boundary.
+                if !matches!(
+                    source
+                        .joined_binary_projection(frame.root)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?,
+                    JoinedFragmentBinaryProjection::Inline { .. }
                 ) {
-                    // Inline payloads need only direct words. Carrier-backed
-                    // windows retain the ordinary moving import boundary.
-                    if !matches!(
-                        source
-                            .joined_binary_projection(frame.root)
-                            .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?,
-                        JoinedFragmentBinaryProjection::Inline { .. }
-                    ) {
-                        return Ok(None);
-                    }
-                } else if frame.root.shape() == FragmentObjectShape::Fun {
-                    let projection = source
-                        .storage()
-                        .fun_projection(frame.root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?;
-                    if projection.kind != FunKind::External {
-                        return Ok(None);
-                    }
-                } else {
-                    let frozen_pair_count = match module_literal_lineage
-                        .and_then(|lineage| lineage.representation(frame.root))
+                    return Ok(false);
+                }
+            } else if frame.root.shape() == FragmentObjectShape::Fun {
+                let projection = source
+                    .storage()
+                    .fun_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                if projection.kind != FunKind::External {
+                    return Ok(false);
+                }
+            } else {
+                let frozen_pair_count = match module_literal_lineage
+                    .and_then(|lineage| lineage.representation(frame.root))
+                {
+                    Some(ModuleLiteralMapRepresentation::Flat { pair_count, .. })
+                        if matches!(
+                            frame.root.shape(),
+                            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                        ) =>
                     {
-                        Some(ModuleLiteralMapRepresentation::Flat { pair_count, .. })
-                            if matches!(
-                                frame.root.shape(),
-                                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                            ) =>
-                        {
-                            pair_count
-                        }
-                        _ => return Ok(None),
-                    };
-                    if source
-                        .has_joined_persistent_map(frame.root)
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                    {
-                        return Ok(None);
+                        pair_count
                     }
-                    let projection = source
-                        .storage()
-                        .structural_map_projection(frame.root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?;
-                    if projection.pair_count() != frozen_pair_count {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    }
+                    _ => return Ok(false),
+                };
+                if source
+                    .has_joined_persistent_map(frame.root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                {
+                    return Ok(false);
+                }
+                let projection = source
+                    .storage()
+                    .structural_map_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                if projection.pair_count() != frozen_pair_count {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
             }
-            let locus = FragmentLocus::from(frame.root);
-            if frame.exit {
-                states.insert(locus, VisitState::Complete);
-                continue;
-            }
-            match states.get(&locus) {
-                Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
-                Some(VisitState::Complete) => continue,
-                None => {}
-            }
-            states
-                .try_reserve(1)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            states.insert(locus, VisitState::Visiting);
-            discovered
-                .try_reserve(1)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            discovered.push(frame.root);
-            // An original activated literal is immutable. Its exact qualified
-            // surviving coordinate already owns the admitted complete graph;
-            // collection rewrites or removes that origin with the object.
-            // Detached sources still take the complete discovery path below.
-            if source.borrowed_literal_source_origin().is_some()
-                && let Some((resident, vm, previous)) = reuse
-            {
-                let resident_coordinate = if resident_miss == Some(frame.root) {
-                    None
-                } else {
-                    resident.lookup_literal_origin_charging(vm, source, frame.root, |work| {
+        }
+        let locus = FragmentLocus::from(frame.root);
+        if frame.exit {
+            states.insert(locus, VisitState::Complete);
+            return Ok(true);
+        }
+        match states.get(&locus) {
+            Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
+            Some(VisitState::Complete) => return Ok(true),
+            None => {}
+        }
+        states
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        states.insert(locus, VisitState::Visiting);
+        discovered
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        discovered.push(frame.root);
+        // An original activated literal is immutable. Its exact qualified
+        // surviving coordinate already owns the admitted complete graph;
+        // collection rewrites or removes that origin with the object.
+        // Detached sources still take the complete discovery path below.
+        if source.borrowed_literal_source_origin().is_some()
+            && let Some((resident, vm, previous)) = reuse
+        {
+            let resident_coordinate = if resident_miss == Some(frame.root) {
+                None
+            } else {
+                resident.lookup_literal_origin_charging(vm, source, frame.root, |work| {
+                    if let Some(charge) = charge.as_mut() {
+                        charge(work);
+                    }
+                })?
+            };
+            let coordinate = match resident_coordinate {
+                Some(coordinate) => Some(coordinate),
+                None => match previous {
+                    Some(previous) => {
                         if let Some(charge) = charge.as_mut() {
-                            charge(work);
-                        }
-                    })?
-                };
-                let coordinate = match resident_coordinate {
-                    Some(coordinate) => Some(coordinate),
-                    None => match previous {
-                        Some(previous) => {
-                            if let Some(charge) = charge.as_mut() {
-                                let (sources, plans) = previous;
-                                let work = sources.iter().zip(plans).fold(
-                                    0_usize,
-                                    |work, (source, plan)| {
+                            let (sources, plans) = previous;
+                            let work =
+                                sources
+                                    .iter()
+                                    .zip(plans)
+                                    .fold(0_usize, |work, (source, plan)| {
                                         work.saturating_add(1).saturating_add(
                                             plan.objects().len().saturating_mul(
                                                 source
@@ -2512,270 +2617,296 @@ impl FragmentCopyPlan {
                                                     .saturating_add(1),
                                             ),
                                         )
-                                    },
-                                );
-                                charge(
-                                    work.saturating_add(
-                                        source.detached_module_literal_origins().len(),
-                                    )
+                                    });
+                            charge(
+                                work.saturating_add(source.detached_module_literal_origins().len())
                                     .saturating_add(1)
                                     .saturating_mul(128),
-                                );
-                            }
-                            LiveB5Source::lookup_planned_literal_origin(
-                                vm, source, frame.root, previous,
-                            )?
+                            );
                         }
-                        None => None,
-                    },
-                };
-                origin_results
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                origin_results.insert(locus, coordinate);
-                if coordinate.is_some() {
-                    states.insert(locus, VisitState::Complete);
-                    continue;
-                }
-            }
-            stack
+                        LiveB5Source::lookup_planned_literal_origin(
+                            vm, source, frame.root, previous,
+                        )?
+                    }
+                    None => None,
+                },
+            };
+            origin_results
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            stack.push(VisitFrame {
-                root: frame.root,
-                exit: true,
+            origin_results.insert(locus, coordinate.map(DiscoveredFragmentOrigin::Resident));
+            if coordinate.is_some() {
+                states.insert(locus, VisitState::Complete);
+                return Ok(true);
+            }
+        }
+        stack
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        stack.push(VisitFrame {
+            source: frame.source,
+            root: frame.root,
+            exit: true,
+        });
+        let module_literal_hamt = module_literal_lineage
+            .and_then(|lineage| lineage.representation(frame.root))
+            .is_some_and(|representation| {
+                matches!(representation, ModuleLiteralMapRepresentation::Hamt { .. })
             });
-            let module_literal_hamt = module_literal_lineage
-                .and_then(|lineage| lineage.representation(frame.root))
-                .is_some_and(|representation| {
-                    matches!(representation, ModuleLiteralMapRepresentation::Hamt { .. })
-                });
-            let manifest_hamt = frame.root.shape() == FragmentObjectShape::HamtMap
-                && source.has_joined_persistent_map(frame.root).map_err(|_| {
-                    FragmentHeapCopyRejection::MapSemantics(
-                        PersistentMapRejection::InvalidFragmentProjection,
-                    )
-                })?;
-            if matches!(
-                frame.root.shape(),
-                FragmentObjectShape::Tuple
-                    | FragmentObjectShape::Cons
-                    | FragmentObjectShape::Fun
-                    | FragmentObjectShape::FlatMap
-                    | FragmentObjectShape::HamtMap
-            ) && !module_literal_hamt
-                && !manifest_hamt
+        let manifest_hamt = frame.root.shape() == FragmentObjectShape::HamtMap
+            && source.has_joined_persistent_map(frame.root).map_err(|_| {
+                FragmentHeapCopyRejection::MapSemantics(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                )
+            })?;
+        if matches!(
+            frame.root.shape(),
+            FragmentObjectShape::Tuple
+                | FragmentObjectShape::Cons
+                | FragmentObjectShape::Fun
+                | FragmentObjectShape::FlatMap
+                | FragmentObjectShape::HamtMap
+        ) && !module_literal_hamt
+            && !manifest_hamt
+        {
+            let fields = source
+                .storage()
+                .object_fields(frame.root)
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+            if let Some(charge) = charge.as_mut() {
+                charge(fields.len().saturating_mul(128));
+            }
+            stack
+                .try_reserve(fields.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for field in fields.iter().rev() {
+                match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        let child = source
+                            .storage()
+                            .resolve_reference(reference)
+                            .map_err(FragmentHeapCopyRejection::Projection)?;
+                        stack.push(VisitFrame {
+                            source: frame.source,
+                            root: child,
+                            exit: false,
+                        });
+                    }
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::Nil => {}
+                    DecodedFragmentStorageWord::Header(_) => {
+                        return Err(FragmentHeapCopyRejection::NonTermField);
+                    }
+                }
+            }
+        } else if module_literal_hamt || manifest_hamt {
+            // The descriptor owns a process-local Store built from the
+            // frozen lineage. Its fields remain reachable through that
+            // Store and must not also become ordinary B5 children.
+        } else if matches!(
+            frame.root.shape(),
+            FragmentObjectShape::Float | FragmentObjectShape::BigInt
+        ) {
+            source
+                .storage()
+                .numeric_projection(frame.root)
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+        } else if frame.root.shape() == FragmentObjectShape::NativeRecord {
+            let projection = source
+                .storage()
+                .native_record_projection(frame.root)
+                .map_err(FragmentHeapCopyRejection::Projection)?;
+            if let Some(charge) = charge.as_mut() {
+                charge(projection.values.len().saturating_mul(128));
+            }
+            stack
+                .try_reserve(projection.values.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for field in projection.values.iter().rev() {
+                match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        let child = source
+                            .storage()
+                            .resolve_reference(reference)
+                            .map_err(FragmentHeapCopyRejection::Projection)?;
+                        stack.push(VisitFrame {
+                            source: frame.source,
+                            root: child,
+                            exit: false,
+                        });
+                    }
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::Nil => {}
+                    DecodedFragmentStorageWord::Header(_) => {
+                        return Err(FragmentHeapCopyRejection::NonTermField);
+                    }
+                }
+            }
+        } else if matches!(
+            frame.root.shape(),
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        ) {
+            let prepared = match source
+                .joined_binary_projection(frame.root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?
             {
-                let fields = source
-                    .storage()
-                    .object_fields(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-                if let Some(charge) = charge.as_mut() {
-                    charge(fields.len().saturating_mul(128));
-                }
-                stack
-                    .try_reserve(fields.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                for field in fields.iter().rev() {
-                    match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
-                        DecodedFragmentStorageWord::Local(reference) => {
-                            let child = source
-                                .storage()
-                                .resolve_reference(reference)
-                                .map_err(FragmentHeapCopyRejection::Projection)?;
-                            stack.push(VisitFrame {
-                                root: child,
-                                exit: false,
-                            });
-                        }
-                        DecodedFragmentStorageWord::Small(_)
-                        | DecodedFragmentStorageWord::Atom(_)
-                        | DecodedFragmentStorageWord::Nil => {}
-                        DecodedFragmentStorageWord::Header(_) => {
-                            return Err(FragmentHeapCopyRejection::NonTermField);
-                        }
+                JoinedFragmentBinaryProjection::Inline {
+                    kind,
+                    bit_len,
+                    data,
+                } => {
+                    if let Some(charge) = charge.as_mut() {
+                        charge(data.len().saturating_mul(8).saturating_add(
+                            data.len().saturating_mul(size_of::<FragmentStorageWord>()),
+                        ));
                     }
-                }
-            } else if module_literal_hamt || manifest_hamt {
-                // The descriptor owns a process-local Store built from the
-                // frozen lineage. Its fields remain reachable through that
-                // Store and must not also become ordinary B5 children.
-            } else if matches!(
-                frame.root.shape(),
-                FragmentObjectShape::Float | FragmentObjectShape::BigInt
-            ) {
-                source
-                    .storage()
-                    .numeric_projection(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-            } else if frame.root.shape() == FragmentObjectShape::NativeRecord {
-                let projection = source
-                    .storage()
-                    .native_record_projection(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-                if let Some(charge) = charge.as_mut() {
-                    charge(projection.values.len().saturating_mul(128));
-                }
-                stack
-                    .try_reserve(projection.values.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                for field in projection.values.iter().rev() {
-                    match field.decode().map_err(FragmentHeapCopyRejection::Word)? {
-                        DecodedFragmentStorageWord::Local(reference) => {
-                            let child = source
-                                .storage()
-                                .resolve_reference(reference)
-                                .map_err(FragmentHeapCopyRejection::Projection)?;
-                            stack.push(VisitFrame {
-                                root: child,
-                                exit: false,
-                            });
-                        }
-                        DecodedFragmentStorageWord::Small(_)
-                        | DecodedFragmentStorageWord::Atom(_)
-                        | DecodedFragmentStorageWord::Nil => {}
-                        DecodedFragmentStorageWord::Header(_) => {
-                            return Err(FragmentHeapCopyRejection::NonTermField);
-                        }
+                    let mut copied = Vec::new();
+                    copied
+                        .try_reserve_exact(data.len())
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    if !has_exact_capacity(&copied, data.len()) {
+                        return Err(FragmentHeapCopyRejection::Allocation);
                     }
-                }
-            } else if matches!(
-                frame.root.shape(),
-                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-            ) {
-                let prepared = match source
-                    .joined_binary_projection(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?
-                {
-                    JoinedFragmentBinaryProjection::Inline {
+                    copied.extend(data.iter().map(|word| word.scalar_payload_bits()));
+                    copy_faults
+                        .check_allocation(FragmentHeapCopyFaultPoint::BeforeBinaryInlineDataBox)?;
+                    UnplacedFragmentBinary::Inline {
                         kind,
                         bit_len,
-                        data,
-                    } => {
-                        if let Some(charge) = charge.as_mut() {
-                            charge(data.len().saturating_mul(8).saturating_add(
-                                data.len().saturating_mul(size_of::<FragmentStorageWord>()),
-                            ));
-                        }
-                        let mut copied = Vec::new();
-                        copied
-                            .try_reserve_exact(data.len())
+                        data: finish_exact_box(copied, data.len())
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                    }
+                }
+                JoinedFragmentBinaryProjection::Leased {
+                    kind,
+                    bit_len,
+                    bit_start,
+                    carrier,
+                    owner,
+                } => {
+                    let carrier = FragmentLocus::from(carrier);
+                    if !binary_lease_by_carrier.contains_key(&carrier) {
+                        owner
+                            .validate()
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?;
+                        binary_lease_by_carrier
+                            .try_reserve(1)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        if !has_exact_capacity(&copied, data.len()) {
-                            return Err(FragmentHeapCopyRejection::Allocation);
-                        }
-                        copied.extend(data.iter().map(|word| word.scalar_payload_bits()));
-                        copy_faults.check_allocation(
-                            FragmentHeapCopyFaultPoint::BeforeBinaryInlineDataBox,
-                        )?;
-                        UnplacedFragmentBinary::Inline {
-                            kind,
-                            bit_len,
-                            data: finish_exact_box(copied, data.len())
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            owner.clone_exact(),
+                        );
+                        if binary_lease_by_carrier
+                            .insert(carrier, descriptor)
+                            .is_some()
+                        {
+                            return Err(FragmentHeapCopyRejection::InvalidBinary);
                         }
                     }
-                    JoinedFragmentBinaryProjection::Leased {
+                    // Nested literal windows use the same captured decision
+                    // as their origin metadata. Windows of one original
+                    // carrier share its role within this source plan.
+                    let borrowed =
+                        LiveB5Source::literal_origin_for_fragment(source, frame.root).is_some();
+                    binary_lease_by_carrier
+                        .get_mut(&carrier)
+                        .ok_or(FragmentHeapCopyRejection::InvalidBinary)?
+                        .borrowed_immutable |= borrowed;
+                    UnplacedFragmentBinary::Leased {
                         kind,
                         bit_len,
                         bit_start,
                         carrier,
-                        owner,
-                    } => {
-                        let carrier = FragmentLocus::from(carrier);
-                        if !binary_lease_by_carrier.contains_key(&carrier) {
-                            owner
-                                .validate()
-                                .map_err(|_| FragmentHeapCopyRejection::InvalidBinary)?;
-                            binary_lease_by_carrier
-                                .try_reserve(1)
-                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
-                                BinaryLeaseGeneration::Young,
-                                owner.clone_exact(),
-                            );
-                            if binary_lease_by_carrier
-                                .insert(carrier, descriptor)
-                                .is_some()
-                            {
-                                return Err(FragmentHeapCopyRejection::InvalidBinary);
-                            }
-                        }
-                        // Nested literal windows use the same captured decision
-                        // as their origin metadata. Windows of one original
-                        // carrier share its role within this source plan.
-                        let borrowed =
-                            LiveB5Source::literal_origin_for_fragment(source, frame.root).is_some();
-                        binary_lease_by_carrier
-                            .get_mut(&carrier)
-                            .ok_or(FragmentHeapCopyRejection::InvalidBinary)?
-                            .borrowed_immutable |= borrowed;
-                        UnplacedFragmentBinary::Leased {
-                            kind,
-                            bit_len,
-                            bit_start,
-                            carrier,
-                        }
                     }
-                };
-                binary_by_locus
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                if binary_by_locus.insert(locus, prepared).is_some() {
-                    return Err(FragmentHeapCopyRejection::DuplicateObject);
                 }
-            } else if frame.root.shape() == FragmentObjectShape::Resource {
-                resource_by_locus
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let JoinedFragmentResourceProjection { owner } = source
-                    .joined_resource_projection(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidResource)?;
-                let prepared = ContainedResourceDescriptor::new(owner.clone());
-                if resource_by_locus.insert(locus, prepared).is_some() {
-                    return Err(FragmentHeapCopyRejection::DuplicateObject);
-                }
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterResourcePrepared)?;
-            } else if frame.root.shape() == FragmentObjectShape::MagicRef {
-                magic_by_locus
-                    .try_reserve(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let JoinedFragmentMagicProjection { identity, payload } = source
-                    .joined_magic_projection(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidMagicRef)?;
-                let prepared = ContainedMagicRefDescriptor::new(identity.clone(), payload.clone());
-                if magic_by_locus.insert(locus, prepared).is_some() {
-                    return Err(FragmentHeapCopyRejection::DuplicateObject);
-                }
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterMagicPrepared)?;
-            } else {
-                if !matches!(
-                    frame.root.shape(),
-                    FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid
-                ) || !source
-                    .has_joined_external_identity(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                {
-                    source
-                        .storage()
-                        .identity_projection(frame.root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?;
-                }
+            };
+            binary_by_locus
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            if binary_by_locus.insert(locus, prepared).is_some() {
+                return Err(FragmentHeapCopyRejection::DuplicateObject);
+            }
+        } else if frame.root.shape() == FragmentObjectShape::Resource {
+            resource_by_locus
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let JoinedFragmentResourceProjection { owner } = source
+                .joined_resource_projection(frame.root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidResource)?;
+            let prepared = ContainedResourceDescriptor::new(owner.clone());
+            if resource_by_locus.insert(locus, prepared).is_some() {
+                return Err(FragmentHeapCopyRejection::DuplicateObject);
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterResourcePrepared)?;
+        } else if frame.root.shape() == FragmentObjectShape::MagicRef {
+            magic_by_locus
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let JoinedFragmentMagicProjection { identity, payload } = source
+                .joined_magic_projection(frame.root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidMagicRef)?;
+            let prepared = ContainedMagicRefDescriptor::new(identity.clone(), payload.clone());
+            if magic_by_locus.insert(locus, prepared).is_some() {
+                return Err(FragmentHeapCopyRejection::DuplicateObject);
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterMagicPrepared)?;
+        } else {
+            if !matches!(
+                frame.root.shape(),
+                FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid
+            ) || !source
+                .has_joined_external_identity(frame.root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+            {
+                source
+                    .storage()
+                    .identity_projection(frame.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
             }
         }
+        Ok(true)
+    }
 
-        let mut reused_by_locus = plan_map(&allocator);
+    fn finish_discovery(
+        source: &FragmentHeapCopySource,
+        map_mode: FragmentCopyMapMode,
+        reuse: Option<(
+            &LiveB5Source<'_>,
+            &crate::vm_identity::VmIdentityDomain,
+            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        )>,
+        charge: &mut Option<&mut dyn FnMut(usize)>,
+        discovery: &mut FragmentCopyDiscovery,
+        resident_miss: Option<ResolvedFragmentRoot>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let module_literal_lineage = match map_mode {
+            FragmentCopyMapMode::Canonical => None,
+            FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly => {
+                source.module_literal_map_lineage()
+            }
+        };
+        let FragmentCopyDiscovery {
+            allocator,
+            roots,
+            discovered,
+            origin_results,
+            reused_by_locus,
+            binary_by_locus,
+            binary_lease_by_carrier,
+            resource_by_locus,
+            magic_by_locus,
+            ..
+        } = discovery;
         if let Some((resident, vm, previous)) = reuse {
-            for root in &discovered {
+            for root in discovered.iter() {
                 if let Some(coordinate) = origin_results.get(&FragmentLocus::from(*root)) {
                     if let Some(coordinate) = coordinate {
                         reused_by_locus
                             .try_reserve(1)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        reused_by_locus.insert(
-                            FragmentLocus::from(*root),
-                            DiscoveredFragmentOrigin::Resident(*coordinate),
-                        );
+                        reused_by_locus.insert(FragmentLocus::from(*root), *coordinate);
                     }
                     continue;
                 }
@@ -2933,23 +3064,7 @@ impl FragmentCopyPlan {
                 matches!(binary, UnplacedFragmentBinary::Leased { carrier: used, .. } if used == carrier)));
         }
 
-        Ok(Some(FragmentCopyDiscovery {
-            allocator,
-            roots,
-            discovered,
-            states,
-            stack,
-            reused_by_locus,
-            binary_by_locus,
-            binary_lease_by_carrier,
-            resource_by_locus,
-            magic_by_locus,
-            map_schedule,
-            #[cfg(test)]
-            map_schedule_report,
-            #[cfg(test)]
-            module_literal_hamt_report,
-        }))
+        Ok(())
     }
 
     /// Whether `index` hangs only below an already resident (reused) object.
