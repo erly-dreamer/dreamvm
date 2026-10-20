@@ -1908,15 +1908,11 @@ impl ResidentBodyOwnerRefusedCustody {
 
 #[cfg(feature = "beam")]
 impl ResidentBodyOwnerTransfer {
-    pub(crate) fn take_generation_claim(&mut self) -> ResidentGenerationClaim {
+    pub(crate) fn generation_claim_mut(&mut self) -> &mut ResidentGenerationClaim {
         self.metadata
             .process
-            .take_generation_claim()
+            .generation_claim_mut()
             .expect("a published owner flight carries its generation")
-    }
-
-    pub(crate) fn restore_generation_claim(&mut self, claim: ResidentGenerationClaim) {
-        self.metadata.process.restore_generation_claim(claim);
     }
 
     fn retained_task_refusal(
@@ -4020,7 +4016,6 @@ impl ResidentStore {
         &mut self,
         source: ResidentMigrationSource,
         body: ResidentBodyOwner,
-        route: &ResolvedPidRoute,
     ) -> Result<
         (),
         (
@@ -4035,14 +4030,19 @@ impl ResidentStore {
             {
                 return Err(ResidentSeatError::ProcessIdentity);
             }
-            if !body.execution.matches_migration_route(route, self.home)
+            let claim = body
+                .process
+                .generation_claim()
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            if !claim.matches_resident(&self.directory, &source.pid)
+                || claim.generation() != source.address.directory
+                || Some(claim.route_epoch()) != source.address.route
+                || claim.home() != Some(self.home)
                 || !body.execution.attachments_match(
                     &self.identity_domain,
                     &source.pid,
                     source.address.directory,
                 )
-                || self.validate_route(&source.pid, source.address.directory, Some(route))?
-                    != source.address.route
             {
                 return Err(ResidentSeatError::StaleDirectory);
             }
@@ -4153,15 +4153,14 @@ impl ResidentStore {
             .as_mut()
             .expect("qualified arrival installation retains its original body");
         let mut claim = body.process.take_arrival_owner_claim();
-        let result = migration.finish_arrival_transfer(claim.as_mut());
+        let result = migration.finish_arrival_transfer(
+            claim.as_mut(),
+            body.process
+                .generation_claim_mut()
+                .expect("a moved body retains its original generation claim"),
+        );
         if let Some(claim) = claim {
             body.process.restore_arrival_owner_claim(claim);
-        }
-        if result.is_ok() {
-            let generation = migration
-                .take_finished_generation_claim(self.home)
-                .expect("a production owner transfer returns its generation");
-            body.process.install_generation_claim(generation);
         }
         result.map_err(ResidentSeatError::Route)
     }
@@ -13601,7 +13600,7 @@ mod tests {
         let (source, body) = fixture.store.withdraw_migration(&moving).unwrap();
         fixture
             .store
-            .abort_prepared_migration(source, body, &route)
+            .abort_prepared_migration(source, body)
             .unwrap_or_else(|_| panic!("unpublished movement retains its exact source"));
         assert_eq!(fixture.store.observe(&moving).unwrap(), Some(original));
         assert_eq!(
@@ -13722,12 +13721,13 @@ mod tests {
         let fence = ingress.prepare_owner_transfer(None).unwrap();
         let (source, mut body) = fixture.store.withdraw_migration(&moving).unwrap();
         let original_body = &*body as *const ResidentBody;
-        let claim = body
-            .process
-            .take_generation_claim()
-            .expect("the moving resident owns its generation");
         let mut migration = directory
-            .begin_owner_migration(claim, route, 1, fence)
+            .begin_owner_migration(
+                body.process.generation_claim_mut().unwrap(),
+                &moving,
+                1,
+                fence,
+            )
             .unwrap_or_else(|_| panic!("the exact owner fence permits movement"));
         assert!(fixture.store.observe(&moving).unwrap().is_none());
         assert!(
@@ -13795,12 +13795,13 @@ mod tests {
             .unwrap();
         let original_body = &*body as *const ResidentBody;
         let membership = source.membership();
-        let claim = body
-            .process
-            .take_generation_claim()
-            .expect("the moving resident owns its generation");
         let mut migration = directory
-            .begin_owner_migration(claim, route, 1, fence)
+            .begin_owner_migration(
+                body.process.generation_claim_mut().unwrap(),
+                &moving,
+                1,
+                fence,
+            )
             .unwrap_or_else(|_| panic!("the exact owner fence permits movement"));
         let mut target = ResidentStore::new(
             fixture.table.identity_domain().clone(),

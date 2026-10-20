@@ -73,6 +73,12 @@ impl ResidentGenerationClaim {
     pub fn has_staged_arrival(&self) -> bool {
         self.cell.has_staged_arrival()
     }
+
+    /// Open the selected ingress through the owner-held cell before transfer.
+    #[doc(hidden)]
+    pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
+        self.cell.open_arrival_ingress()
+    }
 }
 use crate::pid_gen::{PidAllocationError, PidGenerator};
 use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
@@ -474,8 +480,8 @@ impl PidDirectory {
         resolved: ResolvedPidRoute,
         destination: usize,
     ) -> Result<PidMigration, PidMigrationError> {
-        self.begin_migration_inner(None, resolved, destination, None)
-            .map_err(|(error, _, _)| error)
+        self.begin_migration_inner(resolved, destination, None)
+            .map_err(|(error, _)| error)
     }
 
     /// Begin an owner handoff using the canonical ingress consumer fence.
@@ -493,31 +499,44 @@ impl PidDirectory {
     )]
     pub fn begin_owner_migration(
         self: &Arc<Self>,
-        claim: ResidentGenerationClaim,
-        resolved: ResolvedPidRoute,
+        claim: &mut ResidentGenerationClaim,
+        pid: &Pid,
         destination: usize,
         fence: crate::inbox::ArrivalOwnerTransferFence,
-    ) -> Result<
-        PidMigration,
-        (
-            PidMigrationError,
-            crate::inbox::ArrivalOwnerTransferFence,
-            ResidentGenerationClaim,
-        ),
-    > {
-        self.begin_migration_inner(Some(claim), resolved, destination, Some(fence))
-            .map_err(|(error, fence, claim)| {
-                (
-                    error,
-                    fence.expect("an owner handoff retains its fence"),
-                    claim.expect("a declined handoff retains its generation"),
-                )
-            })
+    ) -> Result<PidMigration, (PidMigrationError, crate::inbox::ArrivalOwnerTransferFence)> {
+        #[cfg(feature = "test-observability")]
+        self.migration_counters.record_attempt();
+        let result = if !claim.matches_resident(self, pid) {
+            Err(PidMigrationError::StaleGeneration)
+        } else {
+            self.live_set
+                .begin_route_migration_claim(pid, &mut claim.cell, destination, &fence)
+        };
+        #[cfg(feature = "test-observability")]
+        match &result {
+            Ok(_) => self.migration_counters.record_begin(),
+            Err(error) => {
+                self.migration_counters.record_decline();
+                if matches!(error, PidMigrationError::CorruptState) {
+                    self.migration_counters.mark_inconclusive();
+                }
+            }
+        }
+        match result {
+            Ok(migration) => Ok(PidMigration {
+                owner: Arc::clone(self),
+                pid: pid.clone(),
+                migration,
+                active: true,
+                fence: Some(fence),
+            }),
+            Err(error) => Err((error, fence)),
+        }
     }
 
+    #[cfg(test)]
     fn begin_migration_inner(
         self: &Arc<Self>,
-        mut claim: Option<ResidentGenerationClaim>,
         resolved: ResolvedPidRoute,
         destination: usize,
         mut fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
@@ -526,7 +545,6 @@ impl PidDirectory {
         (
             PidMigrationError,
             Option<crate::inbox::ArrivalOwnerTransferFence>,
-            Option<ResidentGenerationClaim>,
         ),
     > {
         #[cfg(feature = "test-observability")]
@@ -538,22 +556,15 @@ impl PidDirectory {
                 Err(PidMigrationError::ForeignPid)
             }
             Ok((pid, resolved)) => {
-                if claim.as_ref().is_some_and(|claim| {
-                    !claim.matches_resident(self, &pid) || !claim.cell.matches_route(&resolved)
-                }) {
-                    Err(PidMigrationError::StaleGeneration)
-                } else {
-                    self.live_set
-                        .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
-                        .map(|migration| PidMigration {
-                            owner: Arc::clone(self),
-                            pid,
-                            migration,
-                            claim: claim.take(),
-                            active: true,
-                            fence: fence.take(),
-                        })
-                }
+                self.live_set
+                    .begin_route_migration(&pid, &resolved, destination, fence.as_ref())
+                    .map(|migration| PidMigration {
+                        owner: Arc::clone(self),
+                        pid,
+                        migration,
+                        active: true,
+                        fence: fence.take(),
+                    })
             }
         };
 
@@ -567,7 +578,7 @@ impl PidDirectory {
                 }
             }
         }
-        result.map_err(|error| (error, fence, claim))
+        result.map_err(|error| (error, fence))
     }
 
     /// Snapshot VM-shared movement counters after movement workers stop.
@@ -1023,7 +1034,6 @@ pub struct PidMigration {
     owner: Arc<PidDirectory>,
     pid: Pid,
     migration: StartedRouteMigration,
-    claim: Option<ResidentGenerationClaim>,
     active: bool,
     fence: Option<crate::inbox::ArrivalOwnerTransferFence>,
 }
@@ -1050,6 +1060,7 @@ impl PidMigration {
     pub fn finish_arrival_transfer(
         &mut self,
         owner: Option<&mut crate::inbox::ArrivalOwnerClaim>,
+        claim: &mut ResidentGenerationClaim,
     ) -> Result<(), PidMigrationError> {
         if self.active {
             return Err(PidMigrationError::NotActive);
@@ -1057,29 +1068,24 @@ impl PidMigration {
         let route = self.owner.resolve_route(&self.pid)?;
         if route.key().directory_generation() != self.generation()
             || route.key().route_epoch() != self.epoch()
+            || !claim.matches_resident(&self.owner, &self.pid)
+            || claim.route_epoch() != self.epoch()
         {
             return Err(PidMigrationError::StaleGeneration);
         }
+        let home = match route.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home } => home,
+            ResolvedPidRouteState::Moving { .. } => return Err(PidMigrationError::NotActive),
+        };
         if let Some(fence) = &mut self.fence {
             fence
                 .finish(route, owner)
                 .map_err(|()| PidMigrationError::NotActive)?;
         }
         self.fence.take();
-        Ok(())
-    }
-
-    /// Return the restamped generation to the body that finished arrival.
-    /// A test-only migration has no resident claim to return.
-    #[doc(hidden)]
-    pub fn take_finished_generation_claim(
-        &mut self,
-        home: usize,
-    ) -> Option<ResidentGenerationClaim> {
-        assert!(!self.active && self.fence.is_none());
-        let mut claim = self.claim.take()?;
         claim.cell.restamp(self.migration.epoch, home);
-        Some(claim)
+        Ok(())
     }
     /// Exact PID being moved.
     #[must_use]
@@ -1199,16 +1205,13 @@ impl Drop for PidMigration {
         if !self.active {
             return;
         }
-        let abandonment = self
-            .owner
-            .live_set
-            .abandon_route_migration(&self.pid, &self.migration);
-        #[cfg(not(feature = "test-observability"))]
-        let _ = abandonment;
+        // An unpaired guard cannot reseat its body. Keep Moving fail-closed;
+        // normal refusal and shutdown paths carry the flight and restore it
+        // explicitly before releasing their original source placeholder.
         #[cfg(feature = "test-observability")]
         self.owner
             .migration_counters
-            .record_abandonment(abandonment);
+            .record_abandonment(RouteMigrationAbandonment::Inconclusive);
     }
 }
 
@@ -2147,7 +2150,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_spawn_abandonment_restores_source_without_releasing_admission() {
+    fn pending_spawn_guard_drop_keeps_movement_fail_closed() {
         let directory = directory(1);
         let (pid, _, _) = publish_routed(&directory, 4, PublicationPhase::PendingSpawn);
         let migration = directory
@@ -2155,12 +2158,11 @@ mod tests {
             .unwrap();
         drop(migration);
 
-        let restored = directory.resolve_route(&pid).unwrap();
-        assert_eq!(restored.key().route_epoch().get(), 2);
         assert_eq!(
-            restored.state(),
-            ResolvedPidRouteState::PendingSpawn { home: 4 }
+            directory.resolve_route(&pid).unwrap_err(),
+            PidMigrationError::NotActive
         );
+        assert!(directory.live_set.contains(&pid));
         assert_eq!(
             directory.reserve_fresh().unwrap_err(),
             PidReserveError::ProcessLimit
@@ -2443,7 +2445,7 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_exact_movement_restores_source_and_retains_admission() {
+    fn dropped_movement_guard_cannot_publish_an_ownerless_active_route() {
         let directory = directory(1);
         let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
         let resolved = directory.resolve_route(&pid).unwrap();
@@ -2454,8 +2456,8 @@ mod tests {
 
         assert!(directory.live_set.contains(&pid));
         assert_eq!(
-            directory.resolve_route(&pid).unwrap().state(),
-            ResolvedPidRouteState::Active { home: 0 }
+            directory.resolve_route(&pid).unwrap_err(),
+            PidMigrationError::NotActive
         );
         assert_eq!(
             directory.reserve_fresh().unwrap_err(),
@@ -2516,12 +2518,12 @@ mod tests {
         assert_eq!(counters.destination_activations(), 1);
         assert_eq!(counters.source_restorations(), 1);
         assert_eq!(counters.abandonments(), 1);
-        assert_eq!(counters.abandonment_source_restorations(), 1);
+        assert_eq!(counters.abandonment_source_restorations(), 0);
         assert_eq!(counters.abandonment_already_settled(), 0);
-        assert_eq!(counters.abandonment_inconclusive(), 0);
-        assert!(!counters.is_inconclusive());
-        assert_eq!(counters.begun_outcomes_conserve(), Some(true));
-        assert_eq!(counters.conservation_holds(), Some(true));
+        assert_eq!(counters.abandonment_inconclusive(), 1);
+        assert!(counters.is_inconclusive());
+        assert_eq!(counters.begun_outcomes_conserve(), None);
+        assert_eq!(counters.conservation_holds(), None);
     }
 
     #[cfg(feature = "test-observability")]

@@ -256,15 +256,14 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
         )
         .unwrap();
     let fence = ingress.prepare_owner_transfer(None).unwrap();
-    let (refusal, fence, claim) =
-        match directory.begin_owner_migration(generation_claim, route.clone(), 0, fence) {
+    let (refusal, fence) =
+        match directory.begin_owner_migration(&mut generation_claim, route.key().pid(), 0, fence) {
             Err(refusal) => refusal,
             Ok(_) => panic!("same-home refusal returns the unchanged source fence"),
         };
-    generation_claim = claim;
     assert_eq!(refusal, crate::PidMigrationError::SameDestination);
     let mut migration = directory
-        .begin_owner_migration(generation_claim, route.clone(), 1, fence)
+        .begin_owner_migration(&mut generation_claim, route.key().pid(), 1, fence)
         .unwrap_or_else(|_| panic!("exact fenced source"));
     let notice = notice
         .into_owner_claim_recover()
@@ -280,10 +279,10 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
             .is_none()
     );
     migration.prepare_activation().unwrap().publish();
-    migration.finish_arrival_transfer(None).unwrap();
-    let _claim = migration
-        .take_finished_generation_claim(1)
-        .expect("activated route returns its generation");
+    migration
+        .finish_arrival_transfer(None, &mut generation_claim)
+        .unwrap();
+    assert_eq!(generation_claim.home(), Some(1));
     let current = directory.resolve_route(route.key().pid()).unwrap();
     let notice = notice
         .restamp(current)
@@ -310,7 +309,7 @@ fn owner_transfer_preserves_posted_notice_and_fifo_during_movement() {
 
 #[test]
 fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
-    let (directory, ingress, route, generation_claim) = arrival_route_fixture();
+    let (directory, ingress, route, mut generation_claim) = arrival_route_fixture();
     let from = dreamvm_term::VmIdentityDomain::new()
         .mint_pid(83, 0)
         .unwrap();
@@ -333,14 +332,16 @@ fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
     assert!(ingress.prepare_owner_transfer(None).is_err());
     let fence = ingress.prepare_owner_transfer(Some(&owner)).unwrap();
     let mut migration = directory
-        .begin_owner_migration(generation_claim, route.clone(), 1, fence)
+        .begin_owner_migration(&mut generation_claim, route.key().pid(), 1, fence)
         .unwrap_or_else(|_| panic!("exact fenced owner"));
     migration.prepare_source_restoration().unwrap().publish();
-    assert!(migration.finish_arrival_transfer(None).is_err());
-    migration.finish_arrival_transfer(Some(&mut owner)).unwrap();
-    let _claim = migration
-        .take_finished_generation_claim(0)
-        .expect("source restoration returns its generation");
+    assert!(migration
+        .finish_arrival_transfer(None, &mut generation_claim)
+        .is_err());
+    migration
+        .finish_arrival_transfer(Some(&mut owner), &mut generation_claim)
+        .unwrap();
+    assert_eq!(generation_claim.home(), Some(0));
     let ArrivalOwnerClaimKind::Routed(held) = owner.storage.0[0].as_ref().unwrap() else {
         panic!("retained routed owner");
     };

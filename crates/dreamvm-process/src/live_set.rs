@@ -957,17 +957,63 @@ impl ProcessPublication {
         destination: usize,
         fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
     ) -> Result<StartedRouteMigration, PidMigrationError> {
+        let (phase, home) = match expected.phase {
+            ResolvedRoutePhase::PendingSpawn { home } => (PublicationPhase::PendingSpawn, home),
+            ResolvedRoutePhase::Active { home } => (PublicationPhase::Active, home),
+            ResolvedRoutePhase::Moving { .. } => return Err(PidMigrationError::NotActive),
+        };
+        self.begin_route_migration_source(
+            pid,
+            &expected.cell,
+            expected.generation,
+            expected.epoch,
+            home,
+            Some(phase),
+            destination,
+            fence,
+        )
+    }
+
+    fn begin_route_migration_claim(
+        &self,
+        pid: &Pid,
+        claim: &mut GenerationCellClaim,
+        destination: usize,
+        fence: &crate::inbox::ArrivalOwnerTransferFence,
+    ) -> Result<StartedRouteMigration, PidMigrationError> {
+        let home = claim.home.ok_or(PidMigrationError::MissingRoute)?;
+        let migration = self.begin_route_migration_source(
+            pid,
+            &claim.cell,
+            claim.cell.generation,
+            claim.epoch,
+            home,
+            None,
+            destination,
+            Some(fence),
+        )?;
+        claim.restamp(migration.epoch, usize::from(migration.source));
+        Ok(migration)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "source coordinates come from one claim or observation")]
+    fn begin_route_migration_source(
+        &self,
+        pid: &Pid,
+        expected_cell: &Arc<ArrivalCell>,
+        expected_generation: DirectoryGeneration,
+        expected_epoch: RouteEpoch,
+        source: u16,
+        expected_phase: Option<PublicationPhase>,
+        destination: usize,
+        fence: Option<&crate::inbox::ArrivalOwnerTransferFence>,
+    ) -> Result<StartedRouteMigration, PidMigrationError> {
         let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
         if !self.routes_enabled.load(Ordering::Acquire) {
             return Err(PidMigrationError::RoutesDisabled);
         }
         let destination =
             u16::try_from(destination).map_err(|_| PidMigrationError::HomeOutOfRange)?;
-        let (source_phase, source) = match expected.phase {
-            ResolvedRoutePhase::PendingSpawn { home } => (PublicationPhase::PendingSpawn, home),
-            ResolvedRoutePhase::Active { home } => (PublicationPhase::Active, home),
-            ResolvedRoutePhase::Moving { .. } => return Err(PidMigrationError::NotActive),
-        };
         if source == destination {
             return Err(PidMigrationError::SameDestination);
         }
@@ -981,7 +1027,7 @@ impl ProcessPublication {
             .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(PidMigrationError::NotLive)?;
-        if cell.generation != expected.generation || !Arc::ptr_eq(&cell, &expected.cell) {
+        if cell.generation != expected_generation || !Arc::ptr_eq(&cell, expected_cell) {
             return Err(PidMigrationError::StaleGeneration);
         }
         let mut state = cell
@@ -999,10 +1045,12 @@ impl ProcessPublication {
         let decoded = cell
             .decode(&state)
             .map_err(|_| PidMigrationError::CorruptState)?;
-        if PublicationPhase::from_arrival(decoded.phase) != Some(source_phase) {
+        let source_phase = PublicationPhase::from_arrival(decoded.phase)
+            .ok_or(PidMigrationError::NotActive)?;
+        if expected_phase.is_some_and(|phase| phase != source_phase) {
             return Err(PidMigrationError::NotActive);
         }
-        if decoded.epoch != expected.epoch {
+        if decoded.epoch != expected_epoch {
             return Err(PidMigrationError::StaleEpoch);
         }
         let actual_source = decoded.home.ok_or(PidMigrationError::MissingRoute)?;
@@ -1053,7 +1101,7 @@ impl ProcessPublication {
             source,
             destination,
             source_phase,
-            cell: Arc::clone(&expected.cell),
+            cell: Arc::clone(expected_cell),
         })
     }
 
@@ -1809,6 +1857,36 @@ impl GenerationCellClaim {
             .is_some_and(|ingress| ingress.has_staged())
     }
 
+    pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, PidMigrationError> {
+        let state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = self
+            .cell
+            .decode(&state)
+            .map_err(|_| PidMigrationError::CorruptState)?;
+        if decoded.epoch != self.epoch {
+            return Err(PidMigrationError::StaleEpoch);
+        }
+        if decoded.home != self.home {
+            return Err(PidMigrationError::StaleSource);
+        }
+        if PublicationPhase::from_arrival(decoded.phase).is_none() {
+            return Err(PidMigrationError::NotActive);
+        }
+        if let Some(ingress) = self.cell.ingress() {
+            return Ok(Arc::clone(ingress));
+        }
+        let ingress = ArrivalIngress::new(false);
+        self.cell
+            .ingress
+            .set(Arc::clone(&ingress))
+            .map_err(|_| PidMigrationError::CorruptState)?;
+        Ok(ingress)
+    }
+
     pub(crate) fn belongs_to(&self, live_set: &LiveSet) -> bool {
         self.cell
             .owner
@@ -2254,6 +2332,17 @@ impl LiveSet {
     ) -> Result<StartedRouteMigration, PidMigrationError> {
         self.publication
             .begin_route_migration(pid, expected, destination, fence)
+    }
+
+    pub(crate) fn begin_route_migration_claim(
+        &self,
+        pid: &Pid,
+        claim: &mut GenerationCellClaim,
+        destination: usize,
+        fence: &crate::inbox::ArrivalOwnerTransferFence,
+    ) -> Result<StartedRouteMigration, PidMigrationError> {
+        self.publication
+            .begin_route_migration_claim(pid, claim, destination, fence)
     }
 
     pub(crate) fn prepare_route_migration_activation(

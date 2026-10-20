@@ -35,13 +35,20 @@ impl ProcessKernel {
             return Err(());
         }
         let directory = self.state.pid_directory_handle();
-        let route = directory.resolve_route(&pid).map_err(|_| ())?;
         let sender = home.routes.get(destination).ok_or(())?.sender.clone();
         let wake = Arc::clone(&home.routes.get(destination).ok_or(())?.wake);
         let batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
             .map_err(|_| ())?;
         let reply = home.prepare_reply()?;
-        let ingress = route.open_arrival_ingress().map_err(|_| ())?;
+        let ingress = self
+            .with_resident(&pid, |process| {
+                process
+                    .generation_claim()
+                    .expect("a published migration source retains its claim")
+                    .open_arrival_ingress()
+            })
+            .ok_or(())?
+            .map_err(|_| ())?;
         let fence = self
             .residents
             .with_resident_mut(&pid, |process| {
@@ -94,7 +101,7 @@ impl ProcessKernel {
                     seat: Some(source),
                     phase: SourceMigrationPhase::Reseat {
                         body,
-                        proof: SourceReseatProof::Unstarted { route, fence },
+                        proof: SourceReseatProof::Unstarted { fence },
                     },
                 });
                 drop(storage);
@@ -114,22 +121,17 @@ impl ProcessKernel {
             phase: SourceMigrationPhase::Awaiting(inverse),
         });
         let admitted = halt.admit_owner_handoff(|| {
-            let claim = flight
-                .as_mut()
-                .expect("the original flight retains its generation")
-                .take_generation_claim();
             let migration = match directory.begin_owner_migration(
-                claim,
-                route.clone(),
+                flight
+                    .as_mut()
+                    .expect("the original flight retains its generation")
+                    .generation_claim_mut(),
+                &pid,
                 destination,
                 fence.take().expect("the original fence is admitted once"),
             ) {
                 Ok(migration) => migration,
-                Err((_error, retained, claim)) => {
-                    flight
-                        .as_mut()
-                        .expect("a declined movement retains its flight")
-                        .restore_generation_claim(claim);
+                Err((_error, retained)) => {
                     fence = Some(retained);
                     return false;
                 }
@@ -170,7 +172,6 @@ impl ProcessKernel {
                     ),
                     inverse,
                     proof: SourceReseatProof::Unstarted {
-                        route,
                         fence: fence.take().expect("refusal retains the original fence"),
                     },
                 },
@@ -281,8 +282,8 @@ impl ProcessKernel {
                     .take()
                     .expect("source refill retains its original placeholder");
                 match proof {
-                    SourceReseatProof::Unstarted { route, fence } => {
-                        match self.residents.abort_prepared_migration(seat, body, &route) {
+                    SourceReseatProof::Unstarted { fence } => {
+                        match self.residents.abort_prepared_migration(seat, body) {
                             Ok(()) => {
                                 drop(fence);
                                 true
@@ -291,7 +292,7 @@ impl ProcessKernel {
                                 source.seat = Some(seat);
                                 source.phase = SourceMigrationPhase::Reseat {
                                     body,
-                                    proof: SourceReseatProof::Unstarted { route, fence },
+                                    proof: SourceReseatProof::Unstarted { fence },
                                 };
                                 home.source = Some(source);
                                 false

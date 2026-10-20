@@ -1079,9 +1079,8 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                 },
             )
             .unwrap_or_else(|(error, _, _)| panic!("canonical whole inventory: {error:?}"));
-        let claim = flight.take_generation_claim();
         let migration = directory
-            .begin_owner_migration(claim, route, 1, fence)
+            .begin_owner_migration(flight.generation_claim_mut(), &pid, 1, fence)
             .unwrap_or_else(|_| panic!("exact original ingress fence"));
         let domain = kernel.state.identity_domain().clone();
         let target_pid = pid.clone();
@@ -1574,7 +1573,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
     let (source, body) = kernel.residents.withdraw_migration(&receiver).unwrap();
     kernel
         .residents
-        .abort_prepared_migration(source, body, &route)
+        .abort_prepared_migration(source, body)
         .unwrap_or_else(|_| panic!("the exact original body restores after qualification"));
 }
 

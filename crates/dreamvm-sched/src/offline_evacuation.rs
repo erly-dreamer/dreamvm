@@ -404,7 +404,6 @@ pub(crate) enum SourceMigrationPhase {
 
 pub(crate) enum SourceReseatProof {
     Unstarted {
-        route: dreamvm_process::ResolvedPidRoute,
         fence: dreamvm_process::ArrivalOwnerTransferFence,
     },
     Moving(dreamvm_process::PidMigration),

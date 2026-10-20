@@ -13192,7 +13192,7 @@ mod tests {
         sched
             .kernel
             .residents
-            .abort_prepared_migration(source, body, &route)
+            .abort_prepared_migration(source, body)
             .unwrap_or_else(|_| panic!("original unchanged seat restores"));
         sched.io.dist_inbox_rx.restore_front(retained);
         // Routed delivery crosses the original local PID inbox before its
