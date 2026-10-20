@@ -2994,6 +2994,49 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .capacity = capacity;
         Ok(())
     }
+    /// Keep a validated scalar frame private across a quiet budget check.
+    ///
+    /// The caller owns the only scratch bank and must publish it before any
+    /// collection, handoff, or ordinary interpreter instruction. This method
+    /// retains the original call holder when a fresh entry's heap loan ends;
+    /// it grants no term root outside that owner-private scratch.
+    ///
+    /// # Errors
+    /// Refuses a stale entry, mismatched site, or overflowing stack extent.
+    pub fn retain_private_before_instruction(
+        &mut self,
+        frame: &NativeIntegerFrame,
+        site: &IntegerRecursionBeforeInstructionSite,
+    ) -> Result<usize, NativeLocalCallEntryRefusal> {
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if frame.source != site.source()
+            || frame.frame_words != site.frame_words()
+            || frame.parent_count > state.capacity
+            || frame.resume != frame.source.offset.index() as u64 + 1
+            || frame.reductions > self.process.fcalls
+            || frame.observed_epoch != state.observed
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let stack_words = state
+            .base_words
+            .checked_add(frame.parent_count.checked_mul(2).ok_or(
+                NativeLocalCallEntryRefusal::Publication,
+            )?)
+            .and_then(|words| words.checked_add(usize::from(frame.frame_words)))
+            .and_then(|words| words.checked_add(usize::from(site.frame_open())))
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        // `published` also means that the fresh original call holder cannot
+        // be discarded by this loan's Drop. No interpreter frame is written.
+        self.published = true;
+        Ok(stack_words)
+    }
+
     /// Validate the complete original packet publication before changing slots.
     ///
     /// # Errors
@@ -3718,6 +3761,18 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    /// Lend the retained process and its original BIF context after a native
+    /// heap loan closes. A caller can inspect current resident work and fold
+    /// one budget here without exposing the dispatch owner or heap scope.
+    #[doc(hidden)]
+    pub fn with_native_quiet_boundary<R>(
+        &mut self,
+        callback: impl FnOnce(&mut ProcessImpl<P>, &mut ProcessBifCtx<'_>) -> R,
+    ) -> Option<R> {
+        let context = self.proc_ctx.as_deref_mut()?;
+        Some(callback(&mut *self.process, context))
+    }
+
     /// Run one original native continuation under this dispatcher's retained
     /// module owner, then restore that owner before publishing any outcome.
     ///

@@ -213,6 +213,12 @@ trait ResidentBackend: ResidentSemanticBackend {
         visit: &mut dyn for<'resident> FnMut(Option<&'resident mut Process>),
     );
 
+    /// Actual current/store work at one native budget boundary. A table-only
+    /// context has no running Store lease and declines.
+    fn native_quiet_ready(&self, _key: &LocalPidKey, _now_ms: u64) -> bool {
+        false
+    }
+
     fn identity_domain(&self) -> &VmIdentityDomain;
 
     fn atom_table(&self) -> &dreamvm_atom_table::AtomTable;
@@ -1310,6 +1316,17 @@ impl<'a> ResidentOps<'a> {
     #[must_use]
     pub fn current_pid(&self) -> Option<&'a Pid> {
         self.current.as_ref().map(CurrentResident::pid)
+    }
+
+    /// Ask the exact current backend whether its resident and Store have
+    /// owner-local work due at this native budget boundary. A constructed
+    /// table context or absent current binding always declines.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_quiet_ready(&self, now_ms: u64) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            self.backend.native_quiet_ready(current.key, now_ms)
+        })
     }
 
     /// Lend one current-process word to an exact lexical term reader.

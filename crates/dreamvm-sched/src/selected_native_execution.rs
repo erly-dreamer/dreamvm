@@ -290,7 +290,16 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
     epoch: &'scope std::sync::atomic::AtomicU64,
     trace_generation: Option<&'scope std::sync::atomic::AtomicU64>,
+    quiet_refill: Option<&'scope mut NativeQuietRefill<'scope>>,
 }
+
+type NativeQuietRefill<'scope> = dyn for<'ctx> FnMut(
+        &mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        &mut dreamvm_interp::ProcessBifCtx<'ctx>,
+        usize,
+        i32,
+    ) -> Option<i32>
+    + 'scope;
 enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
     Direct {
         process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
@@ -336,6 +345,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             epoch,
             trace_generation: None,
+            quiet_refill: None,
         }
     }
 
@@ -353,6 +363,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             epoch,
             trace_generation: None,
+            quiet_refill: None,
         }
     }
 
@@ -364,6 +375,38 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     ) -> Self {
         self.trace_generation = Some(trace_generation);
         self
+    }
+
+    /// Borrow the original slot's quiet budget turn, without retaining its
+    /// process, BIF context, or scalar stack receipt past one call.
+    pub(crate) fn with_quiet_refill(
+        mut self,
+        refill: &'scope mut NativeQuietRefill<'scope>,
+    ) -> Self {
+        self.quiet_refill = Some(refill);
+        self
+    }
+
+    /// Fold one private native budget only after its heap loan has closed.
+    /// A missing slot callback or any local pending work declines in place.
+    pub fn try_quiet_refill(
+        &mut self,
+        observed_epoch: u64,
+        stack_words: usize,
+        remaining: i32,
+    ) -> Option<i32> {
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
+            return None;
+        }
+        let refill = self.quiet_refill.as_deref_mut()?;
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Direct { .. } => None,
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => dispatcher
+                .with_native_quiet_boundary(|process, context| {
+                    refill(process, context, stack_words, remaining)
+                })
+                .flatten(),
+        }
     }
 
     /// Borrow the selected entry's original code server and BIF table.

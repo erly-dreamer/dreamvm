@@ -438,6 +438,7 @@ impl ResidentCallbackContext<'_, '_> {
             Self::visit_process_mut,
             Self::visit_current,
             Self::visit_current_mut,
+            Self::native_quiet_ready,
             |context| context.state.identity_domain(),
             |context| context.state.atom_table(),
             |context| context.state.arc_atom_table(),

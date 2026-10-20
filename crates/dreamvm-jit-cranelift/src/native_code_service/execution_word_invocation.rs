@@ -660,9 +660,38 @@ impl SelectedNativeContinuation for Continuation {
                     Some(self),
                 );
             };
-            scope.with_native_local_call_entry(request, |mut loan| {
-                execute(binding, request, scratch, &mut loan, scalar_calls.as_ref())
-            })
+            let mut private_resume = false;
+            loop {
+                let result = scope.with_native_local_call_entry(request, |mut loan| {
+                    execute(
+                        binding,
+                        request,
+                        scratch,
+                        &mut loan,
+                        scalar_calls.as_ref(),
+                        private_resume,
+                        true,
+                    )
+                });
+                let Ok(Ok(NativeExit::Quiet(quiet))) = result else {
+                    break result;
+                };
+                if let Some(budget) = scope.try_quiet_refill(
+                    quiet.frame.observed_epoch,
+                    quiet.stack_words,
+                    quiet.frame.reductions,
+                ) {
+                    if budget <= 0 {
+                        break Ok(Err(()));
+                    }
+                    scratch.metadata[0] = i64::from(budget) as u64;
+                    private_resume = true;
+                    continue;
+                }
+                break scope.with_native_local_call_entry(request, |mut loan| {
+                    publish_quiet_frame(binding, scratch, &mut loan, quiet)
+                });
+            }
         };
         #[cfg(test)]
         if matches!(result, Ok(Ok(_))) {
@@ -746,6 +775,8 @@ fn run<'store>(
                 scratch.as_mut().expect("preadmitted scratch"),
                 &mut loan,
                 scalar_calls.as_ref(),
+                false,
+                false,
             )
         })
     };
@@ -767,6 +798,9 @@ fn finish_invocation(
             SelectedNativeOutcome::ParkExternal(prepared.park(continuation))
         }
         Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
+        Ok(Ok(NativeExit::Quiet(_))) => {
+            unreachable!("private quiet frames never leave the scoped dispatcher")
+        }
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
     }
 }
@@ -842,13 +876,53 @@ enum NativeExit {
     Bytecode,
     Yield,
     External,
+    Quiet(QuietIntegerFrame),
 }
+
+#[derive(Clone, Copy)]
+struct QuietIntegerFrame {
+    frame: NativeIntegerFrame,
+    site_index: usize,
+    stack_words: usize,
+}
+
+fn publish_quiet_frame(
+    binding: &CodeBindingLease,
+    scratch: &mut Scratch,
+    loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
+    quiet: QuietIntegerFrame,
+) -> Result<NativeExit, ()> {
+    let packet = binding
+        .binding
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.integer_packet())
+        .ok_or(())?;
+    let site = packet.sites().get(quiet.site_index).ok_or(())?;
+    let capacity = u32::try_from(scratch.parents.len() / 2).map_err(|_| ())?;
+    let active = u32::try_from(quiet.frame.parent_count).map_err(|_| ())?;
+    let verified = packet
+        .verify_parent_records(&scratch.parents, active, capacity)
+        .map_err(|_| ())?;
+    loan.publish_before_instruction(
+        quiet.frame,
+        &scratch.typed_parents,
+        verified.actions(),
+        site.debit(),
+        site,
+    )
+    .map_err(|_| ())?;
+    Ok(NativeExit::Yield)
+}
+
 fn execute(
     binding: &CodeBindingLease,
     request: &NativeLocalCallEntryRequest,
     scratch: &mut Scratch,
     loan: &mut NativeLocalCallLoan<'_, '_, dreamvm_sched::LatencyPolicy>,
     scalar_calls: Option<&ScalarCalls>,
+    private_resume: bool,
+    quiet_enabled: bool,
 ) -> Result<NativeExit, ()> {
     if !binding.matches_activation(loan.callable()) {
         return Ok(NativeExit::Bytecode);
@@ -876,60 +950,80 @@ fn execute(
     else {
         return Ok(NativeExit::Bytecode);
     };
-    let initial = match loan.frame(packet) {
-        Ok(frame) => frame,
-        Err(_) => return Ok(NativeExit::Bytecode),
-    };
-    if initial.resume == 0
-        && (initial.source.offset.index() != request.entry_ip()
-            || initial.source.function.entry != head.entry)
-    {
-        return Ok(NativeExit::Bytecode);
-    }
     let capacity = scratch.parents.len() / 2;
-    if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
-        return Ok(NativeExit::Bytecode);
-    }
-    for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
-        *word = encode(slot)?;
-    }
-    for (word, slot) in scratch.y.iter_mut().zip(initial.y) {
-        *word = encode(slot)?;
-    }
-    scratch.typed_parents.clear();
-    for index in 0..initial.parent_count {
-        let parent = loan.parent(index).map_err(|_| ())?;
-        scratch.parents[index * 2] = encode(parent.y0)?;
-        scratch.parents[index * 2 + 1] = parent.return_coordinate;
-        scratch.typed_parents.push(parent);
-    }
-    packet
-        .verify_parent_records(
-            &scratch.parents,
-            initial.parent_count as u32,
-            capacity as u32,
-        )
-        .map_err(|_| ())?;
-    if initial.resume != 0 {
-        let site = packet
-            .verify_current_frame(
-                initial.source,
-                INTEGER_RUNNING_X_WORDS,
-                INTEGER_CURRENT_Y_WORDS,
-            )
-            .map_err(|_| ())?;
-        if initial.resume != initial.source.offset.index() as u64 + 1
-            || initial.frame_words != site.frame_words()
-        {
+    let (entry_reductions, observed_epoch, resume, parent_count) = if private_resume {
+        let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+        let parent_count = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
+        if scratch.metadata[2] == 0 || parent_count > capacity {
             return Err(());
         }
-    }
-    scratch.metadata = [
-        i64::from(initial.reductions) as u64,
-        initial.observed_epoch,
-        initial.resume,
-        initial.parent_count as u64,
-    ];
+        (
+            reductions,
+            scratch.metadata[1],
+            scratch.metadata[2],
+            parent_count,
+        )
+    } else {
+        let initial = match loan.frame(packet) {
+            Ok(frame) => frame,
+            Err(_) => return Ok(NativeExit::Bytecode),
+        };
+        if initial.resume == 0
+            && (initial.source.offset.index() != request.entry_ip()
+                || initial.source.function.entry != head.entry)
+        {
+            return Ok(NativeExit::Bytecode);
+        }
+        if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
+            return Ok(NativeExit::Bytecode);
+        }
+        for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
+            *word = encode(slot)?;
+        }
+        for (word, slot) in scratch.y.iter_mut().zip(initial.y) {
+            *word = encode(slot)?;
+        }
+        scratch.typed_parents.clear();
+        for index in 0..initial.parent_count {
+            let parent = loan.parent(index).map_err(|_| ())?;
+            scratch.parents[index * 2] = encode(parent.y0)?;
+            scratch.parents[index * 2 + 1] = parent.return_coordinate;
+            scratch.typed_parents.push(parent);
+        }
+        packet
+            .verify_parent_records(
+                &scratch.parents,
+                initial.parent_count as u32,
+                capacity as u32,
+            )
+            .map_err(|_| ())?;
+        if initial.resume != 0 {
+            let site = packet
+                .verify_current_frame(
+                    initial.source,
+                    INTEGER_RUNNING_X_WORDS,
+                    INTEGER_CURRENT_Y_WORDS,
+                )
+                .map_err(|_| ())?;
+            if initial.resume != initial.source.offset.index() as u64 + 1
+                || initial.frame_words != site.frame_words()
+            {
+                return Err(());
+            }
+        }
+        scratch.metadata = [
+            i64::from(initial.reductions) as u64,
+            initial.observed_epoch,
+            initial.resume,
+            initial.parent_count as u64,
+        ];
+        (
+            initial.reductions,
+            initial.observed_epoch,
+            initial.resume,
+            initial.parent_count,
+        )
+    };
     let (status, original_x, original_y, original_metadata) = loan.with_read_scope(|reader| {
         let mut inputs = IntegerEntryInputs::new(
             reader.code_epoch(),
@@ -937,10 +1031,10 @@ fn execute(
             &mut scratch.y,
             &mut scratch.parents,
             &mut scratch.metadata,
-            initial.reductions,
-            initial.observed_epoch,
-            initial.resume,
-            initial.parent_count,
+            entry_reductions,
+            observed_epoch,
+            resume,
+            parent_count,
         )
         .ok_or(())?;
         loop {
@@ -972,7 +1066,7 @@ fn execute(
             );
             let (x, _, parents, metadata) = inputs.banks_mut();
             let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
-            if reductions > initial.reductions || metadata[1] != initial.observed_epoch {
+            if reductions > entry_reductions || metadata[1] != observed_epoch {
                 return Err(());
             }
             let active = u32::try_from(metadata[3]).map_err(|_| ())?;
@@ -982,7 +1076,7 @@ fn execute(
             let source_selector = metadata[2];
             if status == 3
                 && let Some(calls) = scalar_calls
-                && calls.epoch == initial.observed_epoch
+                && calls.epoch == observed_epoch
                 && reader
                     .code_epoch()
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -1099,7 +1193,7 @@ fn execute(
         };
     }
     let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
-    if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
+    if reductions > entry_reductions || scratch.metadata[1] != observed_epoch {
         return Err(());
     }
     let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
@@ -1132,11 +1226,12 @@ fn execute(
     let source_selector = scratch.metadata[2];
     // A projected leaf already names its exact sealed source and successor.
     // Full frame publication needs the site only when the operation parks.
-    let site = packet
+    let site_index = packet
         .sites()
         .iter()
-        .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
+        .position(|site| site.source().offset.index() as u64 + 1 == source_selector)
         .ok_or(())?;
+    let site = &packet.sites()[site_index];
     scratch.typed_parents.clear();
     for record in scratch.parents.chunks_exact(2).take(active as usize) {
         scratch.typed_parents.push(NativeIntegerParent {
@@ -1158,6 +1253,16 @@ fn execute(
         reductions,
         observed_epoch: scratch.metadata[1],
     };
+    if status == 1 && quiet_enabled {
+        let stack_words = loan
+            .retain_private_before_instruction(&frame, site)
+            .map_err(|_| ())?;
+        return Ok(NativeExit::Quiet(QuietIntegerFrame {
+            frame,
+            site_index,
+            stack_words,
+        }));
+    }
     loan.publish_before_instruction(
         frame,
         &scratch.typed_parents,
