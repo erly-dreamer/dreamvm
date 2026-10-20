@@ -382,9 +382,12 @@ trace service after its debit. The publisher's original code epoch barrier
 still invalidates native execution and preserves later trace/profile hooks.
 The same ordinary pending-control authority is checked again after this
 frontier and before debit. A newly pending signal refuses the ready candidate
-with the original source unpaid; ordinary admission then commits its target
-and performs its existing drain or yield before entry. The earlier admission
-also rejects a predicted post-cost exhausted budget.
+with the original source unpaid; ordinary dispatch resumes its existing
+source-receipt and signal-boundary protocol. A normal exit arriving after an
+ordinary unretained call's admission need not drain before callee entry: the
+real native fallback preserves the same pending signal, stack and debit as
+that interpreter control. The earlier ready admission also rejects a
+predicted post-cost exhausted budget.
 If that interruption publishes a paid local call, its existing move-only
 receipt survives the extra retained-frame materialization attempt before
 trace source settlement. This applies both to frame capture before an entry

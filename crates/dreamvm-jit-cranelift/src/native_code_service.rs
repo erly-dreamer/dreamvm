@@ -7932,11 +7932,15 @@ mod tests {
         };
         let native = run(true);
         let control = run(false);
+        // This normal exit arrives after ordinary call admission, which has
+        // no paid-source receipt. Both paths retain it until a later ordinary
+        // signal boundary; the ready path must first refuse without a debit.
+        assert_eq!(control.signal_pending_at_pause, Some(1), "{control:?}");
         assert_eq!(
             native.signal_pending_at_pause,
-            Some(0),
-            "native={native:?}; control={control:?}"
+            control.signal_pending_at_pause
         );
+        assert_eq!(native.signal_banks_at_pause, Some((0, 0, 0)), "{native:?}");
         assert_eq!(native.signal_publications, 1, "{native:?}");
         assert_eq!(control.signal_publications, 1, "{control:?}");
         assert_eq!(
