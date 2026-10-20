@@ -415,11 +415,9 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let ResidentAccess::Current(resident) = &context.residents else {
         return Outcome::Miss;
     };
-    // The original Store and sender body remain exclusively borrowed. This
-    // distinct-peer, tokenless transaction commits only the receiver Action;
-    // its receive trace retains a receiver holder without emitting sender
-    // effects. Shared arrivals cannot install a sender Action or self-signal
-    // flag inside this loan. Those queues retain ordinary bounded-slot service.
+    // The original Store and sender body remain exclusively borrowed. Shared
+    // arrivals cannot install a sender Action or self-signal flag inside this
+    // loan. Those queues retain ordinary bounded-slot service.
     if resident.process().has_selected_seq_trace_token() || resident.has_current_pending_action() {
         return Outcome::Miss;
     }
@@ -449,7 +447,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
         }
     };
     if target == sender {
-        return Outcome::Miss;
+        return if alias.is_none() {
+            try_dispatcher_self_send(context, source, sender, message, priority, vm)
+        } else {
+            Outcome::Miss
+        };
     }
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
@@ -605,6 +607,85 @@ pub(crate) fn commit_owner_local_alias_copy(
             containment.terminal.holder_drop_panic = Some(incident);
             Err(())
         }
+    }
+}
+
+/// Publish an on-heap self-send into the current owner's final Inbox lane.
+///
+/// The source term view holds the same heap stable until publication. A miss
+/// leaves the selected-send holder and its ordinary settlement untouched.
+#[cfg(feature = "beam")]
+fn try_dispatcher_self_send(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    sender: &DreamPid,
+    message: dreamvm_term::ExecutionWord,
+    priority: bool,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+) -> dreamvm_process::FittingOwnerLocalSend {
+    use dreamvm_process::FittingOwnerLocalSend as Outcome;
+    let ResidentAccess::Current(resident) = &mut context.residents else {
+        return Outcome::Miss;
+    };
+    if !resident.is_current_pid(sender) || resident.generation_has_staged_arrival() {
+        return Outcome::Miss;
+    }
+    let process = resident.process_mut();
+    if process.flags.message_queue_data_off_heap
+        || process.has_selected_receive_trace_holder()
+        || process.has_pending_signals()
+        || process.trap_wants_mailbox
+        || process.has_staged_arrival()
+    {
+        return Outcome::Miss;
+    }
+    // A receive trace needs the original selected-send settlement and its
+    // trace holder. Inspect the same session snapshot before reserving Inbox
+    // space, without preparing that holder on a declined direct send.
+    if !process.flags.sensitive {
+        match vm {
+            Some(vm) => {
+                let Ok(routes) = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &process.pid,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+                ) else {
+                    return Outcome::Miss;
+                };
+                if !routes.is_empty() {
+                    return Outcome::Miss;
+                }
+            }
+            None if process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
+                != 0 =>
+            {
+                return Outcome::Miss;
+            }
+            None => {}
+        }
+    }
+    let placeholder = source.nil();
+    let accepted = source
+        .with_term_ref(message, |_| {
+            process.with_empty_owner_local_arrival_frontier(|process| {
+                let mut prepared = process
+                    .inbox
+                    .prepare_owner_local_direct_message(placeholder, priority)
+                    .ok()?;
+                prepared.install_existing_owner_word(message);
+                process.inbox.publish_owner_local_direct_message(prepared);
+                Some(())
+            })
+        })
+        .ok()
+        .flatten()
+        .is_some();
+    if accepted {
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_send_publication();
+        Outcome::Published
+    } else {
+        Outcome::Miss
     }
 }
 

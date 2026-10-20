@@ -569,6 +569,18 @@ impl PreparedOwnerLocalDirectMessage {
         self.installed = true;
         Ok(())
     }
+
+    /// Install a word already validated in this process's live term scope.
+    ///
+    /// Self-send calls this inside the source scope's term-ref callback. No
+    /// collection can move the word between validation and Inbox publication;
+    /// the published slot then becomes another root of the same owner.
+    #[doc(hidden)]
+    pub fn install_existing_owner_word(&mut self, word: ExecutionWord) {
+        assert!(!self.installed, "one direct Inbox root is installed once");
+        self.payload = word;
+        self.installed = true;
+    }
 }
 
 /// One ordered alias signal reserved while its stopped Inbox stays borrowed.
@@ -2874,9 +2886,10 @@ impl Inbox {
 
     /// Reserve one reset-token message root directly in its final Inbox lane.
     ///
-    /// This is the routes-disabled owner-local send boundary. The returned
-    /// carrier owns the exact queue slot, root credit, publication epoch, and
-    /// inline payload seat before a receiver graph copy is committed.
+    /// This is the owner-local send boundary for a stopped peer or a running
+    /// self-send. The returned carrier owns the exact queue slot, root credit,
+    /// publication epoch, and inline payload seat before the copy or validated
+    /// current-owner word is installed.
     #[doc(hidden)]
     pub fn prepare_owner_local_direct_message(
         &mut self,

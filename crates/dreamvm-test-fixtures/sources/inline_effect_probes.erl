@@ -7,7 +7,8 @@
 %% a demonitor (without `flush`, which this harness cannot yet run: see the
 %% laws file). `server/0` answers the same way gen:reply/2 does.
 -module(inline_effect_probes).
--export([gen_calls/1, ring_hops/2, self_sends/1, alias_replies/1,
+-export([gen_calls/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
+         self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
          monitor_cycles/1, monitor_alias_cycles/1, server/0, relay/1, idle/0]).
 
 %% --- a gen_server-shaped call -------------------------------------------
@@ -83,6 +84,37 @@ self_sends(N) ->
     receive
         {ping, N} -> self_sends(N - 1)
     end.
+
+%% Isolate the send from the separate self/0 BIF settlement in the cost law.
+self_sends_hoisted(N) ->
+    Self = self(),
+    self_sends_hoisted(Self, N).
+
+self_sends_hoisted(_, 0) ->
+    ok;
+self_sends_hoisted(Self, N) ->
+    Self ! {ping, N},
+    receive
+        {ping, N} -> self_sends_hoisted(Self, N - 1)
+    end.
+
+%% The compound first message must survive a full GC after its send. The
+%% off-heap twin must keep the ordinary copy-and-settle path.
+self_heap_gc() ->
+    self_gc(on_heap).
+
+self_offheap_gc() ->
+    self_gc(off_heap).
+
+self_gc(Mode) ->
+    process_flag(message_queue_data, Mode),
+    Self = self(),
+    Ref = make_ref(),
+    Self ! {first, {Ref, [one, two, three]}, <<1, 2, 3, 4>>},
+    Self ! {second, Ref},
+    true = erlang:garbage_collect(),
+    receive {first, {Ref, [one, two, three]}, <<1, 2, 3, 4>>} -> ok end,
+    receive {second, Ref} -> ok end.
 
 %% --- sends to one's own alias --------------------------------------------
 

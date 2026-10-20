@@ -5496,10 +5496,10 @@ impl Process {
     /// Hold the exact empty arrival-owner frontier through one owner-local
     /// publication attempt.
     ///
-    /// A routes-disabled direct Inbox send may use this only when no original
-    /// ArrivalIngress claim has been accepted by the process. The caller keeps
-    /// the stopped Process borrow for the whole callback, so no local producer
-    /// can claim an older position between this check and final publication.
+    /// A direct Inbox send may use this only when no original ArrivalIngress
+    /// claim has been accepted by the process. The caller keeps the exclusive
+    /// Process borrow through publication, so no local producer can claim an
+    /// older position between this check and the final Inbox insert.
     #[doc(hidden)]
     pub fn with_empty_owner_local_arrival_frontier<R>(
         &mut self,

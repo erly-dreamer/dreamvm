@@ -206,7 +206,7 @@ struct Bound {
     mallocs: f64,
 }
 
-fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: Bound) {
+fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: Bound) -> Cost {
     let cost = per_round(entry, shape);
     cost.report(label);
     assert!(
@@ -227,6 +227,7 @@ fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: 
         cost.mallocs,
         bound.mallocs
     );
+    cost
 }
 
 #[test]
@@ -245,18 +246,56 @@ fn a_ring_hop_stays_inside_one_dispatcher_run() {
 }
 
 #[test]
-fn a_self_send_costs_one_send_and_one_bif_settlement() {
-    // Measured 2.02 runs, 2.00 stops (SelectedSendRequested, ProcessBifSettlementReady),
-    // 68.5 mallocs.
-    law(
+fn an_on_heap_self_send_stays_inside_the_dispatcher() {
+    // self() remains a separate process BIF settlement in this fixture.
+    // The send itself must not request owning settlement.
+    let cost = law(
         "self_send",
         "self_sends",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 2.1,
-            settlement_stops: 2.1,
+            dispatcher_runs: 1.1,
+            settlement_stops: 1.1,
             mallocs: 75.0,
         },
+    );
+    assert!(
+        cost.stops
+            .get("SelectedSendRequested")
+            .copied()
+            .unwrap_or(0.0)
+            <= 0.1,
+        "an admitted on-heap self-send never requests owning settlement: {:?}",
+        cost.stops
+    );
+}
+
+#[test]
+fn a_hoisted_self_send_has_no_effect_settlement() {
+    law(
+        "self_send_hoisted",
+        "self_sends_hoisted",
+        |n| vec![n],
+        Bound {
+            dispatcher_runs: 0.1,
+            settlement_stops: 0.1,
+            mallocs: 75.0,
+        },
+    );
+}
+
+#[test]
+fn a_self_sent_heap_word_survives_collection_and_offheap_copies() {
+    let on_heap = run_probe("self_heap_gc", &[]);
+    assert_eq!(
+        on_heap.counts.stops_of("SelectedSendRequested"),
+        0,
+        "the on-heap self-send publishes before collection"
+    );
+    let off_heap = run_probe("self_offheap_gc", &[]);
+    assert!(
+        off_heap.counts.stops_of("SelectedSendRequested") >= 2,
+        "the off-heap self-send keeps its copying settlement"
     );
 }
 
