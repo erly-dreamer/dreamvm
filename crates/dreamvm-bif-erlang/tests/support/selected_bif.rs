@@ -789,7 +789,7 @@ fn drive_with_reductions(
 /// Exercise the actual registered provider and existing resident fixture. The
 /// rejecting backend checks only the native admission transaction; it is not
 /// a VM, scheduler, root-bank model or automatic continuation retry.
-pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
+pub fn assert_comparison_terminal_transaction(function: &str, expected: bool) {
     let table = dreamvm_bif_erlang::BifTable::new();
     for rejection in [
         None,
@@ -817,7 +817,7 @@ pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
             let returned = match outcome {
                 NativeOutcome::Return(_) => true,
                 NativeOutcome::Except(_) => false,
-                other => panic!("unexpected inequality transaction: {other:?}"),
+                other => panic!("unexpected comparison transaction: {other:?}"),
             };
             assert!(call.terminal_installed());
             assert_eq!(call.take_extra_reductions(), 0);
@@ -836,7 +836,14 @@ pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
             assert!(exception_value.is_none());
         } else {
             let (result, exception_value) = terminal.finish(&mut resident.into_inner());
-            assert!(matches!(result, Err(ExceptionSpec::SystemLimit)));
+            match rejection.unwrap() {
+                NativeCallBackendRejection::Allocation => {
+                    assert!(matches!(result, Err(ExceptionSpec::SystemLimit)));
+                }
+                NativeCallBackendRejection::Invariant => {
+                    assert!(matches!(result, Err(ExceptionSpec::RustPanic)));
+                }
+            }
             assert!(exception_value.is_none());
         }
     }

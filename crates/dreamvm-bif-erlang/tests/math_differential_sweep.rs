@@ -839,9 +839,19 @@ fn real_registered_small_integer_providers_preserve_boundaries_and_promotion() {
 }
 
 #[test]
-fn scalar_inequality_keeps_native_refusal_transaction_and_charge() {
-    selected_bif::assert_inequality_terminal_transaction("/=", false);
-    selected_bif::assert_inequality_terminal_transaction("=/=", true);
+fn scalar_comparison_keeps_native_refusal_transaction_and_charge() {
+    for (function, expected) in [
+        ("==", true),
+        ("=:=", false),
+        ("/=", false),
+        ("=/=", true),
+        ("<", false),
+        (">", false),
+        ("=<", true),
+        (">=", true),
+    ] {
+        selected_bif::assert_comparison_terminal_transaction(function, expected);
+    }
 }
 
 #[test]

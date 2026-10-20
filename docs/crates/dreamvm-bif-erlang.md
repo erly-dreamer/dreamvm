@@ -33,7 +33,9 @@ one-reduction declaration supplies only ordinary entry accounting: BIF and
 GC-BIF bytecode sites strip that entry declaration, while an external or
 applied call retains its ordinary call instruction charge. Fallible traversal
 stack refusal raises `system_limit`; malformed storage remains a typed
-framework failure. OTP 29.0.5 `bif.tab` maps `=:=` to `seq_2` and `=/=` to
+framework failure. Result installation also distinguishes allocation or build-capacity
+refusal (`system_limit`) from an invalid backend protocol (`RustPanic`).
+OTP 29.0.5 `bif.tab` maps `=:=` to `seq_2` and `=/=` to
 `sneq_2`, whose bodies call `eq()` without changing `FCALLS`.
 
 `==` and `/=` use OTP's precise integer/float equivalence for values while

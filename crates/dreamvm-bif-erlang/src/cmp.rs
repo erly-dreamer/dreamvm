@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering;
 
-use dreamvm_bif_traits::{BifArgs, NativeCall, TermRef};
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeCallInstallRejection, TermRef};
 
 // Equality completes under the argument pair's immutable owner borrow.
 fn equality<'call>(
@@ -35,10 +35,8 @@ fn equality<'call>(
                 .expect("invalid equality operands leave the exception terminal available");
         }
     };
-    call.return_bool(args, equal != negate).unwrap_or_else(|_| {
-        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-            .expect("equality result refusal leaves the exception terminal available")
-    })
+    call.return_bool(args, equal != negate)
+        .unwrap_or_else(|failure| install_failure(call, failure))
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "==", arity = 2, cost = 1)]
@@ -110,10 +108,8 @@ fn predicate<'call>(
         Ok(order) => order,
         Err(outcome) => return outcome,
     };
-    call.return_bool(args, test(order)).unwrap_or_else(|_| {
-        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-            .expect("ordering result refusal preserves the exception terminal")
-    })
+    call.return_bool(args, test(order))
+        .unwrap_or_else(|failure| install_failure(call, failure))
 }
 
 pub(crate) fn extremum<'call>(
@@ -132,10 +128,7 @@ pub(crate) fn extremum<'call>(
         order == Ordering::Greater
     };
     call.return_argument(args, usize::from(second))
-        .unwrap_or_else(|_| {
-            call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-                .expect("extremum result refusal preserves the exception terminal")
-        })
+        .unwrap_or_else(|failure| install_failure(call, failure))
 }
 
 pub(crate) fn total_order<'call>(
@@ -151,10 +144,8 @@ pub(crate) fn total_order<'call>(
         Ordering::Equal => 0,
         Ordering::Greater => 1,
     };
-    call.return_small(args, value).unwrap_or_else(|_| {
-        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
-            .expect("total-order result refusal preserves the exception terminal")
-    })
+    call.return_small(args, value)
+        .unwrap_or_else(|failure| install_failure(call, failure))
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "<", arity = 2, cost = 1)]
@@ -187,4 +178,26 @@ pub fn bif_gte_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     predicate(call, args, |order| order != Ordering::Less)
+}
+
+fn install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    use dreamvm_term::RegionSetTermBuildRejection;
+
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("comparison result refusal preserves the exception terminal")
 }
