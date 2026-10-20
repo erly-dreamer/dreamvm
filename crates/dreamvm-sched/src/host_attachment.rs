@@ -2502,7 +2502,9 @@ mod selected_tests {
     fn empty_host_membership_skips_pid_projection_and_populated_checks_provenance() {
         use dreamvm_term::storage_access_observation::snapshot;
 
-        let Fixture { store, pid, .. } = fixture();
+        let Fixture {
+            kernel, store, pid, ..
+        } = fixture();
         let empty = HostAttachmentStore::new(store.identity_domain.clone());
         let foreign = VmIdentityDomain::new()
             .mint_pid(pid.id(), pid.serial())
@@ -2518,6 +2520,12 @@ mod selected_tests {
         assert!(!store.contains(&foreign));
         assert!(!store.has_terminal_entry(&foreign));
         assert_eq!(snapshot().pid_local_parts_calls - before, 4);
+
+        // A populated registry still qualifies the VM lifecycle. Keep the
+        // fixture runtime alive above, then verify its terminal refusal.
+        drop(kernel);
+        assert!(!store.contains(&pid));
+        assert!(!store.has_terminal_entry(&pid));
     }
 
     #[test]
