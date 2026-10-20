@@ -394,6 +394,7 @@ fn wire_scheduler_refs(
     }
     let notifies: Vec<Arc<tokio::sync::Notify>> =
         scheds.iter().map(|s| s.scheduler_inbox_notify()).collect();
+    let doorbells: Vec<_> = scheds.iter().map(|s| s.scheduler_doorbell()).collect();
 
     let trace_delivered_routes: Arc<[crate::io::SelectedTraceDeliveredRoute]> = Arc::from(
         scheds
@@ -428,17 +429,14 @@ fn wire_scheduler_refs(
         .map(|scheduler| scheduler.crashdump_target())
         .collect();
     scheds[0].install_crashdump_targets(crashdump_targets);
-    let migration_homes = crate::offline_evacuation::MigrationHome::topology(&notifies);
+    let migration_homes = crate::offline_evacuation::MigrationHome::topology(&notifies, &doorbells);
     let online_transitions = crate::offline_evacuation::SchedulerOnlineTransitions::new(
         scheds[0].vm_registries(),
         notifies.clone().into_boxed_slice(),
+        scheds[0].scheduler_doorbells(),
     );
 
-    for ((home, scheduler), migration_home) in scheds
-        .iter_mut()
-        .enumerate()
-        .zip(migration_homes)
-    {
+    for ((home, scheduler), migration_home) in scheds.iter_mut().enumerate().zip(migration_homes) {
         scheduler.install_migration_home(migration_home);
         scheduler.install_online_transitions(Arc::clone(&online_transitions));
         scheduler.install_substrate_query_router(home, query_senders.clone(), notifies.clone());

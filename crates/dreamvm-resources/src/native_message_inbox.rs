@@ -138,7 +138,7 @@ impl NativeMessageInbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         buf.push(PidMessage { to, message });
-        self.queued.store(buf.len(), Ordering::Relaxed);
+        self.queued.store(buf.len(), Ordering::Release);
     }
 
     /// Push one message addressed to a local registered process.
@@ -152,7 +152,7 @@ impl NativeMessageInbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         buf.push(RegisteredMessage { to, message });
-        self.registered_queued.store(buf.len(), Ordering::Relaxed);
+        self.registered_queued.store(buf.len(), Ordering::Release);
     }
 
     /// Current number of undrained messages -- the live inbox depth
@@ -163,7 +163,8 @@ impl NativeMessageInbox {
 
     /// Whether the inbox currently holds no messages.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queued.load(Ordering::Acquire) == 0
+            && self.registered_queued.load(Ordering::Acquire) == 0
     }
 
     /// Drain all pending completions in one lock acquisition.

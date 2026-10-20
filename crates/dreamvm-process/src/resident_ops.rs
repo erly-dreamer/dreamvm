@@ -95,8 +95,8 @@ pub use backend::ResidentSemanticCallbacks;
 use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
     CurrentResident, FittingOwnerLocalEffect, FittingOwnerLocalEffectResult,
-    FittingOwnerLocalSendTarget, FittingProcessBifTerminal, ResidentCallbackBackend,
-    ResidentCallbacks,
+    FittingOwnerLocalEffects, FittingOwnerLocalSendTarget, FittingProcessBifTerminal,
+    ResidentCallbackBackend, ResidentCallbacks,
 };
 mod custody;
 mod ops_relationships;

@@ -6233,6 +6233,16 @@ impl Scheduler {
         Arc::clone(&self.io.sched_inbox_notify)
     }
 
+    pub(crate) fn scheduler_doorbell(
+        &self,
+    ) -> Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell> {
+        Arc::clone(&self.io.doorbell)
+    }
+
+    pub(crate) fn scheduler_doorbells(&self) -> Arc<crate::environment::SchedulerDoorbells> {
+        Arc::clone(&self.env.scheduler_doorbells)
+    }
+
     /// Install the existing per-scheduler wake signals as the VM-wide process
     /// capacity release fanout.
     pub(crate) fn install_process_capacity_notifies(

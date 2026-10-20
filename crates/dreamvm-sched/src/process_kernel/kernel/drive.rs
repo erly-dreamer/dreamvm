@@ -292,16 +292,16 @@ impl ProcessKernel {
 
             pending_selected_timer_delivery,
             #[cfg(feature = "beam")]
-                pending_selected_off_vm_call: _,
+            pending_selected_off_vm_call,
             #[cfg(feature = "beam")]
-                pending_selected_off_vm_send: _,
+            pending_selected_off_vm_send,
             pending_selected_host_relationship,
             #[cfg(feature = "beam")]
                 prepared_selected_native_timers: _,
             #[cfg(feature = "beam")]
                 selected_native_timer_owners: _,
             #[cfg(feature = "beam")]
-                pending_selected_off_vm_eval: _,
+            pending_selected_off_vm_eval,
             #[cfg(feature = "beam")]
                 pending_selected_receive_traces: _,
             query_tx,
@@ -319,7 +319,7 @@ impl ProcessKernel {
             spawn_child_tx: _,
             spawn_child_rx: _,
             #[cfg(feature = "beam")]
-                retained_spawn_child_request: _,
+            retained_spawn_child_request,
             host_attachments,
             #[cfg(feature = "beam")]
                 file_device_service: _,
@@ -408,6 +408,15 @@ impl ProcessKernel {
                         native_executor,
                         arrival_retirement: Some(&mut arrival_retirement),
                         port_birth_trace_head: Some(pending_selected_host_relationship),
+                        native_quiet_pending: Some(NativeSelectedPendingWork {
+                            relationship: None,
+                            off_vm_call: pending_selected_off_vm_call,
+                            off_vm_send: pending_selected_off_vm_send,
+                            off_vm_eval: pending_selected_off_vm_eval,
+                            retained_spawn_child: retained_spawn_child_request,
+                            online_transitions: None,
+                            migration_home: None,
+                        }),
                         tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
                         tracer_runtime: selected_tracer_runtime
                             .as_ref()

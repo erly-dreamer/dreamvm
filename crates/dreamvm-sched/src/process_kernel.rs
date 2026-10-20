@@ -278,11 +278,11 @@ pub(crate) use root_authority::{
 };
 #[cfg(feature = "beam")]
 pub(crate) use send::{
-    PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy,
-    commit_owner_local_send_copy, prepare_selected_send_destination_in,
-    prepare_send_postpublication_containment, retire_selected_device_apply_attempt,
-    rust_host_selected_send_fatal_exit, selected_send_noconnect_short_circuit,
-    try_dispatcher_owner_local_effect,
+    NativeSelectedPendingWork, PreparedSelectedSendDestination, SelectedFittingEffects,
+    SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy, commit_owner_local_send_copy,
+    prepare_selected_send_destination_in, prepare_send_postpublication_containment,
+    retire_selected_device_apply_attempt, rust_host_selected_send_fatal_exit,
+    selected_send_noconnect_short_circuit,
 };
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub(crate) use send::{
@@ -1645,6 +1645,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     services: &'scope ProcessServices,
     hosts: &'scope mut HostAttachmentStore,
     fibers: &'scope mut NativeFiberRegistry,
+    native_quiet_pending: Option<NativeSelectedPendingWork<'scope>>,
 
     vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
 
@@ -1938,6 +1939,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
+            native_quiet_pending: _,
             migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -2016,6 +2018,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement,
             port_birth_trace_head: _,
+            native_quiet_pending: _,
             migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -2400,6 +2403,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
+            native_quiet_pending: _,
             migration_home: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {

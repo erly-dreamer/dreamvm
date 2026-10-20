@@ -227,8 +227,13 @@ impl<C> ResidentCallbacks<C> {
         visit_process_mut: VisitProcessMut<C>,
         visit_current: VisitProcessByKey<C>,
         visit_current_mut: VisitProcessByKeyMut<C>,
-        native_quiet_ready:
-            fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
+        native_quiet_ready: fn(
+            &C,
+            &LocalPidKey,
+            u64,
+            usize,
+            dreamvm_gc::ProcessHeapObservation,
+        ) -> bool,
         identity_domain: IdentityDomain<C>,
         atom_table: AtomTable<C>,
         atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
@@ -334,19 +339,25 @@ pub enum FittingOwnerLocalEffect<'call> {
     },
 }
 
+/// The original selected-slot effect owner also knows whether its retained
+/// HostOp head needs an ordinary boundary before native budget refill.
 #[doc(hidden)]
-pub type FittingOwnerLocalEffectCallback<'call, C> = dyn FnMut(
-        &mut C,
-        &mut dreamvm_gc::ProcessTermScope<'_>,
-        &Pid,
-        FittingOwnerLocalEffect<'_>,
-    ) -> FittingOwnerLocalEffectResult
-    + 'call;
+pub trait FittingOwnerLocalEffects<C> {
+    fn consume(
+        &mut self,
+        context: &mut C,
+        source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        sender: &Pid,
+        effect: FittingOwnerLocalEffect<'_>,
+    ) -> FittingOwnerLocalEffectResult;
+
+    fn native_quiet_has_pending(&self) -> bool;
+}
 
 pub(super) struct CallbackBackend<'context, 'callbacks, C> {
     pub(super) context: &'context mut C,
     pub(super) callbacks: &'callbacks ResidentCallbacks<C>,
-    pub(super) fitting_effect: Option<&'context mut FittingOwnerLocalEffectCallback<'context, C>>,
+    pub(super) fitting_effect: Option<&'context mut dyn FittingOwnerLocalEffects<C>>,
 }
 
 /// One caller-held callback backend, for a consumer that needs a
@@ -375,7 +386,7 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
     pub fn with_fitting_effects(
         context: &'context mut C,
         callbacks: &'callbacks ResidentCallbacks<C>,
-        consume: &'context mut FittingOwnerLocalEffectCallback<'context, C>,
+        consume: &'context mut dyn FittingOwnerLocalEffects<C>,
     ) -> Self {
         Self {
             inner: CallbackBackend {
@@ -409,7 +420,7 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         effect: FittingOwnerLocalEffect<'_>,
     ) -> FittingOwnerLocalEffectResult {
         match self.fitting_effect.as_deref_mut() {
-            Some(consume) => consume(self.context, source, sender, effect),
+            Some(consume) => consume.consume(self.context, source, sender, effect),
             None => FittingOwnerLocalEffectResult::Miss,
         }
     }
@@ -449,7 +460,11 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         stack_words: usize,
         heap: dreamvm_gc::ProcessHeapObservation,
     ) -> bool {
-        (self.callbacks.native_quiet_ready)(self.context, key, now_ms, stack_words, heap)
+        !self
+            .fitting_effect
+            .as_ref()
+            .is_some_and(|effect| effect.native_quiet_has_pending())
+            && (self.callbacks.native_quiet_ready)(self.context, key, now_ms, stack_words, heap)
     }
 
     fn identity_domain(&self) -> &VmIdentityDomain {

@@ -321,7 +321,7 @@ impl OsSignalInbox {
                 recipients: None,
                 next_recipient: 0,
             });
-            self.queued.store(queue.events.len(), Ordering::Relaxed);
+            self.queued.store(queue.events.len(), Ordering::Release);
         }
     }
 
@@ -405,7 +405,7 @@ impl OsSignalInbox {
     /// Whether this VM has an occurrence waiting for delivery.
     #[inline]
     pub fn has_pending(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) != 0
+        self.queued.load(Ordering::Acquire) != 0
     }
 
     /// Subscribe a native process and request the host watcher once per signal.

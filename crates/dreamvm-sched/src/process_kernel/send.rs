@@ -566,6 +566,101 @@ pub(crate) fn try_dispatcher_owner_local_effect(
     }
 }
 
+/// The fitting effect and quiet probe share one borrowed HostOp owner. The
+/// read observes its actual retained operation after any synchronous effect.
+#[cfg(feature = "beam")]
+pub(crate) struct SelectedFittingEffects<'a> {
+    hosts: &'a mut HostAttachmentStore,
+    fibers: &'a mut NativeFiberRegistry,
+    vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
+    retained: &'a mut Option<DispatcherEffectContainment>,
+    pending: Option<NativeSelectedPendingWork<'a>>,
+}
+
+/// Read the original scheduler-owned heads without taking or copying them.
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy)]
+pub(crate) struct NativeSelectedPendingWork<'a> {
+    pub(crate) relationship: Option<&'a Option<PendingSelectedHostRelationship>>,
+    pub(crate) off_vm_call: &'a Option<PendingSelectedOffVmCall>,
+    pub(crate) off_vm_send: &'a Option<PendingSelectedOffVmSend>,
+    pub(crate) off_vm_eval: &'a Option<PendingSelectedOffVmEval>,
+    pub(crate) retained_spawn_child: &'a Option<crate::spawn_child::SpawnChildRequest>,
+    pub(crate) online_transitions:
+        Option<&'a crate::offline_evacuation::SchedulerOnlineTransitions>,
+    pub(crate) migration_home: Option<&'a crate::offline_evacuation::MigrationHome>,
+}
+
+#[cfg(feature = "beam")]
+impl NativeSelectedPendingWork<'_> {
+    fn has_pending(&self) -> bool {
+        self.relationship.is_some_and(Option::is_some)
+            || self.off_vm_call.is_some()
+            || self.off_vm_send.is_some()
+            || self.off_vm_eval.is_some()
+            || self.retained_spawn_child.is_some()
+            || self
+                .migration_home
+                .is_some_and(crate::offline_evacuation::MigrationHome::has_pending_custody)
+            || self.online_transitions.is_some_and(|transitions| {
+                self.migration_home
+                    .is_none_or(|home| transitions.home_request(home.home).is_some())
+            })
+    }
+}
+
+#[cfg(feature = "beam")]
+impl<'a> SelectedFittingEffects<'a> {
+    pub(crate) fn new(
+        hosts: &'a mut HostAttachmentStore,
+        fibers: &'a mut NativeFiberRegistry,
+        vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
+        retained: &'a mut Option<DispatcherEffectContainment>,
+        pending: Option<NativeSelectedPendingWork<'a>>,
+    ) -> Self {
+        Self {
+            hosts,
+            fibers,
+            vm,
+            retained,
+            pending,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl<'context, 'store>
+    dreamvm_process::FittingOwnerLocalEffects<ResidentCallbackContext<'context, 'store>>
+    for SelectedFittingEffects<'_>
+{
+    fn consume(
+        &mut self,
+        context: &mut ResidentCallbackContext<'context, 'store>,
+        source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        sender: &DreamPid,
+        effect: dreamvm_process::FittingOwnerLocalEffect<'_>,
+    ) -> dreamvm_process::FittingOwnerLocalEffectResult {
+        try_dispatcher_owner_local_effect(
+            context,
+            source,
+            sender,
+            effect,
+            self.hosts,
+            self.fibers,
+            self.vm,
+            self.retained,
+        )
+    }
+
+    fn native_quiet_has_pending(&self) -> bool {
+        self.hosts.selected_operation_pending()
+            || self
+                .pending
+                .as_ref()
+                .is_none_or(NativeSelectedPendingWork::has_pending)
+    }
+}
+
 #[cfg(feature = "beam")]
 #[allow(clippy::too_many_arguments)]
 fn try_dispatcher_relationship(

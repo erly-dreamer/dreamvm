@@ -8136,14 +8136,11 @@ impl Scheduler {
                                         // capabilities, so constructing it outside this
                                         // callback would let the lexical workspace borrow
                                         // escape its one scheduler slot.
-                                        let (resident_context, hosts, fibers, send_vm) =
+                                        let (resident_context, hosts, fibers, send_vm, pending) =
                                             active_kernel.fitting_send_callback_parts();
-                                        let mut fitting_effect = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, effect: dreamvm_process::FittingOwnerLocalEffect<'_>| {
-                                            crate::process_kernel::try_dispatcher_owner_local_effect(
-                                                context, source, sender, effect,
-                                                hosts, fibers, send_vm, &mut fitting_send_containment,
-                                            )
-                                        };
+                                        let mut fitting_effect = crate::process_kernel::SelectedFittingEffects::new(
+                                            hosts, fibers, send_vm, &mut fitting_send_containment, pending,
+                                        );
                                         let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
                                             resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
                                         );
@@ -8159,6 +8156,7 @@ impl Scheduler {
                                         let (port_table, pending_halt, quiet_io) =
                                             slot.io.split_native_quiet();
                                         let quiet_vm = &slot.env.vm_registries;
+                                        let quiet_native_message_inbox = &slot.env.native_message_inbox;
                                         let quiet_halt_cell = &slot.env.halt_cell;
                                         let quiet_lifecycle = &slot.env.trace_lifecycle;
                                         let quiet_code_pending = &slot.env.code_operation_pending;
@@ -8245,6 +8243,8 @@ impl Scheduler {
                                                                 remaining: i32| {
                                             let port_table = context.port_table.as_deref_mut()?;
                                             if quiet_io.has_pending()
+                                                || !quiet_native_message_inbox.is_empty()
+                                                || quiet_vm.os_signal_inbox.has_pending()
                                                 || port_table.has_pending_messages()
                                                 || port_table.selected_port_profile_front().is_some()
                                                 || !port_table.guard_monitor_downs().is_empty()

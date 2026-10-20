@@ -7,6 +7,7 @@
 use dreamvm_resources::cross_sched::{
     CrossSchedSignal, PreparedOwnedBatch, SchedulerOnlineOperationIdentity, Sender,
 };
+use dreamvm_resources::scheduler_doorbell::SchedulerDoorbell;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,7 @@ pub(crate) struct SchedulerOnlineTransitions {
     requests: Mutex<Requests>,
     vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
     wakes: Box<[Arc<tokio::sync::Notify>]>,
+    doorbells: Arc<crate::environment::SchedulerDoorbells>,
 }
 
 /// Exact currently active request observation; it owns no execution authority.
@@ -92,6 +94,7 @@ impl SchedulerOnlineTransitions {
     pub(crate) fn new(
         vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
         wakes: Box<[Arc<tokio::sync::Notify>]>,
+        doorbells: Arc<crate::environment::SchedulerDoorbells>,
     ) -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Requests {
@@ -101,6 +104,7 @@ impl SchedulerOnlineTransitions {
             }),
             vm,
             wakes,
+            doorbells,
         })
     }
 
@@ -233,7 +237,6 @@ impl SchedulerOnlineTransitions {
             active.request.wake_batch = Some(batch);
             return Err(observation);
         }
-        self.wakes[active.request.wake_home].notify_one();
         let completed = requests
             .active
             .take()
@@ -248,9 +251,7 @@ impl SchedulerOnlineTransitions {
         drop(requests);
         // A dead requester does not roll back an already completed VM change.
         drop(completed);
-        for wake in &self.wakes {
-            wake.notify_one();
-        }
+        self.doorbells.ring_all();
         Ok(())
     }
 }
@@ -273,9 +274,7 @@ impl PreparedSchedulerOnlineRequest {
             requests.queued.push_back(request);
         }
         drop(requests);
-        for wake in &self.owner.wakes {
-            wake.notify_one();
-        }
+        self.owner.doorbells.ring_all();
     }
 }
 
@@ -355,6 +354,7 @@ pub(crate) struct MigrationReply {
     pub(crate) sender: Sender<MigrationEnvelope>,
     pub(crate) batch: PreparedOwnedBatch<MigrationEnvelope>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) doorbell: Arc<SchedulerDoorbell>,
 }
 
 pub(crate) enum MigrationEnvelope {
@@ -369,6 +369,7 @@ pub(crate) enum MigrationEnvelope {
 pub(crate) struct MigrationRoute {
     pub(crate) sender: Sender<MigrationEnvelope>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) doorbell: Arc<SchedulerDoorbell>,
 }
 
 /// Source-thread-only rollback custody for the original empty Store seat.
@@ -446,16 +447,22 @@ impl MigrationHome {
 
     /// Give each physical owner its sole movement consumer. The shared routes
     /// carry only the original complete flight and its exact response.
-    pub(crate) fn topology(wakes: &[Arc<tokio::sync::Notify>]) -> Vec<Self> {
+    pub(crate) fn topology(
+        wakes: &[Arc<tokio::sync::Notify>],
+        doorbells: &[Arc<SchedulerDoorbell>],
+    ) -> Vec<Self> {
+        assert_eq!(wakes.len(), doorbells.len());
         let (routes, receivers): (Vec<_>, Vec<_>) = wakes
             .iter()
-            .map(|wake| {
+            .zip(doorbells)
+            .map(|(wake, doorbell)| {
                 let (sender, receiver) =
                     dreamvm_resources::cross_sched::Channel::<MigrationEnvelope>::new();
                 (
                     MigrationRoute {
                         sender,
                         wake: Arc::clone(wake),
+                        doorbell: Arc::clone(doorbell),
                     },
                     receiver,
                 )
@@ -482,6 +489,7 @@ impl MigrationHome {
             sender: route.sender.clone(),
             batch: PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?,
             wake: Arc::clone(&route.wake),
+            doorbell: Arc::clone(&route.doorbell),
         })
     }
 }
@@ -509,6 +517,7 @@ impl MigrationReply {
         }
         match self.sender.commit_prepared(self.batch) {
             Ok(()) => {
+                self.doorbell.ring();
                 self.wake.notify_one();
                 Ok(())
             }

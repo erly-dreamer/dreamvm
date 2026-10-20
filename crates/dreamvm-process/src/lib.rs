@@ -334,8 +334,8 @@ pub use process_services::ProcessServices;
 pub use resident_ops::ProcessTermContext;
 #[doc(hidden)]
 pub use resident_ops::{
-    FittingOwnerLocalEffect, FittingOwnerLocalEffectResult, FittingOwnerLocalSendTarget,
-    FittingProcessBifTerminal,
+    FittingOwnerLocalEffect, FittingOwnerLocalEffectResult, FittingOwnerLocalEffects,
+    FittingOwnerLocalSendTarget, FittingProcessBifTerminal,
 };
 
 #[doc(hidden)]

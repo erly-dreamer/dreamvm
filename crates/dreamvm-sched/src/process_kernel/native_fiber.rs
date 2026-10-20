@@ -4806,6 +4806,7 @@ impl ProcessKernel {
                 native_executor: None,
                 arrival_retirement: None,
                 port_birth_trace_head: None,
+                native_quiet_pending: None,
                 tracer_scheduler_id: None,
                 tracer_runtime: None,
                 dist_buf_busy_limit: None,

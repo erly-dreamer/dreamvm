@@ -71,6 +71,7 @@ impl ProcessKernel {
         let directory = self.state.pid_directory_handle();
         let sender = home.routes.get(destination).ok_or(())?.sender.clone();
         let wake = Arc::clone(&home.routes.get(destination).ok_or(())?.wake);
+        let doorbell = Arc::clone(&home.routes.get(destination).ok_or(())?.doorbell);
         let batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
             .map_err(|_| ())?;
         let reply = home.prepare_reply()?;
@@ -219,6 +220,7 @@ impl ProcessKernel {
         }
         match publication.expect("an admitted movement retains its queue outcome") {
             Ok(()) => {
+                doorbell.ring();
                 wake.notify_one();
                 Ok(true)
             }
