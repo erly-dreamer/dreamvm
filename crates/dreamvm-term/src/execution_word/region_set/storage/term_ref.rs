@@ -1845,51 +1845,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         mut visit: impl for<'child> FnMut(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> bool,
     ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        if let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? {
-            for index in 0..map.pair_count {
-                let key_slot = index
-                    .checked_mul(2)
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let value_slot = key_slot
-                    .checked_add(1)
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let key_word = map
-                    .children
-                    .slots
-                    .get(key_slot)
-                    .copied()
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let value_word = map
-                    .children
-                    .slots
-                    .get(value_slot)
-                    .copied()
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                self.owner
-                    .validate_owner_term_word(key_word)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                self.owner
-                    .validate_owner_term_word(value_word)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let key_ref = RegionSetTermRef {
-                    owner: self.owner,
-                    word: key_word,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                let value_ref = RegionSetTermRef {
-                    owner: self.owner,
-                    word: value_word,
-                    source: None,
-                    _thread_bound: PhantomData,
-                };
-                if !visit(key_ref, value_ref) {
-                    break;
-                }
-            }
-            return Ok(Some(map.pair_count));
-        }
-
         if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
             let live = LiveB5Source::open(self.owner)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -1952,6 +1907,51 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 return Ok(Some(visited));
             }
+        }
+
+        if let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? {
+            for index in 0..map.pair_count {
+                let key_slot = index
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let value_slot = key_slot
+                    .checked_add(1)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let key_word = map
+                    .children
+                    .slots
+                    .get(key_slot)
+                    .copied()
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let value_word = map
+                    .children
+                    .slots
+                    .get(value_slot)
+                    .copied()
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                self.owner
+                    .validate_owner_term_word(key_word)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                self.owner
+                    .validate_owner_term_word(value_word)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let key_ref = RegionSetTermRef {
+                    owner: self.owner,
+                    word: key_word,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                let value_ref = RegionSetTermRef {
+                    owner: self.owner,
+                    word: value_word,
+                    source: None,
+                    _thread_bound: PhantomData,
+                };
+                if !visit(key_ref, value_ref) {
+                    break;
+                }
+            }
+            return Ok(Some(map.pair_count));
         }
 
         Ok(None)

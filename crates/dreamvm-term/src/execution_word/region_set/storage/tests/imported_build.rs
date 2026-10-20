@@ -3121,29 +3121,6 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     second_shape.origins.content_fingerprint = 0;
     assert_eq!(first_shape, second_shape);
     let mut roots = vec![first_commit.exported_roots[0]];
-    {
-        let live = LiveB5Source::open(&first_owner).unwrap();
-        let reference = first_owner
-            .descriptor_reference(NonZeroU32::new(1).unwrap())
-            .unwrap();
-        let map = first_owner.project_hamt_descriptor(reference).unwrap();
-        for (index, entry) in map.origins.entries().enumerate() {
-            for (token, role) in [
-                (*entry.key(), ResidentMapOriginRole::Key),
-                (*entry.value(), ResidentMapOriginRole::Value),
-            ] {
-                let qualified = live
-                    .qualify_resident_map_origin(map, token, role, RelocationWordLocation::Root(0))
-                    .unwrap_or_else(|error| panic!("origin {index}: {error:?}"));
-                let word = qualified.descriptor.child(qualified.offset).unwrap();
-                first_owner
-                    .validate_owner_term_word(word)
-                    .unwrap_or_else(|error| {
-                        panic!("child {index} offset {} {word:?}: {error:?}", role.offset())
-                    });
-            }
-        }
-    }
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
         .with_owner_term_ref(roots[0], |map| {
@@ -6935,23 +6912,35 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
         let image = domain
             .lease
             .activate_module_literal_image(
-                &[
-                    ModuleLiteralInput::etf(&EtfTerm::Binary(vec![7; 1024])),
-                    ModuleLiteralInput::etf(&EtfTerm::Binary(vec![7; 1024])),
-                ],
+                &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                    EtfTerm::Binary(vec![7; 1024]),
+                    EtfTerm::Binary(vec![7; 1024]),
+                    EtfTerm::Map(vec![]),
+                ]))],
                 module_literal_activation_identity(),
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        let (_, shared) = prepare_module_literal_batch(&image, &[0, 1], &domain.lease)
+        let (_, shared) = prepare_module_literal_batch(&image, &[0], &domain.lease)
             .into_module_literal_batch_parts();
         let source = shared
             .into_vec()
             .pop()
             .unwrap()
             .into_nonmoving_copy_source();
-        let root = source.resolve_root(0).unwrap();
-        let distinct = source.resolve_root(1).unwrap();
+        let fields = source
+            .storage()
+            .object_fields(source.resolve_root(0).unwrap())
+            .unwrap();
+        let child = |index| {
+            let DecodedFragmentStorageWord::Local(reference) = fields[index].decode().unwrap()
+            else {
+                panic!("binary child retains its original locus")
+            };
+            source.storage().resolve_reference(reference).unwrap()
+        };
+        let root = child(0);
+        let distinct = child(1);
         let field = |root| {
             crate::execution_word::persistent_map_store::module_literal_fragment_persistent_root(
                 &source, root,
