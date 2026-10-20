@@ -737,6 +737,7 @@ impl ProcessKernel {
                     ResidentExecutionKind::RustHost,
                     process,
                     wake_target,
+                    None,
                 );
                 Ok((
                     ResidentMailboxPublicationOutcome {

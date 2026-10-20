@@ -1795,6 +1795,7 @@ impl ProcessKernel {
                             kind,
                             resident.process_mut(),
                             true,
+                            Some(task),
                         );
                         Transaction::Published {
                             outcome: ResidentMailboxPublicationOutcome {
@@ -1886,8 +1887,9 @@ impl ProcessKernel {
                             };
                         process.inbox.publish_reserved_messages(reservation, output);
                         let target = process.pid.clone();
-                        let (wake, disposition) =
-                            ResidentCallbackContext::classify_delivery_wake(kind, process, true);
+                        let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                            kind, process, true, None,
+                        );
                         Transaction::Published {
                             outcome: ResidentMailboxPublicationOutcome {
                                 target,
@@ -2602,6 +2604,7 @@ impl ProcessKernel {
                     kind,
                     resident.process_mut(),
                     true,
+                    Some(task),
                 );
                 Transaction::Installed {
                     target,
@@ -2910,6 +2913,7 @@ impl ProcessKernel {
                             kind,
                             resident.process_mut(),
                             wake_target,
+                            Some(task),
                         );
                         Ok((
                             ResidentMailboxPublicationOutcome {
@@ -3057,6 +3061,7 @@ impl ProcessKernel {
                             kind,
                             process,
                             wake_target,
+                            None,
                         );
                         Ok((
                             ResidentMailboxPublicationOutcome {

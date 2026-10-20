@@ -4522,6 +4522,18 @@ impl TaskDetachedRootAuthority {
 }
 
 impl<P: SchedulingPolicy> Task<P> {
+    /// Whether this Fiber's existing Task owns work for its next run-lane turn.
+    /// Ordinary receive and body-trap resumptions use their owner Service.
+    pub(crate) fn has_pending_fiber_slot_work(&self) -> bool {
+        self.pending_resident_materialization.is_some()
+            || self.pending_fiber_relationship.is_some()
+            || self
+                .pending_post_dispatch_gc
+                .as_ref()
+                .and_then(|seat| seat[0].as_ref())
+                .is_some()
+    }
+
     /// Create a new task.
     ///
     /// The caller must set `interp.ip` to the entry offset before admitting the

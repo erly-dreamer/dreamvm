@@ -336,20 +336,33 @@ mod end_to_end {
                 .thread_ceiling(1),
         )
         .expect("start Fiber VM");
-        let process = vm.node().spawn_process_blocking(
-            ProcessSpec::fiber(|fiber| loop {
-                if let Delivery::Call {
-                    msg: FiberEcho::Payload { sequence, words },
-                    from,
-                } = fiber.recv::<FiberEcho>() {
-                    fiber.reply(from, (sequence, words)).expect("publish reply");
-                }
-            }).stack_size(128 * 1024),
-        ).expect("start Fiber echo");
+        let process = vm
+            .node()
+            .spawn_process_blocking(
+                ProcessSpec::fiber(|fiber| {
+                    loop {
+                        if let Delivery::Call {
+                            msg: FiberEcho::Payload { sequence, words },
+                            from,
+                        } = fiber.recv::<FiberEcho>()
+                        {
+                            fiber.reply(from, (sequence, words)).expect("publish reply");
+                        }
+                    }
+                })
+                .stack_size(128 * 1024),
+            )
+            .expect("start Fiber echo");
         let gc_count = || {
-            let (collections, _, _): (u64, u64, u64) = vm.node().eval_blocking(
-                "erlang", "statistics", &[atom("garbage_collection")], CALL_TIMEOUT,
-            ).expect("read collection count");
+            let (collections, _, _): (u64, u64, u64) = vm
+                .node()
+                .eval_blocking(
+                    "erlang",
+                    "statistics",
+                    &[atom("garbage_collection")],
+                    CALL_TIMEOUT,
+                )
+                .expect("read collection count");
             collections
         };
         let before = gc_count();
@@ -364,9 +377,16 @@ mod end_to_end {
                         let sequence = caller * 4 + round;
                         let words = vec![sequence; 48];
                         barrier.wait().await;
-                        let reply = process.call(
-                            FiberEcho::Payload { sequence, words: words.clone() }, CALL_TIMEOUT,
-                        ).await.expect("queued Fiber call completes");
+                        let reply = process
+                            .call(
+                                FiberEcho::Payload {
+                                    sequence,
+                                    words: words.clone(),
+                                },
+                                CALL_TIMEOUT,
+                            )
+                            .await
+                            .expect("queued Fiber call completes");
                         assert_eq!(reply, (sequence, words));
                     }
                 });
@@ -375,7 +395,10 @@ mod end_to_end {
                 result.expect("caller completes");
             }
         });
-        assert!(gc_count() > before, "queued request and reply graphs cause collection");
+        assert!(
+            gc_count() > before,
+            "queued request and reply graphs cause collection"
+        );
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 

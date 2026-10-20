@@ -3357,6 +3357,12 @@ so a reply committed by another owner never relies on the preparing
 scheduler's local shortcut. The raw `CrossSchedSignal` lane remains only for
 scheduler controls such as suspend release and autoload readiness.
 
+A BEAM-backed Fiber can own a runnable Task while a send, relationship or
+collection retries. Direct mailbox publication borrows that actual Task and
+preserves its existing run-lane membership. It does not replace the retained
+effect with a parked body wake. Ordinary Fiber body and receive waits still
+use owner Service and their original trap notification.
+
 With one scheduler, routes remain disabled. Exact resident-address
 revalidation appends the prebuilt batch to the process's same arrival-owner
 slot and coalesces its `Action`; it does not create an `Arc`, ingress, route, or

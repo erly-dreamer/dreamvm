@@ -1522,9 +1522,20 @@ impl ResidentCallbackContext<'_, '_> {
         kind: ResidentExecutionKind,
         process: &mut dreamvm_process::Process,
         wake_target: bool,
+        task: Option<&crate::Task<crate::LatencyPolicy>>,
     ) -> (ResidentDeliveryWake, PeerDisposition) {
         if !wake_target {
             return (ResidentDeliveryWake::None, PeerDisposition::Restore);
+        }
+        // A Fiber's yielded effect or collection still owns its exact queued
+        // Task. Another mailbox publication must not replace that run-lane
+        // receipt with a body-trap wake before the effect can commit.
+        if kind == ResidentExecutionKind::Beam
+            && process.flags.is_fiber
+            && process.status == ProcessStatus::Runnable
+            && task.is_some_and(crate::Task::has_pending_fiber_slot_work)
+        {
+            return (ResidentDeliveryWake::Owner, PeerDisposition::Restore);
         }
         // A native host has no BEAM run-lane entry while its Rust body waits.
         // Its Runnable status therefore still needs owner Service after direct
