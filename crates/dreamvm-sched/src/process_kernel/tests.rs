@@ -11903,7 +11903,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
         let outcome = try_dispatcher_owner_local_effect(
             &mut context, &mut source, &observer,
             dreamvm_process::FittingOwnerLocalEffect::Relationship { effect: &effect, install: &mut install },
-            &mut kernel.hosts, &mut kernel.fibers, None, &mut receipt,
+            &mut kernel.host_attachments, &mut kernel.fibers, None, &mut receipt,
         );
         assert_eq!(outcome, dreamvm_process::FittingOwnerLocalEffectResult::Miss);
         assert!(receipt.is_none(), "refusal precedes terminal preparation");
