@@ -370,6 +370,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// remains live. This reads Store and process metadata only; heap occupancy
     /// is supplied as scalars from that loan. Other callback contexts lack the
     /// actual removed timer head and cannot admit a private continuation.
+    #[cfg(feature = "beam")]
     fn native_quiet_ready(
         &self,
         key: &LocalPidKey,
@@ -498,7 +499,10 @@ impl ResidentCallbackContext<'_, '_> {
             Self::visit_process_mut,
             Self::visit_current,
             Self::visit_current_mut,
+            #[cfg(feature = "beam")]
             Self::native_quiet_ready,
+            #[cfg(not(feature = "beam"))]
+            |_, _, _, _, _| false,
             |context| context.state.identity_domain(),
             |context| context.state.atom_table(),
             |context| context.state.arc_atom_table(),

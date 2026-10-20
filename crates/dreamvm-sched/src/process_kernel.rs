@@ -117,6 +117,8 @@ pub(crate) use lease::{
 };
 #[cfg(feature = "beam")]
 pub(crate) use mailbox_publication::commit_retired_system_task_request;
+#[cfg(feature = "beam")]
+pub(crate) use mailbox_publication::contain_unstaged_resident_failure;
 #[cfg(not(feature = "beam"))]
 pub(crate) use mailbox_publication::install_native_selected_resident_inbox_publication;
 #[cfg(feature = "beam")]
@@ -146,8 +148,7 @@ pub(crate) use mailbox_publication::{
     ResidentRootlessStagedFatalContainment, ResidentStagedDrainIntent, ResidentStagedDrainOutcome,
     SelectedInboundExitPublication, SelectedInboundMonitorExitPublication,
     commit_contained_staged_failures, contain_failed_resident_staged_front,
-    contain_unstaged_resident_failure, recover_running_resident_inbox_front,
-    retire_obsolete_system_task_failure,
+    recover_running_resident_inbox_front, retire_obsolete_system_task_failure,
 };
 #[cfg(test)]
 pub(crate) use native_fiber::NativeFiber;
