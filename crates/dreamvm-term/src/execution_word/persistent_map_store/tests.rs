@@ -9168,6 +9168,39 @@ fn persistent_map_fragment_structural_map_semantics_are_iterative_in_128k_debug_
 }
 
 #[test]
+fn selected_module_literal_hash_ignores_unrelated_cohort_maps() {
+    let domains = TestDomains::new();
+    let (building, _, _, leaf) = domains.module_literal_nested_map_building();
+    let schedule = prepare_module_literal_fragment_map_schedule(&building).unwrap();
+    let lineage = schedule
+        .compact_module_literal_lineage(&building, 1)
+        .unwrap();
+    let shared = building
+        .retain_module_literal_map_lineage(lineage)
+        .unwrap()
+        .seal()
+        .unwrap()
+        .into_shared()
+        .unwrap();
+    let roots = shared.publish_module_literal_public_roots().unwrap();
+    let selected = roots.get(0).unwrap().select_internal_root(leaf).unwrap();
+    let root = PersistentRoot::from_module_literal_fragment(selected);
+    let mut workspace = PersistentSemanticWorkspace::default();
+    workspace.hash_root(&FixedMapKeyState, &root).unwrap();
+    let work = workspace.work();
+    assert_eq!(work.object_visits, 1);
+    assert_eq!(
+        work.fragment_schedule_count, 0,
+        "a selected empty tuple must not schedule its unrelated sibling maps"
+    );
+    assert!(
+        workspace
+            .exact_equal_operation(&root, &root, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
+            .unwrap()
+    );
+}
+
+#[test]
 fn module_literal_map_lineage_freezes_one_threshold_and_public_root_partition() {
     let domains = TestDomains::new();
     let before = domains.fragment_domain.lifecycle_snapshot();
