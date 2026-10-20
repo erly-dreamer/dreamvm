@@ -127,10 +127,11 @@ pub use sizing::{
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,
-    RegionSetCollectionPolicy, full_collection_young_limit, grow_to_fit,
-    hibernate_region_set_young_limit, old_binary_vheap_is_full, size_limits_after_minor,
+    RegionSetCollectionPolicy, grow_to_fit, hibernate_region_set_young_limit,
+    old_binary_vheap_is_full, size_limits_after_minor,
     size_max_heap_limits_after_region_collection,
 };
+pub use sizing::{OtpHeapGeometry, full_collection_young_limit, size_limits_after_major};
 
 #[cfg(test)]
 mod active_writable_process_facade_tests;
@@ -831,6 +832,19 @@ impl ProcessHeap {
     /// `process_info(Pid, total_heap_size)`.
     pub fn old_limit(&self) -> usize {
         self.policy.old_limit
+    }
+
+    /// Return the current OTP heap geometry for this process heap.
+    #[must_use]
+    pub fn otp_geometry(&self, stack_used: usize, fragment_words: usize) -> OtpHeapGeometry {
+        OtpHeapGeometry::new(
+            self.young_limit(),
+            self.old_limit(),
+            self.young_len(),
+            stack_used,
+            self.old_len(),
+            fragment_words,
+        )
     }
 
     fn observe_fields(&self) -> ProcessHeapObservation {

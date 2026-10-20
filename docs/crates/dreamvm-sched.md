@@ -4607,7 +4607,9 @@ The scheduler and native process owners enforce these optional resilience
 bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
-  configured action requires it. Actual on-heap full collections charge live
+  configured action requires it. The run loop evaluates `OtpHeapGeometry` to model
+  young occupancy including stack words and decide cadence at allocation boundaries.
+  Actual on-heap full collections charge live
   qualified direct and normalized integer storage, unused original young and
   old block space, and a prospective
   young block rounded through OTP's heap table with the process minimum heap

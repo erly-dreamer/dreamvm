@@ -10837,14 +10837,25 @@ impl Scheduler {
                     // start/end pair stays balanced. The sole heap observation
                     // reads physical occupancy without copying inventory roots.
 
-                    let predicted_heap_full = gc_snapshot.contiguous_young_before_gc
-                        > gc_snapshot.young_limit
+                    dreamvm_gc::set_stack_words(task.interp.stack_words);
+                    let geometry = dreamvm_gc::OtpHeapGeometry::new(
+                        gc_snapshot.young_limit,
+                        selected_heap_observation.max_heap_old_limit,
+                        gc_snapshot.contiguous_young_before_gc,
+                        task.interp.stack_words,
+                        selected_heap_observation.old_len,
+                        gc_snapshot.received_fragment_words,
+                    );
+                    let predicted_heap_full = geometry.should_collect_minor(0)
                         || gc_snapshot.received_fragment_words
-                            > gc_snapshot.young_limit.saturating_sub(
-                                gc_snapshot
-                                    .contiguous_young_before_gc
-                                    .saturating_add(task.interp.stack_words),
-                            );
+                            > gc_snapshot.young_limit.saturating_sub(geometry.young_occupancy())
+                        || (gc_snapshot.max_heap_size.is_some()
+                            && gc_snapshot.received_fragment_words > 0
+                            && geometry
+                                .young_occupancy()
+                                .saturating_add(geometry.old_used)
+                                .saturating_add(geometry.fragment_words)
+                                > gc_snapshot.max_heap_size.unwrap_or(usize::MAX));
 
                     // OTP fullsweep_after selects the kind of a requested GC;
                     // it does not request collection on an allocation-free slot.
@@ -13141,6 +13152,25 @@ mod gc_boundary_tests {
     #[test]
     fn a_full_binary_virtual_heap_collects_on_its_own() {
         assert!(should_collect_at_boundary(false, false, false, false, true));
+    }
+
+    #[test]
+    fn otp_heap_geometry_predicts_heap_full_with_stack_and_max_heap() {
+        let geom = dreamvm_gc::OtpHeapGeometry::new(233, 0, 200, 40, 0, 0);
+        // young_occupancy = 200 + 40 = 240 > young_limit (233)
+        assert!(geom.should_collect_minor(0));
+        assert!(should_collect_at_boundary(
+            geom.should_collect_minor(0),
+            false,
+            false,
+            false,
+            false
+        ));
+
+        // When young_words (150) + stack_words (40) = 190 <= young_limit (233), but need is 50
+        let quiet_geom = dreamvm_gc::OtpHeapGeometry::new(233, 0, 150, 40, 0, 0);
+        assert!(!quiet_geom.should_collect_minor(0));
+        assert!(quiet_geom.should_collect_minor(50)); // 190 + 50 = 240 > 233
     }
 }
 

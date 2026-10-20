@@ -633,7 +633,9 @@ set. The collection transaction resizes the logical block to fit
 the remaining live heap, current or requested stack, guard, and requested heap
 words, then dispatch retries the instruction.
 The pinned OTP heap-size table drives growth, and exact table entries remain
-unchanged. A
+unchanged. `OtpHeapGeometry` models observable heap occupancy and limits,
+charging interpreter stack words against young occupancy (`young_used + stack_used`)
+and total heap size (`young_limit + old_limit + fragment_words`). A
 reservation on a fresh empty heap uses the full-sweep resize path, so it does
 not invent an old generation or increment `minor_gcs`. The prospective young
 heap block also participates in `max_heap_size` enforcement before construction;

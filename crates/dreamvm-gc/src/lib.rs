@@ -75,10 +75,11 @@ mod stats;
 #[doc(hidden)]
 pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
-    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
-    ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer, ProcessHeapOwnerTransferFailure,
-    full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
-    minor_collection_max_heap_words, next_bin_vheap_size_with_floor,
+    BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, OtpHeapGeometry, ProcessHeap,
+    ProcessHeapObservation, ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer,
+    ProcessHeapOwnerTransferFailure, full_collection_max_heap_extra_words,
+    full_collection_young_limit, heap_sizes_slice, minor_collection_exceeds_old_space,
+    minor_collection_max_heap_words, next_bin_vheap_size_with_floor, size_limits_after_major,
 };
 #[doc(hidden)]
 pub use heap::{

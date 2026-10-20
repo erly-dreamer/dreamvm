@@ -259,6 +259,82 @@ impl ProcessBinaryVHeapPolicy {
     }
 }
 
+/// Unified OTP process heap geometry model.
+///
+/// Models BEAM's two-region heap and stack layout:
+/// - Young generation: heap growing upward, stack growing downward (`young_occupancy = young_used + stack_used`).
+/// - Old generation: 0 until first promotion.
+/// - Fragments: off-heap message buffer and heap fragments (`fragment_words`).
+///
+/// Total process heap size for max-heap checking is `young_limit + old_limit + fragment_words`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtpHeapGeometry {
+    /// Young generation limit: Fibonacci table size, or clamped to `max_heap_size`.
+    pub young_limit: usize,
+    /// Old generation limit: 0 until first old-heap allocation, then Fibonacci bucket.
+    pub old_limit: usize,
+    /// Semantic live or allocated young-generation term words.
+    pub young_used: usize,
+    /// Live BEAM stack words (frames, saved registers and continuations).
+    pub stack_used: usize,
+    /// Semantic live or allocated old-generation term words.
+    pub old_used: usize,
+    /// Heap fragment words (message buffer / received on-heap fragments).
+    pub fragment_words: usize,
+}
+
+impl OtpHeapGeometry {
+    /// Create a new OTP heap geometry observation.
+    #[must_use]
+    pub const fn new(
+        young_limit: usize,
+        old_limit: usize,
+        young_used: usize,
+        stack_used: usize,
+        old_used: usize,
+        fragment_words: usize,
+    ) -> Self {
+        Self {
+            young_limit,
+            old_limit,
+            young_used,
+            stack_used,
+            old_used,
+            fragment_words,
+        }
+    }
+
+    /// Combined young generation occupancy, accounting for terms and live stack.
+    #[inline]
+    #[must_use]
+    pub fn young_occupancy(&self) -> usize {
+        self.young_used.saturating_add(self.stack_used)
+    }
+
+    /// Total process heap size as accounted by OTP (`young_limit + old_limit + fragment_words`).
+    #[inline]
+    #[must_use]
+    pub fn total_heap_size(&self) -> usize {
+        self.young_limit
+            .saturating_add(self.old_limit)
+            .saturating_add(self.fragment_words)
+    }
+
+    /// Whether a minor collection is required given an allocation need.
+    #[inline]
+    #[must_use]
+    pub fn should_collect_minor(&self, need: usize) -> bool {
+        self.young_occupancy().saturating_add(need) > self.young_limit
+    }
+
+    /// Whether the total heap size strictly exceeds `max_heap_size`.
+    #[inline]
+    #[must_use]
+    pub fn exceeds_max_heap(&self, max_heap_size: usize) -> bool {
+        self.total_heap_size() > max_heap_size
+    }
+}
+
 pub(super) struct MaxHeapSizeLimits {
     pub(super) young: usize,
     pub(super) old: usize,
@@ -638,17 +714,33 @@ pub(super) fn size_max_heap_limits_after_region_collection(
     }
 }
 
+/// Resize the young generation limit after a Full collection.
+#[must_use]
+pub fn size_limits_after_major(
+    young_before: usize,
+    old_before: usize,
+    young_after: usize,
+    min_heap_size: usize,
+    capacity: ProcessRegionCollectionCapacity,
+) -> usize {
+    full_collection_young_limit(
+        young_before,
+        old_before,
+        young_after,
+        min_heap_size,
+        capacity,
+    )
+}
+
 /// Size a Full collection from its original occupied generations, then live
 /// need. Both the running allocation cap and mailbox-adjusted max-heap history
 /// use this transition; independent B5 backing headroom remains unchanged.
 ///
 /// OTP erl_gc.c major_collection rounds the original occupied words plus
 /// stopped stack and guard before copying. adjust_after_fullsweep then fits
-/// the surviving allocation need or shrinks that replacement. Comparing live
-/// words against the obsolete original young block instead doubles headroom
-/// and delays the next source-level capacity check.
-/// Deferred F_HEAP_GROW and frame-reserve compatibility remain separate.
-pub(super) fn full_collection_young_limit(
+/// the surviving allocation need or shrinks that replacement.
+#[must_use]
+pub fn full_collection_young_limit(
     young_before: usize,
     old_before: usize,
     young_after: usize,
@@ -937,6 +1029,17 @@ mod selected_max_heap_limit_tests {
             );
             assert_eq!(limits.young, expected, "live={young_after}");
         }
+    }
+
+    #[test]
+    fn otp_heap_geometry_occupancy_and_cadence() {
+        let geom = OtpHeapGeometry::new(233, 0, 100, 20, 0, 10);
+        assert_eq!(geom.young_occupancy(), 120);
+        assert_eq!(geom.total_heap_size(), 243);
+        assert!(!geom.should_collect_minor(100)); // 120 + 100 = 220 <= 233
+        assert!(geom.should_collect_minor(114)); // 120 + 114 = 234 > 233
+        assert!(!geom.exceeds_max_heap(243)); // 243 == 243, strictly > in OTP
+        assert!(geom.exceeds_max_heap(242)); // 243 > 242
     }
 }
 
