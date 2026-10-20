@@ -2930,13 +2930,7 @@ mod tests {
         assert_eq!(stream.visitor.chunks.len(), 3);
         assert_eq!(stream.visitor.chunks[1].as_ref().as_ptr(), original);
         assert!(stream.visitor.chunks[1].owned_bytes_mut().is_none());
-        assert_eq!(
-            stream.visitor.chunks[2]
-                .owned_bytes_mut()
-                .unwrap()
-                .as_slice(),
-            &[0xe0]
-        );
+        assert_eq!(stream.visitor.chunks[2].owned_bytes_mut().unwrap(), &[0xe0]);
         let mut finish = stream.finish_in_place().unwrap();
         let (output, work) = finish.resume_in_place(1).unwrap();
         assert_eq!(work, 0);
