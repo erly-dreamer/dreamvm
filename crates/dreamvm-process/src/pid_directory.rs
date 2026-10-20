@@ -1210,14 +1210,13 @@ impl std::fmt::Debug for PidMigration {
 
 impl Drop for PidMigration {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         // An unpaired guard cannot reseat its body. Keep Moving fail-closed;
         // normal refusal and shutdown paths carry the flight and restore it
         // explicitly before releasing their original source placeholder.
         #[cfg(feature = "test-observability")]
-        self.owner.migration_counters.record_abandonment();
+        if self.active {
+            self.owner.migration_counters.record_abandonment();
+        }
     }
 }
 
