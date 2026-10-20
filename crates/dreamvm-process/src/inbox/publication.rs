@@ -19,6 +19,20 @@ pub struct DeferredMessagePublicationReservation {
     priority: bool,
 }
 
+/// Exact original deferred slots reserved for one monitor flush.
+/// The receipt contains no message roots or source owners.
+pub(crate) struct PreparedDeferredMonitorFlush {
+    reservation: InboxPublicationReservation,
+    snapshot: InboxPublicationSnapshot,
+    indices: Vec<usize>,
+}
+
+impl PreparedDeferredMonitorFlush {
+    pub(crate) fn len(&self) -> usize {
+        self.indices.len()
+    }
+}
+
 /// Short publication receipt for an owned arrival deferred at its original slot.
 pub(crate) struct DeferredArrivalPublication {
     reservation: InboxPublicationReservation,
@@ -2546,6 +2560,78 @@ impl Inbox {
     pub fn try_reserve_deferred_message_signal(&mut self) -> Result<(), ()> {
         self.signal_count.checked_add(1).ok_or(())?;
         self.entries.try_reserve(1).map_err(|_| ())
+    }
+
+    /// Reserve cancellation of original converted messages without reading
+    /// payloads. Classification receives their existing builder IDs only.
+    pub(crate) fn prepare_deferred_monitor_flush(
+        &mut self,
+        mut remove: impl FnMut(u64) -> bool,
+    ) -> Result<Option<PreparedDeferredMonitorFlush>, ()> {
+        let mut indices = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let InboxEntry::Signal(signal) = entry else {
+                continue;
+            };
+            let Signal::DeferredMessage {
+                id,
+                publication: Some(_),
+            } = signal.as_ref()
+            else {
+                continue;
+            };
+            if remove(*id) {
+                indices.try_reserve(1).map_err(|_| ())?;
+                indices.push(index);
+            }
+        }
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        self.removals
+            .checked_add(u64::try_from(indices.len()).map_err(|_| ())?)
+            .ok_or(())?;
+        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        let snapshot = self.publication_snapshot();
+        Ok(Some(PreparedDeferredMonitorFlush {
+            reservation: reservation.seal(snapshot),
+            snapshot,
+            indices,
+        }))
+    }
+
+    /// Move each original placeholder to its already reserved retirement
+    /// carrier. No source or token is dropped inside this terminal.
+    pub(crate) fn commit_deferred_monitor_flush(
+        &mut self,
+        prepared: PreparedDeferredMonitorFlush,
+        mut retire: impl FnMut(u64, Box<Signal>),
+    ) {
+        prepared
+            .reservation
+            .validate(self, prepared.snapshot, Some(prepared.snapshot))
+            .expect("a monitor flush retains its exact original inbox");
+        for index in prepared.indices.into_iter().rev() {
+            let InboxEntry::Signal(signal) = self.remove_entry(index) else {
+                unreachable!("the reserved deferred slot remains a signal");
+            };
+            let Signal::DeferredMessage {
+                id,
+                publication: Some(_),
+            } = signal.as_ref()
+            else {
+                unreachable!("the reserved converted message keeps its original purpose");
+            };
+            self.signal_count = self
+                .signal_count
+                .checked_sub(1)
+                .expect("the original deferred marker owns one signal credit");
+            retire(*id, signal);
+        }
+        self.priority_save_ptr = 0;
+        self.save_ptr = 0;
+        prepared.reservation.finish();
+        self.debug_assert_signal_floor();
     }
 
     pub(crate) fn prepare_deferred_owned_arrival(

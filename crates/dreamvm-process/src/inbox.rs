@@ -77,6 +77,7 @@ use publication::restore_prevalidated_send_trace;
 #[cfg(test)]
 use publication::restore_prevalidated_seq_trace_receive;
 mod publication;
+pub(crate) use publication::PreparedDeferredMonitorFlush;
 pub use publication::{
     DeferredMessagePublicationReservation, InboxMessageInsertionReservation,
     PreparedOwnerLocalAliasSignal, PreparedOwnerLocalDirectMessage,

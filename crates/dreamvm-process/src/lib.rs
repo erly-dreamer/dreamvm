@@ -285,13 +285,14 @@ pub use process::{IntrospectReplyCell, IoReplyCell};
 
 #[doc(hidden)]
 pub use process::{
-    DeferredMessageEntry, PendingSystemTaskIdMaterialization,
-    PendingSystemTaskPreparationRejection, PendingSystemTaskRequestId, ProcessAdmission,
-    ProcessExecutionRootCounts, ProcessExecutionRootKind, ProcessOwnerRollbackStorage,
-    ProcessOwnerTransfer, ProcessOwnerTransferStorage, ProcessSelectedExecutionRootCensus,
-    ResidentSignalFoldAdmission, ResidentSignalFoldMessagePlan, ResidentSignalFoldReason,
-    ResidentSignalFoldRequest, ResidentSignalFoldSnapshot, ResidentSignalFoldSource,
-    SavedCallEvent, SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure,
+    DeferredMessageEntry, DeferredMonitorFlushRetirement, PendingSystemTaskIdMaterialization,
+    PendingSystemTaskPreparationRejection, PendingSystemTaskRequestId,
+    PreparedDeferredMonitorFlush, ProcessAdmission, ProcessExecutionRootCounts,
+    ProcessExecutionRootKind, ProcessOwnerRollbackStorage, ProcessOwnerTransfer,
+    ProcessOwnerTransferStorage, ProcessSelectedExecutionRootCensus, ResidentSignalFoldAdmission,
+    ResidentSignalFoldMessagePlan, ResidentSignalFoldReason, ResidentSignalFoldRequest,
+    ResidentSignalFoldSnapshot, ResidentSignalFoldSource, SavedCallEvent,
+    SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure,
     SelectedMailboxAwaitAdmissionFailureReason, SelectedMailboxAwaitAdmissionInverse,
     SelectedMailboxAwaitAdmissionTransfer, SelectedMailboxAwaitCleanup,
     SelectedMailboxAwaitCleanupSnapshot, SelectedMailboxAwaitPhase,

@@ -4055,11 +4055,75 @@ struct DeferredReceiveTracePurpose {
     routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
 }
 
+enum DeferredMonitorMessagePurpose {
+    Down(DreamRef),
+    Change(DreamRef),
+}
+
+impl DeferredMonitorMessagePurpose {
+    fn from_snapshot(snapshot: &ResidentSignalFoldSnapshot) -> Option<Self> {
+        match snapshot {
+            ResidentSignalFoldSnapshot::Down { ref_id, .. } => Some(Self::Down(ref_id.clone())),
+            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, .. } => {
+                Some(Self::Change(ref_id.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Allocation-complete cancellation of original deferred monitor messages.
+#[doc(hidden)]
+#[must_use = "a prepared monitor flush must commit or cancel"]
+pub struct PreparedDeferredMonitorFlush {
+    inbox: Option<crate::inbox::PreparedDeferredMonitorFlush>,
+    retired: Vec<(DeferredMessageEntry, Box<Signal>)>,
+}
+
+/// Original removed builders and tokens, retained solely for post-lease Drop.
+/// Any resident words inside these sources are inert and are never projected.
+#[doc(hidden)]
+#[must_use = "removed deferred messages retire after restoring heap custody"]
+pub struct DeferredMonitorFlushRetirement {
+    retired: Vec<(DeferredMessageEntry, Box<Signal>)>,
+}
+
+impl DeferredMonitorFlushRetirement {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.retired.is_empty()
+    }
+
+    /// Retire original owners after the heap loan and process restore.
+    #[doc(hidden)]
+    pub fn retire(self) -> std::thread::Result<()> {
+        let mut first = None;
+        for (entry, signal) in self.retired {
+            for result in [
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry))),
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(signal))),
+            ] {
+                if let Err(incident) = result {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(incident)
+                        }));
+                    }
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 /// One original deferred builder and its frozen ordered event purpose.
 #[doc(hidden)]
 pub struct DeferredMessageEntry {
     builder: Box<dyn DeferredMessageBuilder>,
     receive_trace: Option<DeferredReceiveTracePurpose>,
+    monitor_flush: Option<DeferredMonitorMessagePurpose>,
 }
 
 impl DeferredMessageEntry {
@@ -4067,6 +4131,7 @@ impl DeferredMessageEntry {
         Self {
             builder,
             receive_trace: None,
+            monitor_flush: None,
         }
     }
 
@@ -7448,7 +7513,8 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        receive_trace: trace
+                        receive_trace: trace,
+                        monitor_flush: None,
                     }
                 )
                 .is_none()
@@ -7879,6 +7945,7 @@ impl Process {
                 }
             });
         })?;
+        let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
         let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
             Box::new(DeferredSignalMessageBuilder {
                 recipe: DeferredMessageRecipe::Signal(snapshot),
@@ -7909,7 +7976,8 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        receive_trace: trace
+                        receive_trace: trace,
+                        monitor_flush,
                     }
                 )
                 .is_none()
@@ -7941,6 +8009,7 @@ impl Process {
         };
         recipe.normalize_fold_roles()?;
         let has_trace_label = recipe.deferred_message_root_count() == 2;
+        let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
         // Allocate the sole builder before withdrawing any source or relationship.
         let mut builder = Box::new(DeferredSignalMessageBuilder {
             recipe: DeferredMessageRecipe::Signal(snapshot),
@@ -7986,7 +8055,8 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        receive_trace: trace
+                        receive_trace: trace,
+                        monitor_flush,
                     }
                 )
                 .is_none()
@@ -10203,6 +10273,66 @@ impl Process {
         monitor_ref: &DreamRef,
     ) -> Option<OutgoingMonitorTarget> {
         self.rare_opt_mut()?.monitors_out.remove(monitor_ref)
+    }
+
+    /// Preadmit cancellation before any monitor or mailbox mutation.
+    #[doc(hidden)]
+    pub fn prepare_deferred_monitor_flush(
+        &mut self,
+        monitor_ref: &DreamRef,
+    ) -> Result<PreparedDeferredMonitorFlush, ()> {
+        let builders = self
+            .rare
+            .as_deref()
+            .map(|rare| &rare.deferred_message_builders);
+        let mut terminal_selected = false;
+        let inbox = self.inbox.prepare_deferred_monitor_flush(|id| {
+            match builders
+                .and_then(|builders| builders.get(&id))
+                .and_then(|entry| entry.monitor_flush.as_ref())
+            {
+                Some(DeferredMonitorMessagePurpose::Down(reference))
+                    if reference == monitor_ref && !terminal_selected =>
+                {
+                    terminal_selected = true;
+                    true
+                }
+                Some(DeferredMonitorMessagePurpose::Change(reference)) => reference == monitor_ref,
+                _ => false,
+            }
+        })?;
+        let mut retired = Vec::new();
+        retired
+            .try_reserve_exact(inbox.as_ref().map_or(0, |inbox| inbox.len()))
+            .map_err(|_| ())?;
+        Ok(PreparedDeferredMonitorFlush { inbox, retired })
+    }
+
+    /// Withdraw each exact original builder with its original signal token.
+    #[doc(hidden)]
+    pub fn commit_deferred_monitor_flush(
+        &mut self,
+        mut prepared: PreparedDeferredMonitorFlush,
+    ) -> DeferredMonitorFlushRetirement {
+        if let Some(inbox) = prepared.inbox {
+            let builders = &mut self
+                .rare
+                .as_deref_mut()
+                .expect("a reserved deferred message retains cold state")
+                .deferred_message_builders;
+            self.inbox
+                .commit_deferred_monitor_flush(inbox, |id, signal| {
+                    let builder = builders
+                        .remove(&id)
+                        .expect("a reserved flush retains its original builder");
+                    prepared.retired.push((builder, signal));
+                });
+            // Inbox indices retire backwards; source Drop retains FIFO order.
+            prepared.retired.reverse();
+        }
+        DeferredMonitorFlushRetirement {
+            retired: prepared.retired,
+        }
     }
 
     /// Commit the observer half of one selected process demonitor.
