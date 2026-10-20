@@ -17718,7 +17718,7 @@ impl PersistentMapStore {
                     }
                 })?;
             }
-            let mut shared_fragment_roots = Vec::new();
+            let mut shared_fragment_root_count = 0_usize;
             for (key, value) in &pairs {
                 if !key.belongs_to_vm(&vm) || !value.belongs_to_vm(&vm) {
                     return Err(PersistentMapRejection::ForeignRoot);
@@ -17738,20 +17738,29 @@ impl PersistentMapStore {
                                 if declared_root_count == 0 || identity != expected {
                                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                                 }
-                                PersistentSemanticWorkspace::reserve_vec(
-                                    &mut shared_fragment_roots,
-                                    1,
-                                    true,
-                                    "module literal bulk Fragment roots",
-                                    None,
-                                )?;
-                                shared_fragment_roots.push(root);
+                                shared_fragment_root_count = shared_fragment_root_count
+                                    .checked_add(1)
+                                    .ok_or(PersistentMapRejection::CounterOverflow)?;
                             }
                         }
                     }
                 }
             }
-            if !shared_fragment_roots.is_empty() {
+            if shared_fragment_root_count != 0 {
+                let mut shared_fragment_roots = Vec::new();
+                PersistentSemanticWorkspace::reserve_vec(
+                    &mut shared_fragment_roots,
+                    shared_fragment_root_count,
+                    true,
+                    "module literal bulk Fragment roots",
+                    None,
+                )?;
+                shared_fragment_roots.extend(
+                    pairs
+                        .iter()
+                        .flat_map(|(key, value)| [key, value])
+                        .filter(|root| root.fragment_storage_identity().is_some()),
+                );
                 // Hashing one key at a time shares a backing-identity cache.
                 // Prepare only the qualified Fragment operands before the
                 // first hash; immediate and nested Store roots need no slot.
