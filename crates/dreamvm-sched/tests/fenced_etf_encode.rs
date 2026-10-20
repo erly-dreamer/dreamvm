@@ -284,7 +284,8 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
              Nested = maps:from_list([{I,case I of 0 -> Inner; _ -> I end} || I <- lists:seq(0,63)]), \
              Bins = lists:append([[term_to_binary(M), \
              term_to_binary(M,[deterministic]), \
-             term_to_binary(M#{7 := 99999}), term_to_binary(M#{7 := 99999},[deterministic])] || M <- Maps]) ++ [term_to_binary(Nested),term_to_binary(Nested,[deterministic])], \
+             term_to_binary(M#{7 := 99999}), term_to_binary(M#{7 := 99999},[deterministic])] || M <- Maps]) ++ [term_to_binary(Nested),term_to_binary(Nested,[deterministic]), \
+             term_to_binary(Nested#{7 := 99999}),term_to_binary(Nested#{7 := 99999},[deterministic])], \
              ok = file:write_file(\"/dev/stdout\",term_to_binary(Bins)), halt().",
         )
         .output()
@@ -299,7 +300,7 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         panic!("pinned map oracle must return a binary list");
     };
     assert_eq!(tail.as_ref(), &Term::Nil);
-    assert_eq!(elements.len(), 10);
+    assert_eq!(elements.len(), 12);
     assert_ne!(
         elements[4], elements[5],
         "the HAMT oracle distinguishes physical traversal from sorted order",
@@ -367,6 +368,7 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
             );
         }
     }
+    for (function, offset) in [("encode_nested_literal", 8), ("encode_updated_nested_literal", 10)] {
     for (index, options) in [
         Term::Nil,
         Term::List {
@@ -377,13 +379,13 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
     .into_iter()
     .enumerate()
     {
-        let (encoded, _) = run_fixture("encode_nested_literal", &[options]);
+        let (encoded, _) = run_fixture(function, &[options]);
         let Term::Tuple(fields) = &encoded else {
             panic!("nested roundtrip result");
         };
         assert_boolean(&fields[1], true);
         if index == 1 {
-            assert_eq!(fields[0], elements[8 + index]);
+            assert_eq!(fields[0], elements[offset + index]);
         }
         let Term::Binary(wire) = &fields[0] else {
             panic!("nested ETF bytes");
@@ -391,6 +393,7 @@ fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
         assert!(
             matches!(&erly_etf::decode_with_prefix(wire).unwrap(), Term::Map(pairs) if pairs.len() == 64)
         );
+    }
     }
 }
 

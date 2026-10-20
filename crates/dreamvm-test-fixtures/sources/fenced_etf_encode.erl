@@ -6,7 +6,7 @@
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
          iovec_literal_map_identity/0, suspend_then_resume/1,
-         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_roundtrip/2, encode_reductions/2]).
+         encode_receive_order/2, encode_updated/4, encode_nested_literal/1, encode_updated_nested_literal/1, encode_roundtrip/2, encode_reductions/2]).
 
 size(Term) -> erlang:external_size(Term).
 size(Term, Options) -> erlang:external_size(Term, Options).
@@ -168,7 +168,17 @@ receive_count(Count) ->
 
 %% Nested static HAMT must use its activated physical provider, not a semantic schedule.
 encode_nested_literal(Options) ->
-    Map = #{0 => #{
+    encode_checked(nested_literal_map(), Options).
+
+encode_updated_nested_literal(Options) ->
+    encode_updated(nested_literal_map(), 7, 99999, Options).
+
+encode_checked(Map, Options) ->
+    Bytes = term_to_binary(Map, Options),
+    {Bytes, binary_to_term(Bytes) =:= Map}.
+
+nested_literal_map() ->
+    #{0 => #{
         0 => 0,
         1 => 1,
         2 => 2,
@@ -295,6 +305,4 @@ encode_nested_literal(Options) ->
 60 => 60,
 61 => 61,
 62 => 62,
-63 => 63},
-    Bytes = term_to_binary(Map, Options),
-    {Bytes, binary_to_term(Bytes) =:= Map}.
+63 => 63}.
