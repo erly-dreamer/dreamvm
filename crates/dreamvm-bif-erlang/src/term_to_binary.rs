@@ -212,6 +212,7 @@ enum SelectedEtfEncodeAdvance {
     Advanced,
     Retry,
     Trapped,
+    Retained,
     Complete,
     Badarg,
     Badopt,
@@ -533,6 +534,7 @@ impl SelectedEtfContinuation {
                     Err(
                         SelectedEtfEncodeAdvance::Advanced
                         | SelectedEtfEncodeAdvance::Trapped
+                        | SelectedEtfEncodeAdvance::Retained
                         | SelectedEtfEncodeAdvance::Complete,
                     ) => Err(YieldingResumeFailure::BackendInvariant),
                 },
@@ -568,113 +570,155 @@ impl SelectedEtfContinuation {
                 let mut failure = None;
                 let mut reductions = 0;
                 let source = self.source;
-                context.with_etf_encode_reader(source, &mut |reader, word, remaining| {
-                    let initial = i64::from(remaining) * 32;
-                    let mut units = initial;
-                    if remaining == 0 {
-                        return Ok(!frames.is_empty());
-                    }
-                    if frames.is_empty() {
-                        if frames.try_reserve(1).is_err() {
-                            failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
-                            return Ok(false);
+                let read_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    context.with_etf_encode_reader(source, &mut |reader, word, remaining| {
+                        let initial = i64::from(remaining) * 32;
+                        if remaining == 0 {
+                            return Ok(!frames.is_empty());
                         }
-                        frames.push(SelectedEtfEncodeFrame::Value(
-                            reader
-                                .etf_encode_source(word)
-                                .map_err(|_| YieldingResumeFailure::Projection)?,
-                        ));
-                    }
-                    loop {
-                        let sizing = output.is_some();
-                        if matches!(frames.last(), Some(SelectedEtfEncodeFrame::Value(_))) {
-                            if sizing || !entry_paid {
-                                units -= 1;
-                                if units <= 0 {
-                                    // Size resumes retry its entry check. Encoding resumes
-                                    // after the entry debit saved by enc_term_int.
-                                    entry_paid = !sizing;
+                        let mut units = initial - self.unit_remainder as i64;
+                        self.unit_remainder = 0;
+                        if frames.is_empty() {
+                            if frames.try_reserve(1).is_err() {
+                                failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
+                                return Ok(false);
+                            }
+                            frames.push(SelectedEtfEncodeFrame::Value(
+                                reader
+                                    .etf_encode_source(word)
+                                    .map_err(|_| YieldingResumeFailure::Projection)?,
+                            ));
+                        }
+                        let mut host_steps = 0;
+                        loop {
+                            if host_steps == 256 {
+                                let worked = (initial - units).max(0) as usize;
+                                reductions = u32::try_from(worked / 32).unwrap_or(u32::MAX);
+                                self.unit_remainder = worked % 32;
+                                return Ok(true);
+                            }
+                            host_steps += 1;
+                            let sizing = output.is_some();
+                            if matches!(frames.last(), Some(SelectedEtfEncodeFrame::Value(_))) {
+                                if sizing || !entry_paid {
+                                    units -= 1;
+                                    if units <= 0 {
+                                        // Size resumes retry its entry check. Encoding resumes
+                                        // after the entry debit saved by enc_term_int.
+                                        entry_paid = !sizing;
+                                        reductions = remaining;
+                                        return Ok(true);
+                                    }
+                                }
+                                entry_paid = false;
+                            }
+                            match encode::advance(
+                                reader,
+                                stream
+                                    .as_mut()
+                                    .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                                &mut frames,
+                                &mut self.iovec_sources,
+                                sizing,
+                                self.encode.deterministic,
+                                &mut units,
+                            ) {
+                                Ok(SelectedEtfEncodeAdvance::Advanced) => {}
+                                Ok(SelectedEtfEncodeAdvance::Retained) => {
+                                    let worked = (initial - units).max(0) as usize;
+                                    reductions = u32::try_from(worked / 32).unwrap_or(u32::MAX);
+                                    self.unit_remainder = worked % 32;
+                                    return Ok(true);
+                                }
+                                Ok(SelectedEtfEncodeAdvance::Trapped) => {
                                     reductions = remaining;
                                     return Ok(true);
                                 }
-                            }
-                            entry_paid = false;
-                        }
-                        match encode::advance(
-                            reader,
-                            stream
-                                .as_mut()
-                                .ok_or(YieldingResumeFailure::BackendInvariant)?,
-                            &mut frames,
-                            &mut self.iovec_sources,
-                            sizing,
-                            &mut units,
-                        ) {
-                            Ok(SelectedEtfEncodeAdvance::Advanced) => {}
-                            Ok(SelectedEtfEncodeAdvance::Trapped) => {
-                                reductions = remaining;
-                                return Ok(true);
-                            }
-                            Ok(SelectedEtfEncodeAdvance::Complete) if sizing => {
-                                let counted = stream
-                                    .take()
-                                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                                match counted.finish_external_size() {
-                                    Ok(size) => {
-                                        simple = size <= 64
-                                            && (!self.iovec
-                                                || self
-                                                    .encode
-                                                    .compression
-                                                    .is_some_and(|level| level > 0))
-                                    }
-                                    Err(_) => {
-                                        failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
-                                        return Ok(false);
-                                    }
-                                }
-                                stream = output.take();
-                                frames.push(SelectedEtfEncodeFrame::Value(
-                                    reader
-                                        .etf_encode_source(word)
-                                        .map_err(|_| YieldingResumeFailure::Projection)?,
-                                ));
-                                units = units.max(0);
-                                entry_paid = true;
-                            }
-                            Ok(SelectedEtfEncodeAdvance::Complete) => {
-                                completed = Some(
-                                    stream
+                                Ok(SelectedEtfEncodeAdvance::Complete) if sizing => {
+                                    let counted = stream
                                         .take()
-                                        .ok_or(YieldingResumeFailure::BackendInvariant)?
-                                        .finish()
-                                        .map(SelectedEtfRuntime::EncodeFinish),
-                                );
-                                reductions = if simple {
-                                    1
-                                } else {
-                                    u32::try_from((initial - units).max(0) / 32).unwrap_or(u32::MAX)
-                                };
-                                return Ok(false);
-                            }
-                            Ok(error) => {
-                                frames.clear();
-                                failure = Some(error);
-                                return Ok(false);
-                            }
-                            Err(error) => {
-                                frames.clear();
-                                failure = Some(match error {
-                                    YieldingResumeFailure::Allocation => {
-                                        SelectedEtfEncodeAdvance::SystemLimit
+                                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                                    match counted.finish_external_size() {
+                                        Ok(size) => {
+                                            simple = size <= 64
+                                                && (!self.iovec
+                                                    || self
+                                                        .encode
+                                                        .compression
+                                                        .is_some_and(|level| level > 0))
+                                        }
+                                        Err(_) => {
+                                            failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
+                                            return Ok(false);
+                                        }
                                     }
-                                    _ => SelectedEtfEncodeAdvance::Badarg,
-                                });
-                                return Ok(false);
+                                    stream = output.take();
+                                    frames.push(SelectedEtfEncodeFrame::Value(
+                                        reader
+                                            .etf_encode_source(word)
+                                            .map_err(|_| YieldingResumeFailure::Projection)?,
+                                    ));
+                                    // The selected small result uses OTP's synchronous
+                                    // simple encoder, without context work checks.
+                                    units = if simple { i64::MAX } else { units.max(0) };
+                                    entry_paid = true;
+                                }
+                                Ok(SelectedEtfEncodeAdvance::Complete) => {
+                                    completed = Some(
+                                        stream
+                                            .take()
+                                            .ok_or(YieldingResumeFailure::BackendInvariant)?
+                                            .finish()
+                                            .map(SelectedEtfRuntime::EncodeFinish),
+                                    );
+                                    reductions = if simple {
+                                        1
+                                    } else {
+                                        u32::try_from((initial - units).max(0) / 32)
+                                            .unwrap_or(u32::MAX)
+                                    };
+                                    return Ok(false);
+                                }
+                                Ok(error) => {
+                                    frames.clear();
+                                    failure = Some(error);
+                                    return Ok(false);
+                                }
+                                Err(error) => {
+                                    frames.clear();
+                                    failure = Some(match error {
+                                        YieldingResumeFailure::Allocation => {
+                                            SelectedEtfEncodeAdvance::SystemLimit
+                                        }
+                                        _ => SelectedEtfEncodeAdvance::Badarg,
+                                    });
+                                    return Ok(false);
+                                }
                             }
+                        }
+                    })
+                }));
+                match read_result {
+                    Ok(Ok(())) => {}
+                    result => {
+                        // Preserve the original owning stream while the scheduler
+                        // clears inert traversal and releases the joined claim.
+                        self.runtime = SelectedEtfRuntime::Encoding {
+                            stream: stream
+                                .take()
+                                .expect("an interrupted reader retains its stream"),
+                            frames,
+                            output,
+                            entry_paid,
+                            simple,
+                        };
+                        match result {
+                            Ok(Err(error)) => return Err(error),
+                            Err(incident) => std::panic::resume_unwind(incident),
+                            Ok(Ok(())) => unreachable!(),
                         }
                     }
-                })?;
+                }
                 if let Some(result) = completed {
                     match result {
                         Ok(runtime) => {

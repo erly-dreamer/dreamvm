@@ -3,7 +3,7 @@
 use super::*;
 use dreamvm_etf::{SelectedEtfEncodeEvent as Event, SelectedEtfEncodeStream};
 use dreamvm_term::{
-    LexicalTermClass as Class, RegionSetEtfEncodeIdentity as Identity,
+    LexicalTermClass as Class, RegionSetEtfEncodeIdentity as Identity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeValue as Value, RegionSetTermProjectionRejection as Projection,
     RegionSetTermReadLoan as Reader, RetainedBinaryRange,
 };
@@ -45,7 +45,16 @@ pub(super) enum Frame {
         remaining: usize,
         bytes: bool,
     },
-    MapSort(sort::MapSort),
+    MapCollect {
+        source: Value,
+        cursor: RegionSetEtfEncodeMapCursor,
+        pairs: Vec<(Value, Value)>,
+        count: usize,
+    },
+    MapSort {
+        sort: sort::MapSort,
+        charged: bool,
+    },
     Map {
         pairs: Vec<(Value, Value)>,
         next: usize,
@@ -88,6 +97,7 @@ pub(super) fn advance(
     frames: &mut Vec<Frame>,
     scattered: &mut Vec<RetainedBinaryRange>,
     size_only: bool,
+    deterministic: bool,
     units: &mut i64,
 ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
     if frames.try_reserve(2).is_err() {
@@ -215,30 +225,15 @@ pub(super) fn advance(
                     return Ok(SelectedEtfEncodeAdvance::Advanced);
                 }
                 Class::Map { pairs: count } => {
-                    let pairs = project(reader.etf_encode_map_entries(&source))?;
-                    if pairs.len() != count {
-                        return Err(YieldingResumeFailure::Projection);
-                    }
-                    let mut pairs = Some(pairs);
-                    let sorting = if !size_only && count != 0 {
-                        Some(sort::MapSort::new(
-                            pairs
-                                .take()
-                                .ok_or(YieldingResumeFailure::BackendInvariant)?,
-                        )?)
-                    } else {
-                        None
-                    };
                     let result = push(stream, Event::BeginMap { pair_count: count });
                     if retry(&result) {
                         frames.push(Frame::Value(source));
-                    } else if let Some(sorting) = sorting {
-                        frames.push(Frame::MapSort(sorting));
                     } else {
-                        frames.push(Frame::Map {
-                            pairs: pairs.ok_or(YieldingResumeFailure::BackendInvariant)?,
-                            next: 0,
-                            value: false,
+                        frames.push(Frame::MapCollect {
+                            source,
+                            cursor: RegionSetEtfEncodeMapCursor::default(),
+                            pairs: Vec::new(),
+                            count,
                         });
                     }
                     return Ok(result);
@@ -520,8 +515,48 @@ pub(super) fn advance(
             frames.push(Frame::Value(head));
             Ok(SelectedEtfEncodeAdvance::Advanced)
         }
-        Frame::MapSort(mut sorting) => {
-            if sorting.advance(reader, units)? {
+        Frame::MapCollect {
+            source,
+            mut cursor,
+            mut pairs,
+            count,
+        } => {
+            pairs
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            if let Some(pair) = project(reader.etf_encode_map_next(&source, &mut cursor))? {
+                pairs.push(pair);
+                frames.push(Frame::MapCollect {
+                    source,
+                    cursor,
+                    pairs,
+                    count,
+                });
+            } else {
+                if pairs.len() != count {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                if size_only || count == 0 {
+                    frames.push(Frame::Map {
+                        pairs,
+                        next: 0,
+                        value: false,
+                    });
+                } else {
+                    frames.push(Frame::MapSort {
+                        sort: sort::MapSort::new(pairs)?,
+                        charged: deterministic && count > 32,
+                    });
+                }
+            }
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        Frame::MapSort {
+            sort: mut sorting,
+            charged,
+        } => {
+            let mut host_units = 256;
+            if sorting.advance(reader, if charged { units } else { &mut host_units })? {
                 frames.push(Frame::Map {
                     pairs: sorting.into_pairs(),
                     next: 0,
@@ -529,8 +564,15 @@ pub(super) fn advance(
                 });
                 Ok(SelectedEtfEncodeAdvance::Advanced)
             } else {
-                frames.push(Frame::MapSort(sorting));
-                Ok(SelectedEtfEncodeAdvance::Trapped)
+                frames.push(Frame::MapSort {
+                    sort: sorting,
+                    charged,
+                });
+                Ok(if charged {
+                    SelectedEtfEncodeAdvance::Trapped
+                } else {
+                    SelectedEtfEncodeAdvance::Retained
+                })
             }
         }
         Frame::Map { pairs, next, value } => {
@@ -637,9 +679,10 @@ pub(super) fn external_size(
             &mut frames,
             &mut scattered,
             true,
+            false,
             &mut unlimited,
         ) {
-            Ok(SelectedEtfEncodeAdvance::Advanced) => {}
+            Ok(SelectedEtfEncodeAdvance::Advanced | SelectedEtfEncodeAdvance::Retained) => {}
             Ok(SelectedEtfEncodeAdvance::Complete) => {
                 return stream
                     .finish_external_size()

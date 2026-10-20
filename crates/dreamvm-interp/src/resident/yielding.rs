@@ -979,7 +979,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(|holder| holder.continuation.take());
         if let Some(body) = body {
             self.retire_resident_yielding_body(scope, lease, body)?;
-        } else if scope.is_encode_fenced() {
+        } else if scope.is_encode_fenced()
+            || self
+                .yielding_bif
+                .as_ref()
+                .is_some_and(|holder| holder.encode_fence.is_some())
+        {
             return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
         }
         Ok(())

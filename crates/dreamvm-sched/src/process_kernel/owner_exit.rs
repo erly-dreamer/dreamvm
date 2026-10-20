@@ -1231,6 +1231,20 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
     post_close: &mut Option<SelectedOwnerExitPostClose>,
 ) -> Result<(), ArmedSelectedResidentTerminalPrepareFailure> {
     assert!(!halted, "owner-exit preparation does not replace halt");
+    #[cfg(feature = "beam")]
+    if lease.execution_kind() == ResidentExecutionKind::Beam {
+        let cancelled = lease.with_active_beam(|scope| {
+            let (task, mut heap, _roots, _resident) = scope.into_parts();
+            task.interp
+                .cancel_resident_yielding_body(&mut heap, state.term_domain_lease())
+        });
+        if !matches!(cancelled, Ok(Ok(()))) {
+            return Err(ArmedSelectedResidentTerminalPrepareFailure {
+                lower: None,
+                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Invariant),
+            });
+        }
+    }
     if trace_lifecycle.is_none() {
         *trace_lifecycle = lease
             .body()
