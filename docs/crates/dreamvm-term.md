@@ -1971,7 +1971,18 @@ without exporting caller outputs. Their exact forward child coordinates bind
 before the sole unpublished writer initializes the map and its children.
 Small maps use resident flat children; large maps use the existing empty-Store
 HAMT and resident-origin overlay, preserving hashed lookup and subsequent
-point updates. Original generic imports keep their alias-preserving policy.
+point updates.
+
+Generic and activated-literal imports discover Store fields in the original
+exact-backing and persistent-binding cohort before physical placement. Field
+loci join the existing source discovery; they never extend the immutable caller
+output role list. Qualified planned origins name a nonalias discovered locus
+until all source layouts are sealed, then the same writer binds earlier, same,
+and later-source children. Activated nested Stores use their qualified original
+literal map locus instead of creating temporary wrapper Fragments. Ordinary
+nested Stores seal each distinct edge into the same import batch. Only actual
+incoming-message copies select independent occurrence expansion.
+
 The received-map binary control qualifies one admitted shell across repeated
 selection, immediate-key update, Full and Minor collection, with no duplicate
 binary-heap charge. Persistent bindings containing native records, empty
