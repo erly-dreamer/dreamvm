@@ -10226,23 +10226,37 @@ impl RegionSetOwner {
         (descriptor.young_len, descriptor.old_len)
     }
 
+    /// Return `(young_contiguous, young_total, old_total, young_survivors)` excluding imported module literals.
+    ///
+    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn semantic_direct_word_lens(&self) -> (usize, usize, usize, usize) {
+        if self
+            .live_header()
+            .map_or(true, |h| h.literal_origins.is_empty())
+        {
+            let (young_total, old_total) = self.generation_word_lens();
+            (
+                self.young_heap_word_len(),
+                young_total,
+                old_total,
+                self.young_survivor_word_len(),
+            )
+        } else {
+            collection::semantic_direct_occupancy(self, None)
+                .expect("a published RegionSet retains checked physical storage")
+        }
+    }
+
     /// Return semantic direct young and old word lengths, excluding imported module literals.
     ///
     /// When no literal origins are present, this completes in O(1) from the published descriptor.
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_direct_young_and_old_word_len(&self) -> (usize, usize) {
-        if self
-            .live_header()
-            .map_or(true, |h| h.literal_origins.is_empty())
-        {
-            (self.young_heap_word_len(), self.old_word_len())
-        } else {
-            let (young_contiguous, _, old_total, _) =
-                collection::semantic_direct_occupancy(self, None)
-                    .expect("a published RegionSet retains checked physical storage");
-            (young_contiguous, old_total)
-        }
+        let (young_contiguous, _, old_total, _) = self.semantic_direct_word_lens();
+        (young_contiguous, old_total)
     }
 
     /// Return semantic generation word lengths (young_words, old_words), excluding imported module literals.
@@ -10251,16 +10265,8 @@ impl RegionSetOwner {
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_generation_word_lens(&self) -> (usize, usize) {
-        if self
-            .live_header()
-            .map_or(true, |h| h.literal_origins.is_empty())
-        {
-            self.generation_word_lens()
-        } else {
-            let (_, young_total, old_total, _) = collection::semantic_direct_occupancy(self, None)
-                .expect("a published RegionSet retains checked physical storage");
-            (young_total, old_total)
-        }
+        let (_, young_total, old_total, _) = self.semantic_direct_word_lens();
+        (young_total, old_total)
     }
 
     /// Return semantic young survivor direct-word length (mature prefix), excluding imported module literals.
@@ -10269,16 +10275,7 @@ impl RegionSetOwner {
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_young_survivor_word_len(&self) -> usize {
-        if self
-            .live_header()
-            .map_or(true, |h| h.literal_origins.is_empty())
-        {
-            self.young_survivor_word_len()
-        } else {
-            let (_, _, _, young_survivors) = collection::semantic_direct_occupancy(self, None)
-                .expect("a published RegionSet retains checked physical storage");
-            young_survivors
-        }
+        self.semantic_direct_word_lens().3
     }
 
     /// Observe qualified semantic occupancy and the original mature prefix.

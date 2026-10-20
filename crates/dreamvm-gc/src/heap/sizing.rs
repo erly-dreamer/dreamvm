@@ -590,6 +590,7 @@ pub(super) fn size_limits_after_minor(
     min_heap_size: usize,
     capacity: ProcessRegionCollectionCapacity,
 ) {
+    let min_heap_size = next_heap_size(min_heap_size, 0);
     if kept.saturating_mul(2) >= size_before {
         // Mostly live: the heap only has to fit what survived. See above.
         *young_limit = (*young_limit).max(min_heap_size);
@@ -619,11 +620,7 @@ pub(super) fn size_limits_after_minor(
         if wanted.saturating_mul(9) < old_heap {
             wanted = wanted.max(old_heap / 8);
         }
-        let wanted = if wanted < min_heap_size {
-            min_heap_size
-        } else {
-            next_heap_size(wanted, 0)
-        };
+        let wanted = next_heap_size(wanted.max(min_heap_size), 0);
         if wanted < heap {
             heap = wanted;
         }

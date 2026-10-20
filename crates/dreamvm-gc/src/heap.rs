@@ -662,9 +662,12 @@ impl ProcessHeapPolicy {
     }
 
     fn observation(&self, region: &RegionSetOwner, cold_words: usize) -> ProcessHeapObservation {
-        let (young_len, old_len) = region.semantic_generation_word_lens();
-        let (young_contiguous, _) = region.semantic_direct_young_and_old_word_len();
+        let (young_contiguous, young_len, old_len, young_survivor_len) =
+            region.semantic_direct_word_lens();
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
+        let old_full = self.old_limit != 0 && old_len >= self.old_limit;
+        let minor_escalates =
+            self.minor_gc_count >= self.max_minor_gcs || old_full || self.binary_old_vheap_full();
         ProcessHeapObservation {
             allocated_backing_bytes: region.published_backing_requested_bytes(),
             young_limit: self.young_limit,
@@ -672,7 +675,7 @@ impl ProcessHeapPolicy {
             cold_allocation_pressure: cold_allocation_words > self.young_limit,
             old_limit: self.old_limit,
             young_len,
-            young_survivor_len: region.semantic_young_survivor_word_len(),
+            young_survivor_len,
             young_contiguous_len: young_contiguous,
             old_len,
             fragment_words: 0,
@@ -683,7 +686,7 @@ impl ProcessHeapPolicy {
             min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count,
             max_minor_gcs: self.max_minor_gcs,
-            minor_escalates: self.minor_escalates_to_major(region),
+            minor_escalates,
             has_collected: self.has_collected,
             max_heap_young_limit: self.max_heap_limits.young,
             max_heap_old_limit: self.max_heap_limits.old,

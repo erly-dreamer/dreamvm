@@ -11227,10 +11227,13 @@ impl Scheduler {
                         // Capture heap sizes for the system_monitor GC hooks below.
                         // Must happen inside this `proc` borrow before the borrow ends.
 
-                        {
+                        if gc_did_run {
                             let observation = heap_scope.observation();
                             gc_heap_young = observation.young_len;
                             gc_heap_old = observation.old_len;
+                        } else {
+                            gc_heap_young = 0;
+                            gc_heap_old = 0;
                         }
                     }
 

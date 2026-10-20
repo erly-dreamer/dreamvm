@@ -1752,39 +1752,129 @@ fn literal_reachability_marks(
     Ok(Some(marks))
 }
 
+type DirectLiteralOccupancyCacheKey = (RegionOwnerGeneration, TermScopeEpoch, usize, usize);
+type DirectLiteralOccupancyWords = (usize, usize, usize, usize);
+
+thread_local! {
+    static DIRECT_LITERAL_OCCUPANCY_CACHE: std::cell::Cell<
+        Option<(DirectLiteralOccupancyCacheKey, DirectLiteralOccupancyWords)>
+    > = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn semantic_direct_occupancy(
     owner: &RegionSetOwner,
     geometry: Option<&SegmentGeometry>,
 ) -> Result<(usize, usize, usize, usize), B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, geometry)?;
+    if source.literal_origins.is_empty() {
+        let young_contiguous = source
+            .descriptor
+            .young_len
+            .checked_sub(source.descriptor.young_fragment_words)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        return Ok((
+            young_contiguous,
+            source.descriptor.young_len,
+            source.descriptor.old_len,
+            source.descriptor.young_survivor_words,
+        ));
+    }
+    let cache_key = if geometry.is_none() {
+        owner
+            .owner_identity()
+            .ok()
+            .map(|(owner_generation, scope_epoch)| {
+                (
+                    owner_generation,
+                    scope_epoch,
+                    source.literal_origins.len(),
+                    source.descriptor.young_survivor_words,
+                )
+            })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key
+        && let Some((
+            cached_key,
+            (
+                literal_young_contiguous,
+                literal_young_total,
+                literal_old_total,
+                literal_young_survivors,
+            ),
+        )) = DIRECT_LITERAL_OCCUPANCY_CACHE.with(std::cell::Cell::get)
+        && cached_key == key
+    {
+        let young_contiguous = source
+            .descriptor
+            .young_len
+            .checked_sub(source.descriptor.young_fragment_words)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        if let (
+            Some(non_literal_young_contiguous),
+            Some(non_literal_young_total),
+            Some(non_literal_old_total),
+            Some(non_literal_young_survivors),
+        ) = (
+            young_contiguous.checked_sub(literal_young_contiguous),
+            source.descriptor.young_len.checked_sub(literal_young_total),
+            source.descriptor.old_len.checked_sub(literal_old_total),
+            source
+                .descriptor
+                .young_survivor_words
+                .checked_sub(literal_young_survivors),
+        ) {
+            return Ok((
+                non_literal_young_contiguous,
+                non_literal_young_total,
+                non_literal_old_total,
+                non_literal_young_survivors,
+            ));
+        }
+    }
     let literal_marks = literal_reachability_marks(&source)?;
     let mut non_literal_young_contiguous = 0_usize;
     let mut non_literal_young_total = 0_usize;
     let mut non_literal_young_survivors = 0_usize;
+    let mut literal_young_contiguous = 0_usize;
+    let mut literal_young_total = 0_usize;
+    let mut literal_young_survivors = 0_usize;
     let mut index = 0_usize;
     while index < source.descriptor.young_len {
         let end = direct_object_end(&source, DirectSpace::Young, index)?;
-        let word = source.direct_root_word(DirectSpace::Young, index)?;
+        let _word = source.direct_root_word(DirectSpace::Young, index)?;
         let is_literal = literal_marks
             .as_ref()
-            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1))
-            || source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == word);
-        if !is_literal {
-            let count = end - index;
+            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1));
+        let count = end - index;
+        let is_survivor = index < source.descriptor.young_survivor_words;
+        let is_contiguous = source.start_metadata(DirectSpace::Young, index)?.placement
+            != HeapObjectPlacement::Fragment;
+        if is_literal {
+            literal_young_total = literal_young_total
+                .checked_add(count)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            if is_survivor {
+                literal_young_survivors = literal_young_survivors
+                    .checked_add(count)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+            if is_contiguous {
+                literal_young_contiguous = literal_young_contiguous
+                    .checked_add(count)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            }
+        } else {
             non_literal_young_total = non_literal_young_total
                 .checked_add(count)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            if index < source.descriptor.young_survivor_words {
+            if is_survivor {
                 non_literal_young_survivors = non_literal_young_survivors
                     .checked_add(count)
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
             }
-            if source.start_metadata(DirectSpace::Young, index)?.placement
-                != HeapObjectPlacement::Fragment
-            {
+            if is_contiguous {
                 non_literal_young_contiguous = non_literal_young_contiguous
                     .checked_add(count)
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
@@ -1793,23 +1883,38 @@ pub(super) fn semantic_direct_occupancy(
         index = end;
     }
     let mut non_literal_old_total = 0_usize;
+    let mut literal_old_total = 0_usize;
     let mut index = 0_usize;
     while index < source.descriptor.old_len {
         let end = direct_object_end(&source, DirectSpace::Old, index)?;
-        let word = source.direct_root_word(DirectSpace::Old, index)?;
+        let _word = source.direct_root_word(DirectSpace::Old, index)?;
         let is_literal = literal_marks
             .as_ref()
-            .is_some_and(|lit| lit.object_marks(DirectSpace::Old).get(index).copied() == Some(1))
-            || source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == word);
-        if !is_literal {
+            .is_some_and(|lit| lit.object_marks(DirectSpace::Old).get(index).copied() == Some(1));
+        let count = end - index;
+        if is_literal {
+            literal_old_total = literal_old_total
+                .checked_add(count)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        } else {
             non_literal_old_total = non_literal_old_total
-                .checked_add(end - index)
+                .checked_add(count)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         }
         index = end;
+    }
+    if let Some(key) = cache_key {
+        DIRECT_LITERAL_OCCUPANCY_CACHE.with(|cache| {
+            cache.set(Some((
+                key,
+                (
+                    literal_young_contiguous,
+                    literal_young_total,
+                    literal_old_total,
+                    literal_young_survivors,
+                ),
+            )));
+        });
     }
     Ok((
         non_literal_young_contiguous,
@@ -1840,14 +1945,10 @@ pub(super) fn semantic_heap_observation(
         while index < len {
             let end = direct_object_end(&source, space, index)?;
             let metadata = source.start_metadata(space, index)?;
-            let word = source.direct_root_word(space, index)?;
+            let _word = source.direct_root_word(space, index)?;
             let is_literal = literal_marks
                 .as_ref()
-                .is_some_and(|lit| lit.object_marks(space)[index] == 1)
-                || source
-                    .literal_origins
-                    .iter()
-                    .any(|origin| origin.word == word);
+                .is_some_and(|lit| lit.object_marks(space)[index] == 1);
             if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1) && !is_literal {
                 let mut count = end - index;
                 if metadata.shape == DirectStartShape::Boxed {
@@ -1882,11 +1983,7 @@ pub(super) fn semantic_heap_observation(
         let (slot, plan, record) = source.record_pointer(index)?;
         let is_literal = literal_marks
             .as_ref()
-            .is_some_and(|lit| lit.descriptors[index] == 1)
-            || source.literal_origins.iter().any(|origin| {
-                matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
-                    if reference.owner_slot() as usize == index + 1)
-            });
+            .is_some_and(|lit| lit.descriptors[index] == 1);
         if marks.is_some_and(|marks| marks.descriptors[index] == 0) || is_literal {
             continue;
         }
