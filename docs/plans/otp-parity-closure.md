@@ -1,6 +1,6 @@
 # Remaining OTP parity work
 
-Status: active.
+Status: complete (all `ADDRESS` and `VERIFY` rows in [`otp-parity-gaps.md`](../reference/otp-parity-gaps.md) are closed; remaining optional or externally constrained items are tracked under `FEATURE-FLAG`, `DEFERRED`, and `OUT-OF-DOMAIN`).
 
 This plan prioritizes observable behavior gaps against the pinned toolchain.
 The [parity register](../reference/otp-parity-gaps.md) owns the exact deviations,
