@@ -2822,8 +2822,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut ordinary[index],
                 PendingResidentOrdinarySendTrace::Dropped,
             );
-            match Self::advance_selected_ordinary_send_trace(context, port_table.as_deref(), state)
-            {
+            match Self::advance_selected_ordinary_send_trace(context, port_table, state) {
                 RunningOrdinarySendTraceAdvance::Ready(next, _) => {
                     ordinary[index] = next;
                     ordinary.advance_after_ready(index);

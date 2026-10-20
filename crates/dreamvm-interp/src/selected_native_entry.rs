@@ -2770,6 +2770,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         self.request.callable()
     }
     /// Borrow the VM epoch until this invocation loan ends.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dispatcher has not installed this process's code epoch.
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.process.code_load_epoch().as_atomic()
     }
@@ -3553,6 +3557,10 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
     }
 
     /// Borrow the original VM epoch while this reader is live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dispatcher has not installed this process's code epoch.
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.process.code_load_epoch().as_atomic()
     }
@@ -3892,6 +3900,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(callback(&mut server, self.bif_table))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original entry request, instruction coordinates, paid debit and optional prepared scope retain their distinct caller-owned meanings"
+    )]
     fn dispatch_native_call_ext(
         &mut self,
         request: &NativeLocalCallEntryRequest,

@@ -23,10 +23,7 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         dreamvm_gc::ProcessTermScope::try_binary_match_source_tail_build(self, lease, word, prepare)
     }
 
-    fn with_current_scope(
-        &mut self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    ) {
+    fn with_current_scope(&mut self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>)) {
         visit(self);
     }
 
@@ -837,10 +834,7 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
 }
 
 impl ProcessTermLender for ProcessTermContext<'_> {
-    fn with_current_scope(
-        &self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    ) {
+    fn with_current_scope(&self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>)) {
         self.heap.borrow_mut().with_current_scope(visit);
     }
 

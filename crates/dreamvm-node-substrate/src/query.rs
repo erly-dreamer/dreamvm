@@ -53,7 +53,14 @@ impl SubstrateQuerySender {
     ///
     /// # Errors
     /// Returns the unchanged query when the receiver has closed.
-    pub fn send(&self, query: SubstrateQuery) -> Result<(), std::sync::mpsc::SendError<SubstrateQuery>> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "closed ingress returns the original owned query in the standard SendError without allocating replacement custody"
+    )]
+    pub fn send(
+        &self,
+        query: SubstrateQuery,
+    ) -> Result<(), std::sync::mpsc::SendError<SubstrateQuery>> {
         self.sender.send(query)?;
         if let Some(doorbell) = &self.doorbell {
             doorbell.ring();

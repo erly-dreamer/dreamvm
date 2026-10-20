@@ -185,9 +185,9 @@ pub use query::AllocatorObservationFailure;
 pub use query::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
     MemoryQueryAggregation, ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle,
-    SelectedDistSpawnConnectionBinding, SubstrateQuery, SubstrateQuerySender, SystemInfoProcessStats,
-    SystemInfoQueryAggregation, SystemInfoShared, query_break_info, query_kill_process,
-    query_process_killer_list,
+    SelectedDistSpawnConnectionBinding, SubstrateQuery, SubstrateQuerySender,
+    SystemInfoProcessStats, SystemInfoQueryAggregation, SystemInfoShared, query_break_info,
+    query_kill_process, query_process_killer_list,
 };
 
 /// Tag used to forward a distribution node-up event to the native

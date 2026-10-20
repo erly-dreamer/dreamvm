@@ -10506,8 +10506,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // the same owner and accepted call.
                     self.process.fcalls = fcalls;
                     let retains_dispatch = match &e {
-                        InterpError::NativeLocalCallEntryRequested(request) =>
-                        {
+                        InterpError::NativeLocalCallEntryRequested(request) => {
                             request.entry_mode().retains_dispatcher()
                         }
                         _ => false,

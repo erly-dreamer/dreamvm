@@ -381,10 +381,7 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::RegionSetTermBuildRejection,
     >;
 
-    fn with_current_scope(
-        &mut self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    );
+    fn with_current_scope(&mut self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>));
 
     fn try_put_list(
         &mut self,
@@ -958,10 +955,7 @@ fn resident_hibernate3_list_arity(
 }
 
 trait ProcessTermLender {
-    fn with_current_scope(
-        &self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    );
+    fn with_current_scope(&self, visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>));
 
     fn nil(&self) -> ExecutionWord;
     fn observation(&self) -> ProcessHeapObservation;
