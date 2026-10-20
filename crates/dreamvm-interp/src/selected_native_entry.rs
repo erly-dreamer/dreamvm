@@ -3596,30 +3596,32 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
+        // Only sealed live roles may carry heap words at a materialization.
+        // Physical dead cells can retain addresses from an earlier collection;
+        // qualifying those addresses would inspect storage that owns no root.
         let mut x = [self.process.nil_word; INTEGER_RUNNING_X_WORDS];
-        for (word, slot) in x.iter_mut().zip(frame.x) {
-            *word = self.word(slot)?;
-        }
         let mut y = [self.heap.non_value(); INTEGER_CURRENT_Y_WORDS];
-        for (word, slot) in y.iter_mut().zip(frame.y) {
-            *word = self.word(slot)?;
-        }
         for root in site.roots() {
-            let slot = match root.location {
+            match root.location {
                 StatepointLocation::RunningXBank { index }
                     if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
                 {
-                    frame.x[index as usize]
+                    let slot = frame.x[index as usize];
+                    if slot == NativeIntegerSlot::NonValue {
+                        return Err(NativeLocalCallEntryRefusal::Publication);
+                    }
+                    x[index as usize] = self.word(slot)?;
                 }
                 StatepointLocation::ActivationWordSpill { word, .. }
                     if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
                 {
-                    frame.y[word as usize]
+                    let slot = frame.y[word as usize];
+                    if slot == NativeIntegerSlot::NonValue {
+                        return Err(NativeLocalCallEntryRefusal::Publication);
+                    }
+                    y[word as usize] = self.word(slot)?;
                 }
                 _ => return Err(NativeLocalCallEntryRefusal::Publication),
-            };
-            if slot == NativeIntegerSlot::NonValue {
-                return Err(NativeLocalCallEntryRefusal::Publication);
             }
         }
         let mut count = 0;

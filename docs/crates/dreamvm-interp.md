@@ -3867,7 +3867,9 @@ unsupported operations retain ordinary bytecode. Direct entry and resume use
 the dispatcher's current loan. The process retains the X/Y bank, typed parent
 Y0 records and original code lease across physical budget yields. Collection
 rewrites sealed live roles, while dead current cells are normalized before
-freezing. Observers and ordinary interpreter boundaries materialize the same
+freezing. Whole-bank publication likewise qualifies only the sealed live roles
+and replaces dead X and inactive Y without reading their former heap words.
+Observers and ordinary interpreter boundaries materialize the same
 bank before consuming canonical frames; no second frame authority is retained.
 
 ## Fitting OwnerLocal sends
