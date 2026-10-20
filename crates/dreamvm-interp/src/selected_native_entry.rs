@@ -2803,9 +2803,18 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some((current, checked)) = self.prepare_ready_native_external_call(caller) else {
             return false;
         };
-        if !current.same_invocation(request)
+        // Resolution may wrap the same cached callable in a fresh dispatch
+        // owner. Requalify its actual generation, retaining the candidate's
+        // original request owner for the frame and binding commit.
+        if current.generation != request.generation
+            || !current.callable().observe().matches(request.callable())
             || current.entry_ip != request.entry_ip
+            || current.arity != request.arity
+            || current.slot_steps != request.slot_steps
+            || checked.caller_generation != permit.caller_generation
             || checked.source != permit.source
+            || checked.commit.source != permit.commit.source
+            || checked.commit.next != permit.commit.next
             || checked.commit.observed != permit.commit.observed
         {
             return false;
