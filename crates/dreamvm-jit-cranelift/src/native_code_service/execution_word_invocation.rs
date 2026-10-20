@@ -329,43 +329,43 @@ impl SelectedNativeExecutor for Executor {
 
     fn enter<'store>(
         &self,
-        mut lease: SelectedNativeRunLease<'store>,
+        lease: SelectedNativeRunLease<'store>,
         request: NativeLocalCallEntryRequest,
     ) -> SelectedNativeRunResult<'store> {
-        let Some(service) = self.service.upgrade() else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        };
-        let binding = lease.with_native_binding(|server, bifs| {
-            bind_requested_entry(&service, server, bifs, &request)
-        });
-        drop(service);
-        let Some(binding) = binding else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        };
+        assert_ne!(
+            request.entry_mode(),
+            dreamvm_interp::NativeLocalCallEntryMode::Direct,
+            "Direct entry has only its in-slot Dispatcher consumer"
+        );
         #[cfg(feature = "scoped-term-control-jit")]
-        if binding
-            .binding
-            .artifact
-            .as_ref()
-            .is_some_and(|artifact| artifact.term_packet().is_some())
         {
-            return run_term(lease, Box::new(TermContinuation { request, binding }));
+            let mut lease = lease;
+            let Some(service) = self.service.upgrade() else {
+                return SelectedNativeRunResult::new(
+                    lease,
+                    SelectedNativeOutcome::ContinueBytecode,
+                );
+            };
+            let binding = lease.with_native_binding(|server, bifs| {
+                bind_requested_entry(&service, server, bifs, &request)
+            });
+            drop(service);
+            if let Some(binding) = binding
+                && binding
+                    .binding
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.term_packet().is_some())
+            {
+                return run_term(lease, Box::new(TermContinuation { request, binding }));
+            }
+            SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
         }
-        let Some(scratch) = Scratch::new(&binding) else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        };
-        run(
-            lease,
-            Box::new(Continuation {
-                request,
-                binding,
-                #[cfg(test)]
-                deep_entered: false,
-                scratch: Some(scratch),
-                external: None,
-                scalar_calls: None,
-            }),
-        )
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        {
+            let _ = request;
+            SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
+        }
     }
 
     fn enter_in_scope(
@@ -544,15 +544,6 @@ fn scalar_leaf(
     let (op, a, b) = returned.then_some(operation).flatten()?;
     Some((op, a, b, cost.try_into().ok()?))
 }
-fn prepare_scalar_calls(
-    lease: &mut SelectedNativeRunLease<'_>,
-    binding: &CodeBindingLease,
-) -> Option<ScalarCalls> {
-    let epoch = lease.observed_code_epoch();
-    let calls =
-        lease.with_native_binding(|server, bifs| project_scalar_calls(binding, server, bifs))?;
-    (epoch == lease.observed_code_epoch()).then_some(ScalarCalls { epoch, calls })
-}
 fn prepare_scalar_calls_in_scope(
     scope: &mut SelectedNativeRunScope<'_, '_, '_>,
     binding: &CodeBindingLease,
@@ -677,6 +668,8 @@ impl SelectedNativeContinuation for Continuation {
         mut self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
+        #[cfg(test)]
+        let resumed = std::mem::replace(&mut self.deep_entered, true);
         // Each returned external caller consumed the prior attachment. Admit
         // the next one before reopening the original executable loan.
         let external_calls = self
@@ -694,6 +687,16 @@ impl SelectedNativeContinuation for Continuation {
                 );
             };
             self.external = Some(prepared);
+        }
+        #[cfg(test)]
+        if deep_external_observation::watches(&self.request) {
+            deep_external_observation::record(
+                &self.request,
+                resumed,
+                scope
+                    .parked_external_caller_count()
+                    .expect("original active Task"),
+            );
         }
         let result = {
             let Continuation {
@@ -789,70 +792,10 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn resume<'store>(
         self: Box<Self>,
-        lease: SelectedNativeRunLease<'store>,
+        _lease: SelectedNativeRunLease<'store>,
     ) -> SelectedNativeRunResult<'store> {
-        run(lease, self)
+        panic!("Direct continuation resumes only in its Dispatcher slot")
     }
-}
-fn run<'store>(
-    mut lease: SelectedNativeRunLease<'store>,
-    mut continuation: Box<Continuation>,
-) -> SelectedNativeRunResult<'store> {
-    #[cfg(test)]
-    let resumed = std::mem::replace(&mut continuation.deep_entered, true);
-    if continuation.scratch.is_none() {
-        continuation.scratch = Scratch::new(&continuation.binding);
-        if continuation.scratch.is_none() {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        }
-    }
-    let external_calls = continuation
-        .binding
-        .binding
-        .artifact
-        .as_ref()
-        .and_then(|artifact| artifact.integer_packet())
-        .is_some_and(|packet| packet.has_external_calls());
-    if external_calls && continuation.external.is_none() {
-        let Ok(prepared) = lease.prepare_external_caller(&continuation.request) else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        };
-        continuation.external = Some(prepared);
-    }
-    #[cfg(test)]
-    if deep_external_observation::watches(&continuation.request) {
-        deep_external_observation::record(
-            &continuation.request,
-            resumed,
-            lease
-                .parked_external_caller_count()
-                .unwrap_or_else(|_| panic!("original active Task")),
-        );
-    }
-    if continuation.scalar_calls.is_none() {
-        continuation.scalar_calls = prepare_scalar_calls(&mut lease, &continuation.binding);
-    }
-    let result = {
-        let Continuation {
-            request,
-            binding,
-            scratch,
-            scalar_calls,
-            ..
-        } = continuation.as_mut();
-        lease.with_native_local_call_entry(request, |mut loan| {
-            execute(
-                binding,
-                request,
-                scratch.as_mut().expect("preadmitted scratch"),
-                &mut loan,
-                scalar_calls.as_ref(),
-                false,
-                false,
-            )
-        })
-    };
-    SelectedNativeRunResult::new(lease, finish_invocation(continuation, result))
 }
 fn finish_invocation(
     mut continuation: Box<Continuation>,

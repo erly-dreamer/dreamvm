@@ -116,42 +116,6 @@ impl<'store> SelectedNativeRunLease<'store> {
         self.lease
     }
 
-    /// Observe the original Task's parked external controls without exporting them.
-    ///
-    /// Call after caller preparation when measuring live depth: preparation
-    /// removes retired controls from this same bank.
-    ///
-    /// # Errors
-    /// Refuses a lease without an active BEAM Task.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn parked_external_caller_count(&mut self) -> Result<usize, SelectedNativeLoanRefusal> {
-        self.lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _store, _resident) = scope.into_parts();
-                task.parked_native_callers.len()
-            })
-            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)
-    }
-
-    /// Preadmit one inert caller attachment and Task control slot before invocation.
-    ///
-    /// # Errors
-    /// Refuses unavailable storage or an original interpreter loan mismatch.
-    pub fn prepare_external_caller(
-        &mut self,
-        request: &dreamvm_interp::NativeLocalCallEntryRequest,
-    ) -> Result<PreparedNativeExternalCaller, SelectedNativeLoanRefusal> {
-        self.lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _store, _resident) = scope.into_parts();
-                prepare_external_caller(&mut task.parked_native_callers, |retirement| {
-                    task.interp
-                        .prepare_external_caller_storage(request, retirement)
-                })
-            })
-            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
-    }
     /// Prepare a binding using this VM's original code server and BIF table.
     ///
     /// The code-server guard ends before an execution-state loan or native
@@ -169,14 +133,6 @@ impl<'store> SelectedNativeRunLease<'store> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         callback(&mut server, &self.environment.bifs.bif_table)
-    }
-
-    /// Observe the original VM code/policy epoch for a lexical scalar projection.
-    /// This snapshot grants no binding or invocation authority. The execution
-    /// loan must still compare it with its original epoch before every use.
-    #[doc(hidden)]
-    pub fn observed_code_epoch(&self) -> u64 {
-        self.environment.code_load_epoch.load()
     }
 
     /// Lend the original stopped resident and services to a sealed term invocation.
@@ -228,29 +184,6 @@ impl<'store> SelectedNativeRunLease<'store> {
             })
             .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
     }
-
-    /// Borrow typed integer state under the original process heap scope.
-    ///
-    /// # Errors
-    ///
-    /// Returns refusal if the original request no longer names this active
-    /// BEAM resident, its generation, or its installed call entry.
-    pub fn with_native_local_call_entry<R>(
-        &mut self,
-        request: &dreamvm_interp::NativeLocalCallEntryRequest,
-        callback: impl for<'loan, 'heap> FnOnce(
-            dreamvm_interp::NativeLocalCallLoan<'loan, 'heap, crate::LatencyPolicy>,
-        ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal> {
-        self.lease
-            .with_active_beam(|scope| {
-                let (task, mut heap_scope, _store, _resident) = scope.into_parts();
-                task.interp
-                    .with_native_local_call_entry(request, &mut heap_scope, callback)
-                    .map_err(SelectedNativeLoanRefusal::Entry)
-            })
-            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
-    }
 }
 
 /// Borrow the original active quantum without restoring and reopening its lease.
@@ -291,6 +224,15 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
 }
 
 impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
+    /// Observe the original Task's parked controls after caller preparation.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn parked_external_caller_count(&self) -> Option<usize> {
+        self.parked_native_callers
+            .as_ref()
+            .map(|callers| callers.len())
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "borrow the original runtime services and quantum read allowance"
