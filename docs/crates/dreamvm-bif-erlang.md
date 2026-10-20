@@ -306,7 +306,15 @@ composition across Tier A static and direct BIF returns (`max_integer`, `snifs`,
 and `{internal_cpu_topology, _}`), and Tier C VM and scheduler state queries
 (`heap_sizes`, `schedulers_state`, `all_schedulers_state`, `sequential_tracer`,
 `procs`, `loaded`, `dist`). Invalid keys and unimplemented optional profiles
-(`instruction_counts`) fail explicitly with `badarg`.
+(`instruction_counts`) fail explicitly with `badarg`. `erlang:system_info(max_integer)`
+constructs the maximum bignum term directly into the caller's region set from
+statically pre-allocated limbs (`BIG_ARITY_MAX = (1 << 16) - 1`, 65,535 limbs of
+`u64::MAX`), avoiding 524 KB of dynamic heap allocation. Multi-argument blame and
+error causes across local `erlang` BIFs (`binary_part/2,3`, `element/2`,
+`setelement/3`, `insert_element/3`, `delete_element/2`, `make_tuple/2,3`,
+`iolist_to_binary/1`, `iolist_to_iovec/1`, `iolist_size/1`, `list_to_binary/1`,
+`list_to_bitstring/1`) match OTP EEP-54 diagnostics across direct `Bif`, `GcBif`,
+`CallExt`, and `apply` call sites.
 
 The lexical `dreamvm:native_info/{0,1}` producers stage one closed diagnostic
 request: enumeration, PID lens, or a typed immutable resource continuation.

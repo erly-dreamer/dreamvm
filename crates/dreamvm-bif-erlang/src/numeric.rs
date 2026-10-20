@@ -18,3 +18,11 @@
 /// The `bxor` path was fixed in OTP 29.0.5 (`6f14f3bc50`): it previously
 /// returned the internal `[]` sentinel instead of raising.
 pub(crate) const MAX_BIGNUM_BITS: u64 = 65_535 * 64;
+
+/// Limb count of `erlang:system_info(max_integer)`: `BIG_ARITY_MAX = (1 << 16) - 1`.
+pub(crate) const MAX_INTEGER_LIMBS_COUNT: usize = 65_535;
+
+/// Pre-allocated magnitude limbs for `erlang:system_info(max_integer)`.
+/// Avoids 524 KB heap allocation on every `system_info(max_integer)` call.
+pub(crate) static MAX_INTEGER_LIMBS: [u64; MAX_INTEGER_LIMBS_COUNT] =
+    [u64::MAX; MAX_INTEGER_LIMBS_COUNT];

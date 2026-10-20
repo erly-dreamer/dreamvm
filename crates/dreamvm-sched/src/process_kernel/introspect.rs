@@ -762,7 +762,23 @@ pub(crate) fn prepare_selected_introspect_plan(
                                 if name == "current_function" {
                                     builder.tuple(&[module, function, arity])?
                                 } else {
-                                    let location = builder.nil()?;
+                                    let location = if let Some((file, line)) = &execution.current_location {
+                                        let line_key = builder.atom(erly_symbols::Atom::known("line"))?;
+                                        let line_val = builder.small(i64::from(*line))?;
+                                        let line_row = builder.tuple(&[line_key, line_val])?;
+                                        let nil = builder.nil()?;
+                                        let tail = builder.cons(line_row, nil)?;
+                                        let mut file_val = builder.nil()?;
+                                        for character in file.chars().rev() {
+                                            let character = builder.small(i64::from(u32::from(character)))?;
+                                            file_val = builder.cons(character, file_val)?;
+                                        }
+                                        let file_key = builder.atom(erly_symbols::Atom::known("file"))?;
+                                        let file_row = builder.tuple(&[file_key, file_val])?;
+                                        builder.cons(file_row, tail)?
+                                    } else {
+                                        builder.nil()?
+                                    };
                                     builder.tuple(&[module, function, arity, location])?
                                 }
                             }

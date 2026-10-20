@@ -139,7 +139,36 @@ erlang_cases() ->
      {system_flag, [backtrace_depth, bad_depth]},
      {system_flag, [min_heap_size, bad_size]},
      {system_flag, [trace_control_word, -1]},
-     {system_flag, [error_logger, false]}].
+     {system_flag, [error_logger, false]},
+     %% Multi-arg blame and error causes across local erlang BIFs
+     {binary_part, [bad, bad]},
+     {binary_part, [bad, bad, bad]},
+     {binary_part, [<<"abc">>, bad]},
+     {binary_part, [bad, {0, 1}]},
+     {binary_part, [<<"abc">>, {0, 10}]},
+     {element, [bad, bad]},
+     {element, [bad, {a}]},
+     {element, [0, {a}]},
+     {element, [1, bad]},
+     {setelement, [bad, bad, bad]},
+     {setelement, [0, {a}, val]},
+     {setelement, [1, bad, val]},
+     {insert_element, [bad, bad, bad]},
+     {insert_element, [0, {a}, val]},
+     {insert_element, [1, bad, val]},
+     {delete_element, [bad, bad]},
+     {delete_element, [0, {a}]},
+     {delete_element, [1, bad]},
+     {make_tuple, [bad, bad]},
+     {make_tuple, [-1, bad]},
+     {make_tuple, [bad, bad, bad]},
+     {make_tuple, [-1, bad, []]},
+     {make_tuple, [2, bad, bad]},
+     {iolist_to_binary, [bad]},
+     {iolist_to_iovec, [bad]},
+     {iolist_size, [bad]},
+     {list_to_binary, [bad]},
+     {list_to_bitstring, [bad]}].
 
 %% Original exception_SUITE monitor arguments and mixed-invalid controls.
 %% monitor/3 validates its options before admitting either type or target.
@@ -258,6 +287,44 @@ scrub(Bin) ->
     re:replace(Refs, "<[0-9]+\\.[0-9]+\\.[0-9]+>", "#Pid",
                [global, unicode, {return, binary}]).
 
+%% Opaque identity helper preventing compile-time evaluation of failing BIFs.
+opaque(X) -> X.
+
+render_direct(Tag, Fun) ->
+    R = try Fun() of
+            V -> io_lib:format("ok ~P", [V, 4])
+        catch error:Reason:Stk ->
+            erl_error:format_exception(error, Reason, prune(erlang, Stk), #{})
+        end,
+    Flat = unicode:characters_to_binary(R),
+    One = re:replace(re:replace(Flat, ",\\s*\n\\s*", ",", [global, unicode, {return, binary}]),
+                     "\\s*\n\\s*", " | ", [global, unicode, {return, binary}]),
+    io:format("direct:~ts => ~ts~n", [Tag, scrub(One)]).
+
+direct_bif_cases() ->
+    Bad = opaque(bad),
+    [
+     %% Direct Bif opcode
+     fun() -> render_direct("bif:element/2", fun() -> element(Bad, Bad) end) end,
+     %% Direct GcBif opcodes
+     fun() -> render_direct("gcbif:binary_part/2", fun() -> binary_part(Bad, Bad) end) end,
+     fun() -> render_direct("gcbif:binary_part/3", fun() -> binary_part(Bad, Bad, Bad) end) end,
+     %% CallExt opcodes
+     fun() -> render_direct("callext:setelement/3", fun() -> setelement(Bad, Bad, Bad) end) end,
+     fun() -> render_direct("callext:insert_element/3", fun() -> erlang:insert_element(Bad, Bad, Bad) end) end,
+     fun() -> render_direct("callext:delete_element/2", fun() -> erlang:delete_element(Bad, Bad) end) end,
+     fun() -> render_direct("callext:make_tuple/2", fun() -> erlang:make_tuple(Bad, Bad) end) end,
+     fun() -> render_direct("callext:make_tuple/3", fun() -> erlang:make_tuple(Bad, Bad, Bad) end) end,
+     fun() -> render_direct("callext:iolist_to_binary/1", fun() -> iolist_to_binary(Bad) end) end,
+     fun() -> render_direct("callext:iolist_to_iovec/1", fun() -> erlang:iolist_to_iovec(Bad) end) end,
+     fun() -> render_direct("callext:iolist_size/1", fun() -> iolist_size(Bad) end) end,
+     fun() -> render_direct("callext:list_to_binary/1", fun() -> list_to_binary(Bad) end) end,
+     fun() -> render_direct("callext:list_to_bitstring/1", fun() -> list_to_bitstring(Bad) end) end,
+     %% apply/2 and apply/3 invocations
+     fun() -> render_direct("apply2:element/2", fun() -> apply(fun erlang:element/2, [Bad, Bad]) end) end,
+     fun() -> render_direct("apply3:binary_part/2", fun() -> apply(erlang, binary_part, [Bad, Bad]) end) end
+    ].
+
 main() ->
     [render(erlang, F, A) || {F, A} <- erlang_cases()],
     [render(erlang, F, A) || {F, A} <- monitor_cases()],
@@ -274,5 +341,6 @@ main() ->
     Counters = counters:new(10, [write_concurrency]),
     [render(counters, F, A) || {F, A} <- counters_cases(Counters)],
     [render(persistent_term, F, A) || {F, A} <- persistent_term_cases()],
+    [F() || F <- direct_bif_cases()],
     io:format("done~n"),
     halt(0).

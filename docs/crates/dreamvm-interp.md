@@ -102,7 +102,11 @@ including an empty current stacktrace at depth zero and configured depths
 above the default. A simultaneously requested backtrace still captures its
 prefix. No new snapshot owner or process-local depth cache is introduced. OTP's
 `erl_bif_info.c::current_stacktrace` supplies the configured
-`erts_backtrace_depth` to its frame builder.
+`erts_backtrace_depth` to its frame builder. `current_location` is preserved
+across applied process BIF execution by resolving the caller's module line table
+at `self.ip` (or caller return IP), carrying `Option<(String, u32)>` into
+`SelectedIntrospectExecutionSnapshot` for scheduler projection as `[{file, File}, {line, Line}]`
+proplist entries, matching OTP `erl_bif_info.c::current_function` and `erts_build_mfa_item`.
 
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same

@@ -2021,6 +2021,7 @@ impl ProcessKernel {
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         debugger_plan: None,
                         current: None,
+                        current_location: None,
                         frames: Vec::new(),
                         backtrace: Vec::new(),
                         stack_size: 0,

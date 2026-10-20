@@ -117,6 +117,21 @@ fn dream_bif_error_info_maps_match_otp() {
         // Validation the enumeration found missing outright.
         r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
         "*** argument 1: not a list",
+        // Multi-arg blame and error causes across local erlang BIFs.
+        "*** argument 1: not an integer",
+        "*** argument 2: not a tuple",
+        "*** argument 1: not a binary",
+        "*** argument 2: not a valid {Pos,Length} tuple",
+        "*** argument 3: not an integer",
+        "*** argument 1: out of range",
+        "*** argument 1: not an iodata term",
+        "*** argument 1: not an iolist term",
+        "*** argument 1: not a bitstring list",
+        "direct:bif:element/2 =>",
+        "direct:gcbif:binary_part/2 =>",
+        "direct:callext:insert_element/3 =>",
+        "direct:apply2:element/2 =>",
+        "direct:apply3:binary_part/2 =>",
     ] {
         assert!(
             oracle_verdicts.contains(expected),

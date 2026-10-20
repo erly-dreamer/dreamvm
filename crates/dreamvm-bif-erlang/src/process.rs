@@ -400,9 +400,9 @@ fn bif_system_info_selected<'call>(
                 return selected_process_observation_raise(call, ExceptionSpec::Badarg);
             }
             "max_integer" => {
-                let limbs = vec![u64::MAX; (1 << 16) - 1];
-                return match call.return_built(args, &[], move |builder| {
-                    let value = builder.integer_from_magnitude(false, &limbs)?;
+                return match call.return_built(args, &[], |builder| {
+                    let value = builder
+                        .integer_from_magnitude(false, &crate::numeric::MAX_INTEGER_LIMBS)?;
                     builder.select(value)
                 }) {
                     Ok(outcome) => outcome,

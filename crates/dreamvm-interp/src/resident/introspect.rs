@@ -174,6 +174,7 @@ pub struct SelectedIntrospectParsedRequest {
 pub struct SelectedIntrospectExecutionSnapshot {
     pub debugger_plan: Option<PreparedTermBuildPlan>,
     pub current: Option<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
+    pub current_location: Option<(String, u32)>,
     pub frames: Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)>,
     pub backtrace: Vec<u8>,
     pub stack_size: usize,
@@ -965,6 +966,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     pins,
                 )?),
                 current: None,
+                current_location: None,
                 frames: Vec::new(),
                 backtrace: Vec::new(),
                 stack_size: 0,
@@ -974,7 +976,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 lookup_value_pins: Vec::new(),
             });
         }
-        let (current, frames, backtrace) = {
+        let (current, current_location, frames, backtrace) = {
             let (mut wants_current, mut wants_stacktrace, mut wants_backtrace) =
                 (false, false, false);
             for key in &parsed.keys {
@@ -996,24 +998,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .as_ref()
                 .map(ExecutionModuleOwner::dispatch_borrow)
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-            let current = if current_needed {
+            let (current, current_location) = if current_needed {
                 if self.hibernate_park == Some(HibernateParkKind::Mfa) {
-                    Some((
-                        erly_symbols::Atom::known("erlang"),
-                        erly_symbols::Atom::known("hibernate"),
-                        3,
-                    ))
-                } else {
-                    current_module.function_at_ip(self.ip).map(|function| {
-                        (
+                    (
+                        Some((
+                            erly_symbols::Atom::known("erlang"),
+                            erly_symbols::Atom::known("hibernate"),
+                            3,
+                        )),
+                        None,
+                    )
+                } else if let Some(function) = current_module.function_at_ip(self.ip) {
+                    let location = current_module
+                        .location_at_ip(self.ip)
+                        .map(|loc| (loc.file, loc.line));
+                    (
+                        Some((
                             current_module.atom(current_module.name).atom().clone(),
                             current_module.atom(function.name).atom().clone(),
                             function.arity,
-                        )
-                    })
+                        )),
+                        location,
+                    )
+                } else if let Some(frame) = self.call_stack.last() {
+                    let borrowed_frame_module = frame
+                        .return_module
+                        .as_ref()
+                        .map(ExecutionModuleOwner::dispatch_borrow);
+                    let frame_module = borrowed_frame_module.as_ref().unwrap_or(&current_module);
+                    let line_ip = frame.return_ip.saturating_sub(1);
+                    let mfa = frame_module
+                        .function_at_ip(frame.return_ip)
+                        .map(|function| {
+                            (
+                                frame_module.atom(frame_module.name).atom().clone(),
+                                frame_module.atom(function.name).atom().clone(),
+                                function.arity,
+                            )
+                        });
+                    let location = frame_module
+                        .location_at_ip(line_ip)
+                        .map(|loc| (loc.file, loc.line));
+                    (mfa, location)
+                } else {
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
 
             let cap = if capture_frames {
@@ -1106,41 +1137,48 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             // A parked external BIF reports its selected export as current,
             // while stack frames keep the original caller PC and call stack.
-            let current = if wants_current {
+            let (current, current_location) = if wants_current {
                 if let Some((bif, _)) = self.inspected_stateless_bif_prebody()? {
                     let entry = self
                         .bif_table
                         .as_ref()
                         .and_then(|table| table.entry_view(bif))
                         .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                    Some((
-                        Atom::from_utf8(entry.module.as_bytes())
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                        Atom::from_utf8(entry.function.as_bytes())
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                        entry.arity,
-                    ))
+                    (
+                        Some((
+                            Atom::from_utf8(entry.module.as_bytes())
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                            Atom::from_utf8(entry.function.as_bytes())
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                            entry.arity,
+                        )),
+                        None,
+                    )
                 } else if let Some((entry, _)) = self.inspected_process_bif_prebody(process_bifs)? {
-                    Some((
-                        Atom::from_utf8(entry.module.as_bytes())
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                        Atom::from_utf8(entry.function.as_bytes())
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
-                        entry.arity,
-                    ))
+                    (
+                        Some((
+                            Atom::from_utf8(entry.module.as_bytes())
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                            Atom::from_utf8(entry.function.as_bytes())
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
+                            entry.arity,
+                        )),
+                        None,
+                    )
                 } else {
-                    current
+                    (current, current_location)
                 }
             } else {
-                current
+                (current, current_location)
             };
-            (current, frames, backtrace)
+            (current, current_location, frames, backtrace)
         };
         let dictionary =
             prepare_process_dictionary_introspection(&self.pdict, scope, parsed, pins, sensitive)?;
         Ok(SelectedIntrospectExecutionSnapshot {
             debugger_plan: None,
             current,
+            current_location,
             frames,
             backtrace,
             stack_size: self.stack_words,
