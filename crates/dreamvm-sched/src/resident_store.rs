@@ -5691,8 +5691,8 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
-        self.writable_address(pid)
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
+        self.writable_address_by_resident_key(key)
     }
 
     /// Whether any resident carries an explicit pending-work constraint.
