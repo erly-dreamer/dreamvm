@@ -116,9 +116,9 @@ ok
 dream_reason = """
 failed:[{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{list_bif_SUITE,t_list_to_ext_pidportref,1,[{file,"list_bif_SUITE.erl"},{line,166}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leake ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+list_bif_SUITE:t_list_to_ext_pidportref/1 tests converting external pid, port, and reference strings. Error info map generation fails with badarg on erlang:hd([]) in erl_erts_errors.
 """
 
 [[suite.divergence]]

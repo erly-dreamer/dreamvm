@@ -526,9 +526,9 @@ failed:{failed,{{badmatch,{error,{load_failed,"Failed to load NIF library: <path
 dream_reason = """
 failed:{failed,{{badmatch,{error,{load,not_supported}}},[{nif_SUITE,t_call_nif_early,1,[{file,"nif_SUITE.erl"},{line,755}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}},[{nif_SUITE,t_call_nif_early,755},{test_server,ts_tc,1799},{tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+nif_SUITE:t_call_nif_early/1 tests loading and calling a C NIF shared library. General dynamic C-NIF loading is permanently out of domain under ADR 0025.
 """
 
 [[suite.divergence]]
@@ -541,7 +541,7 @@ failed:{'EXIT',{badmatch,{error,{load_failed,"Failed to load NIF library: <path>
 dream_reason = """
 failed:{check_io_debug,error,undef},[{nif_SUITE,t_load_race}]
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+nif_SUITE:t_load_race/1 tests race conditions during C NIF library loading and calls check_io_debug. General dynamic C-NIF loading and C emulator I/O debug hooks are out of domain under ADR 0025 and ADR 0016.
 """

@@ -51,9 +51,9 @@ budget_secs = 8104
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+DREAM timed out after 2700s running heavy binary manipulation, reduction adjustment (`set_reds`), and deep binary traversal tests after recovering 33 cases. This indicates a scheduler reduction loop or performance stall on large binary structures to address.
 """
 
 [[incomplete.abort]]

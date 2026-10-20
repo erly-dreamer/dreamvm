@@ -186,9 +186,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{node_container_SUITE,cmp,1,[{file,"node_container_SUITE.erl"},{line,284}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{node_container_SUITE, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Node container comparison test fails with badarg on erlang:hd([]) during error info generation.
 """
 
 [[suite.divergence]]
@@ -201,9 +201,9 @@ ok
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Distribution entry garbage collection fails with {'EXIT', badarg}.
 """
 
 [[suite.divergence]]
@@ -216,9 +216,9 @@ ok
 dream_reason = """
 failed:[{badarg,[{node_container_SUITE,get_node_references,1,[{file,"node_container_SUITE.erl"},{line,1136}]},{node_container_SUITE,dist_link_refc,1,[{file,"node_container_SUITE.erl"},{line,563}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal node and distribution reference counts via erts_debug:get_internal_state(node_and_dist_references) (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -231,9 +231,9 @@ ok
 dream_reason = """
 failed:[{badarg,[{node_container_SUITE,get_node_references,1,[{file,"node_container_SUITE.erl"},{line,1136}]},{node_container_SUITE,dist_monitor_refc,1,[{file,"node_container_SUITE.erl"},{line,604}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal node and distribution reference counts via erts_debug:get_internal_state(node_and_dist_references) (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -246,9 +246,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,end_per_suite,1,[{file,"node_container_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1396}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{node_container_SUITE,end_per_suite,79},{test_server,ts_tc,1799},{test_server,run_test ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(node_tab_delayed_delete, -1) to restore C-BEAM internal node table delete delay (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -261,9 +261,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,get_node_references,1,[{file,"node_container_SUITE.erl"},{line,1136}]},{node_container_SUITE,ets_refc,1,[{file,"node_container_SUITE.erl"},{line,689}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal node and distribution reference counts via erts_debug:get_internal_state(node_and_dist_references) (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -276,9 +276,9 @@ ok: max processes = 2048; process line length = 1997
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process line iteration over maximum processes fails with {'EXIT', badarg}.
 """
 
 [[suite.divergence]]
@@ -291,9 +291,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,magic_ref,1,[{file,"node_container_SUITE.erl"},{line,978}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{node_container_SUITE,magic_ref,978},{test_server,ts_tc,1799},{test_server,run_test_case_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(make, magic_ref) and erts_debug:get_internal_state({magic_ref, ...}) to probe C-BEAM internal magic reference mechanics (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -306,9 +306,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,get_node_references,1,[{file,"node_container_SUITE.erl"},{line,1136}]},{node_container_SUITE,do_match_spec_test,4,[{file,"node_container_SUITE.erl"},{line,734}]},{node_container_SUITE,match_spec_refc,1,[{file,"node_container_SUITE.erl"},{line,719}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_ser ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal node and distribution reference counts via erts_debug:get_internal_state(node_and_dist_references) (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -321,9 +321,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,node_controller_refc,1,[{file,"node_container_SUITE.erl"},{line,638}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{node_container_SUITE,node_controller_refc,638},{test_server,ts_tc,1799},{test ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(node_tab_delayed_delete, 0) to configure C-BEAM internal node table delay (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -336,9 +336,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,node_table_gc,1,[{file,"node_container_SUITE.erl"},{line,482}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{node_container_SUITE,node_table_gc,482},{test_server,ts_tc,1799},{test_server,run_te ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(node_tab_delayed_delete, 0) to configure C-BEAM internal node table delay (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -351,9 +351,9 @@ ok
 dream_reason = """
 failed:{'EXIT',{badarg,{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Persistent term storage and retrieval with external terms fails with badarg on erlang:hd([]) during error info generation.
 """
 
 [[suite.divergence]]
@@ -366,9 +366,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,set_next_id,2,[{file,"node_container_SUITE.erl"},{line,788}]},{node_container_SUITE,set_high_pp_next,2,[{file,"node_container_SUITE.erl"},{line,813}]},{node_container_SUITE,pp_wrap,1,[{file,"node_container_SUITE.erl"},{line,793}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(next_pid, N) to manipulate C-BEAM internal PID counter wrapping (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -381,9 +381,9 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,set_next_id,2,[{file,"node_container_SUITE.erl"},{line,790}]},{node_container_SUITE,set_high_pp_next,2,[{file,"node_container_SUITE.erl"},{line,813}]},{node_container_SUITE,pp_wrap,1,[{file,"node_container_SUITE.erl"},{line,793}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(next_port, N) to manipulate C-BEAM internal port counter wrapping (ADR 0016).
 """
 
 [[suite.divergence]]
@@ -396,9 +396,9 @@ ok
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Reference equality comparison across nodes fails with {'EXIT', badarg}.
 """
 
 [[suite.divergence]]
@@ -411,9 +411,9 @@ ok
 dream_reason = """
 failed:[{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{node_container_SUITE,round_trip_eq,1,[{file,"node_container_SUITE.erl"},{line,210}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leak ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Round-trip equality verification fails with badarg on erlang:hd([]) during error info generation.
 """
 
 [[suite.divergence]]
@@ -426,9 +426,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{node_container_SUITE,term_to_binary_to_term_eq,1,[{file,"node_container_SUITE.erl"},{line,137}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+External term format serialization round-trip verification fails with badarg on erlang:hd([]) during error info generation.
 """
 
 [[suite.divergence]]
@@ -441,7 +441,7 @@ ok
 dream_reason = """
 failed:{badarg,[{node_container_SUITE,get_node_references,1,[{file,"node_container_SUITE.erl"},{line,1136}]},{node_container_SUITE,timer_refc,1,[{file,"node_container_SUITE.erl"},{line,754}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal node and distribution reference counts via erts_debug:get_internal_state(node_and_dist_references) (ADR 0016).
 """

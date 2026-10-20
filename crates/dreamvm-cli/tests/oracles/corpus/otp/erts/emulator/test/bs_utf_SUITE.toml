@@ -111,7 +111,7 @@ ok
 dream_reason = """
 failed: timeout,[{bs_utf_SUITE,unaligned_match,122},{bs_utf_SUITE,<path>,111},{bs_utf_SUITE,unaligned_match,112},{bs_utf_SUITE,do_utf8_roundtrip,99},{bs_utf_SUITE,utf8_roundtrip,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Unaligned UTF-8 bitstring matching loops or stalls in unaligned_match/1 resulting in testcase timeout.
 """

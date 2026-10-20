@@ -51,9 +51,9 @@ budget_secs = 5666
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+DREAM aborted during distribution and `os_mon` setup after 1 case. The boot executor stalled with tasks in `status=Runnable` having no current module task (`module=<no-task>`) alongside logger backend cascade exits from `filename:absname/1` `enoent` failures during log directory indexing. This is a scheduler runnable-task resolution and file/distribution harness initialization issue to address.
 """
 
 [[incomplete.abort]]

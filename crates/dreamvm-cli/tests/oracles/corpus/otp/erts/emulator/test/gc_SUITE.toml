@@ -124,9 +124,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{gc_SUITE,alias_signals_in_gc,1,[{file,"gc_SUITE.erl"},{line,379}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:process_flag(scheduler, 1) raises badarg on scheduler affinity assignment.
 """
 
 [[suite.divergence]]
@@ -139,9 +139,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{gc_SUITE,'-gc_dirty_exec_proc/1-fun-0-',2,[{file,"gc_SUITE.erl"},{line,324}]},{gc_SUITE,check_gc_tracing_around,3,[{file,"gc_SUITE.erl"},{line,350}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gc_SUITE, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dirty scheduler execution process garbage collection check fails with {badmatch, false}.
 """
 
 [[suite.divergence]]
@@ -154,9 +154,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{gc_SUITE,gc_signal_order,1,[{file,"gc_SUITE.erl"},{line,291}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,process_flag},{gc_S ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:process_flag(scheduler, 1) raises badarg on scheduler pinning.
 """
 
 [[suite.divergence]]
@@ -169,7 +169,7 @@ ok
 dream_reason = """
 failed:{test_case_failed,{process_did_not_die,<pid>,undefined}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process exceeding configured max_heap_size is not terminated by the VM runtime.
 """

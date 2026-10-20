@@ -130,9 +130,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{hibernate_SUITE,hibernate_wake_up,3,[{file,"hibernate_SUITE.erl"},{line,85}]},{hibernate_SUITE,basic,1,[{file,"hibernate_SUITE.erl"},{line,54}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hibernate_SUIT ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Hibernation wakeup verification fails with {badmatch, false} checking process status and heap state upon receiving wakeup message.
 """
 
 [[suite.divergence]]
@@ -145,9 +145,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{hibernate_SUITE,hibernate_wake_up,3,[{file,"hibernate_SUITE.erl"},{line,85}]},{hibernate_SUITE,dynamic_call,1,[{file,"hibernate_SUITE.erl"},{line,157}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hibern ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic MFA call after hibernation wakeup fails status check with {badmatch, false}.
 """
 
 [[suite.divergence]]
@@ -160,9 +160,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,"Failed to sleep on hibernate/0"},[{hibernate_SUITE,in_place_helper,494},{hibernate_SUITE,in_place,431},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+In-place hibernation fails with "Failed to sleep on hibernate/0".
 """
 
 [[suite.divergence]]
@@ -175,9 +175,9 @@ ok
 dream_reason = """
 failed: timeout,[{hibernate_SUITE,min_heap_size,185},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Hibernation under configured min_heap_size times out waiting for memory compaction assertions.
 """
 
 [[suite.divergence]]
@@ -190,9 +190,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{hibernate_SUITE,'-no_heap/1-fun-2-',2,[{file,"hibernate_SUITE.erl"},{line,341}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{hibernate_SUITE,no_heap,1,[{file,"hibernate_SUITE.erl"},{line,337}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Hibernation of process with empty heap fails {badmatch, false} on post-wake heap compaction checks.
 """
 
 [[suite.divergence]]
@@ -205,7 +205,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{hibernate_SUITE,stuck_dirty_hibernate,1,[{file,"hibernate_SUITE.erl"},{line,373}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:process_flag(scheduler, 1) raises badarg when setting scheduler affinity before dirty hibernation.
 """

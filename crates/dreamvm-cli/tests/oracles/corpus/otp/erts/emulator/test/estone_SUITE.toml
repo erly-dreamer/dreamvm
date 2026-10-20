@@ -97,7 +97,7 @@ failed: timeout,[{estone_SUITE,run_micro,348},{estone_SUITE,run_micros,344},{est
 dream_reason = """
 failed: timeout,[{estone_SUITE,estone}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+estone_SUITE:estone/1 is a synthetic benchmark running a suite of micro-benchmarks that times out under the Common Test runner timeout on both engines. Needs benchmark execution tuning or budget adjustment to complete reliably.
 """

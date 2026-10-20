@@ -215,9 +215,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Call tracing emits unexpected or duplicate trace tuples on bit syntax function calls.
 """
 
 [[suite.divergence]]
@@ -230,9 +230,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<pid>>,3]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_a,[<<>>,6]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[1,<<2,3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[3,<<3,4>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[6,<<pid>>]}},{trace,<pid>,call,{call_trace_SUITE,bs_sum_b,[10,<<>>]}}]}},[{call_t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Call tracing emits unexpected or duplicate trace tuples on bit syntax function calls.
 """
 
 [[suite.divergence]]
@@ -245,9 +245,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Updating trace pattern match specification does not deliver expected trace message.
 """
 
 [[suite.divergence]]
@@ -260,9 +260,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,no_trace_message},[{call_trace_SUITE,change_pam,690},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Updating trace pattern match specification does not deliver expected trace message.
 """
 
 [[suite.divergence]]
@@ -275,9 +275,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Exception tracing emits unexpected exception_from tuples for uncaught deep exceptions.
 """
 
 [[suite.divergence]]
@@ -290,9 +290,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,exception_from,{call_trace_SUITE,deep_4,1},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_2,2},{exit,paprika}},{trace,<pid>,exception_from,{call_trace_SUITE,deep_1,3},{exit,paprika}},{trace,<pid>,return_from,{call_trace_SUITE,deep,3},{exit,paprika}}]}},[{call_trace_SUITE,deep_expect_Extra,1167},{call_trace_SUITE,deep_expect_N,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Exception tracing emits unexpected exception_from tuples for uncaught deep exceptions.
 """
 
 [[suite.divergence]]
@@ -305,9 +305,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,0}},[{call_trace_SUITE,errors,501},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace error pattern match count mismatch.
 """
 
 [[suite.divergence]]
@@ -320,9 +320,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace call message sequencing mismatch on uncaught exceptions.
 """
 
 [[suite.divergence]]
@@ -335,9 +335,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{call_trace_SUITE,deep_1,[3,exit,[{#Ref<>,[{'_',[],[{exception_trace,'...'}]}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[2,exit,[{#Ref<>,[{'_',[],[{'...'}|'...']}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_1,[1,exit,[{#Ref<>,[{'_',[],"...",'...'}]}]]}},{trace,<pid>,call,{call_trace_SUITE,deep_2,[exit,[{#Ref<>,[{'_',[],"...",'...'}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace call message sequencing mismatch on uncaught exceptions.
 """
 
 [[suite.divergence]]
@@ -350,9 +350,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132083,242488}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace timestamp tuple ordering and filtering mismatch for exception tracing.
 """
 
 [[suite.divergence]]
@@ -365,9 +365,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132105,696425}}]}},[{call_trace_SUITE,exception_trace,802},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace timestamp tuple ordering and filtering mismatch for exception tracing.
 """
 
 [[suite.divergence]]
@@ -380,9 +380,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["i ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Function call trace flags emit unexpected calls from internal helpers during filename:absname.
 """
 
 [[suite.divergence]]
@@ -395,9 +395,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{filename,absname,["nisse",<path>]}},{trace,<pid>,call,{filename,pathtype,["nisse"]}},{trace,<pid>,call,{filename,unix_pathtype,["nisse"]}},{trace,<pid>,call,{filename,absname_join,[<path>,"nisse"]}},{trace,<pid>,call,{filename,flatten,["nisse"]}},{trace,<pid>,call,{filename,do_flatten,["nisse",[]]}},{trace,<pid>,call,{filename,do_flatten,["i ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Function call trace flags emit unexpected calls from internal helpers during filename:absname.
 """
 
 [[suite.divergence]]
@@ -410,9 +410,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Module on_load callback function tracing returns {traced, undefined}.
 """
 
 [[suite.divergence]]
@@ -425,9 +425,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{traced,undefined}},[{call_trace_SUITE,on_load,1,[{file,"call_trace_SUITE.erl"},{line,857}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{call_trace_SUITE,on_load,857},{test_server,ts_tc,1799},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Module on_load callback function tracing returns {traced, undefined}.
 """
 
 [[suite.divergence]]
@@ -440,9 +440,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{tracer,[]}},[{call_trace_SUITE,'-process_specs/1-fun-0-',2,[{file,"call_trace_SUITE.erl"},{line,120}]},{call_trace_SUITE,process_specs,1,[{file,"call_trace_SUITE.erl"},{line,133}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Tracer specification returns {tracer, []} rather than active tracer pid.
 """
 
 [[suite.divergence]]
@@ -455,9 +455,9 @@ ok
 dream_reason = """
 failed: "Unexpected trace messages",[{call_trace_SUITE,process_specs}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Tracer specification returns {tracer, []} rather than active tracer pid.
 """
 
 [[suite.divergence]]
@@ -470,9 +470,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132082,17321}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Return trace message sequencing discrepancy with timestamped tracing.
 """
 
 [[suite.divergence]]
@@ -485,9 +485,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace_ts,<pid>,call,{erlang,process_info,[<pid>,current_function]},{pointless,tuple},{1787,132104,472796}}]}},[{call_trace_SUITE,return_trace,735},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Return trace message sequencing discrepancy with timestamped tracing.
 """
 
 [[suite.divergence]]
@@ -500,9 +500,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Code upgrade function call trace pattern retention discrepancy.
 """
 
 [[suite.divergence]]
@@ -515,7 +515,7 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected,[{trace,<pid>,call,{my_upgrade_test,version,[]}},{trace,<pid>,call,{my_upgrade_test,do_real_local,[]}},{trace,<pid>,call,{my_upgrade_test,local_version,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_exp,[]}},{trace,<pid>,call,{my_upgrade_test,make_fun_local,[]}},{trace,<pid>,call,{my_upgrade_test,'-make_fun_exp/0-fun-0-',[]}},{trace,<pid>,call,{my_upgrade_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Code upgrade function call trace pattern retention discrepancy.
 """

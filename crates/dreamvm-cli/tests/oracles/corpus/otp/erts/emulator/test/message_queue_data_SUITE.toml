@@ -108,9 +108,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,{badrpc,{'EXIT',{{badmatch,on_heap},[{message_queue_data_SUITE,basic_test,1,[{file,"message_queue_data_SUITE.erl"},{line,85}]}]}}}},[{message_queue_data_SUITE,basic,1,[{file,"message_queue_data_SUITE.erl"},{line,66}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+process_flag(message_queue_data, off_heap) configuration fails matching expected queue state {badmatch, on_heap}.
 """
 
 [[suite.divergence]]
@@ -123,7 +123,7 @@ ok
 dream_reason = """
 failed:{badarg,[{message_queue_data_SUITE,wait_change_off_heap,0,[{file,"message_queue_data_SUITE.erl"},{line,339}]},{message_queue_data_SUITE,change_to_off_heap_test,0,[{file,"message_queue_data_SUITE.erl"},{line,230}]},{message_queue_data_SUITE,change_to_off_heap,1,[{file,"message_queue_data_SUITE.erl"},{line,209}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_te ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Changing process message queue storage from on_heap to off_heap raises badarg in wait_change_off_heap.
 """

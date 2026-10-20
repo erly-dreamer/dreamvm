@@ -217,9 +217,9 @@ ok
 dream_reason = """
 failed:{{badmatch,ok},[{bif_SUITE,display_string,1,[{file,"bif_SUITE.erl"},{line,116}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{bif_SUITE,display_string,116},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:display_string/1 returns ok instead of true or the expected return value.
 """
 
 [[suite.divergence]]
@@ -232,9 +232,9 @@ ok
 dream_reason = """
 failed:[{{5,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{bif_SUITE,doctests,1,[{file,"bif_SUITE.erl"},{line,1792}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections" ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+ct_doctest module documentation test evaluation reports formatting or evaluation errors in bif_SUITE.
 """
 
 [[suite.divergence]]
@@ -247,9 +247,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,enoent}},[{bif_SUITE,erl_crash_dump_bytes,1,[{file,"bif_SUITE.erl"},{line,1130}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{bif_SUITE,erl_crash_dump_bytes,1130},{test_server,ts_tc,1799},{test_server,run_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Crash dump byte generation and file reading fails with enoent when reading dump output file from disk.
 """
 
 [[suite.divergence]]
@@ -262,9 +262,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,{badrpc,{'EXIT',{badarg,[{erts_debug,set_internal_state,[broken_halt,"Validate correct crash dump"],[]}]}}}},[{bif_SUITE,erlang_halt,1,[{file,"bif_SUITE.erl"},{line,913}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(broken_halt, ...) to trigger broken halt states in C-BEAM. erts_debug internal crash simulation state is C-BEAM internal debug observability under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -277,9 +277,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,[{bif_SUITE,do_error_2,[apply_const_last],[{file,"bif_SUITE.erl"},{line,1267}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1250}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]}]},[{bif_SUITE,'-error_stac ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Stacktrace formatting discrepancy for dynamic apply on constant expressions (apply_const_last).
 """
 
 [[suite.divergence]]
@@ -292,9 +292,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,[{bif_SUITE,do_error_2,[apply_const_last],[{file,"bif_SUITE.erl"},{line,1267}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1250}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]},{bif_SUITE,stk,3,[{file,"bif_SUITE.erl"},{line,1241}]}]},[{bif_SUITE,'-error_stac ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Stacktrace formatting discrepancy for dynamic apply during active call tracing.
 """
 
 [[suite.divergence]]
@@ -307,9 +307,9 @@ ok
 dream_reason = """
 failed:{"Leaked connections",[<node>]},[{bif_SUITE,external_fun_apply3}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Peer node connection cleanup leak during external fun apply verification.
 """
 
 [[suite.divergence]]
@@ -322,9 +322,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,{'EXIT',{badarg,[{bif_SUITE,fixed_apply_badarg,1,[{file,"bif_SUITE.erl"},{line,1700}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{bif_SUITE,fixed_apply_badarg,1,[{file,"bif_SUITE.erl"},{line,1699}]},{test_ser ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Exception representation and stacktrace formatting discrepancy on fixed arity apply with badarg.
 """
 
 [[suite.divergence]]
@@ -337,9 +337,9 @@ ok
 dream_reason = """
 failed: timeout,[{ct_util,call,1069},{ct_framework,error_notification,987},{test_server_sup,framework_call,785},{test_server,run_test_case_eval1,1313},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Timeout during group leader priority modification and test server framework notification.
 """
 
 [[suite.divergence]]
@@ -352,9 +352,9 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Undef error when invoking dirty scheduler group leader priority function.
 """
 
 [[suite.divergence]]
@@ -367,9 +367,9 @@ ok
 dream_reason = """
 failed: timeout,[{bif_SUITE,wait_until,2025},{bif_SUITE,halt_flush_timeout_test_run,977},{bif_SUITE,halt_flush_timeout_test_try,948},{bif_SUITE,halt_flush_timeout,928},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Timeout waiting for halt flush completion during emulator shutdown sequence.
 """
 
 [[suite.divergence]]
@@ -382,9 +382,9 @@ ok
 dream_reason = """
 failed:{"Leaked connections",[<node>,<node>]},[{bif_SUITE,is_builtin}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Peer node connection cleanup leak during built-in function check verification across nodes.
 """
 
 [[suite.divergence]]
@@ -397,9 +397,9 @@ ok
 dream_reason = """
 failed:{"Leaked connections",[<node>]},[{bif_SUITE,is_integer_3_test}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Peer node connection cleanup leak during integer check verification across nodes.
 """
 
 [[suite.divergence]]
@@ -412,9 +412,9 @@ ok: 6580 exited processes detected
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{bif_SUITE,is_process_alive_signal_from,1,[{file,"bif_SUITE.erl"},{line,1489}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,pro ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:process_flag(scheduler, 1) raises badarg when setting scheduler affinity to test process alive signals.
 """
 
 [[suite.divergence]]
@@ -427,9 +427,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{bif_SUITE,min_max,1,[{file,"bif_SUITE.erl"},{line,720}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,hd},{bif_SUITE,min_max,720},{test_server,ts_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Error info formatting fails with badarg on erlang:hd([]) during min/max error info evaluation.
 """
 
 [[suite.divergence]]
@@ -442,9 +442,9 @@ ok
 dream_reason = """
 failed:[{function_clause,[{lists,last,[[]],[]},{bif_SUITE,node_1,1,[{file,"bif_SUITE.erl"},{line,1726}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>,<node>]}}],[{bif_SUITE,node_1}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Function clause on lists:last([]) during node name list evaluation.
 """
 
 [[suite.divergence]]
@@ -457,9 +457,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,enoent}},[{bif_SUITE,extract_comments,1,[{file,"bif_SUITE.erl"},{line,264}]},{bif_SUITE,<path>,1,[{file,"bif_SUITE.erl"},{line,215}]},{bif_SUITE,shadow_comments,1,[{file,"bif_SUITE.erl"},{line,216}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{fil ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Comment extraction from Erlang source files fails with enoent due to missing test source file path in test environment.
 """
 
 [[suite.divergence]]
@@ -472,9 +472,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{erlang,binary_to_atom,[<<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:binary_to_atom/1 with a large binary raises badarg rather than system_limit when exceeding atom length limits.
 """
 
 [[suite.divergence]]
@@ -487,7 +487,7 @@ ok
 dream_reason = """
 failed:{"Leaked connections",[<node>]},[{bif_SUITE,test_length}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Peer node connection cleanup leak during list length test verification across nodes.
 """

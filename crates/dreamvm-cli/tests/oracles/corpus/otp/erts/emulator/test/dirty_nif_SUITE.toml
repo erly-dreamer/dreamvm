@@ -31,6 +31,14 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 120
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
+suite_classification = "OUT-OF-DOMAIN"
+suite_classification_note = """
+`dirty_nif_SUITE` tests C BEAM dirty NIF scheduling (`enif_schedule_dirty_nif`) and threading interactions through a compiled C NIF library. ADR 0025 puts the general C-NIF ABI and dynamic `.so` loading permanently out of scope.
+"""
+
+
 [[suite]]
 name = "dirty_nif_SUITE.erl"
 

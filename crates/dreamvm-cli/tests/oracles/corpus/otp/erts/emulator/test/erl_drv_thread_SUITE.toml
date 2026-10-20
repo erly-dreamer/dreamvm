@@ -31,6 +31,14 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 120
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
+suite_classification = "OUT-OF-DOMAIN"
+suite_classification_note = """
+`erl_drv_thread_SUITE` tests C emulator driver threading primitives (`erl_drv_thread_*`, rwlocks, tsd) via a linked-in C driver. ADR 0025 puts arbitrary C driver loading and internal C-BEAM driver threading permanently out of domain.
+"""
+
+
 [[suite]]
 name = "erl_drv_thread_SUITE.erl"
 

@@ -110,9 +110,9 @@ ok: no native functions
 dream_reason = """
 failed:{badarg,[{erlang,get_module_info,[module_info_SUITE,native_addresses],[{error_info,#{module => erl_erts_errors}}]},{module_info_SUITE,module_info,1,[{file,"module_info_SUITE.erl"},{line,163}]},{module_info_SUITE,native,1,[{file,"module_info_SUITE.erl"},{line,112}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:get_module_info(Mod, native_addresses) raises badarg on DREAM instead of returning an empty list [] when no native/JIT compiled function addresses exist.
 """
 
 [[suite.divergence]]
@@ -125,7 +125,7 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{module_info_SUITE,nifs,1,[{file,"module_info_SUITE.erl"},{line,79}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{module_info_SUITE,nifs,79},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+module_info_SUITE:nifs/1 asserts erl_tracer:module_info(nifs) lists {enabled, 3} and {trace, 5}. In DREAM, native BIFs in erl_tracer are not registered in the module's nifs attribute list.
 """

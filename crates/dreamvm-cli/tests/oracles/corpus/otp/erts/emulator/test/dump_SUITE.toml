@@ -114,9 +114,9 @@ ok
 dream_reason = """
 failed: timeout,[{timer,sleep,552},{dump_SUITE,get_dump_when_done,245},{dump_SUITE,exiting_dump,144},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Crashdump generation upon emulator exit times out in get_dump_when_done/2 waiting for dump output file.
 """
 
 [[suite.divergence]]
@@ -129,9 +129,9 @@ ok
 dream_reason = """
 failed: timeout,[{timer,sleep,552},{dump_SUITE,get_dump_when_done,245},{dump_SUITE,free_dump,203},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Crashdump generation on allocated memory exhaustion times out in get_dump_when_done/2.
 """
 
 [[suite.divergence]]
@@ -144,9 +144,9 @@ ok
 dream_reason = """
 failed: timeout,[{timer,sleep,552},{dump_SUITE,get_dump_when_done,245},{dump_SUITE,heart_dump,226},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Crashdump generation under heart supervisor supervision times out waiting for dump completion.
 """
 
 [[suite.divergence]]
@@ -159,7 +159,7 @@ ok
 dream_reason = """
 auto_skipped:{failed,{dump_SUITE,init_per_testcase,{badarg,[{dump_SUITE,init_per_testcase,2,[{file,"dump_SUITE.erl"},{line,46}]},{test_server,do_init_per_testcase,2,[{file,"test_server.erl"},{line,1569}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1270}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}}
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes C-BEAM internal debugging state erts_debug:get_internal_state(scheduler_dump) in init_per_testcase (ADR 0016).
 """

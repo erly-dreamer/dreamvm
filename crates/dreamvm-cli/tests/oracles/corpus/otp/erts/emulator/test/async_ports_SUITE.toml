@@ -97,7 +97,7 @@ failed:{'EXIT',epipe},unknown_location
 dream_reason = """
 failed:{'EXIT',{case_clause,error}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+async_ports_SUITE:permanent_busy_test/1 fails with {'EXIT', {case_clause, error}} where OTP fails with {'EXIT', epipe}. When writing to a busy/broken port pipe, DREAM returns error rather than {error, epipe} or raising an exit signal matching port error expectations. This is a port error propagation gap to address.
 """

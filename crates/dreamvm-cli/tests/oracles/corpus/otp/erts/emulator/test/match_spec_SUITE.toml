@@ -284,9 +284,9 @@ ok
 dream_reason = """
 failed: "Unexpected trace messages",[{match_spec_SUITE,bad_match_spec_bin}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Binary match specification error handling emits unexpected trace message.
 """
 
 [[suite.divergence]]
@@ -299,9 +299,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification with {caller} and {return_to} trace flags delivers unexpected call trace messages.
 """
 
 [[suite.divergence]]
@@ -314,9 +314,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{erlang,put,[test,"1"]},{match_spec_SUITE,do_the_put,1}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification with {caller} and {return_to} trace flags delivers unexpected call trace messages.
 """
 
 [[suite.divergence]]
@@ -329,9 +329,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"get_seq_token\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,destructive_in_test_bif,1,[{file,"match_spec_SUITE.erl"},{line,860}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{l ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match spec compiler rejects body action tuple with get_seq_token.
 """
 
 [[suite.divergence]]
@@ -344,9 +344,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{badrpc,{'EXIT',{{badmatch,{error,[{error,"clause 0 body: Tuple([Atom(Atom{inner: \\"set_seq_token\\"}),Atom(Atom{inner: \\"yxa\\"}),Atom(Atom{inner: \\"true\\"})])is neither a supported function call nor a tuple in expr position(tuples are written{{...}}); OTP erl_db_util.c::dmc_fun consults guard_tab[]for legal call forms."}]}},[{match_spec_SUITE,do_faulty_seq_trace,0,[{file,"match_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Sequential trace match spec error handling returns unexpected error tuple format.
 """
 
 [[suite.divergence]]
@@ -359,9 +359,9 @@ ok
 dream_reason = """
 failed:{{badmatch,[{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]},{error,[{error,"clause 0 guard: element/2: first argument must be an integer literal,got Atom(Atom{inner: \\"$1\\"})"}]}]},[{match_spec_SUITE,guard_bifs,1,[{file,"match_spec_SUITE.erl"},{line,1211}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{te ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match spec compiler guard error format mismatch on invalid element/2 first argument.
 """
 
 [[suite.divergence]]
@@ -374,9 +374,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace message collection times out waiting for expected match spec trace events.
 """
 
 [[suite.divergence]]
@@ -389,9 +389,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,ms_trace2,687},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace message collection times out waiting for expected match spec trace events.
 """
 
 [[suite.divergence]]
@@ -404,9 +404,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace message collection times out during concurrent match specification evaluation.
 """
 
 [[suite.divergence]]
@@ -419,9 +419,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace message collection times out during concurrent match specification evaluation.
 """
 
 [[suite.divergence]]
@@ -434,9 +434,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,ru ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process tracer lookup returns {tracer, []} after tracer termination.
 """
 
 [[suite.divergence]]
@@ -449,9 +449,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{tracer,[]}},[{match_spec_SUITE,ms_trace_dead,1,[{file,"match_spec_SUITE.erl"},{line,845}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{match_spec_SUITE,ms_trace_dead,845},{test_server,ts_tc,1799},{test_server,ru ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process tracer lookup returns {tracer, []} after tracer termination.
 """
 
 [[suite.divergence]]
@@ -464,9 +464,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification with silent flag delivers unexpected trace messages.
 """
 
 [[suite.divergence]]
@@ -479,9 +479,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f1,[d]},d}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,silent,531},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification with silent flag delivers unexpected trace messages.
 """
 
 [[suite.divergence]]
@@ -494,9 +494,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process silent trace flag delivers unexpected function call trace message.
 """
 
 [[suite.divergence]]
@@ -509,9 +509,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[h,i]}}}},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Process silent trace flag delivers unexpected function call trace message.
 """
 
 [[suite.divergence]]
@@ -524,9 +524,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{got_unexpected,{trace,<pid>,call,{match_spec_SUITE,f2,[a,a]},kakalorum}}},[{match_spec_SUITE,collect,1245},{match_spec_SUITE,test_1,187},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification parameter matching delivers unexpected trace message.
 """
 
 [[suite.divergence]]
@@ -539,9 +539,9 @@ ok
 dream_reason = """
 failed: "Unexpected trace messages",[{match_spec_SUITE,test_1}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match specification parameter matching delivers unexpected trace message.
 """
 
 [[suite.divergence]]
@@ -554,9 +554,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match spec trace message collection times out in collect/1.
 """
 
 [[suite.divergence]]
@@ -569,9 +569,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,timeout},[{match_spec_SUITE,collect,1245},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Match spec trace message collection times out in collect/1.
 """
 
 [[suite.divergence]]
@@ -584,9 +584,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session {dynamic_session, 2} raises badarg in trace pattern setup.
 """
 
 [[suite.divergence]]
@@ -599,9 +599,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4a,1,[{file,"match_spec_SUITE.erl"},{line,238}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_cas ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session {dynamic_session, 2} raises badarg in trace pattern setup.
 """
 
 [[suite.divergence]]
@@ -614,9 +614,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with return_trace raises badarg in trace pattern setup.
 """
 
 [[suite.divergence]]
@@ -629,9 +629,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test4,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_4b,1,[{file,"match_spec_SUITE.erl"},{line,251}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_serv ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with return_trace raises badarg in trace pattern setup.
 """
 
 [[suite.divergence]]
@@ -644,9 +644,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"te ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with caller line reporting raises badarg.
 """
 
 [[suite.divergence]]
@@ -659,9 +659,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5a,1,[{file,"match_spec_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with caller line reporting raises badarg.
 """
 
 [[suite.divergence]]
@@ -674,9 +674,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with return trace and caller line raises badarg.
 """
 
 [[suite.divergence]]
@@ -689,9 +689,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test5,2},[{'_',[],[{return_trace},{message,{caller_line}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_5b,1,[{file,"match_spec_SUITE.erl"},{line,280}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_serve ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with return trace and caller line raises badarg.
 """
 
 [[suite.divergence]]
@@ -704,9 +704,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{fi ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with current stacktrace reporting raises badarg.
 """
 
 [[suite.divergence]]
@@ -719,9 +719,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f2_test6,1},[{'_',[],[{message,{current_stacktrace}}]}],[local]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,test_6,1,[{file,"match_spec_SUITE.erl"},{line,309}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Dynamic trace session with current stacktrace reporting raises badarg.
 """
 
 [[suite.divergence]]
@@ -734,9 +734,9 @@ ok
 dream_reason = """
 failed:{badarg,[{trace,function,[{#Ref<>,{dynamic_session,2}},{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{file,"trace.erl"},{line,1510},{error_info,#{module => erl_kernel_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,127}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file," ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace control word {get_tcw} in match spec guard raises badarg.
 """
 
 [[suite.divergence]]
@@ -749,7 +749,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,trace_pattern,[{match_spec_SUITE,f1,1},[{'_',[{'=:=',{get_tcw},17}],[]}],[global]],[{error_info,#{module => erl_erts_errors}}]},{trace_sessions,erlang_trace_pattern,3,[{file,"trace_sessions.erl"},{line,120}]},{match_spec_SUITE,'-tr/6-fun-1-',6,[{file,"match_spec_SUITE.erl"},{line,1231}]},{match_spec_SUITE,tr,2,[{file,"match_spec_SUITE.erl"},{line,1241}]},{match_spec_SUITE,t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Trace control word {get_tcw} in match spec guard raises badarg.
 """

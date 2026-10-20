@@ -144,9 +144,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,system_info,[max_integer],[{error_info,#{module => erl_erts_errors}}]},{big_SUITE,maxbig,0,[{file,"big_SUITE.erl"},{line,418}]},{big_SUITE,system_limit,1,[{file,"big_SUITE.erl"},{line,381}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_se ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_info(max_integer) raises badarg on DREAM because max_integer is an unhandled system_info query key.
 """
 
 [[suite.divergence]]
@@ -159,7 +159,7 @@ ok
 dream_reason = """
 failed: timeout,[{io_lib_format,build_limited,364},{io_lib,format,342},{ct_framework,error_notification,945},{test_server_sup,framework_call,785},{test_server,run_test_case_eval1,1313},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Bignum formatting in io_lib_format:build_limited times out when rendering extremely large bignums exceeding system limits.
 """

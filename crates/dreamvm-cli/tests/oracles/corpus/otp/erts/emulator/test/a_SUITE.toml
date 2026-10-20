@@ -118,9 +118,9 @@ ok
 dream_reason = """
 auto_skipped: init_per_suite failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Auto-skipped by Common Test because init_per_suite failed when starting inet_gethost_native. Resolving the inet_gethost_native startup failure in init_per_suite will allow this teardown case to run.
 """
 
 [[suite.divergence]]
@@ -133,9 +133,9 @@ ok
 dream_reason = """
 failed:{could_not_start_server,inet_gethost_native},[{inet_gethost_native,ensure_started,570},{inet_gethost_native,getit,517},{a_SUITE,init_per_suite,50},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1396},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+a_SUITE:init_per_suite/1 fails because inet_gethost_native:ensure_started/0 fails with {could_not_start_server, inet_gethost_native}. inet_gethost_native relies on the native host lookup port/process. This is a port program / name resolution startup issue in DREAM's networking runtime to address.
 """
 
 [[suite.divergence]]
@@ -148,9 +148,9 @@ ok: Testcase started! This test will run in parallel with the erts testsuite and
 dream_reason = """
 auto_skipped: init_per_suite failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Auto-skipped by Common Test because init_per_suite failed when starting inet_gethost_native. Resolving the inet_gethost_native startup failure in init_per_suite will allow this background monitor case to run.
 """
 
 [[suite.divergence]]
@@ -163,9 +163,9 @@ failed:{notalive,[{erlang,monitor_node,[<node>,true],[{error_info,#{module => er
 dream_reason = """
 auto_skipped: init_per_suite failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Auto-skipped by Common Test because init_per_suite failed when starting inet_gethost_native. Resolving the inet_gethost_native startup failure in init_per_suite will allow this timer case to run.
 """
 
 [[suite.divergence]]
@@ -178,9 +178,9 @@ failed: timeout,[{a_SUITE,pollset_size,98},{test_server,ts_tc,1799},{test_server
 dream_reason = """
 auto_skipped: init_per_suite failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Auto-skipped by Common Test because init_per_suite failed when starting inet_gethost_native. Resolving the inet_gethost_native startup failure in init_per_suite will allow this pollset size case to run.
 """
 
 [[suite.divergence]]
@@ -193,7 +193,7 @@ ok: Testcase started! This test will run in parallel with the erts testsuite and
 dream_reason = """
 auto_skipped: init_per_suite failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Auto-skipped by Common Test because init_per_suite failed when starting inet_gethost_native. Resolving the inet_gethost_native startup failure in init_per_suite will allow this thread-specific events case to run.
 """

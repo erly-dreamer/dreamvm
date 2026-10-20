@@ -133,9 +133,9 @@ ok
 dream_reason = """
 failed:[{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{exception_SUITE,error_info,1,[{file,"exception_SUITE.erl"},{line,712}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connection ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Error info map generation fails with badarg on erlang:hd([]) and leaks a peer connection during error_info verification.
 """
 
 [[suite.divergence]]
@@ -148,9 +148,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{{badmatch,{current_location,{exception_SUITE,applied_bif_2,0,[]}}},[{exception_SUITE,applied_bif_2,0,[{file,"applied_bif.erl"},{line,10}]},{exception_SUITE,line_numbers,1,[{file,"exception_SUITE.erl"},{line,1583}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Stacktrace line number reporting mismatch on applied BIF exception location.
 """
 
 [[suite.divergence]]
@@ -163,7 +163,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,system_info,[max_integer],[{error_info,#{module => erl_erts_errors}}]},{exception_SUITE,maxbig,0,[{file,"exception_SUITE.erl"},{line,321}]},{exception_SUITE,top_of_stacktrace,1,[{file,"exception_SUITE.erl"},{line,308}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:system_info(max_integer) raises badarg in exception_SUITE:maxbig/0.
 """

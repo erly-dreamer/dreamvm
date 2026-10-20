@@ -116,9 +116,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{atomics,new,[18446744073709551616,[]],[{error_info,#{module => erl_erts_errors}}]},{atomics_SUITE,bad,1,[{file,"atomics_SUITE.erl"},{line,92}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{atom ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+atomics:new/2 with a size exceeding 64-bit bounds raises badarg instead of system_limit.
 """
 
 [[suite.divergence]]
@@ -131,9 +131,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{3,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+atomics BIF error info format discrepancies where error info validations fail against erl_erts_errors.
 """
 
 [[suite.divergence]]
@@ -146,9 +146,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{80,false}},[{atomics_SUITE,signed,1,[{file,"atomics_SUITE.erl"},{line,39}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{atomics_SUITE,signed,39},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+atomics signed info/exchange check fails matching {80, false} on atomic array metadata and properties.
 """
 
 [[suite.divergence]]
@@ -161,7 +161,7 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{atomics_SUITE,unsigned,1,[{file,"atomics_SUITE.erl"},{line,65}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{atomics_SUITE,unsigned,65},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{te ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+atomics unsigned info check fails matching false on atomic array metadata and properties.
 """

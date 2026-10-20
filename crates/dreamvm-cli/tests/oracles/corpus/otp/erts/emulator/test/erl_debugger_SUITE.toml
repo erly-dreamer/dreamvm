@@ -354,9 +354,9 @@ skipped: "+beam_debug_info is currently blocking inline annotations"
 dream_reason = """
 auto_skipped: init_per_group failed
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+The whole suite is gated: five of its six recorded init_per_group entries raise badarg in erl_debugger_SUITE itself before any case runs, so most of this file records cases Common Test never started. Two cases do run and disagree in the informative direction: test_supported_returns_false matches true against DREAM's answer, and test_all_functions_fail_with_undef fails its assertException. Read together those two say DREAM reports the debugger surface as PRESENT while the suite is written for an emulator that reports it absent and raises undef. erl_debugger is OTP 28's new debugging interface, so answering supported and then failing the group hook is a parity gap to address.
 """
 
 [[suite.divergence]]

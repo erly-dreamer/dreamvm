@@ -31,6 +31,14 @@ corpus_commit = "5cf5f9725452f4e1b6a4890e8ff0305d76924b98"
 otp_version = "29.0.5"
 budget_secs = 120
 
+# SUITE-LEVEL CLASSIFICATION. This whole suite is off-target for one
+# structural reason, so its divergences are not reviewed case by case.
+suite_classification = "OUT-OF-DOMAIN"
+suite_classification_note = """
+`ddll_SUITE` tests dynamic driver loading (`erl_ddll`), loading compiled C `.so` driver files and driver lifecycle controls. ADR 0025 puts arbitrary dynamic C library and linked-in driver loading permanently out of scope for DREAM's safe-Rust architecture.
+"""
+
+
 [[suite]]
 name = "ddll_SUITE.erl"
 

@@ -102,9 +102,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,not_purged}},[{code_parallel_load_SUITE,many_load_distributed_only_once,1,[{file,"code_parallel_load_SUITE.erl"},{line,122}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_parallel_load_SUITE,many_load_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Concurrent code loading fails with {error, not_purged} when replacing module version while old code is still active.
 """
 
 [[suite.divergence]]
@@ -117,7 +117,7 @@ ok
 dream_reason = """
 failed: timeout,[{code_parallel_load_SUITE,handle_cpc_responses,165},{code_parallel_load_SUITE,check_and_purge_processes_code,150},{code_parallel_load_SUITE,code_changer,103},{code_parallel_load_SUITE,setup_code_changer,84},{code_parallel_load_SUITE,multiple_load_check_purge_repeat,78},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Timeout waiting for concurrent check-process-code responses during repeated parallel load and purge cycles.
 """

@@ -135,9 +135,9 @@ ok
 dream_reason = """
 failed:{{badmatch,fixnum},[{float_SUITE,arith,1,[{file,"float_SUITE.erl"},{line,347}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{float_SUITE,arith,347},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server ...
 """
-classification = "UNCLASSIFIED"
+classification = "DEFERRED"
 note = """
-
+float_SUITE:arith/1 checks erts_internal:term_type(SMALL_MAX + 1) == bignum assuming OTP's 4-bit immediate tag layout (60-bit smalls). DREAM's canonical tagged word representation (ADR 0013) uses a different immediate bit budget, so SMALL_MAX + 1 remains an immediate fixnum.
 """
 
 [[suite.divergence]]
@@ -150,9 +150,9 @@ failed:{load_error,"cannot open shared object file: No such file or directory"},
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_unload,2,[{file,"erl_ddll.erl"},{line,721}]},{erl_ddll,do_unload_driver,2,[{file,"erl_ddll.erl"},{line,859}]},{float_SUITE,fp_drv_test,2,[{file,"float_SUITE.erl"},{line,171}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+float_SUITE requires loading a linked-in C driver (fp_drv) via erl_ddll:try_load/3 to test floating point hardware exceptions in C drivers. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -165,7 +165,7 @@ failed:{'EXIT',{load_error,"cannot open shared object file: No such file or dire
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+float_SUITE requires loading a linked-in C driver (fp_drv) via erl_ddll:try_load/3 to test floating point hardware exceptions in C driver threads. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """

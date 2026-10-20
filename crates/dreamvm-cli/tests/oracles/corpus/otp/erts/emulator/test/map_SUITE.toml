@@ -248,9 +248,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{map_SUITE,t_bif_map_merge,1,[{file,"map_SUITE.erl"},{line,2212}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_bif_map_merge,2212},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+maps:merge/2 assertion fails with {badmatch, false} on map merge property verification.
 """
 
 [[suite.divergence]]
@@ -263,9 +263,9 @@ ok
 dream_reason = """
 failed:{badarg,[{map_SUITE,internal_hash,1,[{file,"map_SUITE.erl"},{line,3767}]},{map_SUITE,colliding_keys,0,[{file,"map_SUITE.erl"},{line,3701}]},{map_SUITE,fatmap,1,[{file,"map_SUITE.erl"},{line,3565}]},{map_SUITE,t_bif_map_next,1,[{file,"map_SUITE.erl"},{line,2727}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+map_SUITE:internal_hash/1 calls erts_debug:get_internal_state({internal_hash, Term}) to find colliding keys under C-BEAM's private hash function. Probing C-BEAM's internal hash function is out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -278,9 +278,9 @@ ok
 dream_reason = """
 failed:{'EXIT',noconnection},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Peer node disconnected with {'EXIT', noconnection} during heavy map memory allocation stress test.
 """
 
 [[suite.divergence]]
@@ -293,9 +293,9 @@ ok
 dream_reason = """
 failed:{badarg,[{map_SUITE,t_hashmap_balance,1,[{file,"map_SUITE.erl"},{line,3000}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_hashmap_balance,3000},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{te ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:get_internal_state(hashmap_collision_bonanza) to probe C-BEAM internal hashmap collision debugging configuration. C-BEAM internal hashmap debugging state is out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -308,9 +308,9 @@ ok
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erts_debug,copy_shared,2,[{file,"erts_debug.erl"},{line,109}]},{map_SUITE,atoms_plus_compare,0,[{file,"map_SUITE.erl"},{line,1787}]},{map_SUITE,repeat,3,[{file,"map_SUITE.erl"},{line,1819}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:compare_map to invoke C-BEAM internal debug map comparison. C-BEAM internal debug comparison BIFs are out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -323,9 +323,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{map_SUITE,t_update_assoc_sharing,1,[{file,"map_SUITE.erl"},{line,1189}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{map_SUITE,t_update_assoc_sharing,1189},{test_server,ts_tc,1799},{test_server,run_test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Checking internal term sharing preservation after associative map update fails with {badmatch, false}.
 """
 
 [[suite.divergence]]
@@ -338,9 +338,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact,1,[{file,"map_SUITE.erl"},{line,1240}]},{test_serve ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Exact key map update M#{42.0 := V} raises badkey when map contains integer key 42 due to key equality comparison handling in exact map update.
 """
 
 [[suite.divergence]]
@@ -353,7 +353,7 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{{badkey,42.0},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]}}},[{map_SUITE,t_update_exact_large,1,[{file,"map_SUITE.erl"},{line,1322}]} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Exact key map update on large HAMT map raises badkey when updating float key matching integer key.
 """

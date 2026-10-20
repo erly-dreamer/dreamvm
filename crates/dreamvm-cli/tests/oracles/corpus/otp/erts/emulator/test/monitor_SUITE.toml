@@ -167,9 +167,9 @@ ok
 dream_reason = """
 failed:{"Leaked connections",[<node>]},[{monitor_SUITE,demon_2}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Leaked peer node connection during demonitor stress test.
 """
 
 [[suite.divergence]]
@@ -182,9 +182,9 @@ ok
 dream_reason = """
 failed:[{test_case_failed,{err,true}},{end_per_testcase,{"Leaked connections",[<node>]}}],[{monitor_SUITE,demon_e_1}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Leaked peer node connection during demonitor edge case verification.
 """
 
 [[suite.divergence]]
@@ -197,9 +197,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,process_flag,[scheduler,1],[{error_info,#{module => erl_erts_errors}}]},{monitor_SUITE,down_on_alias_gh5310,1,[{file,"monitor_SUITE.erl"},{line,985}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erlang,proc ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:process_flag(scheduler, 1) raises badarg when setting scheduler affinity.
 """
 
 [[suite.divergence]]
@@ -212,9 +212,9 @@ ok
 dream_reason = """
 failed: timeout,[{monitor_SUITE,ask_jeeves,1375},{monitor_SUITE,<path>,646},{monitor_SUITE,'-mixer/1-fun-4-',646},{lists,foreach_1,2641},{monitor_SUITE,mixer,643},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Timeout in ask_jeeves during concurrent monitor and demonitor message sequence test.
 """
 
 [[suite.divergence]]
@@ -227,9 +227,9 @@ ok
 dream_reason = """
 failed: timeout,[{monitor_SUITE,expect_down,133},{monitor_SUITE,mon_2,482},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Timeout waiting for 'DOWN' signal delivery in expect_down/2.
 """
 
 [[suite.divergence]]
@@ -242,9 +242,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,monitor,[port,undefined_name_gh6185,[]],[{error_info,#{module => erl_erts_errors}}]},{monitor_SUITE,monitor_3_noproc_gh6185_test,2,[{file,"monitor_SUITE.erl"},{line,1123}]},{monitor_SUITE,monitor_3_noproc_gh6185,1,[{file,"monitor_SUITE.erl"},{line,1042}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl" ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:monitor(port, Name, []) on undefined port name raises badarg instead of creating monitor and delivering noproc 'DOWN'.
 """
 
 [[suite.divergence]]
@@ -257,7 +257,7 @@ ok
 dream_reason = """
 failed:[{{badmatch,volatile},[{monitor_SUITE,monitor_time_offset,1,[{file,"monitor_SUITE.erl"},{line,815}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connections",[<node>]}}],[{monitor_SUITE,monitor_time ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:monitor(time_offset, clock_service) fails matching time offset monitor state ({badmatch, volatile}).
 """

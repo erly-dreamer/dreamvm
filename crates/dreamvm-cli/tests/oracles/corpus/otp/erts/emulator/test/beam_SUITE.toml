@@ -51,9 +51,9 @@ budget_secs = 285
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+DREAM aborted due to unbounded resident set growth exceeding the 16 GiB memory ceiling after recovering 1 case (`apply_last`). The suite exercises deep BEAM instruction dispatch, large code generation, and recursive apply chains; unbounded allocation during execution indicates a VM memory leak or unbound allocation path in BEAM execution to address.
 """
 
 [[incomplete.abort]]

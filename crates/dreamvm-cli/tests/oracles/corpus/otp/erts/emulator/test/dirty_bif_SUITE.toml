@@ -157,9 +157,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,premature_death},[{dirty_bif_SUITE,code_purge,476},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -172,9 +172,9 @@ ok
 dream_reason = """
 failed:{undef,[{dirty_bif_SUITE,dirty_bif,1,[{file,"dirty_bif_SUITE.erl"},{line,93}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_bif_SUITE,dirty_bif,93},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -187,9 +187,9 @@ ok
 dream_reason = """
 failed:{undef,[{dirty_bif_SUITE,'-dirty_bif_exception/1-fun-0-',1,[{file,"dirty_bif_SUITE.erl"},{line,114}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{dirty_bif_SUITE,dirty_bif_exception,1,[{file,"dirty_bif_SUITE.erl"},{line,108}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -202,9 +202,9 @@ ok
 dream_reason = """
 failed:{undef,[{dirty_bif_SUITE,dirty_bif_multischedule,1,[{file,"dirty_bif_SUITE.erl"},{line,101}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_bif_SUITE,dirty_bif_multischedule,101},{test_server,ts_tc,1799},{test_server,ru ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -217,9 +217,9 @@ ok
 dream_reason = """
 failed:{undef,[{dirty_bif_SUITE,dirty_bif_multischedule_exception,1,[{file,"dirty_bif_SUITE.erl"},{line,201}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_bif_SUITE,dirty_bif_multischedule_exception,201},{test_server,ts_tc,1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -232,9 +232,9 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{dirty_bif_SUITE,dirty_call_while_terminated,1,[{file,"dirty_bif_SUITE.erl"},{line,267}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{dirty_bif_SUITE,dirty_call_while_terminated,267},{test_server,ts_tc,17 ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -247,9 +247,9 @@ ok: 851 GL change loops; 276 while running dirty
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -262,9 +262,9 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -277,9 +277,9 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -292,9 +292,9 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -307,9 +307,9 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{dirty_bif_SUITE,dirty_scheduler_exit,223},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -322,9 +322,9 @@ ok
 dream_reason = """
 failed: timeout,[{dirty_bif_SUITE,wait_until,638},{dirty_bif_SUITE,otp_15688,515},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -337,7 +337,7 @@ ok
 dream_reason = """
 failed:{'EXIT',undef},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+dirty_bif_SUITE tests C-BEAM dirty scheduler threads and state hooks using erts_debug:dirty_cpu/2, erts_debug:dirty_io/2, and erts_debug:dirty/3 test BIFs. C-BEAM internal dirty scheduler debugging hooks are out of domain under ADR 0016 and ADR 0025.
 """

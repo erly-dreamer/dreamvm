@@ -237,9 +237,9 @@ ok
 dream_reason = """
 failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{hash_SUITE,<path>,1,[{file,"hash_SUITE.erl"},{line,877}]},{hash_SUITE,test_native_record,1,[{file,"hash_SUITE.erl"},{line,890}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+hash_SUITE:test_native_record/1 tests hashing native records via a C NIF (records_module). Dynamic C NIF loading is permanently out of domain under ADR 0025.
 """
 
 [[suite.divergence]]
@@ -252,9 +252,9 @@ ok
 dream_reason = """
 failed:{{badmatch,[{#hash_SUITE:a{x = 1,y = 10},1020908739,1847153903},{#hash_SUITE:a{x = 2,y = 10},535979803,4136807624},{#hash_SUITE:a{x = 1,y = 11},4240758587,2772490371}]},[{hash_SUITE,phash2_test,0,[{file,"hash_SUITE.erl"},{line,533}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_c ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:phash2/2 hash value mismatch on native record structures (#a{x=1,y=10}).
 """
 
 [[suite.divergence]]
@@ -267,9 +267,9 @@ ok
 dream_reason = """
 failed:{badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_10MB_plus_bin,1,[{file,"hash_SUITE.erl"},{line,613}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{hash_SUITE,test_phash2_gc ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(force_gc, self()) and polls mseg cache. C-BEAM internal GC forcing and allocator cache state are out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -282,9 +282,9 @@ ok
 dream_reason = """
 failed:[{{exception,badarg,[{hash_SUITE,test_phash2_gc,0,[{file,"hash_SUITE.erl"},{line,683}]},{hash_SUITE,test_phash2_4GB_plus_bin_tc,0,[{file,"hash_SUITE.erl"},{line,601}]},{erlang,apply,2,[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{hash_SUITE,'-test_phash2_4GB_plus_bin/1-fun-1-',0,[{file,"hash_SUITE.erl"},{line,592}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(force_gc, self()) and polls mseg cache. C-BEAM internal GC forcing and allocator cache state are out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -297,7 +297,7 @@ ok
 dream_reason = """
 failed:{badarg,[{hash_SUITE,test_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,564}]},{lists,map,2,[{file,"lists.erl"},{line,2384}]},{hash_SUITE,test_aligned_and_unaligned_equal_up_to,1,[{file,"hash_SUITE.erl"},{line,543}]},{hash_SUITE,test_phash2_binary_aligned_and_unaligned_equal,1,[{file,"hash_SUITE.erl"},{line,538}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Calls erts_debug:set_internal_state(reds_left, 3) to force reduction traps during hashing. Probing C-BEAM reduction manipulation state is out of domain under ADR 0016.
 """

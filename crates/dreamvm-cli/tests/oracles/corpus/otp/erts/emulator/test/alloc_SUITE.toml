@@ -151,9 +151,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{basic,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl" ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -166,9 +166,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{bucket_index,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_serv ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -181,9 +181,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{bucket_mask,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_serve ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -196,9 +196,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{coalesce,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.e ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -211,9 +211,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{cpool,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl" ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -226,9 +226,9 @@ ok
 dream_reason = """
 failed:[{{badmatch,false},[{alloc_SUITE,get_cp_opt,2,[{file,"alloc_SUITE.erl"},{line,130}]},{alloc_SUITE,cpool_opt,1,[{file,"alloc_SUITE.erl"},{line,98}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},{end_per_testcase,{"Leaked connec ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Tests carrier pool allocator options via erlang:system_info({allocator, ...}). C-BEAM internal carrier pool allocator configurations are specific to C erts_alloc and out of domain under ADR 0016.
 """
 
 [[suite.divergence]]
@@ -241,9 +241,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,badarg,[{erlang,system_info,[{allocator,test_alloc}],[{error_info,#{module => erl_erts_errors}}]},{alloc_SUITE,print_stats,1,[{file,"alloc_SUITE.erl"},{line,367}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,311}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{alloc_SUITE,migration,1,[{file,"allo ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+Probes carrier migration between scheduler allocators using erlang:system_info({allocator, test_alloc}). Testing C-BEAM allocator migration and test_alloc NIF internals is out of domain under ADR 0016 and ADR 0025.
 """
 
 [[suite.divergence]]
@@ -256,9 +256,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{mseg_clear_cache,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -271,9 +271,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{rbtree,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -286,9 +286,9 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{realloc_copy,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_serv ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """
 
 [[suite.divergence]]
@@ -301,7 +301,7 @@ failed:[{{exception,{badmatch,{error,{load_failed,"Failed to load NIF library: <
 dream_reason = """
 failed:[{{exception,{badmatch,{error,{load,not_supported}}},[{threads,init,1,[{file,<path>},{line,6}]},{alloc_SUITE,run_drv_case,2,[{file,"alloc_SUITE.erl"},{line,312}]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{alloc_SUITE,drv_case,3,[{file,"alloc_SUITE.erl"},{line,296}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+alloc_SUITE tests C-BEAM internal allocator mechanics (erts_alloc, mseg, carrier pools, rbtree bucket masks) via a compiled C test NIF. Loading dynamic C test NIFs and probing internal C-BEAM allocator mechanics are permanently out of domain under ADR 0025 and ADR 0016.
 """

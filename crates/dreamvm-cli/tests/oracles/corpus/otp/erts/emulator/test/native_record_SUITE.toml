@@ -122,9 +122,9 @@ ok
 dream_reason = """
 failed: testcase_aborted_or_killed,unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Native record creation testcase aborted or killed during native record construction.
 """
 
 [[suite.divergence]]
@@ -137,9 +137,9 @@ ok
 dream_reason = """
 failed:{{erpc,noconnection},[{erpc,call,5,[{file,"erpc.erl"},{line,1388}]},{native_record_SUITE,dist,1,[{file,"native_record_SUITE.erl"},{line,562}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,call,1388},{native_record_SUITE ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erpc:call fails with {erpc, noconnection} when distributing native record terms across peer nodes.
 """
 
 [[suite.divergence]]
@@ -152,9 +152,9 @@ ok
 dream_reason = """
 failed:{badarg,[{native_record_SUITE,record_def,1,[{file,"native_record_SUITE.erl"},{line,360}]},{native_record_SUITE,<path>,2,[{file,"native_record_SUITE.erl"},{line,315}]},{native_record_SUITE,external_term_format,1,[{file,"native_record_SUITE.erl"},{line,321}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Decoding native record definitions from external term format fails with badarg in record_def/1.
 """
 
 [[suite.divergence]]
@@ -167,7 +167,7 @@ ok
 dream_reason = """
 failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{records,create,4,[{file,"records.erl"},{line,227}]},{native_record_SUITE,records_module,1,[{file,"native_record_SUITE.erl"},{line,408}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval, ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+native_record_SUITE:records_module/1 tests loading the records_module C NIF library. General dynamic C NIF loading is permanently out of domain under ADR 0025.
 """

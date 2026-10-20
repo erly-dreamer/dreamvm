@@ -162,9 +162,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -177,9 +177,9 @@ failed:{test_case_failed,"cannot open shared object file: No such file or direct
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,hs_test,2,[{file,"busy_port_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -192,9 +192,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -207,9 +207,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -222,9 +222,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -237,9 +237,9 @@ failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{test_case_failed,"ca
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,load_busy_driver,1,[{file,"busy_port_SUITE.erl"},{line,919}]},{busy_port_SUITE,no_trap_exit_process,3,[{file,"busy_port_SUITE ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -252,9 +252,9 @@ failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{test_case_failed,"ca
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{'EXIT',<pid>,{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,load_busy_driver,1,[{file,"busy_port_SUITE.erl"},{line,919}]},{busy_port_SUITE,no_trap_exit_process,3,[{file,"busy_port_SUITE ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -267,9 +267,9 @@ failed:{test_case_failed,"cannot open shared object file: No such file or direct
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -282,9 +282,9 @@ failed:{test_case_failed,"cannot open shared object file: No such file or direct
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -297,9 +297,9 @@ failed:{test_case_failed,"cannot open shared object file: No such file or direct
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,port_scheduling,3,[{file,"busy_port_SUITE.erl"},{line,733}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -312,9 +312,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -327,9 +327,9 @@ failed:{test_case_failed,"cannot open shared object file: No such file or direct
 dream_reason = """
 failed:{undef,[{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]},{erl_ddll,try_load,3,[{file,"erl_ddll.erl"},{line,574}]},{erl_ddll,do_load_driver,3,[{file,"erl_ddll.erl"},{line,836}]},{busy_port_SUITE,hs_test,2,[{file,"busy_port_SUITE.erl"},{line,403}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{l ...
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -342,9 +342,9 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """
 
 [[suite.divergence]]
@@ -357,7 +357,7 @@ failed:{'EXIT',{test_case_failed,"cannot open shared object file: No such file o
 dream_reason = """
 failed:{'EXIT',{undef,{erlang,nif_error,[undef],[{error_info,#{module => erl_erts_errors}}]}}},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "OUT-OF-DOMAIN"
 note = """
-
+busy_port_SUITE requires loading a linked-in C driver (busy_drv) via erl_ddll:try_load/3 to test driver port flow control and busy port queuing. ADR 0025 puts dynamic C driver loading permanently out of domain.
 """

@@ -113,9 +113,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{'EXIT',{badarg,[{counters,new,[18446744073709551616,[write_concurrency]],[{error_info,#{module => erl_erts_errors}}]},{counters_SUITE,bad,1,[{file,"counters_SUITE.erl"},{line,94}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{lin ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+counters:new/2 with a size exceeding 64-bit limits raises badarg instead of system_limit.
 """
 
 [[suite.divergence]]
@@ -128,9 +128,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{80,false}},[{counters_SUITE,check_memory,3,[{file,"counters_SUITE.erl"},{line,69}]},{counters_SUITE,<path>,1,[{file,"counters_SUITE.erl"},{line,40}]},{counters_SUITE,basic,1,[{file,"counters_SUITE.erl"},{line,43}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eva ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+counters:info/1 memory structure check fails with {badmatch, {80, false}}.
 """
 
 [[suite.divergence]]
@@ -143,7 +143,7 @@ ok
 dream_reason = """
 failed:{test_case_failed,{3,errors}},[{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+counters BIF error info format discrepancies where error info validations fail against erl_erts_errors.
 """

@@ -97,7 +97,7 @@ ok
 dream_reason = """
 failed:{{badmatch,[{bad_module,whatever,[bad_module],[]},{hello,test_apply_errors,0,[{file,<path>},{line,769}]},{hello,test,1,[{file,<path>},{line,152}]},{hello,hello,1,[{file,<path>},{line,87}]},{hello_SUITE,hello_test,0,[{file,"hello_SUITE.erl"},{line,54}]},{hello_SUITE,hello,1,[{file,"hello_SUITE.erl"},{line,40}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+hello_SUITE:hello/1 compiles and executes hello.erl exercising error handling across dynamic applies. The stacktrace produced by calling an undefined module (bad_module:whatever/1) carries argument list [bad_module] rather than arity 1 on top of stacktrace.
 """

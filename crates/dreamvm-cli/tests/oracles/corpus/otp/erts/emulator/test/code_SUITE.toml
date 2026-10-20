@@ -51,9 +51,9 @@ budget_secs = 453
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+DREAM wedged in `code_SUITE:versions/1` with a process stalled in `status=TrapWaiting` inside `erlang:purge_module/1`. The multi-threaded code purger did not complete or wake the trapped caller, causing the scheduler run queue to starve and the boot executor to abort. This is a code purging / code server trap completion defect to address.
 """
 
 [[incomplete.abort]]

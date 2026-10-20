@@ -127,9 +127,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<82,31,124,0,5,101,22,203,54,175,123,34,0,250>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,basic_pack,4,[{file,"decode_packet_SUITE.erl"},{line,78}]},{decode_packet_SUITE,'-basic/1-fun-2-',1,[{file,"decode_packet_SUITE.erl"},{line,71}]},{lists, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:decode_packet/3 raises badarg on ssl_tls packet stream instead of returning {more, undefined} or packet tuple.
 """
 
 [[suite.divergence]]
@@ -142,9 +142,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{ok,{http_header,0,"Content--Type","Content--Type","text/xml; charset=utf-8"},<<"Content---Type: text/xml; charset=utf-8\\r\\nCONTENT-type: text/xml; charset=utf-8\\r\\nOTHER-field: with some text\\r\\nMake-sure-a-LONG-HEaDer-fIeLd-is-fORMATTED-NicelY: with some text\\r\\nMulti-Line: Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n o ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:decode_packet/3 HTTP header decoding discrepancy on custom header token casing and hyphen normalization.
 """
 
 [[suite.divergence]]
@@ -157,9 +157,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{ok,{http_request,'GET',{absoluteURI,http,<<"[FEDC">>,undefined,<<"/echo_components">>},{1,1}},<<"host: orange\\r\\n\\r\\n">>}},[{decode_packet_SUITE,ipv6,1,[{file,"decode_packet_SUITE.erl"},{line,216}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:decode_packet/3 HTTP URI parsing discrepancy for bracketed IPv6 addresses in absoluteURI.
 """
 
 [[suite.divergence]]
@@ -172,9 +172,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<128,8,1,46,224,101,22,203,54,175,123,34,0,250>>,[{packet_size,0}]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-packet_size/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,237}]},{lists,foreach_1,2,[{file,"lists.erl"},{line,2641}]},{decode_pac ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:decode_packet/3 raises badarg on ssl_tls with packet_size option rather than enforcing size limit.
 """
 
 [[suite.divergence]]
@@ -187,7 +187,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,decode_packet,[ssl_tls,<<25,34,17,0,9,234,189,73,199,1,32,4,0,254,23,123,203,12,234>>,[]],[{error_info,#{module => erl_erts_errors}}]},{decode_packet_SUITE,decode_pkt,3,[{file,"decode_packet_SUITE.erl"},{line,592}]},{decode_packet_SUITE,'-ssl/1-fun-0-',1,[{file,"decode_packet_SUITE.erl"},{line,561}]},{decode_packet_SUITE,ssl,1,[{file,"decode_packet_SUITE.erl"},{line,563}]}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+erlang:decode_packet/3 raises badarg on malformed SSLv2/TLS packet header instead of returning {error, ...}.
 """

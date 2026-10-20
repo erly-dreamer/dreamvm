@@ -104,9 +104,9 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,finish_loading,[[#Ref<>,#Ref<>,#Ref<>,#Ref<>]],[{error_info,#{module => erl_erts_errors}}]},{multi_load_SUITE,errors,1,[{file,"multi_load_SUITE.erl"},{line,154}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Atomic multi-code loading BIF erlang:finish_loading/1 raises badarg on prepared code references when validating error conditions.
 """
 
 [[suite.divergence]]
@@ -119,7 +119,7 @@ ok
 dream_reason = """
 failed:{badarg,[{erlang,has_prepared_code_on_load,[#Ref<>],[{error_info,#{module => erl_erts_errors}}]},{multi_load_SUITE,<path>,1,[{file,"multi_load_SUITE.erl"},{line,125}]},{multi_load_SUITE,on_load,1,[{file,"multi_load_SUITE.erl"},{line,126}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
-
+Multi-code loading introspection BIF erlang:has_prepared_code_on_load/1 raises badarg on prepared code reference.
 """
