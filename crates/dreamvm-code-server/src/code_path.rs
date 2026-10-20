@@ -794,8 +794,14 @@ impl CodePath {
     }
 
     /// Every registered embedded archive in lookup order.
-    fn embedded_archives(&self) -> impl Iterator<Item = &crate::EmbeddedArchive> {
+    pub fn embedded_archives(&self) -> impl Iterator<Item = &crate::EmbeddedArchive> {
         self.embedded_archives.iter()
+    }
+
+    /// Return the embedded OTP archive if one is registered under [`crate::EMBEDDED_OTP_ROOT`].
+    pub fn embedded_otp_archive(&self) -> Option<&crate::EmbeddedArchive> {
+        self.embedded_archives()
+            .find(|archive| archive.root() == crate::EMBEDDED_OTP_ROOT)
     }
 
     /// Read a file (e.g. a `.app` resource, a `priv/` data file, or an

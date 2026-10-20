@@ -1843,6 +1843,7 @@ dependencies = [
  "dreamvm-ets",
  "dreamvm-fiber",
  "dreamvm-gc",
+ "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",

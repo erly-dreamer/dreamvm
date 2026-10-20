@@ -701,8 +701,22 @@ pub(crate) fn derive_otp_root_from_code_path(
             continue;
         }
         if let Some(root) = lib_dir.parent() {
-            return Some(root.to_string_lossy().into_owned());
+            let root_str = root.to_string_lossy();
+            if root_str == dreamvm_code_server::EMBEDDED_OTP_ROOT
+                && let Some(materialized) = code_path
+                    .embedded_otp_archive()
+                    .and_then(|a| a.materialize_to_disk().ok())
+            {
+                return Some(materialized.to_string_lossy().into_owned());
+            }
+            return Some(root_str.into_owned());
         }
+    }
+    if let Some(materialized) = code_path
+        .embedded_otp_archive()
+        .and_then(|a| a.materialize_to_disk().ok())
+    {
+        return Some(materialized.to_string_lossy().into_owned());
     }
     None
 }
@@ -967,20 +981,29 @@ pub(crate) fn embedded_virtual_file_info(
 ///   4. Current working directory -- last resort; avoids a crash when neither
 ///      env var is set nor the code path has an OTP-layout entry. This happens
 ///      with `cargo run` and ad-hoc test invocations.
-pub(crate) fn resolve_dream_root(
+pub fn resolve_dream_root(
     code_path: Option<&dreamvm_code_server::CodePath>,
     init_args: Option<&InitArgs>,
 ) -> String {
     if let Some(root) = init_args.and_then(InitArgs::installation_root) {
         return root.to_owned();
     }
-    // Priority 1: explicit DREAM root override.
+    // Priority 1: explicit command-line or init -root flag.
+    if let Some(root) = init_args
+        .and_then(|args| args.get("root"))
+        .and_then(|occurrences| occurrences.last())
+        .and_then(|occurrence| occurrence.first())
+        .filter(|root| !root.is_empty())
+    {
+        return root.to_owned();
+    }
+    // Priority 2: explicit DREAM root override.
     if let Ok(root) = std::env::var("DREAM_ROOT")
         && !root.is_empty()
     {
         return root;
     }
-    // Priority 2: the launcher-resolved OTP install root. This is the OTP
+    // Priority 3: the launcher-resolved OTP install root. This is the OTP
     // `root_dir` proper; it must beat the code-path heuristic, which a mix
     // project's `_build/<env>/lib/<app>/ebin` layout fools (see doc above).
     if let Ok(root) = std::env::var("DREAM_OTP_ROOT")
@@ -988,13 +1011,13 @@ pub(crate) fn resolve_dream_root(
     {
         return root;
     }
-    // Priority 3: derive from the code path.
+    // Priority 4: derive from the code path.
     if let Some(path) = code_path
         && let Some(root) = derive_otp_root_from_code_path(path)
     {
         return root;
     }
-    // Priority 4: current working directory.
+    // Priority 5: current working directory.
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned())
@@ -1595,13 +1618,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         })
                         .as_deref()
                         .and_then(derive_otp_root_from_code_path);
-                    init_get_arguments_entries(
-                        ctx.init_args
-                            .as_deref()
-                            .and_then(InitArgs::installation_root)
-                            .or(root.as_deref()),
-                        ctx.init_args.as_deref(),
-                    )
+                    let explicit_root = ctx
+                        .init_args
+                        .as_deref()
+                        .and_then(InitArgs::installation_root)
+                        .or_else(|| {
+                            ctx.init_args
+                                .as_deref()
+                                .and_then(|args| args.get("root"))
+                                .and_then(|occs| occs.last())
+                                .and_then(|occ| occ.first())
+                                .map(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or(root.as_deref());
+                    init_get_arguments_entries(explicit_root, ctx.init_args.as_deref())
                 };
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(

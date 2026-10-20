@@ -77,7 +77,7 @@ use boot::{
 };
 use code_path::{
     OtpSource, configure_code_path, erl_flags_has_eval_or_run, erl_flags_have_custom_user,
-    erl_flags_have_peer_user, resolve_otp_source,
+    erl_flags_have_peer_user, extract_root_from_args, resolve_otp_source,
 };
 pub(crate) use code_path::{augment_run_code_path_with_otp_libs, path_candidates};
 use config::{
@@ -109,7 +109,9 @@ use init_args::{
     host_part_for_bare_name, invoked_program_name, local_hostname_for_node, resolve_boot_value,
     seed_init_script_name,
 };
-pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags, inject_scripted_boot};
+pub(crate) use init_args::{
+    extract_boot_flag, extract_boot_var_flags, extract_root_flag, inject_scripted_boot,
+};
 use kernel_io::{
     clear_deferred_remsh_noshell, clear_deferred_user_nouser, custom_user_mod,
     defers_custom_user_start, register_kernel_io_processes, selected_custom_user,

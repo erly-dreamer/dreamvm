@@ -5676,3 +5676,38 @@ fn prepare_erl_tool_daemon_args_default_erl_wants_shell() {
         "default erl without halt must want interactive shell"
     );
 }
+
+#[test]
+fn extract_root_flag_extracts_last_root_before_extra() {
+    let tokens = vec![
+        "-root".to_string(),
+        "/first/root".to_string(),
+        "-pa".to_string(),
+        "ebin".to_string(),
+        "-root".to_string(),
+        "/second/root".to_string(),
+        "-extra".to_string(),
+        "-root".to_string(),
+        "/ignored/root".to_string(),
+    ];
+    assert_eq!(extract_root_flag(&tokens), Some("/second/root"));
+}
+
+#[test]
+fn extract_root_from_args_precedence() {
+    let args1 = DaemonArgs {
+        otp_root: Some("/flag/root".to_string()),
+        erl_flags: vec!["-root".to_string(), "/erl/root".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(extract_root_from_args(&args1), Some("/flag/root"));
+
+    let args2 = DaemonArgs {
+        erl_flags: vec!["-root".to_string(), "/erl/root".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(extract_root_from_args(&args2), Some("/erl/root"));
+
+    let args3 = DaemonArgs::default();
+    assert_eq!(extract_root_from_args(&args3), None);
+}

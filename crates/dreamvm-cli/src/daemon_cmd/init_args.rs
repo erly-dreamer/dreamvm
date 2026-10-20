@@ -87,6 +87,26 @@ pub(crate) fn extract_boot_flag(tokens: &[String]) -> Option<String> {
     value
 }
 
+/// Return the value of the last `-root <dir>` flag in the token stream, or
+/// `None` when no `-root` appears. Scanning stops at `-extra` / `++S`: tokens
+/// after it are plain arguments, not flags (`init.erl::parse_boot_args/1`).
+/// The last occurrence wins, matching stock `erl -root <dir>` semantics.
+pub(crate) fn extract_root_flag(tokens: &[String]) -> Option<&str> {
+    let mut value = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-extra" | "++S" => break,
+            "-root" => {
+                value = tokens.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    value
+}
+
 /// Collect every `-boot_var Var Dir` binding in the token stream as a flat
 /// `[Var, Dir, Var, Dir, ...]` list (the same shape clap's `--boot-var`
 /// `num_args = 2` `Append` produces, so both paths feed `run_boot_script`
@@ -718,13 +738,20 @@ pub(super) fn seed_init_script_name(
         DaemonError::load(format!("cannot resolve boot working directory: {error}"))
     })?;
     let otp = resolve_otp_source(args, bundle)?;
-    let installation_root = std::env::var("DREAM_ROOT")
-        .ok()
-        .filter(|root| !root.is_empty())
+    let explicit_root = extract_root_from_args(args);
+    let installation_root = explicit_root
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("DREAM_ROOT")
+                .ok()
+                .filter(|root| !root.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| match &otp {
             OtpSource::OnDisk(root) => root.clone(),
-            OtpSource::Embedded(_) => PathBuf::from(dreamvm_code_server::EMBEDDED_OTP_ROOT),
+            OtpSource::Embedded(archive) => archive
+                .materialize_to_disk()
+                .unwrap_or_else(|_| PathBuf::from(dreamvm_code_server::EMBEDDED_OTP_ROOT)),
         });
     let installation_root = if installation_root.is_absolute() {
         installation_root
@@ -742,6 +769,12 @@ pub(super) fn seed_init_script_name(
             ))
         })?
     };
+    let script_name =
+        if let Ok(rel) = script_name.strip_prefix(dreamvm_code_server::EMBEDDED_OTP_ROOT) {
+            installation_root.join(rel)
+        } else {
+            script_name
+        };
 
     // OTP init:script_name/0 resolves the selected path against its saved
     // boot cwd. Resolve once here, before scheduler execution can change cwd.

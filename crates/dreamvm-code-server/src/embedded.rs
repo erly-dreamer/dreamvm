@@ -19,13 +19,18 @@
 //! experiments may use standard Stored entries without changing the loader.
 //! There is no serialized-IR cache.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use sha2::{Digest, Sha256};
+
+static MATERIALIZED_CACHE: RwLock<Option<HashMap<String, PathBuf>>> = RwLock::new(None);
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::archive_entry::read_archive_entry;
 use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
@@ -638,6 +643,142 @@ impl EmbeddedArchive {
             read_archive_entry(&mut file, size).ok()
         })
     }
+
+    /// Materialize the embedded archive to an on-disk directory in a
+    /// deterministic, process-cached path under [`std::env::temp_dir`].
+    ///
+    /// The target directory is named `dreamvm-otp-<prefix>`, where `<prefix>`
+    /// is the first 16 characters of the archive's SHA-256 digest. Once
+    /// extraction completes, a `.complete` marker file is placed in the
+    /// directory.
+    ///
+    /// Subsequent calls within the same process return the cached [`PathBuf`]
+    /// immediately. Concurrent calls or multiple VM instances extract into
+    /// a unique staging directory and atomically rename it into place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::Error`] if creating the staging directory,
+    /// writing archive entries to disk, or renaming the materialized tree
+    /// into place fails.
+    pub fn materialize_to_disk(&self) -> std::io::Result<PathBuf> {
+        let hash = self.sha256();
+        if let Ok(guard) = MATERIALIZED_CACHE.read()
+            && let Some(cached) = guard
+                .as_ref()
+                .and_then(|map| map.get(&hash))
+                .filter(|cached| cached.join(".complete").is_file())
+        {
+            return Ok(cached.clone());
+        }
+
+        let prefix = &hash[..16.min(hash.len())];
+        let target_dir = std::env::temp_dir().join(format!("dreamvm-otp-{prefix}"));
+        let marker = target_dir.join(".complete");
+
+        if marker.is_file() {
+            if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
+                let map = guard.get_or_insert_with(HashMap::new);
+                map.insert(hash, target_dir.clone());
+            }
+            return Ok(target_dir);
+        }
+
+        let count = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir =
+            std::env::temp_dir().join(format!("dreamvm-otp-stage-{prefix}-{pid}-{nanos}-{count}"));
+        std::fs::create_dir_all(&staging_dir)?;
+
+        let extract_result = (|| -> std::io::Result<()> {
+            let mut archive = self.parsed_archive().map_err(|err| {
+                std::io::Error::other(match err {
+                    ParsedEmbeddedArchiveError::Unreadable(msg) => msg,
+                    ParsedEmbeddedArchiveError::Poisoned => "archive lock poisoned".to_string(),
+                })
+            })?;
+
+            for i in 0..archive.len() {
+                let mut file = archive
+                    .by_index(i)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let raw_name = file.name();
+                let name = raw_name.trim_start_matches('/');
+                if name.is_empty() {
+                    continue;
+                }
+                let rel_path = Path::new(name);
+                if rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::RootDir
+                            | std::path::Component::ParentDir
+                            | std::path::Component::Prefix(_)
+                    )
+                }) {
+                    continue;
+                }
+                let dest = staging_dir.join(rel_path);
+                if file.is_dir() {
+                    std::fs::create_dir_all(&dest)?;
+                } else {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut outfile = std::fs::File::create(&dest)?;
+                    std::io::copy(&mut file, &mut outfile)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Some(mode) = file.unix_mode() {
+                            let _ = std::fs::set_permissions(
+                                &dest,
+                                std::fs::Permissions::from_mode(mode),
+                            );
+                        }
+                    }
+                }
+            }
+
+            std::fs::write(staging_dir.join(".complete"), b"")?;
+            Ok(())
+        })();
+
+        if let Err(err) = extract_result {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        if target_dir.exists() {
+            if marker.is_file() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
+                    let map = guard.get_or_insert_with(HashMap::new);
+                    map.insert(hash, target_dir.clone());
+                }
+                return Ok(target_dir);
+            }
+            let _ = std::fs::remove_dir_all(&target_dir);
+        }
+
+        if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            if !marker.is_file() {
+                return Err(err);
+            }
+        }
+
+        if let Ok(mut guard) = MATERIALIZED_CACHE.write() {
+            let map = guard.get_or_insert_with(HashMap::new);
+            map.insert(hash, target_dir.clone());
+        }
+
+        Ok(target_dir)
+    }
 }
 
 #[cfg(test)]
@@ -875,5 +1016,27 @@ mod tests {
         assert_eq!(a, b, "clone shares the Arc -> equal");
         let c = EmbeddedArchive::from_zip_bytes(make_zip(&[]), EMBEDDED_OTP_ROOT);
         assert_ne!(a, c, "distinct allocations compare unequal");
+    }
+
+    #[test]
+    fn materializes_embedded_archive_to_disk() {
+        let blob = make_zip(&[
+            ("lib/kernel-11.0.1/ebin/kernel.beam", b"BEAMkernel"),
+            ("releases/29/start.boot", b"BOOT"),
+        ]);
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
+        let dir = otp.materialize_to_disk().expect("materialize archive");
+        assert!(dir.is_dir());
+        assert!(dir.join(".complete").is_file());
+        assert_eq!(
+            std::fs::read(dir.join("lib/kernel-11.0.1/ebin/kernel.beam")).unwrap(),
+            b"BEAMkernel"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("releases/29/start.boot")).unwrap(),
+            b"BOOT"
+        );
+        let dir2 = otp.materialize_to_disk().expect("materialize reuse");
+        assert_eq!(dir, dir2);
     }
 }

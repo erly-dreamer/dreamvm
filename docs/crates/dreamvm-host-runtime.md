@@ -727,6 +727,13 @@ Rust embedders add filesystem roots with `VmConfig::library_dir` or
 `library_dirs`, keeping paths as `PathBuf`s. `VmConfig::erl_libs` remains as
 compatibility sugar for a platform-separated `ERL_LIBS` value.
 
+During `Vm::boot`, after assembling the code path from `config.library_dirs` and
+installing the runtime bundle, startup latches the VM's initial installation root
+into `scheduler.init_args()` (resolving via `resolve_dream_root`, or falling back to
+materializing an embedded OTP archive when present). This guarantees that
+`code:root_dir/0`, `code:lib_dir/0`, and `resolve_dream_root()` keep their initial
+installation identity consistently across subsequent code-path changes.
+
 `VmConfig::child_commands` is the embedding counterpart to the CLI's
 self-tool path. It gives one VM a private directory whose selected command
 names point to the embedding executable, prepends that directory to the

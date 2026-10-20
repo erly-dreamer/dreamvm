@@ -175,11 +175,11 @@ use intercept::decode::{
     decode_selected_virtual_file_time_option,
 };
 pub use intercept::service_intercepts::{
-    InitArgs, InitStartedGate, ProcessCodeScan, scan_process_code,
+    InitArgs, InitStartedGate, ProcessCodeScan, resolve_dream_root, scan_process_code,
 };
 use intercept::service_intercepts::{
     InitGetArgumentAnswer, NetKernelResultAnswer, SystemInfoSequentialTracerAnswer, do_hibernate0,
-    do_hibernate3, resolve_dream_root, resolve_hibernate3, runtime_bif_may_intercept,
+    do_hibernate3, resolve_hibernate3, runtime_bif_may_intercept,
 };
 #[cfg(test)]
 use intercept::service_intercepts::{code_module_status, read_module_for_code_api};
@@ -5207,10 +5207,28 @@ fn resolve_init_get_argument_answer(
 
     match flag_name {
         "root" => {
-            return init_args
-                .and_then(InitArgs::installation_root)
-                .or(root)
-                .map_or(InitGetArgumentAnswer::Error, one_value);
+            if let Some(root) = init_args.and_then(InitArgs::installation_root) {
+                return one_value(root);
+            }
+            if let Some(root) = init_args
+                .and_then(|args| args.get("root"))
+                .and_then(|occurrences| occurrences.last())
+                .and_then(|occurrence| occurrence.first())
+                .filter(|s| !s.is_empty())
+            {
+                return one_value(root);
+            }
+            if let Ok(root) = std::env::var("DREAM_ROOT")
+                && !root.is_empty()
+            {
+                return one_value(&root);
+            }
+            if let Ok(root) = std::env::var("DREAM_OTP_ROOT")
+                && !root.is_empty()
+            {
+                return one_value(&root);
+            }
+            return root.map_or(InitGetArgumentAnswer::Error, one_value);
         }
         "mode" => {
             return init_args

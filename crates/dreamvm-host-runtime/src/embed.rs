@@ -893,6 +893,18 @@ impl Vm {
         let runtime_bundle = config.runtime_bundle;
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications;
+        let has_library_dirs = !library_dirs.is_empty();
+
+        let mut code_path = dreamvm_code_server::CodePath::new();
+        if has_library_dirs {
+            let sources = dreamvm_code_server::CodePathSources {
+                library_dirs,
+                ..Default::default()
+            };
+            code_path = dreamvm_code_server::CodePath::from_sources(&sources);
+        }
+        runtime_bundle.install(&mut code_path);
+
         // Only the build callbacks cross onto the scheduler thread. Keep the
         // original config owner until boot returns because factory captures
         // can have observable destructor timing; preflight callbacks have
@@ -911,6 +923,7 @@ impl Vm {
             .transpose()
             .map_err(|source| BootError::from(BeamBootError::from_child_commands(source)))?
             .flatten();
+        let code_path_for_scheduler = code_path.clone();
         let mut scheduler = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Scheduler assembly owns no async runtime. The low-level
             // synchronous `dreamvm::Vm` composes this same seed with a private
@@ -922,19 +935,8 @@ impl Vm {
                 config.pending_work_limits,
                 config.distributed_spawn_cleanup_limit,
             ));
-            let mut code_path = dreamvm_code_server::CodePath::new();
-            if !library_dirs.is_empty() {
-                // The code server owns the library-dir rule: each root's
-                // `<app>/ebin` children. Do not fork that lookup here.
-                let sources = dreamvm_code_server::CodePathSources {
-                    library_dirs,
-                    ..Default::default()
-                };
-                code_path = dreamvm_code_server::CodePath::from_sources(&sources);
-            }
-            runtime_bundle.install(&mut code_path);
-            if !code_path.is_empty() {
-                seed.configure_code_path(code_path);
+            if !code_path_for_scheduler.is_empty() {
+                seed.configure_code_path(code_path_for_scheduler);
             }
             seed.build_persistent_scheduler_with_environment(environment)
         }))
@@ -949,6 +951,28 @@ impl Vm {
             };
             BootError::from(BeamBootError::from_runtime_service(source))
         })?;
+
+        let latched_root = if std::env::var_os("DREAM_ROOT").is_none()
+            && std::env::var_os("DREAM_OTP_ROOT").is_none()
+            && !has_library_dirs
+        {
+            runtime_bundle
+                .otp_archive()
+                .and_then(|a| a.materialize_to_disk().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            dreamvm_interp::resolve_dream_root(Some(&code_path), Some(&*scheduler.init_args()))
+        });
+
+        let current = Arc::clone(&*scheduler.init_args());
+        let updated = current
+            .as_ref()
+            .clone()
+            .with_installation_root(latched_root);
+        scheduler.set_init_args(updated);
 
         scheduler
             .native_import_state()

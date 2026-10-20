@@ -120,8 +120,12 @@ pub(super) fn configure_code_path(
         || !args.erl_flags.is_empty()
         || dreamvm_config::kernel_env_value(env_tuples, "sync_nodes_timeout").is_some()
         || (bundle.has_otp() && !bundle.applications().is_empty());
+    let explicit_root = args.otp_root.as_deref().or_else(|| {
+        extract_root_from_args(args)
+            .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
+    });
     let configured_otp_source =
-        args.otp_root.is_some() || std::env::var_os("DREAM_OTP_ROOT").is_some() || bundle.has_otp();
+        explicit_root.is_some() || std::env::var_os("DREAM_OTP_ROOT").is_some() || bundle.has_otp();
     let otp_source = if configured_otp_source {
         Some(resolve_otp_source(args, bundle)?)
     } else if let Some(root) = entries
@@ -507,6 +511,33 @@ pub(super) enum OtpSource {
     Embedded(dreamvm_code_server::EmbeddedArchive),
 }
 
+/// Extract explicit `-root <dir>` or `--otp-root <dir>` passed via arguments or flags.
+pub(super) fn extract_root_from_args(args: &DaemonArgs) -> Option<&str> {
+    if let Some(root) = args.otp_root.as_deref() {
+        return Some(root);
+    }
+    if let Some(dir) = args
+        .parsed_erl_flags
+        .as_ref()
+        .and_then(|parsed| parsed.flags.iter().rev().find(|f| f.name == "-root"))
+        .and_then(|flag| flag.args.first())
+    {
+        return Some(dir.as_str());
+    }
+    if let Some(root) = extract_root_flag(&args.erl_flags) {
+        return Some(root);
+    }
+    if let Some(dir) = args
+        .loaded_vm_args
+        .as_ref()
+        .and_then(|parsed| parsed.flags.iter().rev().find(|f| f.name == "-root"))
+        .and_then(|flag| flag.args.first())
+    {
+        return Some(dir.as_str());
+    }
+    None
+}
+
 /// Resolve which OTP the runtime should use, per the precedence in
 /// [`OtpSource`]. Returns a usage error only in the no-embedded + no-root case.
 ///
@@ -518,7 +549,11 @@ pub(super) fn resolve_otp_source(
     args: &DaemonArgs,
     bundle: &dreamvm_code_server::RuntimeBundle,
 ) -> Result<OtpSource, DaemonError> {
-    resolve_otp_source_opt(args.otp_root.as_deref(), bundle)
+    let explicit = args.otp_root.as_deref().or_else(|| {
+        extract_root_from_args(args)
+            .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
+    });
+    resolve_otp_source_opt(explicit, bundle)
 }
 
 /// [`resolve_otp_source`] over a bare `--otp-root` value rather than the whole

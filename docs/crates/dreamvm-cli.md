@@ -746,10 +746,16 @@ available without accidentally exposing the host's programs or user-level
 package caches.
 
 Before BEAM execution, CLI startup retains the selected OTP installation root
-with the original init script metadata. `code:root_dir/0`, `code:lib_dir/0`,
-and the init root argument keep that identity when code paths change. An
-embedded installation still names a virtual archive; this does not provide
-the physical runtime tree needed by `include_erts`.
+with the original init script metadata. Explicit `-root <dir>` command-line flags
+(passed via `--otp-root`, or `-root` in `erl_flags`, `loaded_vm_args`, or
+`init_args`) take precedence over `DREAM_OTP_ROOT` (and `DREAM_ROOT`), matching
+stock `erl -root <dir>` semantics. `code:root_dir/0`, `code:lib_dir/0`, and the
+init root argument keep that identity when code paths change. When an embedded OTP
+archive is selected, it materializes to disk into a deterministic, process-cached
+directory (`$TEMP/dreamvm-otp-<prefix>` with a `.complete` marker file).
+`code:root_dir/0` reports this physical directory containing `lib/` and `releases/`,
+providing a genuine on-disk installation tree for `file:list_dir/1`,
+`file:read_file_info/1`, and `mix release` with `include_erts`.
 
 Custom-user selection follows `user_sup`'s ordered shell-control flags. Once
 the original kernel supervisor has completed startup, its `user_sup` owns the
