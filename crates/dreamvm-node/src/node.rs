@@ -698,6 +698,9 @@ pub struct DreamNode {
     /// (`Scheduler::native_callback_handle`). The default `erl_epmd` path and the
     /// `ERL_DIST_PORT` bypass never consult it.
     native_callback: Option<NativeCallbackHandle>,
+    /// Optional context for executing custom epmd_module callbacks inside the
+    /// admitting caller process (e.g. `net_kernel`).
+    caller_apply: Option<Arc<dyn dreamvm_bif_erlang::lifecycle::NetKernelCallerApply>>,
 
     /// The final collision-free creation selected after a custom
     /// `epmd_module`'s `register_node/3` proposed this incarnation's starting
@@ -1173,6 +1176,7 @@ impl DreamNode {
             erl_dist_port: None,
             epmd_module: None,
             native_callback: None,
+            caller_apply: None,
             epmd_module_creation: None,
             listen_addr: None,
             peer_creations: HashMap::new(),
@@ -1767,6 +1771,16 @@ impl DreamNode {
         self
     }
 
+    /// Set the optional context for executing custom epmd_module callbacks
+    /// inside the admitting caller process (e.g. `net_kernel`).
+    pub fn with_caller_apply(
+        mut self,
+        caller_apply: Option<Arc<dyn dreamvm_bif_erlang::lifecycle::NetKernelCallerApply>>,
+    ) -> Self {
+        self.caller_apply = caller_apply;
+        self
+    }
+
     /// Attach a supervised `pg` host to the node's peer lifecycle.
     ///
     /// After this, every peer that joins the pool fires `peer_connected` on the
@@ -1988,7 +2002,8 @@ impl DreamNode {
     /// here; this only surfaces the "could not dispatch at all" case (arg
     /// conversion, scheduler gone).
     async fn apply_epmd_callback(
-        handle: &NativeCallbackHandle,
+        handle: Option<&NativeCallbackHandle>,
+        caller_apply: Option<&Arc<dyn dreamvm_bif_erlang::lifecycle::NetKernelCallerApply>>,
         module: &str,
         callback: &'static str,
         function: &str,
@@ -2008,14 +2023,30 @@ impl DreamNode {
                 reason: format!("invalid function name: {e}"),
             }
         })?;
-        handle
-            .apply(module_atom, function_atom, args)
-            .await
-            .map_err(|e| NodeCoordError::EpmdModuleCallbackFailed {
+        if let Some(caller) = caller_apply {
+            caller
+                .apply_in_caller(module_atom, function_atom, args)
+                .await
+                .map_err(|reason| NodeCoordError::EpmdModuleCallbackFailed {
+                    module: module.to_owned(),
+                    callback,
+                    reason,
+                })
+        } else if let Some(handle) = handle {
+            handle
+                .apply(module_atom, function_atom, args)
+                .await
+                .map_err(|e| NodeCoordError::EpmdModuleCallbackFailed {
+                    module: module.to_owned(),
+                    callback,
+                    reason: e.to_string(),
+                })
+        } else {
+            Err(NodeCoordError::CustomEpmdModuleUnsupported {
                 module: module.to_owned(),
                 callback,
-                reason: e.to_string(),
             })
+        }
     }
 
     /// The custom-`epmd_module` listen path: apply the module's BEAM callbacks to
@@ -2026,7 +2057,9 @@ impl DreamNode {
     /// bind, then `register_node/3` (REQUIRED) for the creation.
     ///
     /// The caller must supply a [`NativeCallbackHandle`]
-    /// ([`with_native_callback_handle`](Self::with_native_callback_handle)); the
+    /// ([`with_native_callback_handle`](Self::with_native_callback_handle)) or
+    /// a [`dreamvm_bif_erlang::lifecycle::NetKernelCallerApply`]
+    /// ([`with_caller_apply`](Self::with_caller_apply)); the
     /// daemon threads one at boot. This runs to completion only while something
     /// drives the scheduler (the applied MFAs are real BEAM processes); the
     /// daemon pumps the scheduler around this call.
@@ -2036,33 +2069,46 @@ impl DreamNode {
         incarnation: VmIdentityIncarnationToken,
     ) -> Result<u16, NodeCoordError> {
         let module = self.effective_epmd_module().to_owned();
-        let handle = self.native_callback.clone().ok_or_else(|| {
-            NodeCoordError::CustomEpmdModuleUnsupported {
+        let handle = self.native_callback.as_ref();
+        let caller_apply = self.caller_apply.take();
+        if handle.is_none() && caller_apply.is_none() {
+            return Err(NodeCoordError::CustomEpmdModuleUnsupported {
                 module: module.clone(),
                 callback: "register_node/3",
-            }
-        })?;
+            });
+        }
         let name = self.local_name.name().to_owned();
         let host = self.local_name.host().to_owned();
 
         // 1. start_link/0: the module is OTP's `net_sup` child
         //    (`erl_distribution.erl` `#{start => {EpmdMod, start_link, []}}`).
         //    Accept `{ok, _Pid}` | `ignore` | `{error, {already_started, _}}`.
-        let started =
-            Self::apply_epmd_callback(&handle, &module, "start_link/0", "start_link", Vec::new())
-                .await?;
-        if let StartLinkOutcome::Failed(reason) = epmd_dispatch::decode_start_link(&started) {
-            return Err(NodeCoordError::EpmdModuleCallbackFailed {
-                module,
-                callback: "start_link/0",
-                reason,
-            });
+        //    When caller_apply is present (on-demand distribution), net_sup has
+        //    already supervised start_link/0 before admitting the native child.
+        if caller_apply.is_none() {
+            let started = Self::apply_epmd_callback(
+                handle,
+                caller_apply.as_ref(),
+                &module,
+                "start_link/0",
+                "start_link",
+                Vec::new(),
+            )
+            .await?;
+            if let StartLinkOutcome::Failed(reason) = epmd_dispatch::decode_start_link(&started) {
+                return Err(NodeCoordError::EpmdModuleCallbackFailed {
+                    module,
+                    callback: "start_link/0",
+                    reason,
+                });
+            }
         }
 
         // 2. listen_port_please/2 (OPTIONAL): a fixed port, or ephemeral (`{ok,
         //    0}` / callback missing -> the erl_epmd default).
         let lpp = Self::apply_epmd_callback(
-            &handle,
+            handle,
+            caller_apply.as_ref(),
             &module,
             "listen_port_please/2",
             "listen_port_please",
@@ -2116,7 +2162,8 @@ impl DreamNode {
         //    non-conforming result aborts the listen (OTP's `maybe` chain does
         //    the same).
         let reg = Self::apply_epmd_callback(
-            &handle,
+            handle,
+            caller_apply.as_ref(),
             &module,
             "register_node/3",
             "register_node",
@@ -2167,7 +2214,8 @@ impl DreamNode {
 
         // address_please/3 (OPTIONAL): Ip, or the optimised {Ip, Port}.
         let ap = Self::apply_epmd_callback(
-            &handle,
+            Some(&handle),
+            None,
             &module,
             "address_please/3",
             "address_please",
@@ -2238,7 +2286,8 @@ impl DreamNode {
         ip: IpAddr,
     ) -> Result<u16, NodeCoordError> {
         let pp = Self::apply_epmd_callback(
-            handle,
+            Some(handle),
+            None,
             module,
             "port_please/2",
             "port_please",

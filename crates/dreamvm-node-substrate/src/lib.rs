@@ -118,7 +118,7 @@ mod process_apply;
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
 pub use process_apply::{
-    ProcessApplyAck, ProcessApplyArguments, ProcessApplyRequest, ProcessApplyResult,
+    EtfArgsEncode, ProcessApplyAck, ProcessApplyArguments, ProcessApplyRequest, ProcessApplyResult,
     ProcessApplyTarget,
 };
 mod query;

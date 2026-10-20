@@ -1305,8 +1305,9 @@ atom cookie through the existing callback path. Non-atoms fail the handshake
 with a typed error. An absent managed process selects `nocookie`; unmanaged
 native hosts retain their separate original cookie capability.
 
-Custom registrar callbacks require their own original-caller qualification;
-supervising `start_link/0` alone does not qualify `register_node/3` execution.
+Custom registrar callbacks preserve OTP process identity: `start_link/0` runs
+supervised under `net_sup`, while `register_node/3` executes in the native `net_kernel`
+child via caller apply.
 
 BEAM-triggered compiled Rust child registration uses the VM-installed
 `SelectedNativeChildFactories` capability. `CompiledNativeChildRegistration`

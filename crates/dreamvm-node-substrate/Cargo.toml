@@ -40,6 +40,7 @@ erly-node-substrate = { workspace = true }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 thiserror           = { workspace = true }
+num-bigint          = { workspace = true }
 # Native callback results use `tokio::sync::oneshot`. Keeping the handle here
 # lets same-layer BIF crates use it without depending on the scheduler.
 tokio               = { workspace = true }

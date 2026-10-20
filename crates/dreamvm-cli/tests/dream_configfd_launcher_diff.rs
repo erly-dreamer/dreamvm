@@ -503,7 +503,7 @@ fn on_demand_native_child_preserves_original_traced_start_admission() {
 }
 
 #[test]
-fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallback() {
+fn on_demand_custom_registrar_matches_otp_reference() {
     let otp = otp_erl().expect("pinned OTP registrar oracle");
     let directory = support::tempdir("on-demand-registrar");
     std::fs::write(
@@ -524,25 +524,14 @@ fn on_demand_custom_registrar_keeps_supervisor_identity_and_refuses_native_fallb
         "M=monitor(process,R),ok=net_kernel:stop(), ",
         "receive {'DOWN',M,process,R,shutdown} -> ok end, ",
     );
-    let native = concat!(
-        "{error,{{shutdown,{failed_to_start_child,net_kernel,{'EXIT',nodistribution}}},_}}",
-        "=net_kernel:start([kernel_custom_probe,shortnames]), ",
-        "receive {registrar_start,S,R} -> true=is_pid(S),true=is_pid(R), ",
-        "false=is_process_alive(S),false=is_process_alive(R) end, ",
-        "undefined=whereis(net_sup),undefined=whereis(net_kernel), ",
-        "receive {registrar_register,_} -> error(silent_custom_fallback) after 0 -> ok end, ",
-    );
     let end = concat!(
         "false=is_alive(),Me=self(),Me=get(registrar_original), ",
         "receive registrar_unread -> ok end, ",
         "receive {registrar_start,_,_} -> error(duplicate_registrar_start) after 0 -> ok end, ",
         "io:format(\"REGISTRAR_OWNER_BOUNDARY~n\"),halt()."
     );
-    for (binary, prefix, body) in [
-        (otp, &[][..], reference),
-        (support::dream_bin(), &["erl"][..], native),
-    ] {
-        let expression = format!("{common}{body}{end}");
+    for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
+        let expression = format!("{common}{reference}{end}");
         let output = Command::new("timeout")
             .args(["--signal=KILL", "20s"])
             .arg(&binary)

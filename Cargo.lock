@@ -2241,6 +2241,7 @@ dependencies = [
  "erly-node-substrate",
  "erly-node-substrate-conformance",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
  "tokio",
 ]

@@ -235,6 +235,75 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     }
 }
 
+struct NetKernelMailboxCallerApply {
+    mailbox: Arc<crate::process_tier::NativeMailbox>,
+    host_effects: crate::RuntimeHostEffects,
+    pid: DreamPid,
+}
+
+impl dreamvm_bif_erlang::lifecycle::NetKernelCallerApply for NetKernelMailboxCallerApply {
+    fn apply_in_caller(
+        &self,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<erly_etf::Term, String>> + Send>>
+    {
+        let arity = args.len();
+        let mailbox = Arc::clone(&self.mailbox);
+        let host_effects = self.host_effects.clone();
+        let pid = self.pid.clone();
+        Box::pin(async move {
+            let arguments = dreamvm_node_substrate::ProcessApplyArguments::Encoded {
+                arity,
+                source: dreamvm_nif::SelectedEncodeSource::from_owned(
+                    dreamvm_node_substrate::EtfArgsEncode(args),
+                ),
+            };
+            let result = mailbox
+                .apply(
+                    &host_effects,
+                    &pid,
+                    dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+                    arguments,
+                    true,
+                )
+                .await;
+            match result {
+                Ok(term) => dreamvm_etf::owned_to_etf(term).map_err(|e| e.to_string()),
+                Err(dreamvm_messaging::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                }) => {
+                    crate::process_tier::retire_native_home_value(stacktrace);
+                    let reason_etf =
+                        dreamvm_etf::owned_to_etf(reason).map_err(|e| e.to_string())?;
+                    if class.as_str() == "throw" {
+                        Ok(reason_etf)
+                    } else {
+                        Ok(erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::Atom(Atom::known("EXIT")),
+                            reason_etf,
+                        ]))
+                    }
+                }
+                Err(dreamvm_messaging::ProcessApplyError::Unavailable) => {
+                    Ok(erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(Atom::known("EXIT")),
+                        erly_etf::Term::Atom(Atom::known("undef")),
+                    ]))
+                }
+                Err(error) => {
+                    let message = format!("{error:?}");
+                    crate::process_tier::retire_native_home_value(error);
+                    Err(message)
+                }
+            }
+        })
+    }
+}
+
 /// Original capabilities needed by the built-in distribution child factory.
 /// No whole-VM Arc is retained by VM-owned factory storage.
 #[derive(Clone)]
@@ -354,6 +423,13 @@ impl NetKernelChildFactory {
             lifecycle.begin_stop();
         }
         let effects = authority.resident_effects();
+        let host_effects = crate::RuntimeHostEffects::resident(effects.clone());
+        let caller_apply: Option<Arc<dyn dreamvm_bif_erlang::lifecycle::NetKernelCallerApply>> =
+            Some(Arc::new(NetKernelMailboxCallerApply {
+                mailbox: Arc::clone(inbound.mailbox()),
+                host_effects: host_effects.clone(),
+                pid: effects.pid().clone(),
+            }));
         // Count only the producer segment. It relinquishes this credit before
         // joining auxiliary tasks or awaiting transport-stop completion.
         let producer = lifecycle.begin_task();
@@ -368,6 +444,7 @@ impl NetKernelChildFactory {
                 effects.pid().clone(),
                 effects.generation(),
                 lifecycle.clone(),
+                caller_apply,
             )
         } else {
             None

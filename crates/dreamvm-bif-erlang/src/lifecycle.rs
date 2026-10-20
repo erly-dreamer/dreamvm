@@ -1127,6 +1127,18 @@ impl Default for NetKernelStartOpts {
     }
 }
 
+/// Context for executing application operations inside the admitting caller
+/// process (e.g. `net_kernel`).
+pub trait NetKernelCallerApply: Send + Sync {
+    /// Execute one MFA application within the admitting caller's process context.
+    fn apply_in_caller(
+        &self,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<erly_etf::Term>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<erly_etf::Term, String>> + Send>>;
+}
+
 /// Transport acquisition requested by an already-admitted `net_kernel` child.
 ///
 /// The actual OTP wrappers and supervisors own validation and the public
@@ -1151,6 +1163,8 @@ pub struct NetKernelStartReq {
     /// or refusal. The loaded supervisor owns the separate public start reply
     /// and its structured failure graph.
     pub reply: tokio::sync::oneshot::Sender<Result<Pid, NetKernelStartError>>,
+    /// Optional context for executing callbacks inside the admitting child process.
+    pub caller_apply: Option<std::sync::Arc<dyn NetKernelCallerApply>>,
 }
 
 /// Apply the `dist_listen` / `hidden` options of one `net_kernel:start/1,2`
@@ -1256,6 +1270,7 @@ impl Default for NetKernelStartQueue {
 
 /// Submit transport initialization for the original supervised native child.
 /// The lifecycle and generation remain attached through readiness or refusal.
+#[allow(clippy::too_many_arguments)]
 pub fn request_net_kernel_child_start(
     queue: &NetKernelStartQueue,
     name: &str,
@@ -1264,6 +1279,7 @@ pub fn request_net_kernel_child_start(
     child: Pid,
     generation: dreamvm_process::DirectoryGeneration,
     lifecycle: dreamvm_resources::net_kernel_lifecycle::NetKernelHostLifecycle,
+    caller_apply: Option<std::sync::Arc<dyn NetKernelCallerApply>>,
 ) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, NetKernelStartError>>> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
     let request = NetKernelStartReq {
@@ -1274,6 +1290,7 @@ pub fn request_net_kernel_child_start(
         generation,
         lifecycle,
         reply,
+        caller_apply,
     };
     let mut pending = queue.requests.lock().ok()?;
     let pending = pending.as_mut()?;

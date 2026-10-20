@@ -339,9 +339,8 @@ pub(super) async fn bring_up_on_demand_dist(
     // `erl -no_epmd` deliberately omits OTP's EPMD client. The launcher
     // accepts that mode while the VM remains unnamed, but a later
     // `net_kernel:start` must not quietly activate DREAM's EPMD-backed native
-    // transport. An alternative carrier can replace this refusal when DREAM
-    // has one; until then `nodistribution` is the public failure atom.
-    if scheduler.init_args().get("no_epmd").is_some() || req.registrar.as_str() != "erl_epmd" {
+    // transport. Custom registrars provide their own discovery and transport.
+    if scheduler.init_args().get("no_epmd").is_some() && req.registrar.as_str() == "erl_epmd" {
         return Err("nodistribution".to_owned());
     }
 
@@ -379,16 +378,23 @@ pub(super) async fn bring_up_on_demand_dist(
     // cbeam_peer differential uses to isolate a private epmd). Embed our own
     // (Auto: reuse an external epmd if one already answers, else bind
     // in-process) so the bring-up is self-contained -- the same posture the
-    // daemon uses.
+    // daemon uses. A custom registrar owns discovery and skips EPMD daemon
+    // acquisition.
     let epmd_port: u16 = std::env::var("ERL_EPMD_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4369);
     let configured_epmd_addr = SocketAddr::from(([127, 0, 0, 1], epmd_port));
-    let epmd = acquire_epmd(EpmdMode::Auto, configured_epmd_addr)
-        .await
-        .map_err(|e| format!("epmd bring-up failed: {e:?}"))?;
-    let epmd_addr = epmd.address();
+    let is_custom_registrar = req.registrar.as_str() != "erl_epmd";
+    let (epmd, epmd_addr) = if is_custom_registrar {
+        (None, configured_epmd_addr)
+    } else {
+        let epmd = acquire_epmd(EpmdMode::Auto, configured_epmd_addr)
+            .await
+            .map_err(|e| format!("epmd bring-up failed: {e:?}"))?;
+        let addr = epmd.address();
+        (Some(epmd), addr)
+    };
 
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(&node_name).map_err(|e| format!("invalid node configuration: {e}"))?,
@@ -399,6 +405,7 @@ pub(super) async fn bring_up_on_demand_dist(
         scheduler.port_id_generator(),
     )
     .map_err(|e| format!("invalid node configuration: {e}"))?
+    .with_native_callback_handle(scheduler.native_callback_handle())
     .with_io_accounting(scheduler.io_accounting())
     .with_visibility(true)
     // Honour the resolved `+zdbbl` limit on the on-demand distribution
@@ -420,16 +427,29 @@ pub(super) async fn bring_up_on_demand_dist(
         ),
     ));
 
+    if is_custom_registrar {
+        node = node
+            .with_epmd_module(Some(req.registrar.as_str()))
+            .with_caller_apply(req.caller_apply.clone());
+    }
+
     // Listener and EPMD acquisition happen before any scheduler-visible
     // identity or `net_kernel` registration. A bind failure therefore leaves
     // the VM dormant.
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-    node.listen(listen_addr)
-        .await
-        .map_err(|e| format!("dist listen failed: {e}"))?;
+    let listen_result = if node.uses_custom_epmd_module() {
+        pump_scheduler_until_tracked(scheduler, &mut None, node.listen(listen_addr))
+            .await
+            .map_err(|code| {
+                format!("scheduler stopped (exit code {code}) while dist listen was pending")
+            })?
+    } else {
+        node.listen(listen_addr).await
+    };
+    listen_result.map_err(|e| format!("dist listen failed: {e}"))?;
 
     let creation = node.node_creation();
-    let mut runtime = DistributionRuntime::new(node, Some(epmd));
+    let mut runtime = DistributionRuntime::new(node, epmd);
     if dynamic_dist.is_some()
         && let Err(error) = runtime.bind_dynamic_workers(scheduler)
     {

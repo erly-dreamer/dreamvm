@@ -1966,6 +1966,7 @@ async fn canceled_configured_child_cannot_publish_the_listener() {
         child,
         effects.generation(),
         lifecycle.clone(),
+        None,
     )
     .unwrap();
     lifecycle.begin_stop();
@@ -2022,6 +2023,7 @@ async fn rejected_on_demand_start_keeps_preexisting_handles_dormant() {
         child: child.pid().clone(),
         lifecycle: Default::default(),
         reply,
+        caller_apply: None,
     };
 
     let error = match bring_up_on_demand_dist(&mut scheduler, &request, None).await {

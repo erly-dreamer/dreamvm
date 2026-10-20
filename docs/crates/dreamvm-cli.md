@@ -575,9 +575,9 @@ The node name and creation enter the shared VM identity domain as one atomic
 snapshot. Publication and worker activation keep the same existing fatal
 failure boundary once a live identity has become visible. The child checks its
 original cancellation and generation before transport acquisition and never
-publishes ready after cancellation. Custom registrar transport callbacks
-remain an explicit capability refusal rather than default-carrier fallback;
-supervised registrar `start_link/0` alone does not establish callback identity.
+publishes ready after cancellation. Custom registrar transport callbacks run under their pinned OTP identities:
+`start_link/0` is supervised by `net_sup`, while `listen_port_please/2` and
+`register_node/3` run under the admitted native `net_kernel` child mailbox context.
 
 An unnamed multi-scheduler VM creates dormant distribution endpoints during
 assembly. They own no peer, listener, or EPMD resources until
@@ -914,9 +914,8 @@ On-demand startup uses the original `erl_distribution` and supervisor
 bytecode to consume current `kernel.epmd_module` and retain its structured
 startup result. Default transport acquisition belongs to their original
 native child. The real registrar fixture pins `start_link/0` in `net_sup`
-and `register_node/3` in `net_kernel`; the native on-demand custom path
-explicitly refuses transport rather than using an isolated apply caller or
-silently selecting the default registrar.
+and `register_node/3` in `net_kernel`; on-demand custom startup runs under
+those exact identities and matches the pinned OTP reference.
 
 Cookie resolution retains an explicit empty argument through named and
 on-demand startup. Only an unseeded VM default falls back to the cookie file.
