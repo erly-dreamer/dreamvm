@@ -28,3 +28,12 @@ fn resident_ops_remains_thread_bound() {
     let _ = <dreamvm_process::ResidentOps<'static> as AmbiguousIfSend<_>>::marker;
     let _ = <dreamvm_process::ResidentOps<'static> as AmbiguousIfSync<_>>::marker;
 }
+
+#[test]
+fn resident_generation_requires_unique_published_custody() {
+    let tests = trybuild::TestCases::new();
+    tests.compile_fail("tests/ui/resident_ops/generation_claim_cannot_clone.rs");
+    tests.compile_fail("tests/ui/resident_ops/generation_claim_cannot_be_forged.rs");
+    tests.compile_fail("tests/ui/resident_ops/directory_close_requires_generation_claim.rs");
+    tests.compile_fail("tests/ui/resident_ops/runtime_publication_requires_claim_transfer.rs");
+}

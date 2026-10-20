@@ -15434,6 +15434,143 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    #[test]
+    fn generation_claim_model_conserves_birth_activation_recovery_and_close() {
+        for seed in 1..=16_u64 {
+            let mut random = seed;
+            let mut fixture = Fixture::with_limit(1);
+            let directory = fixture.table.pid_directory_handle();
+            let control =
+                Arc::new(dreamvm_resources::trace_lifecycle::TraceLifecycleControl::new(1));
+            let _owners = control.try_set_owners(1).expect("one physical model owner");
+            directory.bind_trace_lifecycle(&control);
+            let mut prior: Option<ResidentAddress> = None;
+            for _step in 0..16 {
+                let reserved = ProcessState::reserve_child_process(
+                    &mut fixture.table,
+                    SpawnOpts::default(),
+                    fixture.store.home(),
+                )
+                .expect("birth reuses the released process admission");
+                let (candidate, mut publication) = reserved.into_runtime_admission().unwrap();
+                let pid = candidate.pid().clone();
+                let seat = fixture
+                    .store
+                    .prepare_runtime_seat(
+                        candidate,
+                        &publication,
+                        ResidentExecution::PendingSpawn(
+                            PreparedPendingPlanStorage::try_new()
+                                .unwrap()
+                                .install(PendingPlan::Beam(test_spawn_intent(), None)),
+                        ),
+                        InitialMembership::Parked,
+                    )
+                    .expect("one private pending body is admitted");
+                let resident = seat.install();
+                assert!(
+                    !publication.try_publish_if_with_claim(&mut || false, &mut |_| panic!(
+                        "a refused birth transfers no generation claim"
+                    ),)
+                );
+                assert!(directory.directory_generation(&pid).is_none());
+                assert!(resident.try_publish(&mut publication));
+                drop(publication);
+                fixture.store.audit_directory_mirror();
+                let address = fixture.store.observe(&pid).unwrap().unwrap();
+                if let Some(old) = prior {
+                    assert_eq!(address.slot, old.slot);
+                    assert_ne!(address.slot_generation, old.slot_generation);
+                    assert_ne!(address.resident, old.resident);
+                    assert!(matches!(
+                        fixture.store.lease(old),
+                        Err(ResidentSeatError::StaleDirectory)
+                    ));
+                }
+                let mut lease = fixture.store.lease(address).unwrap();
+                let activation = directory
+                    .prepare_pending_spawn_activation(
+                        lease
+                            .process_mut()
+                            .generation_claim_mut()
+                            .expect("the pending body owns its claim"),
+                        &pid,
+                        address.directory,
+                    )
+                    .expect("the original generation activates once");
+                activation.publish();
+                // This model exercises custody, not bytecode. Complete the same
+                // pending-to-active body transition with a taskless execution owner.
+                lease.body_mut().execution = ResidentExecution::Active(ActiveExecution::Taskless);
+                lease.process_mut().status = ProcessStatus::Runnable;
+                lease.finish_parked();
+                fixture.store.audit_directory_mirror();
+                assert!(
+                    directory
+                        .prepare_pending_spawn_activation(
+                            fixture.store.arena[address.slot.index()]
+                                .body
+                                .as_mut()
+                                .unwrap()
+                                .process
+                                .generation_claim_mut()
+                                .unwrap(),
+                            &pid,
+                            address.directory,
+                        )
+                        .is_err(),
+                    "activation cannot be repeated"
+                );
+                fixture.store.audit_directory_mirror();
+
+                if next_random(&mut random) % 2 == 0 {
+                    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut lease = fixture.store.lease(address).unwrap();
+                        lease.with_exact_resident(|_, _| panic!("model projection unwind"));
+                    }));
+                    assert!(unwind.is_err());
+                    fixture.store.audit_directory_mirror();
+                    fixture.store.recover(address).unwrap().finish_parked();
+                } else {
+                    let mut lease = fixture.store.lease(address).unwrap();
+                    lease
+                        .with_exact_resident(|resident, _| assert_eq!(resident.process().pid, pid));
+                    lease.finish_parked();
+                }
+                fixture.store.audit_directory_mirror();
+
+                let blocked = control
+                    .try_reserve()
+                    .unwrap_or_else(|_| panic!("close exclusion"));
+                let lease = fixture.store.lease(address).unwrap();
+                let lease = match lease.begin_close() {
+                    Ok(_) => panic!("the excluded close cannot consume its claim"),
+                    Err(lease) => lease,
+                };
+                lease.finish_parked();
+                fixture.store.audit_directory_mirror();
+                drop(blocked);
+                let mut lease = fixture.store.lease(address).unwrap();
+                if next_random(&mut random) % 2 == 0 {
+                    let close = match lease.begin_close() {
+                        Ok(close) => close,
+                        Err(_) => panic!("an admitted close consumes the surviving claim"),
+                    };
+                    close.finish();
+                } else {
+                    let claim = lease.process_mut().take_generation_claim().unwrap();
+                    let closing = directory.claim_resident_close_for_vm_halt(claim, &pid);
+                    lease.begin_close_with_claim(closing).finish();
+                }
+                fixture.store.audit_directory_mirror();
+                assert!(directory.directory_generation(&pid).is_none());
+                assert_eq!(fixture.store.stopped_len(), 0);
+                prior = Some(address);
+            }
+        }
+    }
+
     #[cfg(feature = "test-observability")]
     #[test]
     fn refused_close_restores_the_generation_claim_for_exact_retry() {
