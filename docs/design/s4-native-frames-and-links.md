@@ -133,7 +133,132 @@ every assumption.
 
 ## 2. Design
 
-### 2.1 Frames: one process-owned native stack segment, materialized on demand
+### 2.1 Next frame consumer: retain the current integer bank across real yields
+
+The next complete cut keeps the current `ExecutionWordIntegerAbi20` product
+and its admitted operations and bounded parent capacity. Its X, current Y and
+parent banks become process-owned storage that survives a real budget yield.
+GC visits that storage directly. Before ordinary bytecode, an interpreted
+callee, deopt or a frame observer runs, the owner materializes the entire
+native extent through the existing interpreter publication path. This cut
+needs neither mixed native/interpreter extents nor a new ABI, helper, link
+cell, stack-growth policy or code-lifetime authority.
+
+**The values are not restricted to Small.** In scalar mode, publication tags
+scalar machine values as canonical Small words. In tagged mode, the same
+stores preserve canonical execution words, including descriptor-backed terms.
+The current `rec_hold:hold/2` fixture retains its opaque second argument in
+every recursive parent's Y0. The native service test
+`real_scheduler_opaque_parent_survives_yield_and_major_gc` supplies a tuple
+containing another tuple and a binary, forces a major collection after an
+actual native yield and before native resume, and checks the returned value.
+Today the interpreter frames supply those roots. Retaining the native bank
+therefore replaces an existing root producer and consumer.
+
+**Physical owner and live extents.** Keep the bank with the existing
+`ProcessImpl::native_local_call` state. Allocate it lazily for an admitted
+invocation. Use `ExecutionWord` cells for the fixed current X/Y banks and a
+contiguous parent bank with the existing two-word layout: a term-bearing Y0
+followed by a `u64` return coordinate. A `repr(C)` typed parent keeps those
+fields at the existing offsets. Size and alignment checks qualify the layout
+against the emitted stores. Return coordinates and the four metadata words
+are scalar data, never roots.
+
+At a generated exit, qualify the exact sealed site, current frame extent,
+initialized/live register inventory and active parent prefix before making
+the bank available to GC. Typed storage alone does not establish term
+validity. An uninitialized active Y cell is NonValue and is absent from the
+term inventory; inactive parents and dead register cells are absent too.
+Parent coordinates remain independent of heap relocation. Keep one extent
+and source/debit authority with the bank, rather than another copy of the
+existing `NativeLocalCallState` fields.
+
+**Safe lending.** The current `NativeLocalCallReader` holds
+`&ProcessImpl`. That reference cannot coexist with generated writes into a
+bank newly stored inside the same process. Split the actual process fields:
+lend the bank mutably beside a reader borrowing only its immutable projection
+inputs, including the BIF table, code epoch, admission gates, trace state and
+semantic identity. No shared whole-process reader remains live during the
+machine call. End the reader, term read scope and entry inputs before quiet
+accounting or any process-wide access, then reconstruct the next invocation's
+pointers from a fresh mutable bank loan. Keep the existing audited machine
+entry seam; add no unsafe block to bypass this split.
+
+The entry adapter may obtain raw pointers to the typed bank with safe pointer
+casts while retaining its exclusive loan. Rust validation must use typed
+field access. In particular, the current parent verifier's `&[u64]` input
+does not justify fabricating such a slice over typed records. Adapt its
+coordinate/action access to the actual records or a narrow coordinate
+iterator. Delete the raw/decoded parent mirror instead of preserving a second
+term-bearing bank for that verifier.
+
+**Root and stack consumers.** Extend `gc_root_authorities`,
+`visit_execution_roots_mut` and `execution_root_counts` together. Visit exactly
+the live typed X/Y cells and active parents, alongside the interpreted prefix
+and the existing saved-register and catch roots. Retire only canonical cells
+whose authority moved to the bank. Preserve the Y retention ceilings of
+surviving return and catch records; truncating to `base_y` can discard a
+debugger's saved X bank above that boundary.
+
+At freeze, update the process's logical source and stack summary. The logical
+stack cost includes parent continuation words as well as Y words, using the
+same count as materialized frames. `stack_size`, memory reporting, GC sizing
+and `max_heap_size` must not treat native capacity as live BEAM stack usage or
+omit continuation words. On schedule-in, patch the new budget into the bank
+without replaying its paid instruction or changing its original observed code
+epoch. A collection rewrites the authoritative term cells; resume uses those
+cells directly, with no canonical reload.
+
+**One-way materialization and retirement.** Retain the current preadmission
+of interpreter X/Y/return-frame capacity so fallback needs no fresh
+allocation. Before any ordinary instruction, exception unwinding, debugger or
+frame-formatting consumer, materialize the whole native extent once, with its
+exact source, owner and paid debit. The interpreted prefix remains in its
+current format, so catch depths and return-frame indexes do not change.
+Include message-trace dumps and saved-context capture, not only
+`process_info` frame items. Scalar observations and GC use the bank directly.
+An unpublishable sole native authority is an implementation invariant failure;
+it cannot become a catchable `system_limit` followed by stale bytecode.
+
+Keep the existing Task continuation's exact `CodeBindingLease`. It already
+owns the artifact, reconstruction packet and generation through suspension,
+external-call return and cancellation. The process-owned bank contains data,
+not another binding lease. The current product's parents all belong to the
+same admitted binding, so purge can inspect that exact owner and the ordinary
+prefix without decoding a second frame format. Preserve the existing purge
+charges and generation check. Materialization, exit and hibernation invalidate
+the bank's execution state; retire the original executable control through the
+existing Task retirement boundary, outside the heap and resident guards.
+External calls still materialize and use the existing parked-caller bridge.
+
+**Deletion and acceptance.** Delete full parent publication on a real budget
+yield and the matching normal-resume `loan.frame`/`loan.parent` collection,
+encoding and reconstruction. Fresh admission and intentional materialization
+remain boundaries. A real budget yield/resume, including an intervening GC,
+must publish and recollect zero parent frames. This does not claim the later
+linked-call or mixed-extent laws.
+
+The opaque-term fixture must demonstrate relocation and rewriting of the
+frozen native slots before either materialization or native resume. Cover
+major collection, the existing minor-collection path,
+active-prefix/root-count agreement, capacity deopt, and shared compound
+children. S5's later preserving minor collector must consume the same native
+roots; implementing that collector is not a prerequisite for this cut. Also
+compare deep frame observations, catches below native recursion, external
+returns, trace and
+code-generation changes against the interpreter and pinned OTP. Assert exact
+reductions and logical stack/resource accounting across forced real yields.
+Failure to provide the disjoint lender, complete root inventory,
+allocation-free materialization or original binding lifetime stops this cut.
+
+### 2.1.1 Later mixed extents and cross-binding calls
+
+The remainder of this subsection describes the later whole-S4 design, not
+extra machinery required by the bounded cut above. A `NativeRun` marker,
+cross-binding links and borrowed-binding retirement need their own complete
+producer and consumer cut. In particular, `CodeBindingLease` is currently
+private to the native service: the link-list sketch does not authorize moving
+it into the interpreter or duplicating the Task's existing lease.
 
 **Decision.** Native frames are records in a process-owned `NativeStack`
 segment, in OTP stack order. Each record is `[header, Y0 .. Yn-1]`. The header
@@ -525,15 +650,19 @@ keeps rejecting undefined symbols and foreign relocations.
 | --- | --- | --- | --- |
 | N1 | One slot runs per scheduler thread under one exclusive lease; generated code runs only inside it. | `RunLease` holds `&'store mut ResidentStore` and is `!Send` (S1 I1). Term-control entry already runs in-slot (`run_loop/mod.rs:1096-1150`). | Yes; S4 makes in-slot the only entry. |
 | N2 | No machine frame, register value or borrow survives an exit from generated code. | Every exit unwinds to the entry adapter; the segment holds words and coordinates only. | Yes, by publication; S4 keeps it with process-owned records. |
-| N3 | At every collecting helper and every slot boundary, every live term of a native frame is a root: segment Y words (all initialized at `allocate`, NonValue until written) and the descriptor's live X words in the process X bank. | `gc_root_authorities` destructures every `ProcessImpl` field (`lib.rs:6012`), so the new segment field cannot be skipped silently. | Single-frame only (ADR 0053); S4 extends to the segment. |
+| N3 | At every collection boundary, every live native term is a writable root selected by the exact site inventory and active parent prefix. Uninitialized NonValue Y cells, inactive records and scalar metadata are not roots. | `gc_root_authorities`, the root visitor and its counts must agree on the bank's qualified extent (2.1). | Publication supplies interpreter roots today; the bounded cut supplies native roots directly. |
 | N4 | A link target is reached only while its view is `Open` or `Closing` and the caller's scheduler has not passed the barrier that retires it. | Retirement waits for every scheduler's slot generation and zero leases (2.3). | Needs the barrier and pinning. |
 | N5 | Helpers run under the slot's S2 segment and never retain a view, open a second segment, or enter a future, trap, resource or exit record. | Take-once scope cell; `TermRef` borrows the segment (S2 4.3). | Needs S2 commit 2. |
 | N6 | Capability presence is decided per VM. | `BifTable::with_capabilities` and stable `BifRef` indices (`crates/dreamvm-bif-erlang/src/dispatch.rs:539`, ADR 0036). | Yes. |
-| N7 | Each stack extent has one authority: interpreter frames, or segment records owned by one marker. Materialization moves authority one way. | Marker pop asserts the segment's top run. | New. |
+| N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The bounded cut has one native top extent (2.1); later mixed extents require marker ownership (2.1.1). | New. |
 | N8 | In-slot continuation and a real switch perform identical accounting. | One extracted function, two callers (2.2). | New; L9 checks it. |
 | N9 | A quiet predicate of `true` means every slot-head drain would be a no-op. | The slot head runs drains by the same doorbell and local bits. | New. |
 
 ## 4. Types
+
+These sketches describe the later mixed-extent product. The current-product
+cut in section 2.1 retains Task continuation and parked-caller ownership and
+does not introduce these markers, links or borrowed binding states.
 
 ```rust
 /// The generated frames of one process, in stack order (dreamvm-interp).
