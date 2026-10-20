@@ -9578,29 +9578,8 @@ fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollback() {
-    // Keep value correctness independent of which comparison yields.
-    let mut harness = dreamvm_test_harness::Harness::new();
-    harness.load_fixture("comparison_bif_sites").unwrap();
-    let arguments = [
-        erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(1); 128]),
-        erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Float(
-                erly_etf::EtfFloat::try_from(1.0).unwrap()
-            );
-            128
-        ]),
-    ];
-    for (function, expected) in [("bif_eq", "true"), ("bif_ne", "false")] {
-        let result = harness
-            .run_scheduled_etf("comparison_bif_sites", function, &arguments)
-            .result
-            .unwrap();
-        assert_eq!(
-            dreamvm_etf::owned_to_etf(result).unwrap(),
-            erly_etf::Term::Atom(erly_symbols::Atom::known(expected)),
-        );
-    }
-
+    // Comparisons now complete synchronously. Use the real append provider
+    // to exercise transfer of an original continuation seed instead.
     fn resume_original_seed(
         process: &mut Process,
         module: &Arc<ActivatedExecutionModule>,
@@ -9634,7 +9613,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
             .vm_identity_domain()
             .clone();
         let portable = lower_test_module(
-            dreamvm_test_fixtures::fixture_bytes("comparison_bif_sites"),
+            dreamvm_test_fixtures::fixture_bytes("call_ext_append_probe"),
             &bifs,
         );
         let name = portable.module_name().clone();
@@ -9653,23 +9632,20 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
         let mut heap =
             dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(source_lease, 1024).unwrap();
         let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
-        // Equality can finish through its immutable reader. Inequality
-        // uses the live semantic continuation whose custody is tested here.
         process.ip = module
             .module()
-            .resolve_function(&erly_symbols::Atom::known("bif_ne"), 2)
+            .resolve_function(&erly_symbols::Atom::known("append"), 2)
             .unwrap();
         process.seed_activated_dispatch_module(&module);
         for argument in 0..2 {
             heap.with_term_scope(|mut scope| {
                 let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                    let value = if argument == 0 {
-                        builder.small(1)?
-                    } else {
-                        builder.float(1.0)?
-                    };
-                    let tuple = builder.tuple(&vec![value; 128])?;
-                    builder.select_result(tuple)
+                    let value = builder.small(1)?;
+                    let mut list = builder.nil()?;
+                    for _ in 0..if argument == 0 { 8193 } else { 1 } {
+                        list = builder.cons(value, list)?;
+                    }
+                    builder.select_result(list)
                 })
                 .unwrap();
                 let prepared = scope
@@ -9690,7 +9666,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                             Ok::<_, core::convert::Infallible>(roots)
                         },
                     )
-                    .unwrap_or_else(|_| panic!("canonical comparison argument builds"));
+                    .unwrap_or_else(|_| panic!("canonical append argument builds"));
                 prepared
                     .build()
                     .unwrap()
@@ -9753,17 +9729,17 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                         break;
                     }
                     Err(DispatchStop::Error(error)) => {
-                        panic!("unexpected real comparison stop: {error:?}")
+                        panic!("unexpected real append stop: {error:?}")
                     }
                     Err(DispatchStop::Step(_)) => {
-                        panic!("real comparison must admit its stateless call before returning")
+                        panic!("real append must admit its stateless call before returning")
                     }
                 }
             }
             dispatcher.process.ip = ip;
             dispatcher.process.fcalls = fcalls;
             dispatcher.save_dispatch_module();
-            request.expect("real comparison admits its original stateless call")
+            request.expect("real append admits its original stateless call")
         };
         let target = process.prepare_resident_stateless_bif(&request).unwrap();
         let invocation = heap.with_term_scope(|mut scope| {
@@ -9772,7 +9748,7 @@ fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollba
                 .unwrap()
         });
         let ResidentStatelessBifInvocation::Yielding(start) = invocation else {
-            panic!("real tuple comparison selects its yielding seed");
+            panic!("real append selects its yielding seed");
         };
         process
             .finish_resident_stateless_bif_yielding(target, start)

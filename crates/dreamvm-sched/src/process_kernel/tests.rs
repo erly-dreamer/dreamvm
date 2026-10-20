@@ -7307,73 +7307,55 @@ fn taskless_collection_requires_absent_native_owners() {
 
 #[cfg(feature = "beam")]
 #[test]
-fn message_trace_banks_resume_independent_comparisons_after_collection() {
-    use dreamvm_error::{YieldingRootId, YieldingSemanticPurpose};
+fn message_trace_banks_compare_independently_before_and_after_collection() {
     use dreamvm_process::selected_message_trace_roots::{
         SelectedMessageTraceKind, SelectedMessageTraceRoots,
     };
-    use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
 
-    fn advance(
+    fn compare(
         bank: &mut SelectedMessageTraceRoots,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        lease: &SchedulerTermLease,
-    ) -> bool {
-        let left =
-            YieldingRootId::from_resident_parts(bank.generation, 0, core::num::NonZeroU64::MIN);
-        let right =
-            YieldingRootId::from_resident_parts(bank.generation, 1, core::num::NonZeroU64::MIN);
-        let terms = dreamvm_process::ProcessTermContext::new(scope);
-        let step = terms
-            .with_yielding_semantic_pair_loan(|loan| {
-                bank.semantic_pair.advance_resident_comparison(
-                    bank.yielding.as_mut().unwrap(),
-                    loan,
-                    lease,
-                    left,
-                    right,
-                    YieldingSemanticPurpose::ExactEquality,
-                    1,
-                    |_| true,
-                )
-            })
-            .unwrap();
-        match step.progress {
-            Progress::Pending { .. } => false,
-            Progress::NeedPairCapacity { .. } => {
-                bank.semantic_pair
-                    .semantics
-                    .try_reserve_pending_pair_capacity()
-                    .unwrap();
-                false
-            }
-            Progress::NeedBindingCapacity { .. } => {
-                bank.semantic_pair
-                    .semantics
-                    .try_reserve_pending_binding_capacity()
-                    .unwrap();
-                false
-            }
-            Progress::NeedResidentIdentityCapacity { .. } => {
-                bank.semantic_pair
-                    .semantics
-                    .try_reserve_pending_resident_identity_capacity()
-                    .unwrap();
-                false
-            }
-            Progress::NeedHybridScheduleCapacity { .. } => {
-                bank.semantic_pair
-                    .semantics
-                    .try_reserve_pending_hybrid_schedule_capacity()
-                    .unwrap();
-                false
-            }
-            Progress::Ready { equal, .. } => {
-                assert!(equal);
-                true
-            }
-            other => panic!("the tuple comparison retains its original pair: {other:?}"),
-        }
+        table: &dreamvm_bif_erlang::BifTable,
+    ) {
+        let mut invoked = false;
+        let mut calls = 100;
+        let invocation = dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+            dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
+            &bank.arguments,
+            &mut invoked,
+            &mut calls,
+            scope,
+            table,
+        )
+        .unwrap()
+        .unwrap();
+        let dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::ReturnAtom(result),
+            retained_pins,
+        } = invocation
+        else {
+            panic!("canonical equality completes under the original immutable loan");
+        };
+        assert_eq!(result.as_str(), "true");
+        assert!(retained_pins.is_empty());
+        assert!(invoked);
+        assert_eq!(calls, 99, "only the ordinary primitive entry is charged");
+        assert!(bank.yielding.is_none());
+        assert!(bank.semantic_pair.semantic_roots.is_empty());
+        assert!(
+            dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
+                dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
+                &bank.arguments,
+                &mut invoked,
+                &mut calls,
+                scope,
+                table,
+            )
+            .unwrap()
+            .is_none(),
+            "the completed primitive cannot be invoked twice"
+        );
+        assert_eq!(calls, 99);
     }
 
     let mut kernel = claimed_kernel();
@@ -7381,7 +7363,7 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
     let table = dreamvm_bif_erlang::BifTable::new();
     let (state, residents, absence) = kernel.split_resident_gc_owner(&pid).unwrap();
     let mut resident = residents.lease_pid(&pid).unwrap().unwrap();
-    let (send, receive, continuations) = resident
+    let (send, receive) = resident
         .with_taskless_gc_scope(|process, mut heap_scope, store| {
             let nil = heap_scope.nil();
             let send = process
@@ -7399,9 +7381,8 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
                     let eight = builder.small(8)?;
                     let child = builder.tuple(&[leaf, eight])?;
                     let seven = builder.small(7)?;
-                    // Shared substructure is cheap to build and to compare
-                    // with memoization, but visits 2^13 pairs without it:
-                    // far past the inline bound, so the BIF yields.
+                    // Distinct graphs share their own descendants. Equality
+                    // must finish without retaining a comparison continuation.
                     let mut shared = builder.tuple(&[child, seven])?;
                     for _ in 0..13 {
                         shared = builder.tuple(&[shared, shared])?;
@@ -7478,42 +7459,11 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
                 .selected_message_trace_roots_mut(&send)
                 .unwrap()
                 .result = nil;
-            let mut continuations = Vec::new();
             for request in [&send, &receive] {
                 let bank = process.selected_message_trace_roots_mut(request).unwrap();
-                let mut invoked = false;
-                let mut calls = 100;
-                let invocation =
-                    dreamvm_interp::invoke_selected_trace_primitive::<crate::LatencyPolicy>(
-                        dreamvm_ets::SelectedTraceCallOpcode::ExactEqual,
-                        &bank.arguments,
-                        &mut invoked,
-                        &mut calls,
-                        &mut heap_scope,
-                        &table,
-                    )
-                    .unwrap()
-                    .unwrap();
-                let dreamvm_interp::ResidentStatelessBifInvocation::Yielding(start) = invocation
-                else {
-                    panic!("canonical equality selects its yielding continuation");
-                };
-                assert!(invoked);
-                continuations.push(bank.prepare_yielding(&mut Some(start), nil).unwrap());
-                let mut live = false;
-                for _ in 0..4096 {
-                    assert!(!advance(bank, &mut heap_scope, state.term_domain_lease()));
-                    if bank.semantic_pair.semantic_roots.len() >= 2 {
-                        live = true;
-                        break;
-                    }
-                }
-                assert!(
-                    live,
-                    "each original bank parks with actual descendant roots"
-                );
+                compare(bank, &mut heap_scope, &table);
             }
-            (send, receive, continuations)
+            (send, receive)
         })
         .unwrap();
 
@@ -7521,13 +7471,10 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
         .with_taskless_gc_scope(|process, mut heap_scope, store| {
             let before = [&send, &receive].map(|request| {
                 let bank = process.selected_message_trace_roots_mut(request).unwrap();
-                let source = YieldingRootId::from_resident_parts(
-                    bank.generation,
-                    0,
-                    core::num::NonZeroU64::MIN,
-                );
-                dreamvm_term::execution_word_proof()
-                    .execution_bits(bank.yielding.as_ref().unwrap().word(source).unwrap())
+                bank.arguments
+                    .iter()
+                    .map(|word| dreamvm_term::execution_word_proof().execution_bits(*word))
+                    .collect::<Vec<_>>()
             });
             let min_heap_size = process.flags.min_heap_size;
             let plan = RootCountPlan::taskless(process);
@@ -7564,28 +7511,14 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
             assert!(!commit.retirement_incident);
             for (request, before) in [&send, &receive].into_iter().zip(before) {
                 let bank = process.selected_message_trace_roots_mut(request).unwrap();
-                let source = YieldingRootId::from_resident_parts(
-                    bank.generation,
-                    0,
-                    core::num::NonZeroU64::MIN,
-                );
-                let after = dreamvm_term::execution_word_proof()
-                    .execution_bits(bank.yielding.as_ref().unwrap().word(source).unwrap());
-                assert_ne!(
-                    before, after,
-                    "full collection relocates each live pair source"
-                );
-                let mut finished = false;
-                for _ in 0..4096 {
-                    if advance(bank, &mut heap_scope, state.term_domain_lease()) {
-                        finished = true;
-                        break;
-                    }
+                for (word, before) in bank.arguments.iter().zip(before) {
+                    let after = dreamvm_term::execution_word_proof().execution_bits(*word);
+                    assert_ne!(
+                        before, after,
+                        "full collection relocates each bank argument"
+                    );
                 }
-                assert!(
-                    finished,
-                    "the same bank comparison resumes after full collection"
-                );
+                compare(bank, &mut heap_scope, &table);
             }
             drop(process.finish_selected_message_trace_roots(&send).unwrap());
             assert!(process.selected_message_trace_roots_mut(&send).is_err());
@@ -7597,7 +7530,6 @@ fn message_trace_banks_resume_independent_comparisons_after_collection() {
             );
         })
         .unwrap();
-    drop(continuations);
     resident.finish_parked();
 }
 
