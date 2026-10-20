@@ -4252,7 +4252,9 @@ mod tests {
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
         execution_word_invocation::observation::begin(source, capacity);
-        for _ in 0..10000 {
+        let mut last_outcome = String::new();
+        let mut first_outcomes = Vec::new();
+        for step in 0..10000 {
             match scheduler.run_one() {
                 RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                     let actual =
@@ -4271,10 +4273,20 @@ mod tests {
                 RunResult::Exception(owner, error) if owner == pid => {
                     panic!("real native fib raised {error:?}")
                 }
-                _ => {}
+                other => {
+                    if step < 12 {
+                        first_outcomes.push(format!("{other:?}"));
+                    }
+                    if step >= 9990 {
+                        last_outcome = format!("{other:?}");
+                    }
+                }
             }
         }
-        panic!("real native fib did not finish within its bounded scheduler steps")
+        panic!(
+            "real native fib did not finish within its bounded scheduler steps: first={first_outcomes:?}; last={last_outcome}; counts={:?}",
+            execution_word_invocation::observation::snapshot()
+        )
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
