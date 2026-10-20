@@ -5540,9 +5540,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             system_tasks.try_reserve_exact(queued_system_tasks.len())?;
             system_tasks.extend(queued_system_tasks.iter().map(|task| {
                 SelectedOwnerExitSystemTask {
-                    request_id: crate::inbox::SelectedSystemTaskRequestId::Resident(
-                        task.request_id,
-                    ),
+                    request_id: task.request_id.clone(),
                     requester: task.requester.clone(),
                     kind: task.kind.clone(),
                 }
@@ -6086,15 +6084,277 @@ pub fn prepare_selected_owner_exit<DetachError>(
                                 )
                                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             ));
-                                } else {
-                                    dist_relationship_noprocs.push(Stamped::unstamped(
-                                        PendingDistRelationshipNoproc::Monitor {
-                                            local: exact_pid.clone(),
-                                            watcher: by.clone(),
-                                            ref_: ref_id.clone(),
-                                        },
-                                    ));
-                                }
+                        } else {
+                            dist_relationship_noprocs.push(Stamped::unstamped(
+                                PendingDistRelationshipNoproc::Monitor {
+                                    local: exact_pid.clone(),
+                                    watcher: by.clone(),
+                                    ref_: ref_id.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    crate::inbox::SelectedQueuedExitRelationship::UnlinkAck
+                    | crate::inbox::SelectedQueuedExitRelationship::Demonitor => {}
+                }
+            }
+
+            if kind != SelectedOwnerExitReasonKind::Abnormal {
+                for _ in 0..off_vm_count {
+                    off_vm_reasons.push(
+                        kind.portable()
+                            .ok_or(SelectedOwnerExitPrepareCause::Storage)?,
+                    );
+                }
+            }
+
+            let mut destinations = Vec::new();
+            let destination_count = if kind == SelectedOwnerExitReasonKind::Abnormal {
+                1usize
+                    .checked_add(prepared_exit_traces.len())
+                    .and_then(|count| count.checked_add(supplemental.count()))
+                    .and_then(|count| count.checked_add(snapshot.links.len()))
+                    .and_then(|count| count.checked_add(snapshot.monitors_in.len()))
+                    .and_then(|count| count.checked_add(usize::from(distributed)))
+                    .and_then(|count| count.checked_add(dist_spawn_cleanup_count))
+                    .and_then(|count| count.checked_add(off_vm_count))
+                    .ok_or(SelectedOwnerExitPrepareCause::Storage)?
+            } else if trace_parts.is_some() {
+                snapshot
+                    .links
+                    .len()
+                    .checked_add(usize::from(distributed))
+                    .ok_or(SelectedOwnerExitPrepareCause::Storage)?
+            } else {
+                0
+            };
+            destinations
+                .try_reserve_exact(destination_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            if kind == SelectedOwnerExitReasonKind::Abnormal {
+                destinations.push(SelectedOwnerExitDestination::External);
+                destinations.extend(
+                    std::iter::repeat_with(|| SelectedOwnerExitDestination::Trace)
+                        .take(prepared_exit_traces.len()),
+                );
+                if supplemental.startup_close {
+                    destinations.push(SelectedOwnerExitDestination::StartupClose);
+                }
+                if supplemental.rust_host_callback {
+                    destinations.push(SelectedOwnerExitDestination::RustHostCallback);
+                }
+                if supplemental.rust_host_attachment {
+                    destinations.push(SelectedOwnerExitDestination::RustHostAttachment);
+                }
+                destinations.extend(
+                    snapshot
+                        .links
+                        .iter()
+                        .cloned()
+                        .map(SelectedOwnerExitDestination::Link),
+                );
+                destinations.extend(snapshot.monitors_in.iter().map(|(reference, _, object)| {
+                    SelectedOwnerExitDestination::Monitor {
+                        reference: reference.clone(),
+                        object: object.clone(),
+                    }
+                }));
+                if distributed {
+                    destinations.push(SelectedOwnerExitDestination::Distribution);
+                }
+                destinations.extend(
+                    dist_spawn_replies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, reply)| {
+                            !reply.snapshot.unsent
+                                && (reply.snapshot.link || reply.snapshot.monitor)
+                        })
+                        .map(|(index, _)| SelectedOwnerExitDestination::DistSpawnCleanup(index)),
+                );
+                destinations.extend(
+                    std::iter::repeat_with(|| SelectedOwnerExitDestination::OffVm)
+                        .take(off_vm_count),
+                );
+            } else if trace_parts.is_some() {
+                destinations.extend(
+                    snapshot
+                        .links
+                        .iter()
+                        .cloned()
+                        .map(SelectedOwnerExitDestination::Link),
+                );
+                if distributed {
+                    destinations.push(SelectedOwnerExitDestination::Distribution);
+                }
+            }
+
+            let mut roots = Vec::new();
+            let root_count =
+                usize::from(abnormal_reason.is_some()) + usize::from(trace_parts.is_some());
+            roots
+                .try_reserve_exact(root_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            if let Some(reason) = abnormal_reason {
+                roots.push(reason);
+            }
+            if let Some((label, _)) = &trace_parts {
+                roots.push(*label);
+            }
+            let mut arities = Vec::new();
+            arities
+                .try_reserve_exact(destinations.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            for destination in &destinations {
+                let arity = match (kind, destination, trace_parts.is_some()) {
+                    (
+                        SelectedOwnerExitReasonKind::Abnormal,
+                        SelectedOwnerExitDestination::Link(_),
+                        true,
+                    )
+                    | (
+                        SelectedOwnerExitReasonKind::Abnormal,
+                        SelectedOwnerExitDestination::Distribution,
+                        true,
+                    ) => 2,
+                    _ => 1,
+                };
+                arities.push(NonZeroUsize::new(arity).expect("owner-exit arities are nonzero"));
+            }
+
+            let mut system_task_roots = Vec::new();
+            system_task_roots
+                .try_reserve_exact(snapshot.system_tasks.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            system_task_roots.extend(snapshot.system_tasks.iter().filter_map(|task| task.request_id.resident_word()));
+            let (fanout, system_task_ids) =
+                if destinations.is_empty() && system_task_roots.is_empty() {
+                    (None, None)
+                } else {
+                    detach
+                        .take()
+                        .expect("one owner-exit preparation detaches its sources once")(
+                        term_domain_lease,
+                        SelectedOwnerExitDetachRequest {
+                            roots,
+                            destination_arities: arities,
+                            system_task_roots,
+                        },
+                    )
+                    .map_err(SelectedOwnerExitPrepareCause::Detach)?
+                    .into_parts()
+                };
+            let mut cohorts = fanout.map(OwnedTermFanout::into_cohorts);
+            let mut system_task_ids = system_task_ids.map(OwnedTermCohort::into_terms);
+            let mut queued_system_task_failures = Vec::new();
+            queued_system_task_failures
+                .try_reserve_exact(snapshot.queued_system_tasks.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut system_task_failures = Vec::new();
+            system_task_failures
+                .try_reserve_exact(snapshot.pending_system_gc_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut pending_system_code_check_failures = Vec::new();
+            pending_system_code_check_failures
+                .try_reserve_exact(snapshot.pending_system_code_check_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            for (index, task) in snapshot.system_tasks.iter().enumerate() {
+                let request_id = match &task.request_id {
+                    crate::inbox::SelectedSystemTaskRequestId::Resident(_) => system_task_ids
+                        .as_mut().and_then(Iterator::next)
+                        .expect("each resident system task detaches one request identifier"),
+                    crate::inbox::SelectedSystemTaskRequestId::Owned(owned) => owned.clone(),
+                };
+                let failure = system_task_routes
+                    .next()
+                    .expect("each selected system task retains one prepared route")
+                    .map(|route| route.prepare_system_task_reply(request_id, &task.kind, false))
+                    .transpose()
+                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+                if index < snapshot.queued_system_tasks.len() {
+                    queued_system_task_failures.push(failure);
+                } else if index < snapshot.pending_system_code_check_offset {
+                    if let Some(failure) = failure {
+                        system_task_failures.push(failure);
+                    }
+                } else {
+                    pending_system_code_check_failures.push(failure);
+                }
+            }
+            assert_eq!(
+                pending_system_code_check_failures.len(),
+                snapshot.pending_system_code_check_count,
+                "owner exit retains one public CPC publication slot per accepted request"
+            );
+            assert!(
+                system_task_ids
+                    .as_mut()
+                    .is_none_or(|request_ids| request_ids.next().is_none()),
+                "the system-task detach has no surplus request identifier"
+            );
+            assert!(
+                system_task_routes.next().is_none(),
+                "every system task consumes one prepared route"
+            );
+            let mut process_liveness_failures = Vec::new();
+            process_liveness_failures
+                .try_reserve_exact(snapshot.queued_process_liveness_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut pending_internal_system_task_failures = Vec::new();
+            pending_internal_system_task_failures
+                .try_reserve_exact(snapshot.pending_internal_system_task_count)
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let mut introspect_failures = Vec::new();
+            introspect_failures
+                .try_reserve_exact(
+                    snapshot
+                        .queued_introspect_count
+                        .checked_add(snapshot.pending_introspect_count)
+                        .ok_or(SelectedOwnerExitPrepareCause::Storage)?,
+                )
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            let trace_metadata = trace_parts.as_ref().map(|(_, metadata)| metadata.clone());
+            let mut external_reason = kind.portable();
+            let mut exit_trace_deliveries = Vec::new();
+            exit_trace_deliveries
+                .try_reserve_exact(prepared_exit_traces.len())
+                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
+            if kind != SelectedOwnerExitReasonKind::Abnormal {
+                for route in prepared_exit_traces.by_ref() {
+                    let reason = kind
+                        .portable()
+                        .expect("a scalar exit has one portable trace reason");
+                    exit_trace_deliveries.push(match route {
+                        SelectedPreparedExitRoute::Process(route, timestamp) => {
+                            SelectedPreparedExitTrace::Process(
+                                route
+                                    .prepare_exit_trace(reason, exact_pid.clone(), timestamp)
+                                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
+                            )
+                        }
+                        SelectedPreparedExitRoute::Module {
+                            module,
+                            state,
+                            flags,
+                            timestamp,
+                        } => SelectedPreparedExitTrace::Module {
+                            module,
+                            state,
+                            flags,
+                            parts: crate::inbox::ResidentTracePortParts::Exit {
+                                tracee: exact_pid.clone(),
+                                reason,
+                                timestamp,
+                            },
+                        },
+                        SelectedPreparedExitRoute::Port(port, timestamp) => {
+                            SelectedPreparedExitTrace::Port {
+                                port,
+                                parts: crate::inbox::ResidentTracePortParts::Exit {
+                                    tracee: exact_pid.clone(),
+                                    reason,
+                                    timestamp,
+                                },
                             }
                             crate::inbox::SelectedQueuedExitRelationship::UnlinkAck
                             | crate::inbox::SelectedQueuedExitRelationship::Demonitor => {}
@@ -6808,7 +7068,10 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
                 lifecycle.pending_introspect_count,
                 introspect_retirements,
             );
-            process.commit_selected_exit_system_tasks(&lifecycle.queued_system_tasks);
+            process.commit_selected_exit_system_tasks(
+                &lifecycle.queued_system_tasks,
+                system_task_id_retirements,
+            );
             let observed_pending_gc = process
                 .rare_opt()
                 .map_or(0, |rare| rare.pending_system_gc.len());
@@ -6825,27 +7088,12 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
             );
             if observed_pending_gc != 0 || observed_pending_code != 0 {
                 let rare = process.rare_mut();
-                let owned = rare
-                    .pending_system_gc
-                    .iter()
-                    .filter(|task| {
-                        matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))
-                    })
-                    .count()
-                    + rare
-                        .pending_system_code_checks
-                        .iter()
-                        .filter(|task| {
-                            matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))
-                        })
-                        .count();
-                assert!(
-                    system_task_id_retirements
-                        .capacity()
-                        .saturating_sub(system_task_id_retirements.len())
-                        >= owned,
-                    "selected exit preadmits every original owned pending identifier"
-                );
+                let owned = rare.pending_system_gc.iter().filter(|task|
+                    matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))).count()
+                    + rare.pending_system_code_checks.iter().filter(|task|
+                    matches!(task.request_id, crate::PendingSystemTaskRequestId::Owned(_))).count();
+                assert!(system_task_id_retirements.capacity().saturating_sub(system_task_id_retirements.len()) >= owned,
+                    "selected exit preadmits every original owned pending identifier");
                 for task in rare.pending_system_gc.drain(..) {
                     if let crate::PendingSystemTaskRequestId::Owned(owned) = task.request_id {
                         system_task_id_retirements.push(owned);
