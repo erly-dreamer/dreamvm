@@ -1502,21 +1502,24 @@ impl HeapParts<'_> {
             .old_words
             .checked_sub(report.excluded.old_heap_words_before)
             .expect("exclusive old roots cannot exceed physical old occupancy");
-        let (young_after, old_after) = self.region_set.generation_word_lens();
         let heap_after = self.region_set.heap_word_observation();
         let semantic_young_after = heap_after
             .young_words
             .checked_sub(report.excluded.young_heap_words_after)
             .expect("exclusive young roots cannot exceed post-GC young occupancy");
+        let semantic_old_after = heap_after
+            .old_words
+            .checked_sub(report.excluded.old_heap_words_after)
+            .expect("exclusive old roots cannot exceed post-GC old occupancy");
         match kind {
             RegionSetCollectionKind::Minor => {
                 size_limits_after_minor(
                     semantic_young_before,
                     &mut self.policy.young_limit,
                     &mut self.policy.old_limit,
-                    report.reachable_young_words,
-                    old_before,
-                    old_after,
+                    semantic_young_after,
+                    semantic_old_before,
+                    semantic_old_after,
                     heap_before
                         .young_survivor_words
                         .saturating_sub(report.excluded.young_survivor_words_before),
@@ -1532,12 +1535,12 @@ impl HeapParts<'_> {
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
                 self.policy.old_limit = 0;
                 self.policy.young_limit = if kind == RegionSetCollectionKind::Hibernate {
-                    hibernate_region_set_young_limit(young_after)
+                    hibernate_region_set_young_limit(semantic_young_after)
                 } else {
                     full_collection_young_limit(
-                        heap_before.young_words,
-                        heap_before.old_words,
-                        heap_after.young_words,
+                        semantic_young_before,
+                        semantic_old_before,
+                        semantic_young_after,
                         min_heap_size,
                         capacity,
                     )
@@ -1565,9 +1568,9 @@ impl HeapParts<'_> {
                 capacity,
             },
         );
-        let physical_required = young_after.saturating_add(capacity.reserved_young_words);
-        if physical_required > self.policy.young_limit {
-            self.policy.young_limit = grow_to_fit(self.policy.young_limit, physical_required);
+        let semantic_required = semantic_young_after.saturating_add(capacity.reserved_young_words);
+        if semantic_required > self.policy.young_limit {
+            self.policy.young_limit = grow_to_fit(self.policy.young_limit, semantic_required);
         }
         let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
             (0, 0)

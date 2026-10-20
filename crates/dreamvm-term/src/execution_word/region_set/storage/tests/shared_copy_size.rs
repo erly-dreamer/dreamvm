@@ -186,3 +186,57 @@ fn shared_copy_words_excludes_literal_origins() {
     // Flat size includes the literal tuple (3 + 3 = 6 words).
     assert_eq!(flat_env, 6);
 }
+
+#[test]
+fn heap_word_observation_excludes_nested_module_literals() {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(1),
+        EtfTerm::Tuple(vec![EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(3)]),
+        EtfTerm::List {
+            elements: vec![EtfTerm::SmallInteger(4), EtfTerm::SmallInteger(5)],
+            tail: Box::new(EtfTerm::Nil),
+        },
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            base,
+        )
+        .unwrap()
+        .exported_roots[0];
+
+    assert_eq!(sender.heap_word_observation().young_words, 0);
+
+    let plan = PreparedTermBuildPlan::build(1, |b, roots| {
+        let lit = b.existing(roots.get(0).unwrap())?;
+        let num = b.small(42)?;
+        let tuple = b.tuple(&[lit, num])?;
+        b.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        1,
+    )
+    .unwrap();
+    let _envelope_root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([root]), base, plan)
+        .unwrap()
+        .exported_root;
+
+    assert_eq!(sender.heap_word_observation().young_words, 3);
+}

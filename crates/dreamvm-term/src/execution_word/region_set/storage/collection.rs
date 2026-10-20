@@ -1707,6 +1707,31 @@ fn validate_direct_tail(
     Ok(())
 }
 
+fn literal_reachability_marks(
+    source: &LiveB5Source<'_>,
+) -> Result<Option<B5Reachability>, B5RelocationRejection> {
+    if source.literal_origins.is_empty() {
+        return Ok(None);
+    }
+    let (mut marks, mut pending, mut origins, bound) =
+        new_b5_reachability_trace(source, source.literal_origins.len())?;
+    let mut cursor = 0usize;
+    extend_b5_reachability(
+        source,
+        &mut marks,
+        &mut pending,
+        &mut cursor,
+        &mut origins,
+        bound,
+        source
+            .literal_origins
+            .iter()
+            .enumerate()
+            .map(|(index, origin)| (origin.word, RelocationWordLocation::Root(index))),
+    )?;
+    Ok(Some(marks))
+}
+
 /// Project the original allocated objects without retaining an observation cache.
 /// A mark view restricts the same census. The original Inbox root range
 /// selects visibility even after collection incorporates Message storage.
@@ -1717,6 +1742,7 @@ pub(super) fn semantic_heap_observation(
     geometry: Option<&SegmentGeometry>,
 ) -> Result<(RegionSetHeapWordObservation, [usize; 2]), B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, geometry)?;
+    let literal_marks = literal_reachability_marks(&source)?;
     let mut words = RegionSetHeapWordObservation::default();
     let mut binaries = [0usize; 2];
     for (space, len) in [
@@ -1728,12 +1754,14 @@ pub(super) fn semantic_heap_observation(
             let end = direct_object_end(&source, space, index)?;
             let metadata = source.start_metadata(space, index)?;
             let word = source.direct_root_word(space, index)?;
-            if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1)
-                && !source
+            let is_literal = literal_marks
+                .as_ref()
+                .is_some_and(|lit| lit.object_marks(space)[index] == 1)
+                || source
                     .literal_origins
                     .iter()
-                    .any(|origin| origin.word == word)
-            {
+                    .any(|origin| origin.word == word);
+            if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1) && !is_literal {
                 let mut count = end - index;
                 if metadata.shape == DirectStartShape::Boxed {
                     let header = match source.word(space, index)?.decode_control() {
@@ -1765,12 +1793,14 @@ pub(super) fn semantic_heap_observation(
     let (owner_generation, scope_epoch) = owner.owner_identity()?;
     for index in 0..source.descriptor.cold_len {
         let (slot, plan, record) = source.record_pointer(index)?;
-        if marks.is_some_and(|marks| marks.descriptors[index] == 0)
+        let is_literal = literal_marks
+            .as_ref()
+            .is_some_and(|lit| lit.descriptors[index] == 1)
             || source.literal_origins.iter().any(|origin| {
                 matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
                     if reference.owner_slot() as usize == index + 1)
-            })
-        {
+            });
+        if marks.is_some_and(|marks| marks.descriptors[index] == 0) || is_literal {
             continue;
         }
         if !matches!(
@@ -1946,6 +1976,7 @@ pub(super) fn collect_live_binary_process_info(
     let Ok(source) = LiveB5Source::open_detach_in(owner, None) else {
         return out;
     };
+    let literal_marks = literal_reachability_marks(&source).ok().flatten();
     let Ok((owner_generation, scope_epoch)) = owner.owner_identity() else {
         return out;
     };
@@ -1953,10 +1984,14 @@ pub(super) fn collect_live_binary_process_info(
         let Ok((slot, plan, record)) = source.record_pointer(index) else {
             continue;
         };
-        if source.literal_origins.iter().any(|origin| {
-            matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
-                if reference.owner_slot() as usize == index + 1)
-        }) {
+        let is_literal = literal_marks
+            .as_ref()
+            .is_some_and(|lit| lit.descriptors[index] == 1)
+            || source.literal_origins.iter().any(|origin| {
+                matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
+                    if reference.owner_slot() as usize == index + 1)
+            });
+        if is_literal {
             continue;
         }
         if plan.kind != DescriptorRecordKind::ResidentBinaryLease {

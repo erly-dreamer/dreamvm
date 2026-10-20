@@ -2,13 +2,13 @@
 
 use core::{convert::Infallible, num::NonZeroU64};
 
-use dreamvm_gc::{ProcessHeap, Rootset};
+use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, ProcessRegionPostCollection, Rootset};
 use dreamvm_term::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex,
     ModuleLiteralActivationIdentity, ModuleLiteralInput,
     ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, PreparedModuleLiteralValueBatch,
-    PreparedTermBuildPlan, RegionSetTermRefRejection, SchedulerTermLease, TermBuildRootMap,
-    VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+    PreparedTermBuildPlan, RegionSetCollectionKind, RegionSetTermRefRejection, SchedulerTermLease,
+    TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
 use erly_etf::Term as EtfTerm;
 
@@ -676,4 +676,68 @@ fn fused_module_literal_inventory_rejection_preserves_roots_and_all_vheap_words(
     ));
     assert_eq!(existing, root_before);
     assert_eq!(heap.observation(), policy_before);
+}
+
+#[test]
+fn module_literal_subgraph_excluded_from_gc_limits() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let nested = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(1),
+        EtfTerm::Tuple(vec![EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(3)]),
+        EtfTerm::List {
+            elements: vec![EtfTerm::SmallInteger(4), EtfTerm::SmallInteger(5)],
+            tail: Box::new(EtfTerm::Nil),
+        },
+    ]);
+    let cohort = lease
+        .activate_module_literal_image(&[ModuleLiteralInput::etf(&nested)], activation(7), |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let prepared = prepare_roles(&cohort, &[0], &lease);
+
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let commit = heap
+        .with_term_scope(|mut scope| {
+            scope
+                .prepare_same_vm_module_literal_batch_install(&lease, prepared, |_admission| {
+                    Ok::<_, Infallible>(Rootset::with_capacity(0))
+                })
+                .unwrap()
+                .install()
+        })
+        .unwrap();
+    let (built, _report, retirement_incident) = commit.into_parts();
+    assert!(!retirement_incident);
+    let mut root = heap.with_term_scope(|scope| scope.nil());
+    for built in built.into_values() {
+        built.publish_into(&mut root);
+    }
+
+    // Run Full GC
+    heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Full, |admission| {
+        admission.admit(root).unwrap();
+        let mut roots = Rootset::with_capacity(1);
+        roots.push(&mut root);
+        Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+    })
+    .unwrap();
+
+    let obs = heap.observation();
+    assert_eq!(obs.young_limit, INITIAL_HEAP_SIZE);
+    assert_eq!(obs.max_heap_young_limit, INITIAL_HEAP_SIZE);
+
+    // Run Minor GC
+    heap.collect_with_region_root_inventory(&lease, RegionSetCollectionKind::Minor, |admission| {
+        admission.admit(root).unwrap();
+        let mut roots = Rootset::with_capacity(1);
+        roots.push(&mut root);
+        Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+    })
+    .unwrap();
+
+    let obs = heap.observation();
+    assert_eq!(obs.young_limit, INITIAL_HEAP_SIZE);
+    assert_eq!(obs.max_heap_young_limit, INITIAL_HEAP_SIZE);
 }
