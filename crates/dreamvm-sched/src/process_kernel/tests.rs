@@ -12258,19 +12258,25 @@ fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_lo
                             )
                             .unwrap();
                         assert!(process.has_deferred_monitor_down(&reference));
+                        assert_eq!(
+                            process
+                                .rare_opt()
+                                .is_some_and(|rare| { rare.monitors_out.contains_key(&reference) }),
+                            active,
+                            "setup retains the exact original origin until ordered service"
+                        );
                     })
                     .unwrap();
+                // Ordinary unfenced service builds the preceding DOWN and
+                // removes its origin before the actor enters demonitor. OTP's
+                // info result is therefore false in both origin setups.
                 assert_eq!(
                     reply(&mut scheduler, &observer),
                     Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("cancelled")),
                         Term::Pid(actor.to_erly()),
                         Term::Reference(reference.to_erly()),
-                        Term::Atom(erly_symbols::Atom::known(if active {
-                            "true"
-                        } else {
-                            "false"
-                        })),
+                        Term::Atom(erly_symbols::Atom::known("false")),
                     ])
                 );
                 assert_eq!(
