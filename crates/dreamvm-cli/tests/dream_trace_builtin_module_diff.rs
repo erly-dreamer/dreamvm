@@ -198,6 +198,90 @@ fn nonwrapping_file_tracer_flush_and_close_preserve_exact_event() {
     );
 }
 
+const WRAPPING_FILE_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Path]) ->
+    process_flag(trap_exit, true),
+    Prefix = Path ++ "_wrap",
+    Tail = ".trace",
+    Port = (dbg:trace_port(file, {Prefix, wrap, Tail, 100, 3}))(),
+    Session = trace:session_create(file_destination, Port, []),
+    1 = trace:process(Session, self(), true, [send]),
+    lists:foreach(fun(I) ->
+        self() ! {probe, I},
+        receive {probe, I} -> ok after 5000 -> error(probe_timeout) end
+    end, lists:seq(1, 20)),
+    1 = trace:process(Session, self(), false, [send]),
+    [0] = erlang:port_control(Port, $f, []),
+    true = port_close(Port),
+    receive {'EXIT', Port, normal} -> ok
+    after 5000 -> error(port_close_timeout)
+    end,
+    Parent = self(),
+    Client = dbg:trace_client(file, {Prefix, wrap, Tail, 100, 3},
+        {fun(end_of_trace, State) -> Parent ! file_readback_done, State;
+            (Event, State) -> Parent ! {file_readback, Event}, State
+         end, []}),
+    true = is_pid(Client),
+    Events = collect_events([]),
+    Nums = [N || {trace, _, send, {probe, N}, _} <- Events],
+    true = length(Nums) > 0,
+    true = (Nums == lists:sort(Nums)),
+    trace:session_destroy(Session),
+    io:format("file_wrap=exact_readback~n"),
+    halt(0).
+
+collect_events(Acc) ->
+    receive
+        {file_readback, Event} -> collect_events([Event | Acc]);
+        file_readback_done -> lists:reverse(Acc)
+    after 5000 ->
+        error(file_readback_timeout)
+    end.
+"#;
+
+#[test]
+fn wrapping_file_tracer_rotates_and_reads_back_all_events() {
+    check_file_driver(WRAPPING_FILE_DRIVER, &["file_wrap=exact_readback"]);
+}
+
+const EXACT_BOUNDARY_WRAP_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Path]) ->
+    process_flag(trap_exit, true),
+    Prefix = Path ++ "_bound",
+    Tail = ".trace",
+    Port = (dbg:trace_port(file, {Prefix, wrap, Tail, 20, 3}))(),
+    true = is_port(Port),
+    %% Frame total: 5 bytes header + 15 bytes = 20 bytes. Exactly reaches wrap_size 20!
+    Payload = binary:copy(<<$A>>, 15),
+    true = port_command(Port, Payload),
+    [0] = erlang:port_control(Port, $f, []),
+    true = port_close(Port),
+    receive {'EXIT', Port, normal} -> ok
+    after 5000 -> error(port_close_timeout)
+    end,
+    File0 = Prefix ++ "0" ++ Tail,
+    File1 = Prefix ++ "1" ++ Tail,
+    {ok, Bin0} = file:read_file(File0),
+    20 = byte_size(Bin0),
+    case file:read_file(File1) of
+        {ok, <<>>} ->
+            io:format("file_exact_boundary=empty_retained~n");
+        Other ->
+            error({unexpected_file1, Other})
+    end,
+    halt(0).
+"#;
+
+#[test]
+fn exact_boundary_rotation_retains_empty_current_file() {
+    check_file_driver(
+        EXACT_BOUNDARY_WRAP_DRIVER,
+        &["file_exact_boundary=empty_retained"],
+    );
+}
+
 fn check_file_driver(driver: &str, expected: &[&str]) {
     let Some(otp_root) = otp_root() else {
         return;

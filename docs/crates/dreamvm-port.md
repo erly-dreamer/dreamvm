@@ -635,18 +635,23 @@ OTP linked-in drivers have native DREAM implementations:
   flags, bytes, cursor, valid length, delivery accounting, or pending count.
   A storage rejection therefore returns before the in-memory file observes a
   partial command.
-- Non-wrapping `trace_file_drv n Path` uses the existing Port descriptor seat
+- Both non-wrapping `trace_file_drv n Path` and wrapping
+  `trace_file_drv w Size Cnt Time Tail n Path` use the existing Port descriptor seat
   and generic prepared trace batch. The regular-file callback writes OTP's
   zero tag, big-endian length and exact ETF synchronously, sharing that framing
   with ordinary `port_command`. File metadata, open and writes are synchronous
   host syscalls; direct callbacks may retain the active resident heap lease.
   This is not an asynchronous or nonblocking file API. The `$f` control
   acknowledges visibility of prior writes, not filesystem durability;
-  normal close releases the same
-  descriptor. Wrapped commands and special-file backings are refused.
-  A write failure retires the descriptor and retains one POSIX driver terminal
-  in the original port channel. The canonical close path publishes that reason
-  to linked processes and monitors; no partially written frame is replayed.
+  normal close releases the same descriptor. Special-file backings are refused.
+  In wrapping mode, size-based rotation closes the current file once a complete
+  frame meets or exceeds the size limit and immediately opens the next empty file
+  in the ring, matching OTP's exact-boundary retention. Timer-based rotation
+  advances the file ring on interval ticks. Oldest files are unlinked once the
+  configured wrap count is reached. A write or rotation failure retires the
+  descriptor and retains one POSIX driver terminal in the original port channel.
+  The canonical close path publishes that reason to linked processes and monitors;
+  no partially written frame is replayed.
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler

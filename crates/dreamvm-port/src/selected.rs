@@ -195,7 +195,7 @@ pub enum ResidentPortOpen {
     Spawn(PortConfig),
     FileTracer {
         config: PortConfig,
-        path: String,
+        spec: crate::file_tracer::TraceFileSpec,
     },
     IpTracer {
         parallelism: bool,
@@ -1392,17 +1392,13 @@ pub fn decode_owned_port_open(
     if matches!(kind, NameKind::Spawn | NameKind::SpawnDriver)
         && command.split(' ').next() == Some("trace_file_drv")
     {
-        let path = command
-            .strip_prefix("trace_file_drv n ")
-            .filter(|path| !path.is_empty() && !path.contains('\0'))
+        let spec = crate::file_tracer::parse_trace_file_drv_command(&command)
             .ok_or(ResidentPortOpenError::Badarg)?;
-        let path = owned_port_open_string_copy(path)
-            .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
         if config.exit_status || busy_limits_port_set {
             return Err(ResidentPortOpenError::Badarg);
         }
         config.name = command;
-        return Ok(ResidentPortOpen::FileTracer { config, path });
+        return Ok(ResidentPortOpen::FileTracer { config, spec });
     }
     let linked_name = command.split(' ').next();
     if matches!(kind, NameKind::Spawn | NameKind::SpawnDriver) {
@@ -1616,6 +1612,7 @@ pub enum ResidentPortBang {
 /// `PortTable` until commit.
 #[doc(hidden)]
 #[must_use = "a resident port call must settle exactly once"]
+#[allow(clippy::large_enum_variant)]
 pub enum ResidentPortCall {
     Ports,
     Open {

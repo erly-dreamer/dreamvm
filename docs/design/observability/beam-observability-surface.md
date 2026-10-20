@@ -234,8 +234,6 @@ tuples, and conflicting global and breakpoint scopes.
 The durable work items are kept in the [project
 backlog](../../process/backlog.md). The limits that affect this design are:
 
-- `trace_file_drv` is absent. File-backed `dbg`, `fprof:apply/3`, and
-  `mix profile.fprof` entry points cannot attach yet.
 - Send and receive match specs filter admitted events through the shared TRACE
   evaluator. Send trace-changing actions retain the originating session and
   program selection, then use its post-program flags and tracer. The accepted

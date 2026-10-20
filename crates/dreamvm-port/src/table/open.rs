@@ -249,14 +249,14 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                 port_object.bind_profile_activity(Arc::clone(&table.profile_activity));
                 PreparedPortOpenSlot::Os(port_object)
             }
-            FileTracer { config, path } => {
+            FileTracer { config, spec } => {
                 let signals = PortDeliverySignals::shared(
                     Arc::clone(&table.data_notify),
                     Arc::clone(&table.pending_messages),
                     Arc::clone(&table.io_accounting),
                 );
                 let mut file = Port::open_trace_file(
-                    &path,
+                    &spec,
                     &config,
                     port.clone(),
                     owner.clone(),

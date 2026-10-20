@@ -1328,10 +1328,12 @@ pub struct Port {
     close_handle: tokio::runtime::Handle,
     // Present only for the selected linked file driver. It has no async writer
     // or child; the existing message channel retains its once-only failure.
+    #[allow(clippy::type_complexity)]
     trace_file: Option<(
         crate::file_tracer::FileTracer,
         mpsc::Sender<PortMessage>,
         PortDeliverySignals,
+        Option<oneshot::Sender<()>>,
     )>,
 
     /// Whether the port has been marked as closed (eof or explicit close).
@@ -1412,15 +1414,56 @@ pub struct Port {
 
 impl Port {
     pub(crate) fn open_trace_file(
-        path: &str,
+        spec: &crate::file_tracer::TraceFileSpec,
         config: &PortConfig,
         id: DreamPort,
         owner_pid: DreamPid,
         handle: &tokio::runtime::Handle,
         signals: PortDeliverySignals,
     ) -> std::io::Result<Self> {
-        let file = crate::file_tracer::FileTracer::open(path)?;
+        let file = crate::file_tracer::FileTracer::open(spec)?;
         let (tx, rx) = mpsc::channel(1);
+        let cancel_tx = match spec {
+            crate::file_tracer::TraceFileSpec::Wrap { wrap_time, .. } if *wrap_time > 0 => {
+                let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+                let inner = file.clone_inner();
+                let wrap_time_ms = *wrap_time;
+                let terminal = tx.clone();
+                let pending = Arc::clone(&signals.pending_messages);
+                let notify = Arc::clone(&signals.data_notify);
+                handle.spawn(async move {
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_millis(wrap_time_ms));
+                    interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = interval.tick() => {
+                                let mut guard = inner.lock().unwrap();
+                                if !guard.is_live() {
+                                    break;
+                                }
+                                if let Err(error) = guard.rotate() {
+                                    guard.retire();
+                                    let reason = error
+                                        .raw_os_error()
+                                        .and_then(crate::errno::errno_name)
+                                        .unwrap_or("eio");
+                                    if terminal.try_send(PortMessage::DriverExit(reason)).is_ok() {
+                                        note_message_pending(&pending, &notify);
+                                    }
+                                    break;
+                                }
+                            }
+                            _ = &mut cancel_rx => {
+                                break;
+                            }
+                        }
+                    }
+                });
+                Some(cancel_tx)
+            }
+            _ => None,
+        };
         Ok(Self {
             io_accounting: Arc::clone(&signals.io_accounting),
             id,
@@ -1435,7 +1478,7 @@ impl Port {
             child: None,
             close_tx: None,
             close_handle: handle.clone(),
-            trace_file: Some((file, tx, signals.clone())),
+            trace_file: Some((file, tx, signals.clone(), cancel_tx)),
             closed: false,
             bytes_in: Arc::new(AtomicU64::new(0)),
             bytes_out: Arc::new(AtomicU64::new(0)),
@@ -1459,18 +1502,16 @@ impl Port {
             && self
                 .trace_file
                 .as_ref()
-                .is_some_and(|(file, _, _)| file.is_live())
+                .is_some_and(|(file, _, _, _)| file.is_live())
     }
 
     pub(crate) fn write_file_trace(&mut self, payload: &[u8]) {
-        let Some((file, terminal, signals)) = self.trace_file.as_mut() else {
+        let Some((file, terminal, signals, _)) = self.trace_file.as_mut() else {
             unreachable!("a prepared file output keeps its original driver");
         };
-        if !file.is_live() {
-            return;
-        }
         match file.write(payload) {
-            Ok(()) => {
+            Ok(false) => {}
+            Ok(true) => {
                 self.bytes_out
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
                 self.io_accounting.record_output(payload.len());
@@ -1482,10 +1523,9 @@ impl Port {
                     .unwrap_or("eio");
                 // The original channel has exactly one reserved terminal seat,
                 // created at file admission, and no reader or other producer.
-                terminal
-                    .try_send(PortMessage::DriverExit(reason))
-                    .expect("one failed file driver publishes its terminal once");
-                note_message_pending(&signals.pending_messages, &signals.data_notify);
+                if terminal.try_send(PortMessage::DriverExit(reason)).is_ok() {
+                    note_message_pending(&signals.pending_messages, &signals.data_notify);
+                }
             }
         }
     }
@@ -3352,7 +3392,7 @@ mod tests {
         std::fs::write(&path, []).expect("real regular file");
         let signals = PortDeliverySignals::isolated(Arc::new(Notify::new()));
         let mut port = Port::open_trace_file(
-            path.to_str().unwrap(),
+            &crate::file_tracer::TraceFileSpec::Nowrap(path.to_str().unwrap().to_owned()),
             &PortConfig::default(),
             make_port_id(999),
             test_owner(),
@@ -3377,6 +3417,60 @@ mod tests {
         assert!(std::fs::read(&path).unwrap().is_empty());
         port.close_on_admitting_runtime();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wrap_time_rotation_rotates_and_stops_cleanly_on_close() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("dream-wrap-timer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let prefix = temp_dir.join("trace_").to_str().unwrap().to_owned();
+        let suffix = ".bin".to_owned();
+        let signals = PortDeliverySignals::isolated(Arc::new(Notify::new()));
+        let handle = local_handle();
+
+        // wrap_time = 20ms, wrap_cnt = 3
+        let spec = crate::file_tracer::TraceFileSpec::Wrap {
+            prefix: prefix.clone(),
+            suffix: suffix.clone(),
+            wrap_size: 0,
+            wrap_cnt: 3,
+            wrap_time: 20,
+        };
+
+        let mut port = Port::open_trace_file(
+            &spec,
+            &PortConfig::default(),
+            make_port_id(998),
+            test_owner(),
+            &handle,
+            signals.clone(),
+        )
+        .unwrap();
+
+        let file0 = format!("{}0{}", prefix, suffix);
+        let file1 = format!("{}1{}", prefix, suffix);
+
+        // Initially file0 exists
+        assert!(std::path::Path::new(&file0).exists());
+
+        // Wait for the timer task to rotate to file1
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !std::path::Path::new(&file1).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            std::path::Path::new(&file1).exists(),
+            "timer task must rotate to file1"
+        );
+
+        // Close the port and verify it stops cleanly
+        port.close_on_admitting_runtime();
+        assert!(!port.file_tracer_is_live());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
