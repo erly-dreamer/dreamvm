@@ -705,7 +705,7 @@ impl ProcessTermScope<'_> {
         stack_words: usize,
     ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
         on_heap.then(|| {
-            let occupied = self.region.heap_word_observation().contiguous_young_words();
+            let occupied = self.region.owner().young_heap_word_len();
             let free = self.policy.young_limit.saturating_sub(
                 occupied
                     .saturating_add(stack_words)
