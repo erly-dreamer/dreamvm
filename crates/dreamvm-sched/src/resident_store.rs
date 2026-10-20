@@ -8603,9 +8603,6 @@ pub(crate) struct RunLease<'store> {
     lease_generation: LeaseGeneration,
     origin: LeaseOrigin,
     body: Option<ResidentBodyOwner>,
-    /// The route observation that proved this lease at acquisition, once one
-    /// exists. While this scheduler holds the body, the retained arrival cell
-    /// answers whether the directory still routes the PID here.
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -9521,14 +9518,7 @@ impl<'store> RunLease<'store> {
         self.with_active_beam_owner(None, run)
     }
 
-    /// Re-prove an armed lease before a projection.
-    ///
-    /// The complete directory proof ran when the lease was taken and runs again
-    /// when it is restored. Between the two, this scheduler holds the body, so
-    /// the retained route observation answers the question from its own arrival
-    /// cell. Without a retained observation the first projection takes the
-    /// complete proof and keeps the observation it made.
-    #[cfg(feature = "beam")]
+    /// Project the active BEAM body under its existing lease custody.
     #[cfg(feature = "beam")]
     pub(crate) fn with_active_beam_owner<R>(
         &mut self,
