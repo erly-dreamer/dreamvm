@@ -19,7 +19,7 @@ use dreamvm_term::{ErasedResource, ResourceRef};
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", feature = "test-observability"))]
 use super::send::try_dispatcher_owner_local_effect;
 use super::*;
 
