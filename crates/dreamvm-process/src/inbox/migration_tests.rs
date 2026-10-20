@@ -335,9 +335,11 @@ fn owner_transfer_requires_exact_claim_and_restamps_source_rollback() {
         .begin_owner_migration(&mut generation_claim, route.key().pid(), 1, fence)
         .unwrap_or_else(|_| panic!("exact fenced owner"));
     migration.prepare_source_restoration().unwrap().publish();
-    assert!(migration
-        .finish_arrival_transfer(None, &mut generation_claim)
-        .is_err());
+    assert!(
+        migration
+            .finish_arrival_transfer(None, &mut generation_claim)
+            .is_err()
+    );
     migration
         .finish_arrival_transfer(Some(&mut owner), &mut generation_claim)
         .unwrap();

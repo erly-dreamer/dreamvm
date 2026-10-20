@@ -278,10 +278,11 @@ pub(crate) use root_authority::{
 };
 #[cfg(feature = "beam")]
 pub(crate) use send::{
-    PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy, commit_owner_local_send_copy,
-    prepare_selected_send_destination_in, prepare_send_postpublication_containment,
-    retire_selected_device_apply_attempt, rust_host_selected_send_fatal_exit,
-    selected_send_noconnect_short_circuit, try_dispatcher_owner_local_send,
+    PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy,
+    commit_owner_local_send_copy, prepare_selected_send_destination_in,
+    prepare_send_postpublication_containment, retire_selected_device_apply_attempt,
+    rust_host_selected_send_fatal_exit, selected_send_noconnect_short_circuit,
+    try_dispatcher_owner_local_send,
 };
 #[cfg(not(feature = "beam"))]
 pub(crate) use settlement::ResidentSignalFoldSliceOutcome;

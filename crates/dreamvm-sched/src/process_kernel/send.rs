@@ -407,8 +407,8 @@ pub(crate) fn try_dispatcher_owner_local_send(
 ) -> dreamvm_process::FittingOwnerLocalSend {
     use dreamvm_process::FittingOwnerLocalSend as Outcome;
     if retained
-            .as_ref()
-            .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
+        .as_ref()
+        .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
     {
         return Outcome::Miss;
     }
@@ -441,7 +441,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
                 return Outcome::Miss;
             };
             alias_owner = owner;
-            (&alias_owner, Some(alias), priority && context.state.is_priority_alias(alias))
+            (
+                &alias_owner,
+                Some(alias),
+                priority && context.state.is_priority_alias(alias),
+            )
         }
     };
     if target == sender {
@@ -475,13 +479,29 @@ pub(crate) fn try_dispatcher_owner_local_send(
         .expect("the dispatcher prepared containment");
     let outcome = if let Some(alias) = alias {
         commit_owner_local_alias_copy(
-            context, containment, source, route, alias, priority, message,
-            sender, target, action,
+            context,
+            containment,
+            source,
+            route,
+            alias,
+            priority,
+            message,
+            sender,
+            target,
+            action,
         )
     } else {
         commit_owner_local_send_copy(
-            context, containment, source, route, priority, message,
-            sender, vm, target, action,
+            context,
+            containment,
+            source,
+            route,
+            priority,
+            message,
+            sender,
+            vm,
+            target,
+            action,
         )
     };
     match outcome {

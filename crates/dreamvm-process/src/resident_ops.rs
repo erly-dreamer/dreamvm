@@ -94,7 +94,8 @@ use backend::ResidentSemanticBackend;
 pub use backend::ResidentSemanticCallbacks;
 use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
-    CurrentResident, FittingOwnerLocalSend, FittingOwnerLocalSendTarget, ResidentCallbackBackend, ResidentCallbacks,
+    CurrentResident, FittingOwnerLocalSend, FittingOwnerLocalSendTarget, ResidentCallbackBackend,
+    ResidentCallbacks,
 };
 mod custody;
 mod ops_relationships;
