@@ -4318,7 +4318,27 @@ fn recursive_external_integer_admission_preserves_legacy_refusal() {
         );
         let body = lower_execution_word_integer_body(&module, function, &bifs, CallConv::SystemV)
             .expect("actual integer emitter owns the external handoff");
-        body.into_context_and_statepoints()
-            .expect("actual recursive external statepoints seal");
+        let (_, packet) = body
+            .into_context_and_statepoints()
+            .unwrap_or_else(|error| panic!("{head}/2 recursive external statepoints: {error:?}"));
+        let call = module.instructions[start..end]
+            .iter()
+            .position(|instruction| matches!(instruction, Instruction::CallExt { .. }))
+            .expect("real non-tail external call");
+        let source = packet
+            .sites()
+            .iter()
+            .find(|site| site.source().offset.index() == start + call)
+            .expect("actual external source is sealed")
+            .source();
+        let action = packet
+            .external_call(source)
+            .expect("actual external action is sealed");
+        if matches!(head, "hold_zero" | "hold_zero_pause") {
+            assert!(matches!(&action.kind,
+                dreamvm_ir::ControlFlowEdgeKind::CallReturn {
+                    target: dreamvm_ir::CallTarget::External { target }
+                } if target.arity == 0));
+        }
     }
 }

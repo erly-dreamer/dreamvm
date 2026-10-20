@@ -730,7 +730,7 @@ fn checked_external_call(
             _ => continue,
         };
         if result.is_some()
-            || !(1..=3).contains(&target.arity)
+            || !(0..=3).contains(&target.arity)
             || action.source.source() != node.source
             || action.source.subsite() != dreamvm_ir::InstructionSubsite::Instruction
             || (!tail

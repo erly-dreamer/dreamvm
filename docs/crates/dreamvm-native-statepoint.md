@@ -123,7 +123,10 @@ through Y1 are writable roots; uninitialized Y is a NonValue reconstruction
 slot, never a term root. The two-word current Y extent is shared by the emitter,
 entry adapter and original interpreter publication. Recursive parent records
 retain their independent one-word Y0 contract. Non-tail external calls may
-carry three arguments through the existing source-bound action.
+carry zero through three arguments through the existing source-bound action.
+A zero-argument action has an empty input prefix but retains the original
+X-clobber, X0 return definition, frame-preserving transfer and exact successor
+checks. It grants no additional register extent or reconstruction rule.
 The independent current-frame verifier requires exact source and bank extents.
 
 The original instruction has not executed. Exception construction and outgoing
