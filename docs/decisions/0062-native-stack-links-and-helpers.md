@@ -60,29 +60,32 @@ completes, so the replacement is a direct cutover.
 ### First complete producer and consumer boundary
 
 Before selecting a new artifact ABI, retain the current product's native
-caller across an actual `CallExt` and its ordinary interpreter dispatch. The
+caller across a non-tail `CallExt` and its ordinary interpreter dispatch. The
 existing `NativeExternalCallerAttachment` moves the sealed typed bank and
 active state into `pending_external` and then the committed return frame. The
 process roots its active, pending and frame-attached banks by each original
 site's live roles. The interpreter receives only the call argument X prefix;
 the caller's Y and parent words remain in the attachment. A nested native
 callee gets a fresh active bank. Normal return puts X0 into the original bank
-and resumes its original Task control without recollecting parents. A tail
-call with native parents leaves a marker for that existing logical return.
+and resumes its original Task control without recollecting parents. The
+current `CallExtOnly` path publishes its bank and drops its pending attachment
+because it installs no return frame. Retaining a tail caller requires a real
+marker and all of its root, return, observer and unwind consumers in a later
+cut; this first cut leaves that path's publication intact.
 
 The Task's existing move-only continuation remains the sole owner of the
 `CodeBindingLease` and original reconstruction packet. The existing return
 attachment and `parked_native_callers` remain live for this boundary. Frame
 observation and exception unwind materialize crossed native extents through
 that Task control before canonical walkers read them; purge inspects the
-marker owner and the same control. GC visits every retained live bank even
-when the interpreter or another native callee is above it. Capacity is
-preadmitted, dead X and inactive Y are normalized before attachment, catch
+attached return frame and the same control. GC visits every retained live
+bank even when the interpreter or another native callee is above it. Capacity
+is preadmitted, dead X and inactive Y are normalized before attachment, catch
 and stack-size accounting include interleaved extents, and refusal before
 dispatch restores the original bank. A post-effect failure cannot resume
 bytecode against stale canonical frames. This current-ABI cut removes full
-parent publication on the external user-module handoff. It grants no link
-target, helper call or new unsafe bridge. The design's section 2.1.1 closes
+parent publication on the non-tail external user-module handoff. It grants no
+link target, helper call or new unsafe bridge. The design's section 2.1.1 closes
 its full producer, consumer and differential test boundary.
 
 ### One product

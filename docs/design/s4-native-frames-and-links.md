@@ -39,8 +39,8 @@ L5 does not yet close the O(depth) `verify_parent_records` calls at machine
 entry and after projected host operations. `ScalarCalls` still searches its
 site list and derives external entry cost for projected calls. The mixed
 external-caller cut removes publication and re-collection at the real
-`CallExt` handoff; it does not claim L3, all of L5, or L6. Those laws tighten
-only when their actual producer and consumer are deleted.
+non-tail `CallExt` handoff; it does not claim L3, all of L5, or L6. Those laws
+tighten only when their actual producer and consumer are deleted.
 
 Targets (instructions:u per op, work only, after the tunables and S1 to S3):
 external calls about 700 to under 173 (historical 173), identity append about
@@ -325,40 +325,43 @@ allocation-free materialization or original binding lifetime stops this cut.
 The current integer product now retains one typed X/Y/parent bank across real
 budget yields. It still publishes that entire bank before an unprojected
 `CallExt` or `CallExtOnly`, then parks its original binding control while the
-interpreter dispatches the callee. The next complete consumer cut keeps the
-same ABI and the same Task-owned `CodeBindingLease`, but retains the caller's
-typed Y/parent extent across that actual external call and return. This is a
-production replacement for full-parent publication on the user-module call
-path, not an inactive `NativeStack` or link-cell precursor. BIFs, NIFs,
+interpreter dispatches the callee. The next complete consumer cut covers
+non-tail `CallExt`: it keeps the same ABI and Task-owned `CodeBindingLease`,
+but retains the caller's typed Y/parent extent across that actual external
+call and return. This replaces full-parent publication on that user-module
+path, not through an inactive `NativeStack` or link-cell precursor. BIFs, NIFs,
 autoload and other call targets still use the original interpreter dispatch;
 the first cut materializes before a fallback target's first effect unless its
 actual completion, trap and return paths also consume the retained caller.
 
 The existing `NativeExternalCallerAttachment` is the move-only handoff. On a
-qualified external site, preadmit the ordinary return frame, attachment and
-bank storage before changing the native bank. Reuse
+qualified non-tail external site, preadmit the ordinary return frame,
+attachment and bank storage before changing the native bank. Reuse
 `freeze_integer_bank_before_instruction` and the original packet to seal its
 source, live roles, paid debit and exact stack extent. Then move the call's
 argument X prefix into the canonical interpreter registers and retire those X
 roots from the native bank. Move the frozen Y/parent bank and active state into
 the attachment. The current `pending_external` holder owns it until ordinary
-dispatch commits; a non-tail user call then moves it into the actual
-`ReturnFrame::native_caller`. A tail call with surviving native parents needs
-a `NativeRun` return marker for that existing logical parent continuation;
-with no surviving parent it retires the run. A refusal before ordinary dispatch
-restores the exact bank and Task control; no callee effect is replayed.
+dispatch commits; the user call then moves it into the actual
+`ReturnFrame::native_caller`. A refusal before ordinary dispatch restores the
+exact bank and Task control; no callee effect is replayed. `CallExtOnly`
+continues to publish its bank through the existing publisher. Its dispatch
+installs no return frame and `commit_native_external_caller` drops the pending
+attachment; a retained tail caller therefore needs a later real marker with
+complete return, GC, observer, unwind and purge consumers. This cut does not
+invent that marker or claim to remove tail publication.
 
 The process may now have one active bank and older frozen banks in pending or
 frame-attached controls. Its root visitor and root counts walk every actual
 bank, using each bank's sealed live X/Y masks and parent prefix, alongside the
 ordinary interpreter prefix. A newly nominated native callee receives a fresh
 active bank, so native, interpreted and native extents can nest without
-overwriting an ancestor. The marker and original Task control join by the
-same exact invocation and stack order already used on return. The Task
-continuation remains the sole binding lease and packet owner; the process
+overwriting an ancestor. The attached return frame and original Task control
+join by the same exact invocation and stack order already used on return. The
+Task continuation remains the sole binding lease and packet owner; the process
 holds only term words, scalar coordinates, the original dispatch owner and
 the attached return custody. No `CodeBindingLease` enters `dreamvm-interp`.
-Fresh bank capacity and the marker's place in the return stack are admitted
+Fresh bank capacity and the return frame's place in the stack are admitted
 before the existing caller bank moves; failure leaves the caller and its
 control intact. Every bank normalizes dead X to nil and inactive Y to
 NonValue before becoming a GC-visible attachment. The call's sealed
@@ -368,8 +371,8 @@ register into the restored bank, retires its former canonical root, and makes
 the other native X cells nil before any later whole-bank materialization. A
 nested callee's minor or major GC must rewrite every retained live bank
 without decoding a dead descriptor word on its eventual return or
-observation. The active Y, parent and
-return words continue to count toward the process's logical `stack_size`,
+observation. The active Y, parent and return words continue to count toward
+the process's logical `stack_size`,
 memory, GC geometry and `max_heap_size` beside interpreted frames. The
 ordinary catch and saved-X retention ceilings must include those interleaved
 extents, and a materializer must update catch and return indexes before any
@@ -384,19 +387,20 @@ native parents from interpreter frames. A frame observer takes the original
 control through the scheduler, materializes attached runs in stack order with
 the packet's verified publisher, and retires that control before ordinary
 frame inspection. Exception unwind must request this materialization before
-its resident stacktrace and catch plan reads or truncates a crossed marker;
-the existing scheduler-owned resident-exception unwind boundary can service
-that request and retry the unchanged exception. Soft and hard purge inspect
-the original return-module owner in each marker and the Task's exact binding
-control. Exit, hibernate and cancelled calls retire both attached bank and
-control at their existing terminal boundary. Materialization is a one-way
-transfer; it cannot leave a second rooted copy or continue with a stale
+its resident stacktrace and catch plan reads or truncates an attached return
+frame; the existing scheduler-owned resident-exception unwind boundary can
+service that request and retry the unchanged exception. Soft and hard purge
+inspect the original return-module owner in each attached frame and the Task's exact
+binding control. Exit, hibernate and cancelled calls retire both attached
+bank and control at their existing terminal boundary. Materialization is a
+one-way transfer; it cannot leave a second rooted copy or continue with a stale
 canonical stack after refusal.
 
-This cut is complete only when normal and tail calls, BIF and intercept
+This cut is complete only when non-tail external calls, BIF and intercept
 fallback, nested native callees, moving GC, frame observation, exception
-unwind, purge, cancellation and allocation refusal all consume the same
-attached bank correctly. The current `frozen_bank()` only sees `active`, and
+unwind, purge, cancellation and allocation refusal consume attached banks
+correctly, while tail calls retain the existing publication path. The current
+`frozen_bank()` only sees `active`, and
 `park_external_caller` currently moves that state to `pending_external` after
 full publication. Merely retaining the bank there without the additional
 root visitors and frame consumers would lose live roots. The existing
@@ -765,7 +769,7 @@ relocations remain rejected.
 | N4 | A link target is reached only while its view is `Open` or `Closing` and the caller's scheduler has not passed the barrier that retires it. | Retirement waits for every scheduler's slot generation and zero leases (2.3). | Needs the barrier and pinning. |
 | N5 | Helpers run under the slot's S2 segment and never retain a view, open a second segment, or enter a future, trap, resource or exit record. | Take-once scope cell; `TermRef` borrows the segment (S2 4.3). | Needs S2 commit 2. |
 | N6 | Capability presence is decided per VM. | `BifTable::with_capabilities` and stable `BifRef` indices (`crates/dreamvm-bif-erlang/src/dispatch.rs:539`, ADR 0036). | Yes. |
-| N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The current bank owns one native top extent; section 2.1.1 adds marker-attached mixed extents. | Holds for the current top extent. |
+| N7 | Each stack extent has one authority: interpreter frames or process-owned native records. Materialization moves authority one way. | The current bank owns one native top extent; section 2.1.1 adds return-frame-attached mixed extents. | Holds for the current top extent. |
 | N8 | In-slot continuation and a real switch perform identical accounting. | The shared real and quiet budget-turn accounting runs in the current Dispatcher. | Yes for Direct; L9 checks it. |
 | N9 | A quiet predicate of `true` means every slot-head drain would be a no-op. | The current doorbell and live pending-owner checks cover the ordinary drain sources. | Yes for the accepted Direct cut. |
 
@@ -981,8 +985,8 @@ consumer boundary is section 2.1.1's retained external caller. It keeps the
 actual integer artifact, invocation, packet and Task lease. It changes the
 status-3 `CallExt` exit in `dreamvm-jit-cranelift`'s
 `native_code_service/execution_word_invocation.rs`; the bank and attachment
-move in `dreamvm-interp/src/selected_native_entry.rs`; normal and tail call,
-return and resident-exception seams in `dreamvm-interp/src/lib.rs`,
+move in `dreamvm-interp/src/selected_native_entry.rs`; non-tail call, return,
+tail fallback and resident-exception seams in `dreamvm-interp/src/lib.rs`,
 `error.rs` and `resident/exception.rs`; root visitor and count in that same
 `lib.rs`; exact frame observer and old-code scan in
 `dreamvm-sched/src/process_kernel/active_scope/system.rs`,
@@ -991,13 +995,15 @@ return and resident-exception seams in `dreamvm-interp/src/lib.rs`,
 retirement arms consume the same attached control. The existing
 `jit_callext_native_a` and `jit_callext_a`/`jit_callext_b` fixtures exercise
 the real external producer; extend them with nested native and interpreted
-returns, tail calls, reload, exception, observer and moving-GC consumers.
+returns, unchanged tail publication, reload, exception, observer and moving-GC
+consumers.
 
 That cut deletes whole-parent publication and later parent re-collection at
-the selected external handoff. It retains the current packet verifier and
-parked Task control. It is not accepted until the unchanged native caller can
-survive nested minor and major collections, return with exact X0 and paid
-debit, or materialize before every canonical observer and unwind. Test-only
+the selected non-tail external handoff. Tail publication remains. It retains
+the current packet verifier and parked Task control. It is not accepted until
+the unchanged native caller can survive nested minor and major collections,
+return with exact X0 and paid debit, or materialize before every canonical
+observer and unwind. Test-only
 counters must distinguish parent publication, parent verification, new bank
 allocation, physical entries and logical turns. Compare output, reductions,
 context switches, stack and heap limits with the interpreter and pinned OTP,
