@@ -266,7 +266,7 @@ const DESCRIPTOR_KIND_SHIFT: u32 = 56;
 const DESCRIPTOR_WORD_OFFSET_MASK: u64 = (1_u64 << DESCRIPTOR_KIND_SHIFT) - 1;
 const START_BITS: usize = 4;
 const STARTS_PER_BYTE: usize = 8 / START_BITS;
-const BINARY_INLINE_BITS_LIMIT: u64 = 512;
+pub(super) const BINARY_INLINE_BITS_LIMIT: u64 = 512;
 const BEAM_WORD_BYTES: usize = size_of::<u64>();
 
 fn has_exact_capacity<T>(values: &Vec<T>, expected: usize) -> bool {
@@ -441,6 +441,31 @@ fn normalized_bigint_heap_words(limbs: usize) -> Option<usize> {
 // OTP-29.0.5 erl_term.h FLOAT_SIZE_OBJECT on the selected 64-bit BEAM:
 // one header followed by one IEEE-754 payload word. B5 record bytes stay separate.
 const FLOAT_HEAP_WORDS: usize = 2;
+
+// OTP-29.0.5 erl_bits.h ERL_SUB_BITS_SIZE on 64-bit BEAM:
+// size in words of an ErlSubBits (5 words).
+pub(super) const ERL_SUB_BITS_WORDS: usize = 5;
+
+// OTP-29.0.5 erl_bits.h ERL_REFC_BITS_SIZE on 64-bit BEAM:
+// size in words needed to describe an off-heap binary as a term on the process heap
+// (BinRef (3) + ErlSubBits (5) = 8 words).
+pub(super) const ERL_REFC_BITS_WORDS: usize = 8;
+
+// OTP-29.0.5 erl_fun.h ERL_FUN_SIZE on 64-bit BEAM:
+// size in words of ErlFunThing header (2 words).
+pub(super) const ERL_FUN_WORDS: usize = 2;
+
+// OTP-29.0.5 erl_map.h MAP_HEADER_FLATMAP_SZ on 64-bit BEAM:
+// size in words of flatmap header (3 words).
+pub(super) const MAP_HEADER_FLATMAP_WORDS: usize = 3;
+
+// OTP-29.0.5 erl_record.h RECORD_INST_SIZE(0) on 64-bit BEAM:
+// size in words of native record instance header (2 words).
+pub(super) const RECORD_INST_HEADER_WORDS: usize = 2;
+
+// OTP-29.0.5 erl_nfunc_sched.h / global.h ERTS_MAGIC_REF_THING_SIZE on 64-bit BEAM:
+// size in words of magic ref / resource (3 words).
+pub(super) const ERTS_MAGIC_REF_WORDS: usize = 3;
 
 /// Exact typed bits for one finite floating-point value.
 #[derive(Clone, Copy)]
@@ -2217,6 +2242,7 @@ enum PreparedRegionSetMapUpdatePoint {
         result_word: ExecutionWord,
         result_root_ordinal: usize,
         binary_vheap_words: (usize, usize),
+        allocation_words: usize,
     },
     Append {
         result: HamtDescriptor,
@@ -2227,6 +2253,7 @@ enum PreparedRegionSetMapUpdatePoint {
         result_root_ordinal: usize,
         new_cold_len: usize,
         binary_vheap_words: (usize, usize),
+        allocation_words: usize,
     },
     Changed {
         candidate: RegionSetOwner,
@@ -2234,6 +2261,7 @@ enum PreparedRegionSetMapUpdatePoint {
         result_root_ordinal: usize,
         binary_vheap_words: (usize, usize),
         retirement: B5RetirementPlan,
+        allocation_words: usize,
     },
 }
 
@@ -3377,6 +3405,7 @@ enum TermBuildNode {
         bit_start: u64,
         bit_len: u64,
         payload: Option<TermBuildBinaryPayload>,
+        source: TermBuildBinarySource,
     },
     BinaryView {
         source: usize,
@@ -3384,6 +3413,7 @@ enum TermBuildNode {
         kind: ObjectKind,
         bit_start: u64,
         bit_len: u64,
+        is_match_context_backing: bool,
     },
     MatchContext {
         source: usize,
@@ -3391,6 +3421,14 @@ enum TermBuildNode {
         bit_position: u64,
         bit_end: u64,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TermBuildBinarySource {
+    Refc,
+    ExtractedSlice,
+    TemporaryWritable,
+    MatchContextBacking,
 }
 
 enum TermBuildBinaryPayload {
@@ -3984,6 +4022,8 @@ pub struct RegionSetWritableAppendCommit {
     pub replacement_old_binary_words: usize,
     /// A contained old owner panicked after publication.
     pub retirement_incident: bool,
+    /// Newly constructed BEAM heap words accounted under OTP call_memory.
+    pub allocation_words: usize,
 }
 
 /// Successful atomic destination build.
@@ -4471,6 +4511,7 @@ pub enum RegionSetMapUpdatePointCommit {
         replacement_young_binary_words: usize,
         replacement_old_binary_words: usize,
         retirement_incident: bool,
+        allocation_words: usize,
     },
 }
 
@@ -10930,6 +10971,7 @@ impl RegionSetOwner {
                 replacement_young_binary_words: binary_vheap_base.young_binary_words,
                 replacement_old_binary_words: binary_vheap_base.old_binary_words,
                 retirement_incident: false,
+                allocation_words: 0,
             }));
         }
 
@@ -11155,7 +11197,11 @@ impl RegionSetOwner {
             let result_retained_words = descriptor.retained_words();
             let plan = match PreparedTermBuildPlan::build(0, |builder, roots| {
                 assert!(roots.is_empty());
-                let result = builder.seeded_active_writable_binary(descriptor, result_bit_len)?;
+                let result = builder.seeded_active_writable_binary(
+                    descriptor,
+                    result_bit_len,
+                    TermBuildBinarySource::Refc,
+                )?;
                 builder.select_result(result)
             }) {
                 Ok(plan) => plan,
@@ -11243,6 +11289,7 @@ impl RegionSetOwner {
                     replacement_young_binary_words: commit.replacement_young_binary_words,
                     replacement_old_binary_words: commit.replacement_old_binary_words,
                     retirement_incident: false,
+                    allocation_words: commit.allocation_words,
                 }));
             }
             let prepared = match self.prepare_term_build_candidate(
@@ -11268,7 +11315,7 @@ impl RegionSetOwner {
                 exported_root,
                 constructed_objects: _,
                 constructed_words: _,
-                allocation_words: _,
+                allocation_words,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement,
@@ -11288,6 +11335,7 @@ impl RegionSetOwner {
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: retirement_incident.is_some(),
+                allocation_words,
             }));
         }
         let Some((
@@ -11465,6 +11513,10 @@ impl RegionSetOwner {
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: false,
+                allocation_words: match mode {
+                    RegionSetWritableAppendMode::Checked => ERL_SUB_BITS_WORDS,
+                    RegionSetWritableAppendMode::Private => 0,
+                },
             }));
         }
         if nonmoving_only {
@@ -11656,6 +11708,10 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident: retirement_incident.is_some(),
+            allocation_words: match mode {
+                RegionSetWritableAppendMode::Checked => ERL_SUB_BITS_WORDS,
+                RegionSetWritableAppendMode::Private => 0,
+            },
         }))
     }
 
@@ -13348,6 +13404,7 @@ impl RegionSetOwner {
                     kind,
                     bit_start,
                     bit_len,
+                    ..
                 } => {
                     let TermBuildNodePlacement::Direct { offset, .. } = placement else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -18509,6 +18566,7 @@ fn initialize_term_build_nodes(
                 kind,
                 bit_start,
                 bit_len,
+                ..
             } => {
                 let TermBuildNodePlacement::Direct { offset, .. } = placement else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -18543,6 +18601,7 @@ fn initialize_term_build_nodes(
                 bit_start,
                 bit_len,
                 payload,
+                ..
             } => {
                 if payload.is_some() {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);

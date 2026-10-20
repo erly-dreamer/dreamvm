@@ -565,6 +565,7 @@ impl<'build> TermBuilder<'build> {
             bit_start,
             bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source: TermBuildBinarySource::Refc,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -604,6 +605,7 @@ impl<'build> TermBuilder<'build> {
             bit_start: 0,
             bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source: TermBuildBinarySource::Refc,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -637,6 +639,7 @@ impl<'build> TermBuilder<'build> {
             bit_start: 0,
             bit_len: 0,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source: TermBuildBinarySource::Refc,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -645,6 +648,7 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         descriptor: ResidentBinaryLeaseDescriptor,
         bit_len: u64,
+        source: TermBuildBinarySource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         if !descriptor.writable_active
             || descriptor.writable_epoch != 1
@@ -665,6 +669,7 @@ impl<'build> TermBuilder<'build> {
             bit_start: 0,
             bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -697,7 +702,7 @@ impl<'build> TermBuilder<'build> {
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let descriptor = ResidentBinaryLeaseDescriptor::from_seeded_active_writable(owner)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        self.seeded_active_writable_binary(descriptor, bit_len)
+        self.seeded_active_writable_binary(descriptor, bit_len, TermBuildBinarySource::Refc)
     }
 
     /// Stage one exact-capacity temporary writer for an ordinary fresh build.
@@ -724,7 +729,11 @@ impl<'build> TermBuilder<'build> {
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let descriptor = ResidentBinaryLeaseDescriptor::from_seeded_active_writable(owner)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        self.seeded_active_writable_binary(descriptor, bit_len)
+        self.seeded_active_writable_binary(
+            descriptor,
+            bit_len,
+            TermBuildBinarySource::TemporaryWritable,
+        )
     }
 
     /// Stage one exact MSB-first bitstring from a move-only host payload.
@@ -742,18 +751,24 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         payload: OwnedBitstringBytes,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.bitstring_with_source(payload, TermBuildBinarySource::Refc)
+    }
+
+    fn bitstring_with_source(
+        &mut self,
+        payload: OwnedBitstringBytes,
+        source: TermBuildBinarySource,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let OwnedBitstringBytes { bytes, bit_len } = payload;
-        if bit_len.is_multiple_of(8) {
-            return self.binary(OwnedBinaryBytes::from_vec(bytes));
-        }
         if bit_len > BINARY_SYSTEM_LIMIT_BITS {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        self.stage_binary(
-            ObjectKind::BitBinary,
-            bit_len,
-            OwnedBinaryBytes::from_vec(bytes),
-        )
+        let kind = if bit_len.is_multiple_of(8) {
+            ObjectKind::Binary
+        } else {
+            ObjectKind::BitBinary
+        };
+        self.stage_binary_with_source(kind, bit_len, OwnedBinaryBytes::from_vec(bytes), source)
     }
 
     fn stage_binary(
@@ -761,6 +776,16 @@ impl<'build> TermBuilder<'build> {
         kind: ObjectKind,
         bit_len: u64,
         bytes: OwnedBinaryBytes,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.stage_binary_with_source(kind, bit_len, bytes, TermBuildBinarySource::Refc)
+    }
+
+    fn stage_binary_with_source(
+        &mut self,
+        kind: ObjectKind,
+        bit_len: u64,
+        bytes: OwnedBinaryBytes,
+        source: TermBuildBinarySource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.nodes
             .try_reserve(1)
@@ -782,6 +807,7 @@ impl<'build> TermBuilder<'build> {
             bit_start: 0,
             bit_len,
             payload: Some(payload),
+            source,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -822,10 +848,16 @@ impl<'build> TermBuilder<'build> {
                         descriptor.owner.clone_exact(),
                     ),
                 )),
+                source: TermBuildBinarySource::ExtractedSlice,
             });
             return self.push_value(TermBuildValue::Node(node));
         }
-        self.stage_binary_match_range(&range.source, range.bit_start, range.bit_len)
+        self.stage_binary_match_range(
+            &range.source,
+            range.bit_start,
+            range.bit_len,
+            TermBuildBinarySource::ExtractedSlice,
+        )
     }
 
     fn stage_binary_match_range(
@@ -833,6 +865,7 @@ impl<'build> TermBuilder<'build> {
         source: &PreparedResidentBinaryMatchSource,
         bit_start: u64,
         bit_len: u64,
+        source_provenance: TermBuildBinarySource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let end = bit_start
             .checked_add(bit_len)
@@ -844,7 +877,11 @@ impl<'build> TermBuilder<'build> {
             .backing_bit_start()
             .checked_add(bit_start)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT;
+        let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT
+            && !matches!(
+                source_provenance,
+                TermBuildBinarySource::MatchContextBacking
+            );
         if matches!(
             source.backing,
             PreparedResidentBinaryMatchBacking::Inline(_)
@@ -861,9 +898,10 @@ impl<'build> TermBuilder<'build> {
             }
             bytes.resize(byte_len, 0);
             copy_bits(&mut bytes, 0, source.bytes(), absolute_start, bit_len);
-            return self.bitstring(
+            return self.bitstring_with_source(
                 OwnedBitstringBytes::try_from_vec(bytes, bit_len)
                     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                source_provenance,
             );
         }
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
@@ -886,6 +924,7 @@ impl<'build> TermBuilder<'build> {
             bit_start: absolute_start,
             bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source: source_provenance,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -896,7 +935,12 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         source: &PreparedResidentBinaryMatchSource,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let binary = self.stage_binary_match_range(source, 0, source.bit_len)?;
+        let binary = self.stage_binary_match_range(
+            source,
+            0,
+            source.bit_len,
+            TermBuildBinarySource::MatchContextBacking,
+        )?;
         let binary = self.validate_value(binary)?;
         self.nodes
             .try_reserve(1)
@@ -923,7 +967,12 @@ impl<'build> TermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let bit_len = source.bits_remaining();
         if bit_len <= BINARY_INLINE_BITS_LIMIT {
-            return self.stage_binary_match_range(source, source.bit_position, bit_len);
+            return self.stage_binary_match_range(
+                source,
+                source.bit_position,
+                bit_len,
+                TermBuildBinarySource::ExtractedSlice,
+            );
         }
         let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing else {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -950,6 +999,7 @@ impl<'build> TermBuilder<'build> {
                     descriptor.owner.clone_exact(),
                 ),
             )),
+            source: TermBuildBinarySource::ExtractedSlice,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -972,9 +1022,14 @@ impl<'build> TermBuilder<'build> {
             return self.binary_match_value(source, value);
         };
         if !source.root_alias_eligible || *bit_len <= BINARY_INLINE_BITS_LIMIT {
-            return self.stage_binary_match_range(source, *bit_start, *bit_len);
+            return self.stage_binary_match_range(
+                source,
+                *bit_start,
+                *bit_len,
+                TermBuildBinarySource::ExtractedSlice,
+            );
         }
-        self.stage_binary_view(source_root, source, *bit_start, *bit_len)
+        self.stage_binary_view(source_root, source, *bit_start, *bit_len, false)
     }
 
     fn stage_binary_view(
@@ -983,6 +1038,7 @@ impl<'build> TermBuilder<'build> {
         source: &PreparedResidentBinaryMatchSource,
         bit_start: u64,
         bit_len: u64,
+        is_match_context_backing: bool,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         if bit_start
             .checked_add(bit_len)
@@ -1018,6 +1074,7 @@ impl<'build> TermBuilder<'build> {
             },
             bit_start,
             bit_len,
+            is_match_context_backing,
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -1054,7 +1111,7 @@ impl<'build> TermBuilder<'build> {
                 }),
             )
         } else {
-            let binary = self.stage_binary_view(source_root, source, 0, source.bit_len)?;
+            let binary = self.stage_binary_view(source_root, source, 0, source.bit_len, true)?;
             (self.validate_value(binary)?, None)
         };
         self.nodes
@@ -1087,6 +1144,7 @@ impl<'build> TermBuilder<'build> {
                 source,
                 source.bit_position,
                 source.bits_remaining(),
+                false,
             )
         } else {
             self.binary_match_tail(source)
@@ -1104,9 +1162,13 @@ impl<'build> TermBuilder<'build> {
             PreparedResidentBinaryMatchValue::Small(value) => self.small(*value),
             PreparedResidentBinaryMatchValue::Integer(value) => self.stage_bigint(value),
             PreparedResidentBinaryMatchValue::Float(value) => self.float(*value),
-            PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len } => {
-                self.stage_binary_match_range(source, *bit_start, *bit_len)
-            }
+            PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len } => self
+                .stage_binary_match_range(
+                    source,
+                    *bit_start,
+                    *bit_len,
+                    TermBuildBinarySource::ExtractedSlice,
+                ),
         }
     }
 
@@ -1160,6 +1222,7 @@ impl<'build> TermBuilder<'build> {
                     descriptor.owner.clone_exact(),
                 ),
             )),
+            source: TermBuildBinarySource::ExtractedSlice,
         });
         self.push_value(TermBuildValue::Node(node))
     }

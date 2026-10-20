@@ -156,11 +156,13 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             bit_start,
             bit_len,
             payload,
+            source,
         } => Ok(TermBuildNode::Binary {
             kind: *kind,
             bit_start: *bit_start,
             bit_len: *bit_len,
             payload: payload.as_ref().map(duplicate_payload).transpose()?,
+            source: *source,
         }),
         TermBuildNode::BinaryView {
             expected,
@@ -168,12 +170,14 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             kind,
             bit_start,
             bit_len,
+            is_match_context_backing,
         } => Ok(TermBuildNode::BinaryView {
             expected: expected.clone_exact(),
             source: *source,
             kind: *kind,
             bit_start: *bit_start,
             bit_len: *bit_len,
+            is_match_context_backing: *is_match_context_backing,
         }),
         TermBuildNode::MatchContext {
             source,
@@ -946,31 +950,94 @@ impl TermBuildNode {
     // Semantic BEAM quantity, separate from C1 direct storage. Remaining cold
     // classes and binary headers are intentionally not approximated here.
     pub(super) fn allocation_words(&self) -> Result<usize, RegionSetTermBuildRejection> {
-        let words = match self {
-            Self::Cons { .. } => return Ok(2),
-            Self::Tuple { fields } => {
-                return fields
+        match self {
+            Self::Cons { .. } => Ok(2),
+            Self::Tuple { fields } => fields
+                .len()
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::TupleUpdate { fields, .. } => fields
+                .len()
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::Float { .. } => Ok(FLOAT_HEAP_WORDS),
+            Self::Ref { identity } => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Port { identity } => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::Pid { identity } => usize::try_from(identity.beam_heap_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
+            Self::BigInt { limbs, .. } => normalized_bigint_heap_words(limbs.len())
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::MagicRef { .. } => Ok(ERTS_MAGIC_REF_WORDS),
+            Self::Resource { .. } => Ok(ERTS_MAGIC_REF_WORDS),
+            Self::Fun { env, kind, .. } => match kind {
+                FunKind::Local => env
                     .len()
-                    .checked_add(1)
-                    .ok_or(RegionSetTermBuildRejection::Capacity);
+                    .checked_add(ERL_FUN_WORDS)
+                    .ok_or(RegionSetTermBuildRejection::Capacity),
+                FunKind::External => Ok(0),
+            },
+            Self::NativeRecord { fields, .. } => fields
+                .len()
+                .checked_add(RECORD_INST_HEADER_WORDS)
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::NativeRecordUpdate { field_count, .. } => field_count
+                .checked_add(RECORD_INST_HEADER_WORDS)
+                .ok_or(RegionSetTermBuildRejection::Capacity),
+            Self::FlatMap { pair_count, .. } => {
+                if *pair_count == 0 {
+                    Ok(MAP_HEADER_FLATMAP_WORDS)
+                } else {
+                    pair_count
+                        .checked_mul(2)
+                        .and_then(|w| w.checked_add(4))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)
+                }
             }
-            Self::TupleUpdate { fields, .. } => {
-                return fields
-                    .len()
-                    .checked_add(1)
-                    .ok_or(RegionSetTermBuildRejection::Capacity);
+            Self::Binary {
+                bit_len,
+                payload,
+                source,
+                ..
+            } => match source {
+                TermBuildBinarySource::MatchContextBacking => Ok(0),
+                TermBuildBinarySource::ExtractedSlice => Ok(ERL_SUB_BITS_WORDS),
+                TermBuildBinarySource::Refc => {
+                    if matches!(payload, Some(TermBuildBinaryPayload::Leased(_))) {
+                        Ok(ERL_REFC_BITS_WORDS)
+                    } else if matches!(payload, Some(TermBuildBinaryPayload::Inline(_)))
+                        || (payload.is_none() && *bit_len <= BINARY_INLINE_BITS_LIMIT)
+                    {
+                        let words = usize::try_from(bit_len.div_ceil(64))
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                        words
+                            .checked_add(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)
+                    } else {
+                        Ok(ERL_REFC_BITS_WORDS)
+                    }
+                }
+                TermBuildBinarySource::TemporaryWritable => {
+                    if *bit_len <= BINARY_INLINE_BITS_LIMIT {
+                        Ok(0)
+                    } else {
+                        Ok(ERL_REFC_BITS_WORDS)
+                    }
+                }
+            },
+            Self::BinaryView {
+                is_match_context_backing,
+                ..
+            } => {
+                if *is_match_context_backing {
+                    Ok(0)
+                } else {
+                    Ok(ERL_SUB_BITS_WORDS)
+                }
             }
-            Self::Float { .. } => return Ok(FLOAT_HEAP_WORDS),
-            Self::Ref { identity } => identity.beam_heap_words(),
-            Self::Port { identity } => identity.beam_heap_words(),
-            Self::Pid { identity } => identity.beam_heap_words(),
-            Self::BigInt { limbs, .. } => {
-                return normalized_bigint_heap_words(limbs.len())
-                    .ok_or(RegionSetTermBuildRejection::Capacity);
-            }
-            _ => 0,
-        };
-        usize::try_from(words).map_err(|_| RegionSetTermBuildRejection::Capacity)
+            Self::MatchContext { .. } => Ok(ERL_SUB_BITS_WORDS),
+        }
     }
 
     pub(super) fn selected_census_child_count(&self) -> Result<usize, RegionSetTermBuildRejection> {

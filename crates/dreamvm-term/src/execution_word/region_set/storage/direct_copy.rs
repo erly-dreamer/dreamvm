@@ -211,7 +211,6 @@ fn expand_message_graph(
     let mut allocation_words = 0usize;
     let mut carriers: Vec<(usize, DescriptorSlotGeneration)> = Vec::new();
     while let Some((word, slot)) = work.pop() {
-        let mut leased = false;
         let node = match word.decode().map_err(|_| invalid())? {
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
@@ -312,10 +311,7 @@ fn expand_message_graph(
                             &plan,
                             &mut carriers,
                         )? {
-                            Some((node, was_leased)) => {
-                                leased = was_leased;
-                                node
-                            }
+                            Some(node) => node,
                             None => return Ok(MessageExpansion::Unsupported),
                         }
                     }
@@ -395,29 +391,6 @@ fn expand_message_graph(
         allocation_words = allocation_words
             .checked_add(node.allocation_words()?)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if leased {
-            // OTP's five-word sub-binary window and three-word reference to the
-            // carrier, which the detached import charges once per carrier.
-            allocation_words = allocation_words
-                .checked_add(8)
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        }
-        if let TermBuildNode::Binary {
-            bit_len,
-            payload: Some(TermBuildBinaryPayload::Inline(_)),
-            ..
-        } = &node
-        {
-            // OTP's heap binary: header, bit size and the payload machine words.
-            // The detached import counts the same words for an inline binary.
-            let words = usize::try_from(bit_len.div_ceil(64))
-                .ok()
-                .and_then(|payload| payload.checked_add(2))
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            allocation_words = allocation_words
-                .checked_add(words)
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        }
         if let Some((shape, words)) = node.selected_seal_direct_shape()? {
             starts
                 .try_reserve(words)

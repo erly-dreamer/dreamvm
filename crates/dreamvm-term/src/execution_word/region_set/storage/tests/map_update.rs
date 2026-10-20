@@ -1928,6 +1928,7 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
         replacement_young_binary_words,
         replacement_old_binary_words,
         retirement_incident,
+        ..
     } = commit
     else {
         panic!("the binary-bearing insertion must publish a result")

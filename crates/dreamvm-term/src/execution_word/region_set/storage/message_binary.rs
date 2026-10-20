@@ -4,7 +4,7 @@ use super::*;
 
 /// Stage one binary of a message: an inline binary as its bytes, a leased window
 /// as its own reference on the shared payload. `None` leaves a binary this walk
-/// does not copy directly. The flag reports a leased window.
+/// does not copy directly.
 #[inline(never)]
 pub(super) fn expand_binary(
     source: &LiveB5Source<'_>,
@@ -13,7 +13,7 @@ pub(super) fn expand_binary(
     end: usize,
     plan: &RegionSetDetachDirectPlan,
     carriers: &mut Vec<(usize, DescriptorSlotGeneration)>,
-) -> Result<Option<(TermBuildNode, bool)>, RegionSetTermBuildRejection> {
+) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let Some(window) = plan.binary_window else {
         return Err(invalid());
@@ -55,15 +55,13 @@ pub(super) fn expand_binary(
         descriptor
             .validate()
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        Ok(Some((
-            TermBuildNode::Binary {
-                kind: ObjectKind::Binary,
-                bit_start,
-                bit_len: window.bit_len,
-                payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
-            },
-            true,
-        )))
+        Ok(Some(TermBuildNode::Binary {
+            kind: ObjectKind::Binary,
+            bit_start,
+            bit_len: window.bit_len,
+            payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+            source: TermBuildBinarySource::Refc,
+        }))
     } else {
         let byte_len = usize::try_from(window.bit_len / 8)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -83,16 +81,14 @@ pub(super) fn expand_binary(
         if bytes.len() != byte_len {
             return Err(invalid());
         }
-        Ok(Some((
-            TermBuildNode::Binary {
-                kind: ObjectKind::Binary,
-                bit_start: 0,
-                bit_len: window.bit_len,
-                payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
-                    bytes,
-                ))),
-            },
-            false,
-        )))
+        Ok(Some(TermBuildNode::Binary {
+            kind: ObjectKind::Binary,
+            bit_start: 0,
+            bit_len: window.bit_len,
+            payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
+                bytes,
+            ))),
+            source: TermBuildBinarySource::Refc,
+        }))
     }
 }

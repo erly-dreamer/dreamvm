@@ -693,6 +693,30 @@ Nested boxes are accounted for at their own allocation sites.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
 
+### Construction allocation accounting
+
+`ProcessHeap::committed_allocation_words(&self) -> u64` and `ProcessTermScope::committed_allocation_words(&self) -> u64`
+report the cumulative semantic BEAM allocation words committed by process term construction. This counter
+directly powers OTP's `call_memory` trace profiling and `tprof` allocation accounting.
+
+Accounted quantities represent exact OTP 29.0.5 semantic BEAM heap words:
+- Cons cells: 2 words
+- Tuples: `len + 1` words
+- Floats: `FLOAT_HEAP_WORDS` (2 words)
+- Normalized bignums: `limbs.len() + 1` words
+- Canonical identities (pids, ports, refs): `beam_heap_words`
+- Magic references and native resources: 3 words (`ERTS_MAGIC_REF_WORDS`)
+- Funs: local funs account `2 + env.len()` words; external funs account 0 words
+- Native records: `2 + field_count` words
+- Flat maps: empty map (0 pairs) accounts 3 words (`MAP_HEADER_FLATMAP_WORDS`); `> 0` pairs accounts `4 + 2 * pair_count` words
+- Flat map point updates: replace accounts `3 + pair_count` words (sharing the keys tuple); insert accounts `4 + 2 * replacement_pair_count` words; remove accounts 0 words if empty else `4 + 2 * replacement_pair_count` words
+- Direct binaries:
+  - Match contexts and extracted sub-binary slices: 5 words (`ERL_SUB_BITS_WORDS`). Synthetic backing binaries staged for match contexts charge 0 words to avoid double-counting.
+  - Leased/owned binaries (`TermBuildBinarySource::Refc`): inline/heap binaries (`capacity <= 64` bytes) account `2 + bit_len.div_ceil(64)` words (0 if empty); refc binaries (`capacity > 64` bytes) account 8 words (`ERL_REFC_BITS_WORDS`).
+  - Active writable binary append: Checked mode accounts 5 words (`ERL_SUB_BITS_WORDS`) for the newly constructed sub-binary; Private mode mutates in place and accounts 0 words.
+
+Preparation, refusal, reused coordinates, module literals, and GC relocation do not contribute to committed allocation words.
+
 ### Focused collection observation
 
 The non-default `test-observability` feature exposes caller-thread reset and

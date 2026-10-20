@@ -204,18 +204,22 @@ backing and allocation origins move. Restoration recovers the same thread-bound
 plan without allocation; it supplies no destination root map or installation
 authority. Ordinary preparation still seals the complete destination inventory.
 
-The plan's existing committed-allocation census includes normalized integer
-boxes as one BEAM header plus Eterm-sized magnitude digits, and finite floats
-as one header plus one payload word. Small-normalized integers contribute no
-allocated words. Physical cold record sizes and spare
-limb capacity do not define this quantity. Remaining unqualified cold families
-still contribute no census cost, so this partial report cannot serve as a
-generic successful heap-capacity proof. A sealed plan exposes a complete
-additional quantity only for its qualified list/integer nodes; unsupported
-families return no quantity instead of inheriting the partial census's zero.
-The running Sequence destination uses that exact plan for capacity admission
-and publication, without converting cumulative construction totals into live
-occupancy.
+The plan's committed-allocation quantity (`allocation_words(&self)`) accounts all
+17 `TermBuildNode` variants and cold classes in exact accordance with OTP 29.0.5
+BEAM heap sizing: cons cells (2 words), tuples (`len + 1`), finite floats
+(`FLOAT_HEAP_WORDS` = 2), normalized boxed integers (`limbs.len() + 1`),
+canonical identities (`beam_heap_words`), magic references and native resources
+(3 words, `ERTS_MAGIC_REF_WORDS`), local funs (`2 + env.len()`), external funs
+(0), native records (`2 + field_count`), flat maps (empty = 3 words, non-empty =
+`4 + 2 * pair_count`), match contexts and sub-binary slices (5 words,
+`ERL_SUB_BITS_WORDS`), and direct binaries (heap binary `<= 64` bytes:
+`2 + bit_len.div_ceil(64)`; refc binary `> 64` bytes: 8 words, `ERL_REFC_BITS_WORDS`).
+Synthetic match-context backing binaries charge 0 words to prevent double-counting
+with the match context. Small-normalized integers contribute no allocated words.
+Physical cold record sizes, spare limb capacity, and internal C1 layout details do
+not define this quantity. The running Sequence destination uses that exact plan for
+capacity admission and publication, without converting cumulative construction
+totals into live occupancy.
 
 At stopped collection boundaries, the original owner separately observes
 current direct, normalized boxed-integer, finite-float and ordinary identity
@@ -1961,6 +1965,10 @@ and literal-exclusion contract below.
 `erts_debug:size_shared/1` counts unique logical BEAM words across a borrowed
 term graph, counting shared subterms once and excluding literals.
 The implementation lives in `RegionSetTermRef::shared_copy_words`.
+While construction allocation charges account exact semantic BEAM heap words across
+all cold classes and direct binaries for `call_memory`, `size_shared/1` deduplicates
+shared subgraphs and excludes literals. Physical C1 allocation extents are a
+separate quantity.
 
 The observation traversal maintains a locus visited set and a work queue.
 Module literals, borrowed immutable leases, and external fun coordinates are

@@ -879,22 +879,24 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
-        let (rewritten, changed, totals, retirement_incident) = match commit {
+        let (rewritten, changed, totals, retirement_incident, allocation_words) = match commit {
             dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
                 rewritten_existing_roots,
                 ..
-            } => (rewritten_existing_roots, false, None, false),
+            } => (rewritten_existing_roots, false, None, false, 0),
             dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
                 rewritten_existing_roots,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident,
+                allocation_words,
                 ..
             } => (
                 rewritten_existing_roots,
                 true,
                 Some((replacement_young_binary_words, replacement_old_binary_words)),
                 retirement_incident,
+                allocation_words,
             ),
         };
         assert_eq!(
@@ -903,6 +905,7 @@ impl ProcessTermScope<'_> {
             "a nonmoving point preserves its exact local role cohort"
         );
         *current_map = rewritten[0];
+        self.policy.account_constructed_words(allocation_words);
         if let Some((young, old)) = totals {
             self.policy.settle_region_set_binary_usage(young, old);
         }
@@ -1010,25 +1013,29 @@ impl ProcessTermScope<'_> {
                 binary_baseline,
             )
             .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
-        let (rewritten_existing_roots, changed, totals, retirement_incident) = match commit {
-            dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
-                rewritten_existing_roots,
-                ..
-            } => (rewritten_existing_roots, false, None, false),
-            dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
-                rewritten_existing_roots,
-                replacement_young_binary_words,
-                replacement_old_binary_words,
-                retirement_incident,
-                ..
-            } => (
-                rewritten_existing_roots,
-                true,
-                Some((replacement_young_binary_words, replacement_old_binary_words)),
-                retirement_incident,
-            ),
-        };
+        let (rewritten_existing_roots, changed, totals, retirement_incident, allocation_words) =
+            match commit {
+                dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
+                    rewritten_existing_roots,
+                    ..
+                } => (rewritten_existing_roots, false, None, false, 0),
+                dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots,
+                    replacement_young_binary_words,
+                    replacement_old_binary_words,
+                    retirement_incident,
+                    allocation_words,
+                    ..
+                } => (
+                    rewritten_existing_roots,
+                    true,
+                    Some((replacement_young_binary_words, replacement_old_binary_words)),
+                    retirement_incident,
+                    allocation_words,
+                ),
+            };
         roots.publish_rewritten(self.region.owner(), lease, &rewritten_existing_roots);
+        self.policy.account_constructed_words(allocation_words);
         if let Some((young, old)) = totals {
             self.policy.settle_region_set_binary_usage(young, old);
         }
@@ -1139,6 +1146,8 @@ impl ProcessTermScope<'_> {
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             roots.publish_rewritten(self.region.owner(), lease, rewritten);
         }
+        self.policy
+            .account_constructed_words(commit.allocation_words);
         self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -1212,6 +1221,8 @@ impl ProcessTermScope<'_> {
             roots.publish_rewritten(self.region.owner(), lease, rewritten);
             post_rewrite.run(self.region.owner(), lease, Some(capability), rewritten);
         }
+        self.policy
+            .account_constructed_words(commit.allocation_words);
         self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,

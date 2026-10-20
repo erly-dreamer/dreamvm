@@ -281,3 +281,93 @@ fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
         Some(vec![0x5a])
     );
 }
+
+#[test]
+fn active_writable_append_allocation_accounting() {
+    let vm = VmIdentityDomain::new();
+    let runtime = VmIdentityRuntimeOwner::new(vm);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut source = heap.with_term_scope(|scope| scope.nil());
+    let mut output = source;
+    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+        assert!(roots.is_empty());
+        let active = builder.active_writable_binary(64)?;
+        builder.select_result(active)
+    })
+    .unwrap();
+    heap.with_term_scope(|mut scope| {
+        let commit = scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_atom| -> Result<AtomIndex, Infallible> {
+                    unreachable!("the active builder contains no atoms")
+                },
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        commit.into_parts().0.publish_into(&mut source);
+    });
+
+    let before_checked = heap.committed_allocation_words();
+
+    // Checked append accounts ERL_SUB_BITS_WORDS (5 words)
+    let pin_checked = heap.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(source, |term| term.pin().unwrap())
+            .unwrap()
+    });
+    let tail_checked = OwnedBitstringBytes::try_from_vec(vec![0x41], 8).unwrap();
+    let commit = heap
+        .with_term_scope(|mut scope| {
+            scope.try_active_writable_append(
+                &lease,
+                pin_checked,
+                tail_checked,
+                RegionSetWritableAppendMode::Checked,
+            )
+        })
+        .unwrap()
+        .ok()
+        .unwrap();
+    commit.into_parts().0.publish_into(&mut output);
+
+    assert_eq!(
+        heap.committed_allocation_words(),
+        before_checked + 5,
+        "Checked append must account ERL_SUB_BITS_WORDS (5 words) for the allocated sub-binary"
+    );
+
+    let before_private = heap.committed_allocation_words();
+
+    // Private append mutates the sub-binary in place and accounts 0 words
+    let pin_private = heap.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(output, |term| term.pin().unwrap())
+            .unwrap()
+    });
+    let tail_private = OwnedBitstringBytes::try_from_vec(vec![0x42], 8).unwrap();
+    let commit = heap
+        .with_term_scope(|mut scope| {
+            scope.try_active_writable_append(
+                &lease,
+                pin_private,
+                tail_private,
+                RegionSetWritableAppendMode::Private,
+            )
+        })
+        .unwrap()
+        .ok()
+        .unwrap();
+    commit.into_parts().0.publish_into(&mut output);
+
+    assert_eq!(
+        heap.committed_allocation_words(),
+        before_private,
+        "Private append reuses the sub-binary in place and must account 0 words"
+    );
+}

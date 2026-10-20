@@ -4765,6 +4765,7 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         replacement_young_binary_words,
         replacement_old_binary_words,
         retirement_incident,
+        ..
     } = replace
     else {
         panic!("a changed Flat value must publish one replacement descriptor")

@@ -873,6 +873,7 @@ impl RegionSetOwner {
                 result_word,
                 result_root_ordinal,
                 binary_vheap_words,
+                allocation_words,
             } => {
                 self.commit_prepared_term_tail(tail);
                 let mut rewritten_roots = existing_roots;
@@ -883,6 +884,7 @@ impl RegionSetOwner {
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: false,
+                    allocation_words,
                 })
             }
             PreparedRegionSetMapUpdatePoint::Append {
@@ -894,6 +896,7 @@ impl RegionSetOwner {
                 result_root_ordinal,
                 new_cold_len,
                 binary_vheap_words,
+                allocation_words,
             } => {
                 let mut rewritten_roots = existing_roots;
                 self.commit_map_update_point_append(
@@ -910,6 +913,7 @@ impl RegionSetOwner {
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: false,
+                    allocation_words,
                 })
             }
             PreparedRegionSetMapUpdatePoint::Changed {
@@ -918,6 +922,7 @@ impl RegionSetOwner {
                 result_root_ordinal,
                 binary_vheap_words,
                 retirement,
+                allocation_words,
             } => {
                 let retirement_incident = self.commit_stopped_replacement(
                     &mut candidate,
@@ -930,6 +935,7 @@ impl RegionSetOwner {
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: retirement_incident.is_some(),
+                    allocation_words,
                 })
             }
         }
@@ -1392,6 +1398,7 @@ impl RegionSetOwner {
                     result_root_ordinal: receipt.current_map_role,
                     new_cold_len,
                     binary_vheap_words,
+                    allocation_words: 0,
                 });
             }
         }
@@ -1577,6 +1584,7 @@ impl RegionSetOwner {
             result_root_ordinal: receipt.current_map_role,
             binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
             retirement,
+            allocation_words: 0,
         })
     }
 
@@ -1668,6 +1676,17 @@ impl RegionSetOwner {
                 unreachable!("Flat promotion uses the separate HAMT builder")
             }
             _ => return Err(RegionSetMapUpdatePointRejection::RouteChanged),
+        };
+        let allocation_words = if replace {
+            3 + descriptor.pair_count
+        } else if remove {
+            if replacement_pair_count == 0 {
+                MAP_HEADER_FLATMAP_WORDS
+            } else {
+                4 + 2 * replacement_pair_count
+            }
+        } else {
+            4 + 2 * replacement_pair_count
         };
 
         let source = LiveB5Source::open_region_set_detach(self)
@@ -1815,6 +1834,7 @@ impl RegionSetOwner {
                     result_word,
                     result_root_ordinal: receipt.current_map_role,
                     binary_vheap_words: (baseline.young_binary_words, baseline.old_binary_words),
+                    allocation_words,
                 });
             }
         }
@@ -2032,6 +2052,7 @@ impl RegionSetOwner {
             result_root_ordinal: receipt.current_map_role,
             binary_vheap_words,
             retirement,
+            allocation_words,
         })
     }
 
@@ -2390,6 +2411,7 @@ impl RegionSetOwner {
                     result_word,
                     result_root_ordinal: receipt.current_map_role,
                     binary_vheap_words: (baseline.young_binary_words, baseline.old_binary_words),
+                    allocation_words: 0,
                 });
             }
         }
@@ -2620,6 +2642,7 @@ impl RegionSetOwner {
             result_root_ordinal: receipt.current_map_role,
             binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
             retirement,
+            allocation_words: 0,
         })
     }
 

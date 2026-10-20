@@ -3754,3 +3754,170 @@ fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
         receiver.close();
     }
 }
+
+#[test]
+fn gap_register_row_99_call_memory_allocation_quantities() {
+    // 1. FlatMap: 0 pairs -> 3 words, 1 pair -> 6 words, 2 pairs -> 4 + 2*2 = 8 words
+    let empty_map_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let map = builder.ordered_atom_map(&[])?;
+        builder.select_result(map)
+    })
+    .unwrap();
+    assert_eq!(empty_map_plan.allocation_words, 3);
+
+    let single_map_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let k = builder.atom(Atom::from_utf8(b"k").unwrap())?;
+        let v = builder.small(1)?;
+        let map = builder.singleton_map(k, v)?;
+        builder.select_result(map)
+    })
+    .unwrap();
+    assert_eq!(single_map_plan.allocation_words, 6);
+
+    let k1 = Atom::from_utf8(b"a").unwrap();
+    let k2 = Atom::from_utf8(b"b").unwrap();
+    let two_pair_map_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let v1 = builder.small(1)?;
+        let v2 = builder.small(2)?;
+        let map = builder.ordered_atom_map(&[(k1, v1), (k2, v2)])?;
+        builder.select_result(map)
+    })
+    .unwrap();
+    assert_eq!(two_pair_map_plan.allocation_words, 8);
+
+    // 2. Direct binaries:
+    // 0 bytes (0 bits) -> heap_bits_size(0) = 2 words (thing_word + size)
+    let bin0_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.binary(OwnedBinaryBytes::from_vec(Vec::new()))?;
+        builder.select_result(bin)
+    })
+    .unwrap();
+    assert_eq!(bin0_plan.allocation_words, 2);
+
+    // 8 bytes (64 bits) -> 2 + 1 = 3 words
+    let bin8_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.binary(OwnedBinaryBytes::from_vec(vec![1, 2, 3, 4, 5, 6, 7, 8]))?;
+        builder.select_result(bin)
+    })
+    .unwrap();
+    assert_eq!(bin8_plan.allocation_words, 3);
+
+    // 64 bytes (512 bits) -> 2 + 8 = 10 words
+    let bin64_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.binary(OwnedBinaryBytes::from_vec(vec![42_u8; 64]))?;
+        builder.select_result(bin)
+    })
+    .unwrap();
+    assert_eq!(bin64_plan.allocation_words, 10);
+
+    // 65 bytes (520 bits) -> 8 words (ERL_REFC_BITS_WORDS)
+    let bin65_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.binary(OwnedBinaryBytes::from_vec(vec![42_u8; 65]))?;
+        builder.select_result(bin)
+    })
+    .unwrap();
+    assert_eq!(bin65_plan.allocation_words, 8);
+
+    // Leased active writable binary (e.g. active_writable_binary(64)) -> 8 words (ERL_REFC_BITS_WORDS)
+    let leased_writable_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.active_writable_binary(64)?;
+        builder.select_result(bin)
+    })
+    .unwrap();
+    assert_eq!(leased_writable_plan.allocation_words, 8);
+
+    // Match context on an inline binary (<= 64 bytes):
+    // MatchContext node = 5 words, MatchContextBacking binary = 0 words -> total 5 words
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let inline_bytes = vec![0x42_u8; 16];
+    let init_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let bin = builder.binary(OwnedBinaryBytes::from_vec(inline_bytes))?;
+        builder.select_result(bin)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            init_plan,
+        )
+        .unwrap();
+    let match_source = owner
+        .with_owner_term_ref(commit.exported_root, |term| {
+            term.prepare_binary_match_source().unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(matches!(
+        match_source.backing,
+        PreparedResidentBinaryMatchBacking::Inline(_)
+    ));
+    let match_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let ctx = builder.binary_match_context(&match_source)?;
+        builder.select_result(ctx)
+    })
+    .unwrap();
+    assert_eq!(
+        match_plan.allocation_words, 5,
+        "binary_match_context on an inline binary must charge exactly 5 words (ERL_SUB_BITS_WORDS) total"
+    );
+
+    // 3. Fun: local fun with 2 env terms -> 2 + 2 = 4 words; external fun -> 0 words
+    let creator = domain.vm.mint_pid(0, 0).unwrap();
+    let local_fun_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let e1 = builder.small(10)?;
+        let e2 = builder.small(20)?;
+        let fun = builder.loaded_local_fun(
+            Atom::from_utf8(b"mod").unwrap(),
+            Atom::from_utf8(b"fun").unwrap(),
+            creator.clone(),
+            1,
+            23,
+            11,
+            -9,
+            37,
+            Some([0xa5; 16]),
+            &[e1, e2],
+        )?;
+        builder.select_result(fun)
+    })
+    .unwrap();
+    assert_eq!(local_fun_plan.allocation_words, 4);
+
+    let ext_fun_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let fun = builder.external_fun(
+            Atom::from_utf8(b"mod").unwrap(),
+            Atom::from_utf8(b"fun").unwrap(),
+            1,
+        )?;
+        builder.select_result(fun)
+    })
+    .unwrap();
+    assert_eq!(ext_fun_plan.allocation_words, 0);
+
+    // 4. Temporary writable binary from placeholder:
+    // <= 64 bytes -> 0 words
+    let small_placeholder = OwnedBitstringBytes::try_from_vec(vec![0xaa; 16], 16 * 8).unwrap();
+    let small_writable_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let writer = builder.fresh_writable_from_placeholder(&small_placeholder)?;
+        builder.select_result(writer)
+    })
+    .unwrap();
+    assert_eq!(small_writable_plan.allocation_words, 0);
+
+    // > 64 bytes -> 8 words
+    let large_placeholder = OwnedBitstringBytes::try_from_vec(vec![0xbb; 70], 70 * 8).unwrap();
+    let large_writable_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let writer = builder.fresh_writable_from_placeholder(&large_placeholder)?;
+        builder.select_result(writer)
+    })
+    .unwrap();
+    assert_eq!(large_writable_plan.allocation_words, 8);
+}

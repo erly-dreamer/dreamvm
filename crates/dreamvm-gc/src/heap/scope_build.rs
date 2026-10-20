@@ -394,6 +394,8 @@ impl ProcessTermScope<'_> {
             Err(failure) => return Err(reject(failure.tail, failure.rejection)),
         };
         assert!(commit.rewritten_existing_roots.is_none());
+        self.policy
+            .account_constructed_words(commit.allocation_words);
         self.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
@@ -1340,6 +1342,8 @@ impl ProcessTermScope<'_> {
             charge,
         ) {
             Ok(Ok(commit)) => {
+                self.policy
+                    .account_constructed_words(commit.allocation_words);
                 self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
@@ -2370,6 +2374,8 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
             debug_assert_eq!(rewritten.len(), roots.len());
             roots.publish_rewritten(heap.region.owner(), lease, rewritten);
         }
+        heap.policy
+            .account_constructed_words(commit.allocation_words);
         heap.policy.settle_region_set_binary_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,

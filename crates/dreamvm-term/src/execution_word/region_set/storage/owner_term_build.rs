@@ -1287,6 +1287,7 @@ impl RegionSetOwner {
                     kind,
                     bit_start,
                     bit_len,
+                    ..
                 } => {
                     let TermBuildNodePlacement::Direct { offset, .. } = *placement else {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -1305,6 +1306,7 @@ impl RegionSetOwner {
                     bit_start,
                     bit_len,
                     payload,
+                    ..
                 } => {
                     let TermBuildNodePlacement::Binary {
                         offset,
