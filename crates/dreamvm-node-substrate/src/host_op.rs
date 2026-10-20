@@ -94,6 +94,7 @@ impl Default for SelectedIngressGate {
 pub struct SelectedBoundedHostOpSender {
     sender: tokio::sync::mpsc::Sender<HostOp>,
     gate: SelectedIngressGate,
+    doorbell: Option<std::sync::Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
 }
 
 /// Exact host operation rejected before scheduler publication.
@@ -197,7 +198,21 @@ impl core::fmt::Debug for SelectedBoundedHostOpTryError {
 impl SelectedBoundedHostOpSender {
     #[must_use]
     pub fn new(sender: tokio::sync::mpsc::Sender<HostOp>, gate: SelectedIngressGate) -> Self {
-        Self { sender, gate }
+        Self {
+            sender,
+            gate,
+            doorbell: None,
+        }
+    }
+
+    /// Bind the destination home's notice after its scheduler is installed.
+    #[must_use]
+    pub fn with_doorbell(
+        mut self,
+        doorbell: std::sync::Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> Self {
+        self.doorbell = Some(doorbell);
+        self
     }
 
     #[must_use]
@@ -217,6 +232,7 @@ impl SelectedBoundedHostOpSender {
         Ok(SelectedBoundedHostOpPermit {
             permit: Some(permit),
             gate: &self.gate,
+            doorbell: self.doorbell.as_deref(),
         })
     }
 
@@ -267,7 +283,12 @@ impl SelectedBoundedHostOpSender {
                 }
             }
         }) {
-            Some(true) => Ok(()),
+            Some(true) => {
+                if let Some(doorbell) = &self.doorbell {
+                    doorbell.ring();
+                }
+                Ok(())
+            }
             Some(false) => {
                 let op = pending
                     .take()
@@ -300,6 +321,7 @@ impl SelectedBoundedHostOpSender {
             Ok(permit) => SelectedBoundedHostOpPermit {
                 permit: Some(permit),
                 gate: &self.gate,
+                doorbell: self.doorbell.as_deref(),
             },
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
                 if self.gate.with_open(|| ()).is_none() {
@@ -312,6 +334,7 @@ impl SelectedBoundedHostOpSender {
                     Ok(permit) => SelectedBoundedHostOpPermit {
                         permit: Some(permit),
                         gate: &self.gate,
+                        doorbell: self.doorbell.as_deref(),
                     },
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
                         return Err(SelectedHostOpRejected::new(op));
@@ -378,6 +401,7 @@ impl SelectedBoundedHostOpSender {
 pub struct SelectedBoundedHostOpPermit<'sender> {
     permit: Option<tokio::sync::mpsc::Permit<'sender, HostOp>>,
     gate: &'sender SelectedIngressGate,
+    doorbell: Option<&'sender dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
 }
 
 impl SelectedBoundedHostOpPermit<'_> {
@@ -402,7 +426,11 @@ impl SelectedBoundedHostOpPermit<'_> {
                         .take()
                         .expect("a sealed permit preserves its exact HostOp"),
                 )
-            })
+            })?;
+        if let Some(doorbell) = self.doorbell {
+            doorbell.ring();
+        }
+        Ok(())
     }
 }
 

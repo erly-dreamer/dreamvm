@@ -129,7 +129,6 @@ pub mod selected_port_home;
 pub mod selected_port_trace;
 
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
@@ -186,7 +185,7 @@ pub use query::AllocatorObservationFailure;
 pub use query::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
     MemoryQueryAggregation, ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle,
-    SelectedDistSpawnConnectionBinding, SubstrateQuery, SystemInfoProcessStats,
+    SelectedDistSpawnConnectionBinding, SubstrateQuery, SubstrateQuerySender, SystemInfoProcessStats,
     SystemInfoQueryAggregation, SystemInfoShared, query_break_info, query_kill_process,
     query_process_killer_list,
 };
@@ -312,7 +311,7 @@ pub struct DreamSubstrateTx {
     /// snapshot. With `None`, `whereis` uses `own_names`, arbitrary liveness is
     /// conservatively true, and typed introspection returns empty values. See
     /// [`SubstrateQuery`].
-    query_tx: Option<Sender<SubstrateQuery>>,
+    query_tx: Option<SubstrateQuerySender>,
 }
 
 #[derive(Clone)]
@@ -600,7 +599,7 @@ impl DreamSubstrateTx {
     /// `drain_substrate_queries` step.
     pub fn with_query(
         tx: HostOpSender,
-        query_tx: Sender<SubstrateQuery>,
+        query_tx: impl Into<SubstrateQuerySender>,
         pid_gen: Arc<PidGenerator>,
     ) -> Self {
         let identity_domain = tx.identity_domain().clone();
@@ -618,7 +617,7 @@ impl DreamSubstrateTx {
             resident_bootstrap_pid: Mutex::new(None),
             controlled_exits: Mutex::new(HashMap::new()),
             pending_spawn_peers: HashMap::new(),
-            query_tx: Some(query_tx),
+            query_tx: Some(query_tx.into()),
         }
     }
 
@@ -630,12 +629,12 @@ impl DreamSubstrateTx {
     /// effects carry the resident host process as their sender.
     pub fn with_query_and_self_pid(
         tx: HostOpSender,
-        query_tx: Sender<SubstrateQuery>,
+        query_tx: impl Into<SubstrateQuerySender>,
         pid_gen: Arc<PidGenerator>,
         self_pid: DreamPid,
     ) -> Self {
         let mut substrate = Self::with_self_pid(tx, pid_gen, self_pid);
-        substrate.query_tx = Some(query_tx);
+        substrate.query_tx = Some(query_tx.into());
         substrate
     }
 
@@ -669,11 +668,11 @@ impl DreamSubstrateTx {
     #[doc(hidden)]
     pub fn with_query_and_resident(
         effects: ResidentHostEffects,
-        query_tx: Sender<SubstrateQuery>,
+        query_tx: impl Into<SubstrateQuerySender>,
         pid_gen: Arc<PidGenerator>,
     ) -> Self {
         let mut substrate = Self::with_resident(effects, pid_gen);
-        substrate.query_tx = Some(query_tx);
+        substrate.query_tx = Some(query_tx.into());
         substrate
     }
 

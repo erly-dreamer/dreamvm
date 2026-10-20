@@ -224,7 +224,7 @@ pub struct SubstrateWiring {
     /// VM-scoped atom table.
     pub atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
     /// Optional authoritative process-query lane.
-    pub query_tx: Option<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
+    pub query_tx: Option<dreamvm_node_substrate::SubstrateQuerySender>,
 }
 
 #[derive(Clone)]

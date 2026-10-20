@@ -462,7 +462,8 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostOp, LiveNodeIdentity, ProcessEffectError, ProcessEffectOutcome,
-    ReplyScope, SendDest, SubstrateQuery, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
+    ReplyScope, SendDest, SubstrateQuery, SubstrateQuerySender, SupervisedHostTaskOutcome,
+    SupervisedHostTaskRole,
 };
 
 use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
@@ -1636,7 +1637,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     classic_datagram_home: Option<LazyHostOpSender<'scope>>,
     monitor_ingress_active: Option<&'scope AtomicBool>,
     host_op_router: Option<&'scope HostOpRouter>,
-    query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
+    query_sender: &'scope SubstrateQuerySender,
 
     query_wake: &'scope Arc<tokio::sync::Notify>,
     context: ResidentCallbackContext<'scope, 'scope>,
@@ -2761,7 +2762,7 @@ pub struct ProcessKernel {
     pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
     #[cfg(feature = "beam")]
     pending_selected_receive_traces: HashMap<DreamPid, PendingSelectedReceiveTraceBatch>,
-    query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
+    query_tx: SubstrateQuerySender,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
     #[cfg(feature = "beam")]
     query_router: Option<SubstrateQueryRouter>,
@@ -2831,7 +2832,7 @@ struct ExclusiveTraceProcessProbe {
 #[cfg(feature = "beam")]
 struct SubstrateQueryRouter {
     home: usize,
-    senders: Vec<std::sync::mpsc::Sender<SubstrateQuery>>,
+    senders: Vec<SubstrateQuerySender>,
     notifies: Vec<Arc<tokio::sync::Notify>>,
 }
 
@@ -2952,6 +2953,7 @@ impl ProcessKernel {
         &mut self,
         doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
     ) {
+        self.query_tx = self.query_tx.clone().with_doorbell(Arc::clone(&doorbell));
         assert!(
             self.scheduler_doorbell.replace(doorbell).is_none(),
             "one physical scheduler installs one doorbell"
@@ -3086,7 +3088,8 @@ impl ProcessKernel {
         let reply_scope = ReplyScope::from_domain(identity_domain.clone());
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
-        let (query_tx, query_rx) = std::sync::mpsc::channel();
+        let (raw_query_tx, query_rx) = std::sync::mpsc::channel();
+        let query_tx = SubstrateQuerySender::new(raw_query_tx);
         let (spawn_child_tx, spawn_child_rx) = std::sync::mpsc::channel();
 
         let selected_ingress_gate = dreamvm_node_substrate::SelectedIngressGate::new();

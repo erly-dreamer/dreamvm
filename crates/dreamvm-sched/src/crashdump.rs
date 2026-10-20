@@ -24,6 +24,7 @@ const MAX_SCHEDULER_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct CrashDumpTarget {
     id: SchedulerId,
     request: mpsc::Sender<CrashDumpRequest>,
+    doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -109,6 +110,7 @@ impl CrashDumpHandle {
                 .is_ok()
             {
                 expected += 1;
+                target.doorbell.ring();
                 target.notify.notify_one();
             }
         }
@@ -331,12 +333,14 @@ impl CrashDumpControl {
     pub(crate) fn new_primary(
         env: Arc<Environment>,
         id: SchedulerId,
+        doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
         notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         let (request, requests) = mpsc::channel();
         let target = CrashDumpTarget {
             id,
             request,
+            doorbell,
             notify,
         };
         let handle = CrashDumpHandle {
@@ -355,12 +359,14 @@ impl CrashDumpControl {
     pub(crate) fn new_sibling(
         primary: &Self,
         id: SchedulerId,
+        doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
         notify: Arc<tokio::sync::Notify>,
     ) -> Self {
         let (request, requests) = mpsc::channel();
         let target = CrashDumpTarget {
             id,
             request,
+            doorbell,
             notify,
         };
         Self {

@@ -1330,15 +1330,19 @@ impl ProcessKernel {
     #[must_use]
     pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.external_ingress_active.store(true, Ordering::Relaxed);
-        dreamvm_node_substrate::SelectedBoundedHostOpSender::new(
+        let sender = dreamvm_node_substrate::SelectedBoundedHostOpSender::new(
             self.bounded_tx.clone(),
             self.selected_ingress_gate.clone(),
-        )
+        );
+        match &self.scheduler_doorbell {
+            Some(doorbell) => sender.with_doorbell(Arc::clone(doorbell)),
+            None => sender,
+        }
     }
 
     /// Clone the authoritative process-query sender.
     #[must_use]
-    pub fn substrate_query_sender(&self) -> std::sync::mpsc::Sender<SubstrateQuery> {
+    pub fn substrate_query_sender(&self) -> SubstrateQuerySender {
         self.query_tx.clone()
     }
 
@@ -1346,7 +1350,7 @@ impl ProcessKernel {
     pub(crate) fn install_substrate_query_router(
         &mut self,
         home: usize,
-        senders: Vec<std::sync::mpsc::Sender<SubstrateQuery>>,
+        senders: Vec<SubstrateQuerySender>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
     ) {
         debug_assert!(home < senders.len());

@@ -21,6 +21,53 @@ use std::sync::{Arc, Mutex};
 use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
 
+/// One scheduler home's existing query lane and its publication notice.
+/// The channel owns the request; the notice only prompts its consumer.
+#[derive(Clone, Debug)]
+pub struct SubstrateQuerySender {
+    sender: Sender<SubstrateQuery>,
+    doorbell: Option<Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
+}
+
+impl SubstrateQuerySender {
+    /// Wrap a query lane before its scheduler is installed.
+    #[must_use]
+    pub fn new(sender: Sender<SubstrateQuery>) -> Self {
+        Self {
+            sender,
+            doorbell: None,
+        }
+    }
+
+    /// Bind the destination home's notice to this lane.
+    #[must_use]
+    pub fn with_doorbell(
+        mut self,
+        doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> Self {
+        self.doorbell = Some(doorbell);
+        self
+    }
+
+    /// Publish the original query and then ring its home.
+    ///
+    /// # Errors
+    /// Returns the unchanged query when the receiver has closed.
+    pub fn send(&self, query: SubstrateQuery) -> Result<(), std::sync::mpsc::SendError<SubstrateQuery>> {
+        self.sender.send(query)?;
+        if let Some(doorbell) = &self.doorbell {
+            doorbell.ring();
+        }
+        Ok(())
+    }
+}
+
+impl From<Sender<SubstrateQuery>> for SubstrateQuerySender {
+    fn from(sender: Sender<SubstrateQuery>) -> Self {
+        Self::new(sender)
+    }
+}
+
 /// Completion channel for a scheduler-owned query.
 ///
 /// Public only because it travels in [`SubstrateQuery`]. Application code uses
@@ -598,13 +645,13 @@ pub enum QueryError {
 /// thread and must never run on the scheduler thread that answers them.
 #[derive(Clone, Debug)]
 pub struct QueryHandle {
-    tx: Sender<SubstrateQuery>,
+    tx: SubstrateQuerySender,
 }
 
 impl QueryHandle {
     /// Wrap a scheduler's query sender.
-    pub fn new(tx: Sender<SubstrateQuery>) -> Self {
-        Self { tx }
+    pub fn new(tx: impl Into<SubstrateQuerySender>) -> Self {
+        Self { tx: tx.into() }
     }
 
     /// Read a process summary, or `None` if the process is no longer alive.
@@ -1060,7 +1107,7 @@ impl SubstrateQuery {
 /// process dead, matching the push-only fallback. Factored out of
 /// `DreamSubstrateTx` so the request/reply handshake lives next to the
 /// `SubstrateQuery` definition.
-pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &DreamPid) -> bool {
+pub(crate) fn query_is_process_alive(tx: &SubstrateQuerySender, pid: &DreamPid) -> bool {
     let (reply, reply_rx) = channel::<bool>();
     if tx
         .send(SubstrateQuery::IsProcessAlive {
@@ -1085,7 +1132,7 @@ pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &DreamPid
 /// the shell sits idle at the prompt, and although the daemon drive loop
 /// re-enters `run_one` (and thus `drain_substrate_queries`) at least every
 /// ~10ms park cap, a wedged scheduler must not strand the handler forever.
-pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Option<String> {
+pub fn query_break_info(tx: &SubstrateQuerySender, kind: BreakInfoKind) -> Option<String> {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<String>();
     if tx.send(SubstrateQuery::BreakInfo { kind, reply }).is_err() {
@@ -1105,7 +1152,7 @@ pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Opt
 /// returns to the shell rather than wedging on a dead/stuck scheduler. The bound
 /// matches [`query_break_info`]: the drive loop drains queries every <=10ms even
 /// at idle, so a healthy scheduler answers near-instantly.
-pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<ProcessKillEntry>> {
+pub fn query_process_killer_list(tx: &SubstrateQuerySender) -> Option<Vec<ProcessKillEntry>> {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<Vec<ProcessKillEntry>>();
     if tx
@@ -1126,7 +1173,7 @@ pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<Proc
 /// forget) guarantees the untrappable kill signal is queued before the sub-loop
 /// advances. The process reaches its exit boundary asynchronously; this reply
 /// is not a termination fence.
-pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: DreamPid) -> bool {
+pub fn query_kill_process(tx: &SubstrateQuerySender, pid: DreamPid) -> bool {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<bool>();
     if tx.send(SubstrateQuery::KillProcess { pid, reply }).is_err() {
@@ -1141,7 +1188,7 @@ pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: DreamPid) -> bool {
 ///
 /// Returns `None` when the name is unregistered or the scheduler stops before
 /// answering.
-pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<DreamPid> {
+pub(crate) fn query_whereis(tx: &SubstrateQuerySender, name: &Atom) -> Option<DreamPid> {
     let (reply, reply_rx) = channel::<Option<DreamPid>>();
     if tx
         .send(SubstrateQuery::Whereis {
@@ -1157,7 +1204,7 @@ pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<
 
 /// Issue a `registered` round-trip. Empty on a dropped channel (scheduler
 /// shutting down), since no authoritative enumeration is available.
-pub(crate) fn query_registered(tx: &Sender<SubstrateQuery>) -> Vec<Atom> {
+pub(crate) fn query_registered(tx: &SubstrateQuerySender) -> Vec<Atom> {
     let (reply, reply_rx) = channel::<Vec<Atom>>();
     if tx.send(SubstrateQuery::Registered { reply }).is_err() {
         return Vec::new();
@@ -1166,7 +1213,7 @@ pub(crate) fn query_registered(tx: &Sender<SubstrateQuery>) -> Vec<Atom> {
 }
 
 /// Issue a `nodes` round-trip. Empty on a dropped channel.
-pub(crate) fn query_nodes(tx: &Sender<SubstrateQuery>) -> Vec<NodeName> {
+pub(crate) fn query_nodes(tx: &SubstrateQuerySender) -> Vec<NodeName> {
     let (reply, reply_rx) = channel::<Vec<NodeName>>();
     if tx.send(SubstrateQuery::Nodes { reply }).is_err() {
         return Vec::new();
@@ -1177,7 +1224,7 @@ pub(crate) fn query_nodes(tx: &Sender<SubstrateQuery>) -> Vec<NodeName> {
 /// Issue a `process_summary` round-trip. `None` on a dropped channel or a
 /// not-live pid.
 pub(crate) fn query_process_summary(
-    tx: &Sender<SubstrateQuery>,
+    tx: &SubstrateQuerySender,
     pid: &DreamPid,
 ) -> Option<dreamvm_bif_traits::ProcessSummary> {
     let (reply, reply_rx) = channel::<Option<dreamvm_bif_traits::ProcessSummary>>();
@@ -1194,7 +1241,7 @@ pub(crate) fn query_process_summary(
 }
 
 /// Issue a `memory` round-trip. Zeroed aggregates on a dropped channel.
-pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::MemoryStats {
+pub(crate) fn query_memory(tx: &SubstrateQuerySender) -> dreamvm_bif_traits::MemoryStats {
     let (reply, reply_rx) = channel::<dreamvm_bif_traits::MemoryStats>();
     if tx
         .send(SubstrateQuery::Memory {

@@ -155,12 +155,12 @@ pub(super) fn arm_forced_shutdown_signal(mut signals: ShutdownSignals) {
 /// C10). `None` until the scheduler is up (a Ctrl+C during early boot finds no
 /// sender and the info keys reprint the menu, never wedging).
 pub(super) static BREAK_QUERY_TX: std::sync::OnceLock<
-    std::sync::Mutex<Option<std::sync::mpsc::Sender<dreamvm_sched::SubstrateQuery>>>,
+    std::sync::Mutex<Option<dreamvm_sched::SubstrateQuerySender>>,
 > = std::sync::OnceLock::new();
 
 /// Publish the scheduler query sender for the break handler. Called once per
 /// boot from [`drive_scheduler_until_signal`].
-pub(super) fn set_break_query_sender(tx: std::sync::mpsc::Sender<dreamvm_sched::SubstrateQuery>) {
+pub(super) fn set_break_query_sender(tx: dreamvm_sched::SubstrateQuerySender) {
     let slot = BREAK_QUERY_TX.get_or_init(|| std::sync::Mutex::new(None));
     *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
 }

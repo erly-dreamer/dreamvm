@@ -1627,8 +1627,8 @@ impl SpawnChildRequest {
 #[derive(Clone)]
 pub struct ChildRequestSender {
     sender: std::sync::mpsc::Sender<SpawnChildRequest>,
-
     ingress_gate: dreamvm_node_substrate::SelectedIngressGate,
+    doorbell: Option<Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
 }
 
 /// Exact child lifecycle request rejected by the scheduler ingress lane.
@@ -1674,7 +1674,11 @@ impl ChildRequestSender {
         &self,
         request: SpawnChildRequest,
     ) -> Result<(), SpawnChildRequest> {
-        self.sender.send(request).map_err(|error| error.0)
+        self.sender.send(request).map_err(|error| error.0)?;
+        if let Some(doorbell) = &self.doorbell {
+            doorbell.ring();
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -1685,9 +1689,19 @@ impl ChildRequestSender {
     ) -> Self {
         Self {
             sender,
-
             ingress_gate,
+            doorbell: None,
         }
+    }
+
+    /// Bind the destination home's notice to this existing request lane.
+    #[must_use]
+    pub fn with_doorbell(
+        mut self,
+        doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    ) -> Self {
+        self.doorbell = Some(doorbell);
+        self
     }
 
     /// Queue one request before scheduler shutdown seals the lifecycle lane.
@@ -1718,6 +1732,9 @@ impl ChildRequestSender {
                 }
             });
             if accepted == Some(true) {
+                if let Some(doorbell) = &self.doorbell {
+                    doorbell.ring();
+                }
                 Ok(())
             } else {
                 Err(ChildRequestEnqueueError(Box::new(pending.take().expect(
@@ -1733,7 +1750,13 @@ impl ChildRequestSender {
         &self,
         publish: impl FnOnce(&std::sync::mpsc::Sender<SpawnChildRequest>) -> R,
     ) -> Option<R> {
-        self.ingress_gate.with_open(|| publish(&self.sender))
+        let result = self.ingress_gate.with_open(|| publish(&self.sender));
+        if result.is_some()
+            && let Some(doorbell) = &self.doorbell
+        {
+            doorbell.ring();
+        }
+        result
     }
 }
 

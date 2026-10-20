@@ -41,7 +41,8 @@ pub use controllers::boot_executor::{
 pub use crashdump::CrashDumpHandle;
 pub use dist_outbox::DistOutbox;
 pub use dreamvm_node_substrate::{
-    BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
+    BreakInfoKind, ProcessKillEntry, SubstrateQuery, SubstrateQuerySender, query_break_info,
+    query_kill_process,
     query_process_killer_list,
 };
 pub use environment::{BifDispatch, Environment, HaltKind, InitStopCompletion};
@@ -2462,6 +2463,7 @@ impl Scheduler {
         let crashdump = crashdump::CrashDumpControl::new_primary(
             Arc::clone(&env),
             SchedulerId::FIRST,
+            Arc::clone(&io.doorbell),
             Arc::clone(&io.sched_inbox_notify),
         );
         let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
@@ -2706,6 +2708,7 @@ impl Scheduler {
         let crashdump = crashdump::CrashDumpControl::new_sibling(
             &self.crashdump,
             id,
+            Arc::clone(&io.doorbell),
             Arc::clone(&io.sched_inbox_notify),
         );
         let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
@@ -6134,14 +6137,14 @@ impl Scheduler {
     /// snapshot (file / code / io) never clone this.
     pub fn substrate_query_sender(
         &self,
-    ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery> {
+    ) -> dreamvm_node_substrate::SubstrateQuerySender {
         self.kernel.substrate_query_sender()
     }
 
     pub(crate) fn install_substrate_query_router(
         &mut self,
         home: usize,
-        senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
+        senders: Vec<dreamvm_node_substrate::SubstrateQuerySender>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
     ) {
         self.kernel

@@ -8,7 +8,7 @@ pub(crate) struct RustlerWorkerProcessEnv {
     pub(crate) services: ProcessServices,
     pub(crate) atoms: Arc<AtomTable>,
     pub(crate) exports: Option<Arc<dyn dreamvm_bif_traits::ExportLookup>>,
-    pub(crate) sender: std::sync::mpsc::Sender<SubstrateQuery>,
+    pub(crate) sender: SubstrateQuerySender,
     pub(crate) wake: Arc<tokio::sync::Notify>,
 }
 

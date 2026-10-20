@@ -617,7 +617,7 @@ impl PreparedPortRamCallback<'_> {
                     .get_mut(&port_id)
                     .expect("original admitted RAM driver remains installed");
                 command.commit(file);
-                pending_messages.fetch_add(1, Ordering::Relaxed);
+                pending_messages.fetch_add(1, Ordering::Release);
             }
         }))
         .err();
@@ -703,7 +703,7 @@ impl<'command> PreparedPortRamCommand<'_, 'command> {
                     .get_mut(&port_id)
                     .expect("original prepared RAM driver remains installed");
                 command.commit(file);
-                pending_messages.fetch_add(1, Ordering::Relaxed);
+                pending_messages.fetch_add(1, Ordering::Release);
             }
         }))
         .err();
@@ -990,7 +990,7 @@ impl PortTable {
             self.io_accounting.record_output(data.len());
             if let Some(prepared) = prepared {
                 prepared.commit(ram);
-                self.pending_messages.fetch_add(1, Ordering::Relaxed);
+                self.pending_messages.fetch_add(1, Ordering::Release);
             }
             return Ok(crate::ResidentPortCommandAdmission::Write(PortWrite {
                 outcome: crate::SelectedPortWriteOutcome::Command(

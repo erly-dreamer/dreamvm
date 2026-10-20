@@ -115,7 +115,7 @@ pub struct SubstrateWiring {
     /// `whereis` round-trip to the scheduler drain for an authoritative answer.
     /// `None` for the file / code / io hosts, which answer reads from the Tx's
     /// own-name snapshot (the push-only path).
-    pub query_tx: Option<StdSender<dreamvm_node_substrate::SubstrateQuery>>,
+    pub query_tx: Option<dreamvm_node_substrate::SubstrateQuerySender>,
 }
 
 impl SupervisedFileHost {

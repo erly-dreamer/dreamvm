@@ -592,10 +592,14 @@ impl ProcessKernel {
     /// Clone the scheduler-thread child-spawn sender.
     #[must_use]
     pub fn spawn_child_sender(&self) -> crate::spawn_child::ChildRequestSender {
-        crate::spawn_child::ChildRequestSender::new(
+        let sender = crate::spawn_child::ChildRequestSender::new(
             self.spawn_child_tx.clone(),
             self.selected_ingress_gate.clone(),
-        )
+        );
+        match &self.scheduler_doorbell {
+            Some(doorbell) => sender.with_doorbell(Arc::clone(doorbell)),
+            None => sender,
+        }
     }
 
     #[cfg(feature = "beam")]

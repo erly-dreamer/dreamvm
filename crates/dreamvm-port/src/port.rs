@@ -3222,7 +3222,7 @@ mod selected_profile_reader_tests {
 }
 
 fn note_message_pending(pending_messages: &AtomicUsize, notify: &Notify) {
-    pending_messages.fetch_add(1, Ordering::Relaxed);
+    pending_messages.fetch_add(1, Ordering::Release);
     notify.notify_one();
 }
 

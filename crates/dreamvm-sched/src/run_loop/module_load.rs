@@ -47,11 +47,15 @@ impl From<AutoloadFailure> for AutoloadCompletion {
     }
 }
 
-struct AutoloadRetryWake(Arc<tokio::sync::Notify>);
+struct AutoloadRetryWake {
+    doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
+    notify: Arc<tokio::sync::Notify>,
+}
 
 impl ArcWake for AutoloadRetryWake {
     fn wake_by_ref(wake: &Arc<Self>) {
-        wake.0.notify_one();
+        wake.doorbell.ring();
+        wake.notify.notify_one();
     }
 }
 
@@ -469,7 +473,10 @@ impl Scheduler {
             // The outer caller still drains admissions and completed intents.
             return;
         }
-        let wake = Arc::new(AutoloadRetryWake(Arc::clone(&self.io.sched_inbox_notify)));
+        let wake = Arc::new(AutoloadRetryWake {
+            doorbell: Arc::clone(&self.io.doorbell),
+            notify: Arc::clone(&self.io.sched_inbox_notify),
+        });
         let waker = waker_ref(&wake);
         let mut context = Context::from_waker(&waker);
         let ready = coordinator.poll_activation_retries(&mut context);

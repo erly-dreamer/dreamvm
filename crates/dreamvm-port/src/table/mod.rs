@@ -1275,7 +1275,7 @@ impl PortTable {
     /// Whether any port message is queued for owner delivery.
     #[inline]
     pub fn has_pending_messages(&self) -> bool {
-        self.pending_messages.load(Ordering::Relaxed) != 0
+        self.pending_messages.load(Ordering::Acquire) != 0
             || !self.pending_port_deliveries.is_empty()
             || (self.installed_classic_io != 0
                 && self.inet_drivers.values().any(|(_, _, _, io)| {

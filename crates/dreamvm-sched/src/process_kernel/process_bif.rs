@@ -25,14 +25,14 @@ pub(crate) enum PreparedSelectedProcessBifRelationship {
     },
     Allocator {
         requests: Vec<(
-            std::sync::mpsc::Sender<SubstrateQuery>,
+            SubstrateQuerySender,
             Arc<tokio::sync::Notify>,
             SubstrateQuery,
         )>,
     },
     AllocatedAreas {
         requests: Vec<(
-            std::sync::mpsc::Sender<SubstrateQuery>,
+            SubstrateQuerySender,
             Arc<tokio::sync::Notify>,
             SubstrateQuery,
         )>,

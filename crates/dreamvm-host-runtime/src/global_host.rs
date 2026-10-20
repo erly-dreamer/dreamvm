@@ -21,10 +21,9 @@
 //! registered host closes its inbound channel and ends the drive task.
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_etf::owned_to_etf;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateQuery};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
 
@@ -294,7 +293,7 @@ impl<'a> GlobalRequest<'a> {
 async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
-    query_tx: Option<StdSender<SubstrateQuery>>,
+    query_tx: Option<dreamvm_node_substrate::SubstrateQuerySender>,
     pid_gen: Arc<PidGenerator>,
     supervisor_pid: DreamPid,
 ) {
