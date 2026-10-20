@@ -21,7 +21,11 @@ to the same destination build. No owning term graph or raw execution word
 passes between decode, callback completion, and mailbox publication.
 
 - `SelectedEtfEncodeStream` incrementally encodes a scoped resident value.
-  Its bounded state can yield without retaining a heap coordinate.
+  Its bounded state can yield without retaining a heap coordinate. Map events
+  preserve the producer's supplied order; the resident consumer chooses flat
+  array or reverse physical HAMT order, and sorts only with `deterministic`.
+  Ordinary HAMT bytes depend on the runtime's private routing hash, while
+  deterministic map bytes are independent of that physical representation.
   `new_external_size` uses the same semantic writer and validation with a
   counting sink. `finish_external_size` returns the uncompressed versioned
   width without an encoded body, local hash, or MagicRef recovery publication.

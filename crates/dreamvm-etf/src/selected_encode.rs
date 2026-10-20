@@ -207,7 +207,7 @@ pub enum SelectedEtfEncodeEvent {
     StringChunk(Box<[u8]>),
     /// End a compact byte-list stream.
     EndString,
-    /// Begin a map in canonical BEAM term order.
+    /// Begin a map in the producer's physical or deterministic key order.
     BeginMap { pair_count: usize },
     /// Begin a local or external function.
     BeginFun(OwnedTermFunHeader),

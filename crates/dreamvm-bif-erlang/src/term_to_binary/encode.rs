@@ -643,9 +643,7 @@ pub(super) fn advance(
             Ok(SelectedEtfEncodeAdvance::Advanced)
         }
 
-        Frame::MapSort {
-            sort: mut sorting,
-        } => {
+        Frame::MapSort { sort: mut sorting } => {
             if sorting.advance(reader, units)? {
                 frames.push(Frame::Map {
                     pairs: sorting.into_pairs(),
@@ -654,9 +652,7 @@ pub(super) fn advance(
                 });
                 Ok(SelectedEtfEncodeAdvance::Advanced)
             } else {
-                frames.push(Frame::MapSort {
-                    sort: sorting,
-                });
+                frames.push(Frame::MapSort { sort: sorting });
                 Ok(SelectedEtfEncodeAdvance::Trapped)
             }
         }

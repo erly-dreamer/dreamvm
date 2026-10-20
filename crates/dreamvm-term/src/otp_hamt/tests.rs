@@ -5125,25 +5125,31 @@ fn encode_checkpoint_work_counts_each_actual_internal_bitmap_once() {
         "fixture includes real internal bitmap containers"
     );
     for reverse in [false, true] {
-    let mut checkpoint = if reverse { map.cursor_rev() } else { map.cursor() }.unwrap().checkpoint();
-    let mut previous = None;
-    let mut charged = 0;
-    let mut visited = 0;
-    while let Some(current) = checkpoint {
-        charged += current.new_internal_bitmap_containers(previous).unwrap();
-        // Rejoin the actual original provider after every entry, as the
-        // yielding encoder does. The restored route itself is not more work.
-        let mut resumed = map.cursor_from_checkpoint(current).unwrap();
-        assert!(resumed.current().is_some());
-        visited += 1;
-        checkpoint = if resumed.advance().unwrap() {
-            resumed.checkpoint()
+        let mut checkpoint = if reverse {
+            map.cursor_rev()
         } else {
-            None
-        };
-        previous = Some(current);
-    }
-    assert_eq!(visited, map.len());
-    assert_eq!(charged, expected);
+            map.cursor()
+        }
+        .unwrap()
+        .checkpoint();
+        let mut previous = None;
+        let mut charged = 0;
+        let mut visited = 0;
+        while let Some(current) = checkpoint {
+            charged += current.new_internal_bitmap_containers(previous).unwrap();
+            // Rejoin the actual original provider after every entry, as the
+            // yielding encoder does. The restored route itself is not more work.
+            let mut resumed = map.cursor_from_checkpoint(current).unwrap();
+            assert!(resumed.current().is_some());
+            visited += 1;
+            checkpoint = if resumed.advance().unwrap() {
+                resumed.checkpoint()
+            } else {
+                None
+            };
+            previous = Some(current);
+        }
+        assert_eq!(visited, map.len());
+        assert_eq!(charged, expected);
     }
 }

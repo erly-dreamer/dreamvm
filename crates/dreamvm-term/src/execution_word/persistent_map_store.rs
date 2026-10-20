@@ -17691,7 +17691,7 @@ impl PersistentMapStore {
     }
 
     #[cfg(test)]
-    fn from_flat_pairs_last_wins(
+    pub(super) fn from_flat_pairs_last_wins(
         vm: VmIdentityDomain,
         pairs: Vec<(PersistentRoot, PersistentRoot)>,
     ) -> Result<Self, PersistentMapBulkError> {

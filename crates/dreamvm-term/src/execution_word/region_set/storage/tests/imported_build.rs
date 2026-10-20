@@ -7086,7 +7086,7 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
 #[test]
 fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
     fn small(root: &PersistentRoot) -> i64 {
-        let PersistentRootProjection::Inline(value) = root.project().unwrap() else {
+        let crate::execution_word::persistent_map::PersistentRootProjection::Inline(value) = root.project().unwrap() else {
             panic!("scalar map fixture")
         };
         value.as_small().unwrap()
@@ -7103,25 +7103,62 @@ fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
         });
         let (owner, root, expected) = if hybrid {
             let overlay_key = 1000;
-            let hash = store.map_update_hash_for_test(&persistent_small(overlay_key)).unwrap();
-            let mut routes: Vec<_> = store.borrowed_entries().map(|entry| {
-                (crate::otp_hamt::nibble_reversed_route(entry.hash()), small(entry.key()))
-            }).collect();
-            routes.push((crate::otp_hamt::selected_map_iteration_route_order(hash), overlay_key));
+            let hash = store
+                .map_update_hash_for_test(&persistent_small(overlay_key))
+                .unwrap();
+            let mut routes: Vec<_> = store
+                .borrowed_entries()
+                .map(|entry| {
+                    (
+                        crate::otp_hamt::nibble_reversed_route(entry.hash()),
+                        small(entry.key()),
+                    )
+                })
+                .collect();
+            routes.push((
+                crate::otp_hamt::selected_map_iteration_route_order(hash),
+                overlay_key,
+            ));
             routes.sort_unstable_by(|left, right| right.cmp(left));
-            let owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
-                young: FreshDirectInput::empty(), old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([ExecutionWord::small(overlay_key).unwrap(), ExecutionWord::small(99999).unwrap()])
-                ))].into_boxed_slice(),
-                hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(Arc::clone(&store), 1, 1, hash)].into_boxed_slice(),
-                descriptor_capacity: 2,
-            }).unwrap();
-            (owner, external_word(2), routes.into_iter().map(|(_, key)| key).collect::<Vec<_>>())
+            let owner = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: FreshDirectInput::empty(),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                        ResidentMapOriginDescriptor::new([
+                            ExecutionWord::small(overlay_key).unwrap(),
+                            ExecutionWord::small(99999).unwrap(),
+                        ]),
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                        Arc::clone(&store),
+                        1,
+                        1,
+                        hash,
+                    )]
+                    .into_boxed_slice(),
+                    descriptor_capacity: 2,
+                },
+            )
+            .unwrap();
+            (
+                owner,
+                external_word(2),
+                routes.into_iter().map(|(_, key)| key).collect::<Vec<_>>(),
+            )
         } else {
-            let mut expected = store.borrowed_entries().map(|entry| small(entry.key())).collect::<Vec<_>>();
+            let mut expected = store
+                .borrowed_entries()
+                .map(|entry| small(entry.key()))
+                .collect::<Vec<_>>();
             expected.reverse();
-            (RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap(), external_word(1), expected)
+            (
+                RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap(),
+                external_word(1),
+                expected,
+            )
         };
         let mut cursor = RegionSetEtfEncodeMapCursor::default();
         let mut actual = Vec::new();
@@ -7130,9 +7167,14 @@ fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
             // including a physical HAMT view over a retained flat-lineage Store.
             let next = owner.with_owner_term_read_loan(|reader| {
                 let source = reader.etf_encode_source(root).unwrap();
-                reader.etf_encode_map_next(&source, &mut cursor).unwrap().map(|(key, _)| reader.etf_encode_small(&key).unwrap().unwrap())
+                reader
+                    .etf_encode_map_next(&source, &mut cursor)
+                    .unwrap()
+                    .map(|(key, _)| reader.etf_encode_small(&key).unwrap().unwrap())
             });
-            let Some(key) = next else { break; };
+            let Some(key) = next else {
+                break;
+            };
             actual.push(key);
         }
         assert_eq!(actual, expected);
