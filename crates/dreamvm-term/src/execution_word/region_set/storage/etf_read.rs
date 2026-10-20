@@ -425,7 +425,9 @@ impl EncodeRead<'_> {
     }
 }
 
+#[track_caller]
 fn invalid() -> RegionSetTermProjectionRejection {
+    eprintln!("ETF raw invalid at {}", core::panic::Location::caller());
     RegionSetTermProjectionRejection::OwnerStorageMalformed
 }
 
