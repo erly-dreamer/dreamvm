@@ -256,8 +256,8 @@ fn real_encoder_retains_original_publication_and_root_slab_across_host_yields() 
                 assert_eq!(yielding_plan_refusal::snapshot(), (false, 1));
                 assert_eq!(
                     probe.roots,
-                    Some(1),
-                    "only the original source root remains"
+                    Some(2),
+                    "only the source seed and original BIF argument remain"
                 );
             });
         })
@@ -620,7 +620,9 @@ fn real_fenced_encoder_preserves_original_custody_through_suspend_and_resume() {
         {
             assert!(
                 Instant::now() < deadline,
-                "actual suspension control deadline"
+                "actual suspension control deadline: target={:?}, controller={:?}",
+                scheduler.test_with_resident(&pid, |process| process.status),
+                scheduler.test_with_resident(&controller, |process| process.status),
             );
             match scheduler.run_one() {
                 crate::RunResult::Exception(exited, error)
@@ -747,8 +749,10 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
             &pid,
             dreamvm_term::OwnedTerm::portable_small(88).unwrap()
         ));
+        let result = scheduler.run_one();
         assert!(
-            matches!(scheduler.run_one(), crate::RunResult::Yielded(ref yielded) if *yielded == pid)
+            matches!(&result, crate::RunResult::Yielded(yielded) if *yielded == pid),
+            "deferred signal fold returns the original encoder: {result:?}"
         );
         let after = scheduler
             .test_selected_process_heap_observation(&pid)
