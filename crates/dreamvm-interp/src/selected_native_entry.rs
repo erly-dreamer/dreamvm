@@ -2110,12 +2110,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn retained_native_caller_matches(
         &self,
-        index: usize,
+        index: Option<usize>,
         request: &NativeLocalCallEntryRequest,
     ) -> bool {
-        self.call_stack
-            .get(index)
-            .and_then(|frame| frame.native_caller.as_ref())
+        index
+            .map_or_else(
+                || self.native_local_call.pending_external.as_ref(),
+                |index| {
+                    self.call_stack
+                        .get(index)
+                        .and_then(|frame| frame.native_caller.as_ref())
+                },
+            )
             .is_some_and(|attachment| {
                 attachment.bank.is_some()
                     && attachment.state.as_ref().is_some_and(|state| {

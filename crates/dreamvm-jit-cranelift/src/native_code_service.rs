@@ -6892,8 +6892,8 @@ mod tests {
                         let (banks, parents, reserved, _) =
                             scheduler.test_retained_native_integer_banks(&pid).unwrap();
                         assert!(
-                            banks > 0 && parents > 0 && reserved >= parents,
-                            "actual opaque parents remain attached below interpreted pressure"
+                            banks > 0 && parents == 0 && reserved > 0,
+                            "actual opaque current Y remains attached below interpreted pressure"
                         );
                     }
                     if depth != 0 && action == RetainedCallerAction::Cancel {
@@ -7078,7 +7078,7 @@ mod tests {
             Wait=fun W(0)->erlang:error(wait_timeout); W(N)->
                 case process_info(P,status) of {{status,waiting}}->ok;
                     _->receive after 1->W(N-1) end end end,
-            ok=Wait(1000), {{stack_size,4228}}=process_info(P,stack_size),
+            ok=Wait(1000), {{stack_size,4100}}=process_info(P,stack_size),
             P!continue, io:format("retained_call_oracle_ok~n"), halt()."#,
             fixtures.display(),
         );
@@ -7149,7 +7149,7 @@ mod tests {
         assert_eq!(native.outcome, control.outcome);
         assert_eq!(native.reductions, control.reductions);
         assert!(
-            native.retained_calls >= 32 && native.retained_parents >= 32 * 32,
+            native.retained_calls >= 32 && native.retained_parents == 0,
             "{native:?}"
         );
         assert!(

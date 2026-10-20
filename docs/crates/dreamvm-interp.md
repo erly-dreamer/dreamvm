@@ -3847,6 +3847,13 @@ undef and registry-free resolution preserve their existing paths.
 
 ## External generated caller attachment
 
+The current producer admits acyclic external heads; its recursive typed-hot
+gate excludes external calls. Reachable retained external callers therefore
+hold current Y slots and an empty native parent prefix. Nested native callees
+still own an independent active bank. Recursive-member external support needs
+its own producer proof before claiming deep-parent external publication is
+removed.
+
 Cold external publication parks original native scalar control and its exact
 source/debit. Warmed nonintercept non-tail user-module sites can instead move
 the sealed bank into that same attachment, using the activated module's

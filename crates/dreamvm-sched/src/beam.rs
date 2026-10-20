@@ -42,7 +42,8 @@ pub use crashdump::CrashDumpHandle;
 pub use dist_outbox::DistOutbox;
 pub use dreamvm_node_substrate::{
     BreakInfoKind, ProcessKillEntry, SubstrateQuery, SubstrateQuerySender, query_break_info,
-    query_kill_process, query_process_killer_list,
+    query_kill_process,
+    query_process_killer_list,
 };
 pub use environment::{BifDispatch, Environment, HaltKind, InitStopCompletion};
 pub use io::SchedulerIo;
@@ -4661,6 +4662,19 @@ impl Scheduler {
                 None => frames.push("<unavailable-native-frames>".to_owned()),
             }
         }
+        for control in &task.parked_native_callers {
+            if let Some((native, active)) =
+                control.frozen_parent_frames_at(&task.interp, None, MAX_FRAMES - frames.len())
+            {
+                let remaining = MAX_FRAMES - frames.len();
+                frames.extend(native);
+                if active > remaining {
+                    frames.push("...".to_owned());
+                    return frames.join(" <- ");
+                }
+                break;
+            }
+        }
         for (index, frame) in task.interp.call_stack.iter().enumerate().rev() {
             if frames.len() == MAX_FRAMES {
                 frames.push("...".to_owned());
@@ -4690,7 +4704,7 @@ impl Scheduler {
             for control in &task.parked_native_callers {
                 if let Some((native, active)) = control.frozen_parent_frames_at(
                     &task.interp,
-                    index,
+                    Some(index),
                     MAX_FRAMES.saturating_sub(frames.len()),
                 ) {
                     let remaining = MAX_FRAMES.saturating_sub(frames.len());
@@ -5430,9 +5444,7 @@ impl Scheduler {
         pid: &DreamPid,
     ) -> Option<dreamvm_term::ExecutionWord> {
         self.kernel
-            .with_beam_task(pid, |task| {
-                task.interp.test_frozen_native_integer_parent_word()
-            })
+            .with_beam_task(pid, |task| task.interp.test_frozen_native_integer_parent_word())
             .flatten()
     }
 
@@ -5444,9 +5456,7 @@ impl Scheduler {
         pid: &DreamPid,
     ) -> Option<(u16, u8, usize, dreamvm_term::ExecutionWord)> {
         self.kernel
-            .with_beam_task(pid, |task| {
-                task.interp.test_frozen_native_integer_current_y0()
-            })
+            .with_beam_task(pid, |task| task.interp.test_frozen_native_integer_current_y0())
             .flatten()
     }
 
@@ -5466,8 +5476,7 @@ impl Scheduler {
         &self,
         pid: &DreamPid,
     ) -> Option<(usize, usize, usize, Option<dreamvm_term::ExecutionWord>)> {
-        self.kernel
-            .with_beam_task(pid, |task| task.interp.test_retained_native_integer_banks())
+        self.kernel.with_beam_task(pid, |task| task.interp.test_retained_native_integer_banks())
     }
 
     /// Exercise the installed trace/code barrier before native reentry.
@@ -6246,7 +6255,9 @@ impl Scheduler {
     /// operations
     /// in `drain_substrate_queries`. Hosts that answer reads from their own
     /// snapshot (file / code / io) never clone this.
-    pub fn substrate_query_sender(&self) -> dreamvm_node_substrate::SubstrateQuerySender {
+    pub fn substrate_query_sender(
+        &self,
+    ) -> dreamvm_node_substrate::SubstrateQuerySender {
         self.kernel.substrate_query_sender()
     }
 
@@ -6672,7 +6683,7 @@ impl Scheduler {
     pub fn test_seed_dist_auto_connect(&mut self, setting: &str) {
         use dreamvm_gc::Rootset;
         use dreamvm_term::{
-            OwnedTermRolePath, PreparedTermBuildPlan, TermBuildRootMap, exact_hash_atom_tuple3,
+            exact_hash_atom_tuple3, OwnedTermRolePath, PreparedTermBuildPlan, TermBuildRootMap,
         };
 
         self.init_otp_ac_tab_ets();
@@ -6700,8 +6711,7 @@ impl Scheduler {
                     .prepare_term_build(
                         lease,
                         plan,
-                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
-                            .unwrap(),
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                         |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
                     )
@@ -8271,10 +8281,7 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            assert_eq!(
-                observed, expected,
-                "connect preserves SCHEDULE/RECEIVE order"
-            );
+            assert_eq!(observed, expected, "connect preserves SCHEDULE/RECEIVE order");
             let dreamvm_node_substrate::HostOp::Resident {
                 subject,
                 op: dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
@@ -8309,11 +8316,12 @@ mod tests {
                         &domain,
                         dreamvm_trace::registry::SelectedTraceePublication::Set {
                             flags: dreamvm_trace::flags::TRACE_RECEIVE,
-                            association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
-                                dreamvm_trace::registry::SelectedTraceDestination::Process(
-                                    tracer.clone(),
+                            association:
+                                dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                                    dreamvm_trace::registry::SelectedTraceDestination::Process(
+                                        tracer.clone(),
+                                    ),
                                 ),
-                            ),
                         },
                     )
                     .unwrap()
@@ -9504,7 +9512,7 @@ mod tests {
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Arc<dreamvm_bif_traits::NifCallTermDocument> {
         use dreamvm_bif_traits::{
-            FunKind, NifLoadFunHeader, NifLoadTermDocument, NifLoadTermDocumentParts,
+            NifLoadFunHeader, FunKind, NifLoadTermDocument, NifLoadTermDocumentParts,
             NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
         };
 
@@ -9798,58 +9806,38 @@ mod tests {
             _lease: dreamvm_resources::NativeResourceTypeLease,
         ) {
             let value = *value.downcast::<Chain>().unwrap();
-            value
-                .callbacks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            value.callbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             drop(value.next);
         }
         for stopping in [false, true] {
             let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
             let domain = scheduler.native_resource_domain();
             assert_eq!(scheduler.drain_native_resource_finalizers(), 0);
-            let mut transaction =
-                dreamvm_resources::NativeResourceTransaction::new("chain_finalizer_module", "test");
-            transaction
-                .register(
-                    dreamvm_resources::NativeResourceRegistration::new::<Chain>()
-                        .with_name("chain-finalizer-probe")
-                        .with_destructor(Some(destructor)),
-                )
-                .unwrap();
-            let types = Arc::new(
-                transaction
-                    .finish()
-                    .bind_to_domain(Arc::clone(&domain), "chain_finalizer_module"),
+            let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
+                "chain_finalizer_module", "test",
             );
+            transaction.register(
+                dreamvm_resources::NativeResourceRegistration::new::<Chain>()
+                    .with_name("chain-finalizer-probe")
+                    .with_destructor(Some(destructor)),
+            ).unwrap();
+            let types = Arc::new(transaction.finish().bind_to_domain(
+                Arc::clone(&domain), "chain_finalizer_module",
+            ));
             types.open_resource_types().unwrap();
             let lease = types.lease_for::<Chain>().unwrap();
             let callbacks = Arc::new(AtomicUsize::new(0));
             let count = NATIVE_RESOURCE_FINALIZER_BATCH * 2 + 1;
             let mut next = None;
             for sequence in 1..=count {
-                next = Some(
-                    dreamvm_resources::NativeResourceArc::new(
-                        Chain {
-                            next,
-                            callbacks: Arc::clone(&callbacks),
-                        },
-                        lease.clone(),
-                        scheduler
-                            .vm_identity_domain()
-                            .mint_ref([1, 0, sequence as u32])
-                            .unwrap(),
-                    )
-                    .unwrap(),
-                );
+                next = Some(dreamvm_resources::NativeResourceArc::new(
+                    Chain { next, callbacks: Arc::clone(&callbacks) }, lease.clone(),
+                    scheduler.vm_identity_domain().mint_ref([1, 0, sequence as u32]).unwrap(),
+                ).unwrap());
             }
-            if stopping {
-                domain.begin_stopping();
-            }
+            if stopping { domain.begin_stopping(); }
             drop(next);
-            assert_eq!(
-                scheduler.drain_native_resource_finalizers(),
-                NATIVE_RESOURCE_FINALIZER_BATCH
-            );
+            assert_eq!(scheduler.drain_native_resource_finalizers(), NATIVE_RESOURCE_FINALIZER_BATCH);
             assert!(domain.has_pending_finalizers());
             assert!(matches!(scheduler.run_one(), RunResult::Drained));
             assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), count);
@@ -9875,7 +9863,8 @@ mod tests {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
         );
-        set.open_resource_types().unwrap();
+        set.open_resource_types()
+            .unwrap();
 
         let callbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -13324,11 +13313,7 @@ mod tests {
                 residents.register_name(name.clone(), original.clone())
             })
             .unwrap();
-        let (source, body) = sched
-            .kernel
-            .residents
-            .withdraw_migration(&original)
-            .unwrap();
+        let (source, body) = sched.kernel.residents.withdraw_migration(&original).unwrap();
         sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "retry_service".to_string(),
             message: selected_dist_test_message(sched, 77),
@@ -15175,10 +15160,7 @@ mod tests {
         let inbox = Arc::clone(&scheduler.vm_registries().os_signal_inbox);
         assert!(inbox.has_pending_arms());
         scheduler.deliver_async_io_messages();
-        assert!(
-            !inbox.has_pending_arms(),
-            "empty events do not skip watcher arms"
-        );
+        assert!(!inbox.has_pending_arms(), "empty events do not skip watcher arms");
         assert!(!inbox.has_pending());
         assert!(scheduler.io.pending_selected_os_signal.is_none());
 
@@ -15202,45 +15184,23 @@ mod tests {
                 || inbox.has_pending()
                 || scheduler.io.pending_selected_os_signal.is_some()
             {
-                assert!(
-                    Instant::now() < deadline,
-                    "periodic OS-signal drain deadline"
-                );
+                assert!(Instant::now() < deadline, "periodic OS-signal drain deadline");
                 scheduler.deliver_async_io_messages();
                 std::thread::yield_now();
             }
         });
         assert!(matches!(
-            scheduler
-                .kernel
-                .drain_selected_resident_staging(&subscriber, None),
-            crate::process_kernel::ResidentStagedDrainOutcome::Drained {
-                retirement_incident: false
-            }
+            scheduler.kernel.drain_selected_resident_staging(&subscriber, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { retirement_incident: false }
         ));
         for index in 0..32 {
-            let message = scheduler
-                .test_take_mailbox_message(&subscriber)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(message).unwrap(),
-                erly_etf::Term::Tuple(vec![
-                    erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
-                    erly_etf::Term::Atom(erly_symbols::Atom::known(if index % 2 == 0 {
-                        "sigterm"
-                    } else {
-                        "sigcont"
-                    })),
-                ])
-            );
+            let message = scheduler.test_take_mailbox_message(&subscriber).unwrap().unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("notify")),
+                erly_etf::Term::Atom(erly_symbols::Atom::known(if index % 2 == 0 { "sigterm" } else { "sigcont" })),
+            ]));
         }
-        assert!(
-            scheduler
-                .test_take_mailbox_message(&subscriber)
-                .unwrap()
-                .is_none()
-        );
+        assert!(scheduler.test_take_mailbox_message(&subscriber).unwrap().is_none());
     }
 
     #[test]
@@ -18506,7 +18466,8 @@ mod tests {
                 .finish()
                 .bind_to_domain(Arc::clone(&domain), "finalizer_module"),
         );
-        set.open_resource_types().unwrap();
+        set.open_resource_types()
+            .unwrap();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = dreamvm_resources::NativeResourceArc::new(

@@ -761,7 +761,7 @@ impl NativeExternalCallerControl {
     pub(crate) fn frozen_parent_frames_at(
         &self,
         process: &dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-        index: usize,
+        index: Option<usize>,
         limit: usize,
     ) -> Option<(Vec<String>, usize)> {
         let state = self

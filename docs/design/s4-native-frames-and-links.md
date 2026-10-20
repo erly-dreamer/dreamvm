@@ -334,6 +334,15 @@ autoload and other call targets still use the original interpreter dispatch;
 the first cut materializes before a fallback target's first effect unless its
 actual completion, trap and return paths also consume the retained caller.
 
+The current producer admits acyclic external-call heads. Recursive members
+still pass the stricter typed-hot gate, which excludes external instructions.
+Consequently the reachable external handoff currently retains current Y slots
+with an empty native parent prefix. The ownership and root consumers cover
+actual parent prefixes too, but a real recursive-member external producer and
+its semantic proof must precede any claim that external handoff removes deep
+native-parent publication. Nested native callees have their own active bank
+and are reachable through the existing acyclic caller.
+
 Qualification reuses the activated caller's existing immutable BIF-table
 miss fact and positive remote-target cache under the current code epoch. Only
 warmed nonintercept user-module sites retain their caller. Cold sites, cache
