@@ -391,18 +391,18 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     pub fn prepare_ready_native_external_call(
         &self,
         caller: &dreamvm_interp::NativeLocalCallEntryRequest,
+        retirement_pending: bool,
     ) -> Option<(
         dreamvm_interp::NativeLocalCallEntryRequest,
         dreamvm_interp::NativeReadyExternalCall,
     )> {
-        if self
-            .parked_native_callers
-            .as_ref()?
-            .iter()
-            .any(NativeExternalCallerControl::retirement_pending)
-        {
+        // The exclusive machine/read loan cannot retire an attachment.
+        // Reuse its original snapshot rather than locking every parked control
+        // again after that loan has ended.
+        if retirement_pending {
             return None;
         }
+        self.parked_native_callers.as_ref()?;
         let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &self.source else {
             return None;
         };
@@ -470,8 +470,8 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// This operation consumes a seat admitted before the call commit.
     ///
     /// # Panics
-    /// Panics if the original Task, admitted seat or empty retirement boundary
-    /// disappears between the prepared call and its successful commit.
+    /// Panics if the original Task or admitted seat disappears between the
+    /// prepared call and its successful commit.
     #[doc(hidden)]
     pub fn park_ready_native_caller(&mut self, control: NativeExternalCallerControl) {
         let callers = self
@@ -481,12 +481,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         assert!(
             callers.len() < callers.capacity(),
             "ready transfer preadmits its parked seat"
-        );
-        assert!(
-            !callers
-                .iter()
-                .any(NativeExternalCallerControl::retirement_pending),
-            "ready iteration has no executable control awaiting retirement"
         );
         callers.push(control);
     }
@@ -624,6 +618,8 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     }
 
     /// Lend the original accepted invocation in this already active quantum.
+    /// The callback receives the same pre-loan pending-retirement snapshot used
+    /// by quiet polling, so its result can retain that scalar for ready entry.
     ///
     /// # Errors
     /// Returns the original interpreter's exact entry refusal.
@@ -638,6 +634,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 usize,
                 i32,
             ) -> Option<i32>,
+            bool,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let epoch = self.epoch;
@@ -653,7 +650,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct { process, heap, .. } => process
                 .with_native_local_call_entry(request, heap, |loan| {
-                    callback(loan, &mut |_, _, _, _| None)
+                    callback(loan, &mut |_, _, _, _| None, retirement_pending)
                 })
                 .map_err(SelectedNativeLoanRefusal::Entry),
             SelectedNativeRunScopeSource::Dispatcher {
@@ -679,7 +676,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                             refill(process, context, heap, stack_words, remaining)
                         })
                     };
-                    callback(loan, &mut poll)
+                    callback(loan, &mut poll, retirement_pending)
                 })
                 .map_err(SelectedNativeLoanRefusal::Entry),
         }

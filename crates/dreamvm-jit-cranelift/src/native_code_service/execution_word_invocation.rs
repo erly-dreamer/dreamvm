@@ -838,7 +838,7 @@ impl SelectedNativeContinuation for Continuation {
             if external_calls && self.external.is_none() {
                 let Ok(prepared) = scope.prepare_external_caller(&self.request) else {
                     let outcome = if scope.frozen_native_integer_bank_pending() {
-                        match scope.with_native_local_call_entry(&self.request, |mut loan, _| {
+                        match scope.with_native_local_call_entry(&self.request, |mut loan, _, _| {
                             materialize_frozen_integer_bank(&self.binding, &mut loan)
                         }) {
                             Ok(Ok(())) => SelectedNativeOutcome::ContinueBytecode,
@@ -864,6 +864,9 @@ impl SelectedNativeContinuation for Continuation {
                         .expect("original parked storage"),
                 );
             }
+            // A refused loan cannot produce a ready edge. A successful loan
+            // publishes its existing pre-loan snapshot for post-loan admission.
+            let mut retirement_pending = true;
             let result = {
                 let Continuation {
                     request,
@@ -878,7 +881,8 @@ impl SelectedNativeContinuation for Continuation {
                         Some(self),
                     );
                 };
-                scope.with_native_local_call_entry(request, |mut loan, quiet_poll| {
+                scope.with_native_local_call_entry(request, |mut loan, quiet_poll, pending| {
+                    retirement_pending = pending;
                     let mut private_resume = false;
                     loop {
                         let result = execute(
@@ -964,7 +968,7 @@ impl SelectedNativeContinuation for Continuation {
             }
             if matches!(result, Ok(Ok(NativeExit::External))) && self.external.is_some() {
                 if let Some((request, mut permit)) =
-                    scope.prepare_ready_native_external_call(&self.request)
+                    scope.prepare_ready_native_external_call(&self.request, retirement_pending)
                 {
                     if let Some(service) = self.service.upgrade() {
                         let binding = scope.with_native_binding(|server, _| {
