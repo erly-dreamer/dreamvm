@@ -311,7 +311,13 @@ impl SelectedEtfContinuation {
         stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
         event: dreamvm_etf::SelectedEtfEncodeEvent,
     ) -> SelectedEtfEncodeAdvance {
-        match stream.push(event) {
+        Self::encode_event_result(stream.push(event))
+    }
+
+    fn encode_event_result(
+        result: Result<(), dreamvm_etf::SelectedEtfEncodeFailure>,
+    ) -> SelectedEtfEncodeAdvance {
+        match result {
             Ok(()) => SelectedEtfEncodeAdvance::Advanced,
             Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => SelectedEtfEncodeAdvance::Retry,
             Err(
@@ -807,15 +813,18 @@ impl SelectedEtfContinuation {
                     result => {
                         // Preserve the original owning stream while the scheduler
                         // clears inert traversal and releases the joined claim.
-                        self.runtime = SelectedEtfRuntime::Encoding {
-                            stream: stream
-                                .take()
-                                .expect("an interrupted reader retains its stream"),
-                            frames,
-                            output,
-                            entry_paid,
-                            simple,
-                            budget,
+                        self.runtime = match completed.take() {
+                            Some(Ok(runtime)) => runtime,
+                            _ => SelectedEtfRuntime::Encoding {
+                                stream: stream
+                                    .take()
+                                    .expect("an interrupted reader retains its stream"),
+                                frames,
+                                output,
+                                entry_paid,
+                                simple,
+                                budget,
+                            },
                         };
                         match result {
                             Ok(Err(error)) => return Err(error),
@@ -1459,22 +1468,36 @@ impl SelectedEtfContinuation {
                 reference,
                 payload,
                 remaining,
-            } => match context.save_etf_magic_reference(&reference, &payload) {
-                Ok(true) => {
-                    self.runtime = SelectedEtfRuntime::EncodeTerminal {
-                        bytes,
-                        magic: Some(remaining),
-                    };
-                    Ok(YieldingBifStep::Yielded { reductions: 0 })
-                }
-                Ok(false) => {
-                    self.runtime = SelectedEtfRuntime::EncodeMagicSave {
-                        bytes,
-                        reference,
-                        payload,
-                        remaining,
-                    };
-                    match context.raise_badarg() {
+            } => {
+                // The original body owns the request throughout the effect,
+                // including an incident unwinding from the destination.
+                self.runtime = SelectedEtfRuntime::EncodeMagicSave {
+                    bytes,
+                    reference,
+                    payload,
+                    remaining,
+                };
+                let SelectedEtfRuntime::EncodeMagicSave {
+                    reference, payload, ..
+                } = &self.runtime
+                else {
+                    unreachable!("the original magic request was restored before publication")
+                };
+                match context.save_etf_magic_reference(reference, payload) {
+                    Ok(true) => {
+                        let SelectedEtfRuntime::EncodeMagicSave {
+                            bytes, remaining, ..
+                        } = std::mem::replace(&mut self.runtime, SelectedEtfRuntime::New)
+                        else {
+                            unreachable!("publication preserves the original request")
+                        };
+                        self.runtime = SelectedEtfRuntime::EncodeTerminal {
+                            bytes,
+                            magic: Some(remaining),
+                        };
+                        Ok(YieldingBifStep::Yielded { reductions: 0 })
+                    }
+                    Ok(false) => match context.raise_badarg() {
                         Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                         Err(
                             YieldingResumeFailure::Allocation
@@ -1482,27 +1505,21 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::RootInventory,
                         ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
                         Err(error) => Err(error),
+                    },
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            YieldingResumeFailure::Allocation
+                                | YieldingResumeFailure::Build
+                                | YieldingResumeFailure::RootInventory
+                        ) {
+                            Ok(YieldingBifStep::Yielded { reductions: 0 })
+                        } else {
+                            Err(error)
+                        }
                     }
                 }
-                Err(error) => {
-                    self.runtime = SelectedEtfRuntime::EncodeMagicSave {
-                        bytes,
-                        reference,
-                        payload,
-                        remaining,
-                    };
-                    if matches!(
-                        error,
-                        YieldingResumeFailure::Allocation
-                            | YieldingResumeFailure::Build
-                            | YieldingResumeFailure::RootInventory
-                    ) {
-                        Ok(YieldingBifStep::Yielded { reductions: 0 })
-                    } else {
-                        Err(error)
-                    }
-                }
-            },
+            }
             SelectedEtfRuntime::DecodeCopy {
                 mut bytes,
                 copied,

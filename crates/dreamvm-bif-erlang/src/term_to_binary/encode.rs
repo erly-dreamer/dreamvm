@@ -126,6 +126,18 @@ pub(super) fn advance(
                         );
                         if retry(&result) {
                             frames.push(Frame::Value(source));
+                        } else if size_only {
+                            let high = required(project(
+                                reader.etf_encode_bigint_limb(
+                                    &source,
+                                    count
+                                        .checked_sub(1)
+                                        .ok_or(YieldingResumeFailure::Projection)?,
+                                ),
+                            )?)?;
+                            return Ok(SelectedEtfContinuation::encode_event_result(
+                                stream.count_bigint_payload(high),
+                            ));
                         } else {
                             frames.push(Frame::BigInt {
                                 source,
@@ -198,6 +210,10 @@ pub(super) fn advance(
                     );
                     if retry(&result) {
                         frames.push(Frame::Value(source));
+                    } else if size_only {
+                        return Ok(SelectedEtfContinuation::encode_event_result(
+                            stream.count_binary_payload(),
+                        ));
                     } else {
                         if let Some(range) = range {
                             scattered.push(range);
@@ -450,6 +466,11 @@ pub(super) fn advance(
                 } else {
                     prefix as i64
                 };
+                if size_only && bytes {
+                    return Ok(SelectedEtfContinuation::encode_event_result(
+                        stream.count_string_payload(),
+                    ));
+                }
                 frames.push(Frame::ListEmit {
                     cursor: source,
                     remaining: count,

@@ -26,7 +26,11 @@ passes between decode, callback completion, and mailbox publication.
   counting sink. `finish_external_size` returns the uncompressed versioned
   width without an encoded body, local hash, or MagicRef recovery publication.
   The aggregate count uses the host's unsigned width, as OTP's `Uint` size
-  traversal does; individual ETF fields keep their wire limits.
+  traversal does; individual ETF fields keep their wire limits. Count-only
+  scalar completion uses a qualified binary extent or normalized bignum limb
+  count and actual high limb, without reading the remaining payload. String
+  completion requires the producer to validate every byte and the proper list
+  tail first. These methods share the ordinary header and end validation.
   Ordinary nonlocal, uncompressed output completes in one version-prefixed
   buffer that the runtime consumes directly. Lower finalization retains its
   owned body progress; the runtime copies and installs completed output

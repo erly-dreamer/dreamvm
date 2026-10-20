@@ -744,7 +744,12 @@ term, it must use the original rooted argument to resolve it after movement,
 not an old raw word. Prove this transition before removing its source roots.
 
 `external_size/1,2` uses the same immutable traversal rules synchronously,
-with its size-only stream and exact option validation. It retains no
+with its size-only stream and exact option validation. Binary sizing reads
+only the qualified bit extent; bignum sizing reads the admitted limb count
+and actual high limb. Neither walks the payload to count it. String sizing
+first proves byte eligibility and a proper tail through the original list,
+then counts the admitted bytes without rereading the list. The encoding pass
+still reads the actual binary, limb and string payload. It retains no
 continuation, fence, output bytes or traversal debit. OTP's size functions
 pass a null work counter and reject an unexpected yield; they are not members
 of the trapping encode protocol. Its scalar result still uses the ordinary

@@ -1563,6 +1563,124 @@ impl SelectedEtfEncodeStream {
         stream
     }
 
+    /// Complete an admitted binary in a counting stream without reading bytes.
+    ///
+    /// The producer must obtain the bit extent from its qualified source. The
+    /// ordinary binary header, payload limit, and end validation still apply.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an encoding stream, a partial scalar, or an invalid extent.
+    #[doc(hidden)]
+    pub fn count_binary_payload(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        let Some(SelectedEtfScalar::Binary {
+            bit_len,
+            next_bit: 0,
+            ..
+        }) = self
+            .visitor
+            .scalar
+            .as_ref()
+            .filter(|_| self.visitor.size_only)
+        else {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "binary counting requires an untouched counting scalar",
+            )));
+        };
+        let bit_len = *bit_len;
+        let count = usize::try_from(bit_len.div_ceil(8))
+            .map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+        self.visitor.admit_segment(count)?;
+        let Some(SelectedEtfScalar::Binary {
+            next_bit, payload, ..
+        }) = self.visitor.scalar.as_mut()
+        else {
+            unreachable!("counting admission preserves the binary scalar")
+        };
+        *next_bit = bit_len;
+        *payload = SelectedEtfSegment::Size(count);
+        self.visitor.total_len += count;
+        self.push(SelectedEtfEncodeEvent::EndBinary)
+    }
+
+    /// Complete an admitted string after the producer validates every source
+    /// list element and its proper tail, without reading those elements again.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an encoding stream, a partial scalar, or a wire limit refusal.
+    #[doc(hidden)]
+    pub fn count_string_payload(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        let Some(SelectedEtfScalar::String {
+            byte_len,
+            next_byte: 0,
+        }) = self
+            .visitor
+            .scalar
+            .as_ref()
+            .filter(|_| self.visitor.size_only)
+        else {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "string counting requires an untouched counting scalar",
+            )));
+        };
+        let count = *byte_len;
+        self.visitor.admit_segment(count)?;
+        let Some(SelectedEtfScalar::String { next_byte, .. }) = self.visitor.scalar.as_mut() else {
+            unreachable!("counting admission preserves the string scalar")
+        };
+        *next_byte = count;
+        self.visitor.append(SelectedEtfSegment::Size(count))?;
+        self.push(SelectedEtfEncodeEvent::EndString)
+    }
+
+    /// Complete an admitted normalized bignum using only its actual high limb.
+    ///
+    /// The producer must qualify the limb count and high limb against the same
+    /// source. Interior limbs always contribute eight bytes each. The ordinary
+    /// high-limb normalization, header narrowing, and end checks still apply.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an encoding stream, partial or empty scalar, zero high limb, or
+    /// wire limit refusal.
+    #[doc(hidden)]
+    pub fn count_bigint_payload(&mut self, high_limb: u64) -> Result<(), SelectedEtfEncodeFailure> {
+        let Some(SelectedEtfScalar::BigInt {
+            limb_count,
+            next_limb: 0,
+            ..
+        }) = self
+            .visitor
+            .scalar
+            .as_ref()
+            .filter(|_| self.visitor.size_only)
+        else {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "bignum counting requires an untouched counting scalar",
+            )));
+        };
+        let interior = limb_count
+            .checked_sub(1)
+            .filter(|_| high_limb != 0)
+            .ok_or_else(|| {
+                SelectedEtfEncodeFailure::Etf(projection(
+                    "bignum counting requires a normalized nonempty magnitude",
+                ))
+            })?;
+        let count = interior
+            .checked_mul(8)
+            .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+        self.visitor.admit_segment(count)?;
+        let Some(SelectedEtfScalar::BigInt { next_limb, .. }) = self.visitor.scalar.as_mut() else {
+            unreachable!("counting admission preserves the bignum scalar")
+        };
+        *next_limb = interior;
+        self.visitor.append(SelectedEtfSegment::Size(count))?;
+        self.push(SelectedEtfEncodeEvent::BigIntLimb(high_limb))?;
+        self.push(SelectedEtfEncodeEvent::EndBigInt)
+    }
+
     /// Whether the caller must project OTP's source binary split.
     #[must_use]
     pub const fn uses_iovec_layout(&self) -> bool {
@@ -2576,6 +2694,101 @@ mod tests {
         TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LARGE_BIG_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_NIL_EXT,
         TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
+
+    #[test]
+    fn counted_scalars_complete_without_payload_events() {
+        for bit_len in [0, 1, 7, 8, 9, 8 * 1_000_000 + 3] {
+            let mut stream =
+                SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+            stream
+                .push(SelectedEtfEncodeEvent::BeginBinary {
+                    bit_len,
+                    iovec_scatter: false,
+                })
+                .unwrap();
+            stream.count_binary_payload().unwrap();
+            let header = if bit_len % 8 == 0 { 5 } else { 6 };
+            assert_eq!(
+                stream.finish_external_size().unwrap(),
+                1 + header + bit_len.div_ceil(8) as usize
+            );
+        }
+        for (limbs, high) in [(1, 1), (32, 1), (32, 1 << 56), (100_000, u64::MAX)] {
+            let mut stream =
+                SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+            stream
+                .push(SelectedEtfEncodeEvent::BeginBigInt {
+                    sign: FragmentBigIntSign::Positive,
+                    limb_count: limbs,
+                })
+                .unwrap();
+            stream.count_bigint_payload(high).unwrap();
+            let digits = (limbs - 1) * 8 + (8 - high.leading_zeros() / 8) as usize;
+            let header = if digits <= 255 { 3 } else { 6 };
+            assert_eq!(stream.finish_external_size().unwrap(), 1 + header + digits);
+        }
+        let mut stream =
+            SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+        stream
+            .push(SelectedEtfEncodeEvent::BeginString { byte_len: 65535 })
+            .unwrap();
+        stream.count_string_payload().unwrap();
+        assert_eq!(stream.finish_external_size().unwrap(), 1 + 3 + 65535);
+    }
+
+    #[test]
+    fn counted_scalars_preserve_normalization_extent_and_limit_checks() {
+        let mut encoding =
+            SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        encoding
+            .push(SelectedEtfEncodeEvent::BeginBinary {
+                bit_len: 8,
+                iovec_scatter: false,
+            })
+            .unwrap();
+        assert!(encoding.count_binary_payload().is_err());
+        let mut size =
+            SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+        assert!(
+            size.push(SelectedEtfEncodeEvent::BeginBinary {
+                bit_len: (u64::from(u32::MAX) + 1) * 8,
+                iovec_scatter: false,
+            })
+            .is_err()
+        );
+        for limbs in [0, 1, 100_000] {
+            let mut size =
+                SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+            size.push(SelectedEtfEncodeEvent::BeginBigInt {
+                sign: FragmentBigIntSign::Positive,
+                limb_count: limbs,
+            })
+            .unwrap();
+            let before = size.visitor.total_len;
+            assert!(size.count_bigint_payload(0).is_err());
+            assert_eq!(size.visitor.total_len, before);
+        }
+        let mut size =
+            SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+        assert!(
+            size.push(SelectedEtfEncodeEvent::BeginString { byte_len: 65536 })
+                .is_err()
+        );
+        let mut size =
+            SelectedEtfEncodeStream::new_external_size(SelectedEtfEncodeOptions::otp_default());
+        size.push(SelectedEtfEncodeEvent::BeginBinary {
+            bit_len: 80,
+            iovec_scatter: false,
+        })
+        .unwrap();
+        size.visitor.max_len = size.visitor.total_len + 9;
+        let before = size.visitor.total_len;
+        assert!(size.count_binary_payload().is_err());
+        assert_eq!(size.visitor.total_len, before);
+        size.visitor.max_len += 1;
+        size.count_binary_payload().unwrap();
+        assert_eq!(size.finish_external_size().unwrap(), 16);
+    }
 
     struct RetainedDropProbe {
         bytes: Vec<u8>,
