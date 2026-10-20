@@ -6912,7 +6912,7 @@ mod tests {
         // Warm the actual external source and positive target under this same
         // activated owner. The second invocation is the retained consumer.
         let measured = match action {
-            RetainedCallerAction::Repeat(count) => i64::from(count),
+            RetainedCallerAction::Repeat(count) => i32::from(count),
             _ => 64,
         };
         for depth in [0, measured] {
