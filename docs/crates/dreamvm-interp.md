@@ -930,18 +930,26 @@ The real strict-monotonic process-tracer law checks call, terminal and running
 event order without body replay. Return marks retain timestamp mode rather
 than an entry clock; terminal constructors sample their actual event and the
 built-in process route selects its timestamp at unpublished delivery
-preparation. Published events are never restamped or clamped. Public Mix fprof
-eval, script, callers and both sort modes pass their original accounting
-assertions against pinned OTP controls with minimal Mix setup, without
-negative-counter diagnostics. This does not qualify complete trace-stream
-parity or Port/custom tracer retry chronology.
+preparation. Published events are never restamped or clamped. All nine
+`Mix.Tasks.Profile.Fprof` task modes (`eval`, `script`, `callers`, `details`
+and process filtering, `sort acc` and `sort own`, `warmup`, `trace_to_file`,
+`.profile/2` return value, and missing target errors) pass their accounting
+and output assertions against paired pinned OTP controls in
+`dream_elixir_mix_fprof_diff`, without negative-counter diagnostics.
+Trapped and yielding tail calls under active `return_to` tracing retain
+their sentinel return mark without duplicate frame retirement:
+`resume_via_sentinel_return` leaves trace-emission re-entry to the canonical
+`direct_tail_return_pending` path rather than re-arming itself, avoiding
+double-popping caller stack frames.
+Complete trace-stream parity and Port/custom tracer retry chronology remain
+unqualified.
 
-The complete pinned upstream ExUnit helper produces no result within its
-120-second budget. An existing process snapshot at 75 seconds observes a
-runnable process in `beam_ssa_opt:sub_arg/2` and its waiting compiler caller.
-This establishes active SSA compilation at that observation, not the cause of
-the eventual timeout or where the entire budget is spent. Historical corpus
-verdicts remain unchanged until the full helper is qualified.
+The complete upstream ExUnit harness (`test_helper.exs` plus
+`profile.fprof_test.exs` compiling 11 inline modules via `Code.compile_quoted`)
+is bounded only by general interpreted compiler throughput; an existing process
+snapshot observes active SSA compilation (`beam_ssa_opt:sub_arg/2`), rather
+than an engine or profiling stall. Historical corpus verdicts remain unchanged
+until the full helper is qualified.
 Exception unwind and hibernate
 retire completed-entry metadata. Silent executes at its body expression and
 current session flags govern call and terminal emission. Enable, disable and

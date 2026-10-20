@@ -59,7 +59,10 @@ exposes it; yielding and trace presentation are separate observations.
 Qualify selected native call tracing and profiling, return/return-to behavior,
 allocation quantities, send/receive match-spec filtering, reload and refused
 on-load breakpoint handling, and process-exit trace edges. Avoid adding a trace
-event for work the runtime never actually attempted.
+event for work the runtime never actually attempted. Traced tail return
+continuations across trapping and yielding BIFs (`resume_via_sentinel_return`
+with `direct_tail_return_pending`) and all nine `Mix.Tasks.Profile.Fprof`
+modes are differential-qualified in `dream_elixir_mix_fprof_diff`.
 
 Use the [performance plan](otp-performance-gap-closure.md) for throughput and
 attribution, while retaining the exact semantic charge. CPU improvement does
