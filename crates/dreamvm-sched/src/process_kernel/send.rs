@@ -723,9 +723,11 @@ fn try_dispatcher_relationship(
         crate::effect_counters::record_fitting_relationship_terminal();
         #[cfg(feature = "test-observability")]
         match take_fitting_relationship_commit_fault() {
-            FittingRelationshipCommitFault::None => {},
+            FittingRelationshipCommitFault::None => {}
             FittingRelationshipCommitFault::Refuse => return Err(()),
-            FittingRelationshipCommitFault::Panic => panic!("injected post-terminal relationship panic"),
+            FittingRelationshipCommitFault::Panic => {
+                panic!("injected post-terminal relationship panic")
+            }
         }
         context.commit_selected_process_relationship(prepared, None)?;
         #[cfg(feature = "test-observability")]
@@ -753,20 +755,27 @@ fn try_dispatcher_relationship(
 
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 #[derive(Clone, Copy)]
-enum FittingRelationshipCommitFault { None, Refuse, Panic }
+enum FittingRelationshipCommitFault {
+    None,
+    Refuse,
+    Panic,
+}
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 thread_local! { static FITTING_RELATIONSHIP_COMMIT_FAULT: std::cell::Cell<FittingRelationshipCommitFault> = const { std::cell::Cell::new(FittingRelationshipCommitFault::None) }; }
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub(crate) fn refuse_next_fitting_relationship_commit() {
-    FITTING_RELATIONSHIP_COMMIT_FAULT.with(|fault| fault.set(FittingRelationshipCommitFault::Refuse));
+    FITTING_RELATIONSHIP_COMMIT_FAULT
+        .with(|fault| fault.set(FittingRelationshipCommitFault::Refuse));
 }
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub(crate) fn panic_next_fitting_relationship_commit() {
-    FITTING_RELATIONSHIP_COMMIT_FAULT.with(|fault| fault.set(FittingRelationshipCommitFault::Panic));
+    FITTING_RELATIONSHIP_COMMIT_FAULT
+        .with(|fault| fault.set(FittingRelationshipCommitFault::Panic));
 }
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 fn take_fitting_relationship_commit_fault() -> FittingRelationshipCommitFault {
-    FITTING_RELATIONSHIP_COMMIT_FAULT.with(|fault| fault.replace(FittingRelationshipCommitFault::None))
+    FITTING_RELATIONSHIP_COMMIT_FAULT
+        .with(|fault| fault.replace(FittingRelationshipCommitFault::None))
 }
 
 // Publish the original AliasMsg through the same guarded peer transaction

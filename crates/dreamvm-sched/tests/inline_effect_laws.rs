@@ -64,7 +64,11 @@ fn run_checked_probe(
 }
 
 #[derive(Clone, Copy)]
-enum RelationshipFault { None, Refuse, Panic }
+enum RelationshipFault {
+    None,
+    Refuse,
+    Panic,
+}
 
 fn run_checked_probe_with_fault(
     module_name: &str,
@@ -107,7 +111,7 @@ fn run_checked_probe_with_fault(
     drop(effect_counters::take());
     let before = dreamvm_alloc::thread_allocations();
     match fault {
-        RelationshipFault::None => {},
+        RelationshipFault::None => {}
         RelationshipFault::Refuse => effect_counters::refuse_next_fitting_relationship_commit(),
         RelationshipFault::Panic => effect_counters::panic_next_fitting_relationship_commit(),
     }

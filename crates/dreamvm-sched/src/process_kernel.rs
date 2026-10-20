@@ -276,8 +276,6 @@ pub(crate) use root_authority::{
     NativeSelectedHolderRootAuthority, NativeSelectedRootAdmissionFailure,
     admit_native_selected_process_roots, native_selected_holder_root_authority,
 };
-#[cfg(all(feature = "beam", feature = "test-observability"))]
-pub(crate) use send::{refuse_next_fitting_relationship_commit, panic_next_fitting_relationship_commit};
 #[cfg(feature = "beam")]
 pub(crate) use send::{
     PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy,
@@ -285,6 +283,10 @@ pub(crate) use send::{
     prepare_send_postpublication_containment, retire_selected_device_apply_attempt,
     rust_host_selected_send_fatal_exit, selected_send_noconnect_short_circuit,
     try_dispatcher_owner_local_effect,
+};
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+pub(crate) use send::{
+    panic_next_fitting_relationship_commit, refuse_next_fitting_relationship_commit,
 };
 #[cfg(not(feature = "beam"))]
 pub(crate) use settlement::ResidentSignalFoldSliceOutcome;
