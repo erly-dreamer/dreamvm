@@ -5,10 +5,12 @@ Date: 2026-10-19
 
 Amends: ADR 0041 (relations do not yield; fenced continuations may retain
 execution words; external words name literal-area objects), ADR 0049 (the
-literal-origin vector is deleted; minor collection commits in place within B5;
-literal areas are a narrowed immutable attachment) and ADR 0061 (the
+literal-origin vector is deleted; independent owned storage replaces
+coallocation for preserving Minor; literal areas are a narrowed immutable
+attachment) and ADR 0061 (the
 quiet-receiver predicate excludes fenced heaps; same-owner direct copy maps
-literal slots). Clarifies: ADR 0058 (preserving old storage within B5).
+literal slots). Clarifies: ADR 0058 (the physical requirements of preserving
+old storage).
 Production replacement follows ADRs 0048 and 0051.
 
 Relates to: ADR 0008 (differential testing), ADR 0009 and 0013 (unsafe
@@ -251,24 +253,69 @@ the process's remaining reductions times OTP's per-BIF rate, and create a
 continuation only past it, charging what OTP charges at each point. BIF calls
 gain access to the remaining reduction budget.
 
-### Minor collection commits in place
+### Minor collection preserves independent old storage
 
-B5 keeps its layout. A minor collection that the heap geometry admits
-reserves scheduler scratch for the fresh region, then commits without any
-fallible step: young survivors below the high-water mark are evacuated to the
-old section's tail, fresh survivors to scratch at their final offsets and then
-to the start of the young section, forwarded words are marked with
-heap-control words, and one descriptor store publishes the result. Old words,
-old start metadata and old cold slots are not read. Young cold slots stay in
-place: dead ones become vacant with an advanced slot generation and are
-reused before the next full collection. Full and hibernate collections keep
-the replacement path and its rollback law.
+The proposed physical owner replaces B5's coallocation with a stable boxed
+core, independent initialized young and old word/start buffers, and a separate
+safe cold-slot vector with typed records. One `RegionSetOwner` remains the
+authority. Current B5 remains production until the entire replacement is
+qualified; no physical selector or fallback survives. The existing safe
+allocator-aware `Vec` and `Box` primitives suffice. This selects no new unsafe
+writer and grants no extension to ADR 0049's raw-kernel exception.
 
-The in-place section writer is one new audited primitive inside ADR 0049's B5
-module. It writes only under exclusive owner authority, within the checked
-section bounds, after every fallible step of the collection has succeeded. It
-carries ADR 0049's Miri, property, fault and density obligations. No other
-unsafe code is added.
+Coallocation cannot implement every OTP-admitted Minor without an old walk.
+Current old and cold offsets depend on young capacity, and allocation growth
+can move the base as well. Old-to-old direct pointers then require rewriting.
+OTP 29.0.5 `erl_gc.c:1430-1464` admits Minor from free old space and the old
+binary-vheap limit, independently allocating young storage from stack size
+and `max(size_before, need)`. Neither finite headroom nor section reordering
+can guarantee preservation.
+
+The complete module and persistent-term literal-area producers, carriers and
+release consumers precede preserving Minor. Their current zero-semantic
+copied bodies would otherwise invalidate any physical-old bound based on OTP
+geometry. Replacement Major and subsequent literal-copy transactions already
+provide the release consumer without a preserving Minor. Weak
+`literal_origins` metadata is deleted at this complete boundary, rather than
+scanned or rewritten around old objects during Minor.
+
+Off-heap unread graphs also stay outside promotion. Ordinary-first root
+marking keeps exclusively unread graphs above the young high-water mark in
+Minor and Full; shared ordinary graphs retain ordinary aging. The actual
+queue-mode conversion copies already-old queued values before relying on this
+invariant. A boolean flag change alone cannot establish it. Pinned
+`erl_proc_sig_queue.c::handle_move_msgq_off_heap` performs this conversion
+without adding a collection. The same Inbox and owner retain authority.
+
+Every remaining direct family has equal physical and semantic extent, except
+binary windows have one extra physical word and at least two semantic words.
+Checked reservation of `old_heap_sz + old_heap_sz / 2` physical words at old
+block creation covers every later promotion admitted into that semantic block.
+New direct families must preserve or revise this proof. This bound does not
+change reported heap sizes; it prevents physical layout from selecting Full
+or fabricating allocation failure.
+
+Minor prepares independent new young storage, the complete writable inventory,
+young-only forwarding and scan state, cold-child rewrites and retirement
+storage before mutation. Commit initializes only the old tail, rewrites young
+cold children and roots, then publishes the new young buffers and geometry
+once. Existing old buffers and cold payloads are neither moved nor read.
+Cold indices and generations remain stable; the young membership index lets
+Minor stop at old references before projecting their records. Dead young
+payloads enter contained retirement and vacant slots advance generation.
+Minor creates no new cold record, so cold-vector growth remains an ordinary
+admission operation after lexical loans end.
+
+The zero-old law includes qualification, admission, accounting, validation and
+retirement preparation, not only evacuation. Those paths consume committed
+geometry and young indices instead of full-directory validation, old
+reachability censuses or whole-source retirement plans. Safe containers retain
+allocation provenance and deallocation authority. Full and Hibernate preserve
+their complete-root replacement and rollback law through the same safe owner.
+The cut includes every constructor, reader, builder, import, segment,
+observation, transfer and retirement consumer; the old physical authority is
+deleted. Fresh property, fault, allocator, density, Miri and pinned-OTP evidence
+must qualify this whole change. Historical B5 measurements do not qualify it.
 
 Heap sizes, collection kind, escalation, `fullsweep_after`, `max_heap_size`
 checks and collection reductions come from one model of OTP's
@@ -288,9 +335,10 @@ shared `LiteralArea`. A process that holds any of its literals owns one cold
 slot of a new descriptor kind holding the area's `Arc`, and a literal is an
 external word naming that slot and an object offset. Collection keeps the slot
 and never enters the area; heap accounting counts nothing for it.
-`erts_debug:same/2` identity follows from sharing the word. The B5 header's
-literal-origin vector is deleted and its field holds the young cold-slot list,
-so the header stays 56 bytes.
+`erts_debug:same/2` identity follows from sharing the word. The complete module
+and persistent-value cut deletes B5's weak literal-origin vector. The
+subsequent preserving-Minor owner owns its young cold index separately; its
+core size and backing costs require fresh evidence.
 
 This is a narrowed attachment: immutable, VM-owned and released only by purge.
 Slice 5c stays closed for mailbox and public values.
@@ -331,11 +379,13 @@ The implementation lands with:
   collector against a fresh-copy oracle with forced collections after every
   mutation-point operation and an unchanged hash of old storage after every
   minor collection;
-- fault injection at every reservation and in every commit, and Miri over the
-  in-place writer, slot vacancy and reuse, and literal-area slots;
+- fault injection at every reservation and in every commit, and Miri over
+  owner-derived tagged pointers, independent-buffer publication, slot vacancy
+  and reuse, and literal-area slots;
 - the interop checks of the structural-change compatibility analysis, with
   literal-bearing payloads through native hosts, fibers and typed mailboxes;
-- 10K and 100K process density rows with the fence word and young cold list.
+- 10K and 100K process density rows with all independent owner buffers, the
+  cold arena, fence word and young index included.
 
 ## Consequences
 
@@ -352,8 +402,9 @@ The implementation lands with:
 - Purge now has work to do before an old generation's literals are freed, and
   copying is asynchronous, as in OTP.
 - `TermRef::exact_equal_bounded` leaves the hidden BIF-author surface.
-- One new audited primitive enters the B5 module. No new crate, layer edge,
-  feature or BEAM-visible extension.
+- One safe physical owner replaces coallocated B5 through its complete
+  producer and consumer boundary. No new unsafe grant, crate, layer edge,
+  runtime selector or BEAM-visible extension is introduced.
 
 ## Alternatives rejected
 
@@ -363,8 +414,9 @@ The implementation lands with:
 - **Allowing collection between codec slices with cheaper roots.** OTP's
   answer is the fence; any rooted design pays per value for a guarantee OTP
   does not need.
-- **A separate old-space allocation.** B5 already has the old section; the
-  cost was replacement, not placement.
+- **Retaining coallocation with more headroom or reordered sections.** An
+  admitted Minor can independently grow young storage while old-to-old
+  addresses must remain stable. Fixed headroom cannot close that boundary.
 - **Promoting every survivor.** It drops OTP's high-water aging and changes
   observable GC information and cadence.
 - **A VM-global literal word space.** It needs a registry read on every

@@ -31,11 +31,11 @@ with OTP's observable results:
    `binary:match(es)` and the iolist family complete in the calling instruction
    when the input fits the process's remaining reductions times OTP's rate, and
    trap only past it.
-4. **A minor collection preserves old storage.** Young survivors below the
-   high-water mark are promoted into the old section of the same B5
-   allocation, fresh survivors return to the start of the young section, and
-   nothing in old storage is read, copied or rewritten. Heap sizes, GC counts
-   and GC reductions follow one model of OTP's `erl_gc.c` arithmetic.
+4. **A minor collection preserves old storage.** One safe owner keeps
+   independent young, old and cold storage. Minor promotes mature survivors
+   into the existing old tail and replaces only young storage. It visits no
+   old word, start or cold record. Heap sizes, GC counts and GC reductions
+   follow one model of OTP's `erl_gc.c` arithmetic.
 5. **Module literals live in literal areas.** A literal is a word into an
    immutable, shared Fragment named by a per-process descriptor slot.
    Collection keeps the slot and never enters the area; heap accounting
@@ -225,9 +225,9 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
   (`collection.rs:1135-1149`). The cost is replacement and O(old) work, and the
   observable divergence comes from the policy arithmetic (1.3), not from a
   missing promotion.
-- **B5 already has the old section.** The outline's first question (a B5
-  section with header-described capacity, or a separate allocation) is
-  answered by the existing layout. What is missing is an in-place commit.
+- **An old section is not stable old storage.** B5's old offset depends on
+  young capacity, and its base can move on growth. Part D replaces this
+  coupling because OTP can admit Minor while independently growing young.
 - **Resident flat maps are not limited to 32 pairs.** The 66-entry maps of the
   [inline map query record](../perf/runs/inline-map-query-2026-10-18.md) are
   `ResidentFlatMap` descriptors, so a flat map and a HAMT map of the same size
@@ -902,82 +902,163 @@ land.
 
 #### 3.4.1 Physical layout
 
-Unchanged except for the cold section bookkeeping. The allocation keeps
-header, descriptor, young words, young starts, old words, old starts and cold
-slots in checked `Layout::extend` order (ADR 0049). The B5 header keeps its 56
-bytes: the `literal_origins` vector is deleted by Part E, and its field
-becomes the young cold-slot index list (3.4.3).
+The proposed collector replaces B5's coallocation with independently owned
+storage under the same `RegionSetOwner`. Current B5 remains production until
+this complete owner and its consumers are qualified. ADR 0058 reopens the
+physical choice; it grants no new unsafe permission.
+
+The current layout cannot preserve old addresses across every admitted
+Minor. `DirectLayout::reconstruct` places old words after the young words and
+their start bytes. Increasing young capacity changes that offset even if an
+allocator keeps the base address. Moving the base also invalidates old-to-old
+direct words. Cold record locators are offsets in the same allocation, so
+preserving only the old word section does not preserve old cold storage.
+Reordering sections or reserving finite young headroom cannot close this.
+
+OTP 29.0.5 `erl_gc.c:1430-1464` creates an old block when needed, then admits
+Minor from its free space and old binary-vheap limit. It independently sizes
+the new young block from `stack_size + max(size_before, need)`. Young growth
+is not a reason to move the existing old block or select Full.
+
+The selected future owner has:
+
+- one stable boxed core containing the existing publication marker and
+  storage geometry;
+- independent initialized owned word and packed-start buffers for young and
+  old storage, using the existing allocator-aware safe `Vec`/`Box` primitives;
+- one independent safe cold-slot vector whose occupied payload is a typed
+  record, with the existing slot generation and placement; and
+- the young cold-slot index of 3.4.3 and the ordinary stopped-root contract.
+
+Young replacement never resizes the existing old buffers. Cold words name a
+slot and checked field offset, not a record address. Ordinary cold admission
+can therefore grow its vector after lexical loans end without rewriting old
+words. Minor needs no new cold slot and never grows that vector. Stable cold
+pages, a box per record, another owner and a range registry are unnecessary.
+Record packing remains private; an unmeasured density or speed improvement is
+not claimed.
+
+The complete literal-area cut in Part E precedes this collector. Current
+module and persistent-value origins exclude arbitrary copied bodies from
+semantic occupancy, while those bodies still occupy process direct words.
+They admit no finite physical-old reservation derived from OTP's old block.
+Moving those producers, carriers and release consumers to literal-area slots
+deletes `literal_origins` before Minor can retain any old origin entry. The
+existing replacement Major and subsequent literal-copy transaction already
+provide the release boundary; they do not require preserving Minor.
+Repeated literal fetches and projections must retain one canonical slot for
+the same area, including when that slot is old or a lookup hint is evicted.
+Ordinary producer lookup may inspect old slots; Minor does not perform that
+lookup. Existing literal and iovec identity differentials remain acceptance
+requirements through this producer cut.
+
+Off-heap unread graphs need the same physical/semantic distinction. The
+current mailbox stores owner words in both modes and subtracts exclusive
+unread words from heap admission. Both collectors must keep those exclusive
+graphs in the young suffix above the high-water mark until receive, rather
+than promoting them into an uncharged old block. Ordinary roots are traced
+first, using the existing selected mailbox root range to distinguish shared
+graphs. A transition from on-heap to off-heap must copy already-old queued
+values through the actual ordered queue-mode conversion before this invariant
+can hold; changing the flag alone is insufficient. OTP's
+`erl_proc_sig_queue.c::handle_move_msgq_off_heap` copies such values into
+message fragments without an extra collection. This conversion keeps one
+Inbox and uses the same owner, complete roots and ordinary copy transaction.
+It leaves replaced old originals occupied until Full and installs the new
+unread copies above the high-water mark. Pending conversion retains its
+ordered progress; Minor cannot use the new exclusion invariant before that
+boundary completes. The inverse transition and later receive use the same
+actual root and message-publication owners.
+
+Once all physical old direct objects have charged semantic extents, its
+fixed buffer can cover every promotion that the same OTP old block admits.
+The current direct families have equal physical and semantic word extents,
+except each binary window has one extra physical word
+(`collection.rs::direct_object_heap_words`). Every such object has at least
+two semantic words. Reserving `old_heap_sz + old_heap_sz / 2` physical words,
+with checked arithmetic, therefore covers the complete direct subset of that
+semantic block. Old cold extents only reduce that subset. This is a proved
+representation bound, not speculative headroom. New direct families must
+preserve or revise the bound before admission. Literal release creates its
+charged old block through the same bound. A real allocation refusal remains
+an allocation refusal; physical shortage cannot masquerade as OTP escalation.
 
 #### 3.4.2 The minor commit
 
-A minor collection has two phases. Every fallible step is in the first; the
-second cannot fail and writes in place.
+A minor collection prepares a new young buffer and preserves the existing old
+buffer and cold arena. Every fallible step precedes mutation:
 
 ```text
 prepare (fallible, no mutation):
-    mature = young_survivor_words            // OTP's high_water - heap
-    fresh  = young_len - mature
-    require old_capacity - old_len >= mature  // OTP's mature_size <= OLD_HEND - OLD_HTOP
-    require old binary vheap below its limit   // erl_gc.c:1455-1457
-    otherwise: the geometry model escalates to Full (3.4.6)
-    reserve scheduler scratch >= fresh words and fresh start bytes
-    reserve the Cheney scan queue
+    admit Minor using semantic mature extent and old geometry (3.4.6)
+    if OTP creates old storage, allocate its words and starts using 3.4.1
+    allocate the model's new young storage plus exact unread-fragment extent
+    admit the complete writable root inventory and next publication epoch
+    reserve young-only forwarding, scan, cold-update and retirement storage
+    trace ordinary roots, then exclusive off-heap unread roots
+    validate every young field and prepare rewritten roots and cold children
+    assign promoted objects to the old tail and fresh objects to new young
+    place exclusive unread objects after the new young high-water mark
 commit (infallible):
-    for each root: evacuate(root)
-    scan old tail [old_len_before .. old_top) and scratch in Cheney order:
-        for each field: evacuate(field)
-    evacuate(word):
-        not a young direct word        -> unchanged (old, cold, literal, immediate)
-        forwarded                       -> forwarding address
-        index < mature                  -> copy to old_top, write old start byte, forward
-        otherwise                       -> copy to scratch at final young offset, forward
-    young cold slots (3.4.3): age, free the dead
-    copy scratch to young[0 .. fresh_live], copy its start bytes
-    clear start bytes [fresh_live .. young_len_before)
-    publish one descriptor: young_len = fresh_live, young_survivor_words = fresh_live,
-                            old_len += promoted
+    initialize only the prepared old tail and its start bytes
+    install prepared young cold-child rewrites and slot-age changes
+    extract dead young payloads into the admitted retirement cohort
+    publish new young storage, roots, initialized extents and geometry once
+    retire replaced young storage and dead payloads through normal retirement
 ```
 
-- **Forwarding** overwrites an evacuated object's first word in from-space
-  with a heap-control word (tag `111`, "invalid as an execution value",
-  ADR 0041) carrying the destination, and for a cons the second word too. The
-  start metadata already says where objects begin, so nothing else can read a
-  forwarded word.
-- **Scratch** is a per-scheduler buffer owned by the slot driver beside the S3
-  workspace, sized to the fresh region, never larger than the young capacity,
-  and trimmed above a retained cap at slot end (ADR 0051 policy). It plays the
-  role of OTP's new young heap; the conservative reservation is OTP's own
-  (`minor_collection` checks the whole mature region against free old space,
-  `erl_gc.c:1455-1457`, and allocates the new heap from `size_before`, `:1462-1464`).
-- **Old storage is never read.** Evacuation stops at any word that is not a
-  young direct word. Old words and old start bytes below `old_len_before` are
-  not visited. Property 8.4 hashes them before and after every minor.
-- **Validation.** Each root and each scanned field is range-tested as it is
-  decoded (S2 child rule). The post-copy candidate retrace
-  (`collection.rs:690-697`) is replaced by a debug-build retrace and by
-  property 8.4.
+- **Provenance.** Direct decoding yields an address candidate. Compare it to
+  the independently owned young and old ranges; derive the accessed value
+  from the matched live buffer and checked index. A Minor stops at old-range
+  membership without reading its word or start metadata. Exact-start checks
+  and forwarding apply to young objects. General lexical reads continue to
+  check starts in the actual matched space. No integer reconstructs a pointer.
+- **Rollback.** Preparation leaves source buffers, roots, slot generations,
+  epochs and geometry unchanged. Prepared buffers and typed values own their
+  initialized contents and retire on refusal. No raw uninitialized-storage
+  writer or new unsafe primitive is selected. A commit invariant panic
+  terminalizes the actual owner; a partially rewritten graph cannot resume.
+  User destructors run only through the existing contained retirement path.
+- **Young workspace.** The forwarding plan and queue are bounded by the
+  current young graph, not old extents. The new young buffer belongs to the
+  process and retains its allocation-origin handle. Scheduler workspace is
+  only borrowed traversal scratch, never published process storage.
+- **No hidden old walk.** Owner qualification, root admission, policy input,
+  binary accounting, validation and retirement preparation must not call the
+  current full-directory `LiveB5Source::open`, old reachability census,
+  `literal_reachability_marks`, whole-source retirement-plan construction or
+  post-copy full retrace. Their Minor consumers use the already committed
+  owner geometry and young index. Diagnostic validation inside Minor is also
+  young-only; the independent full-graph property oracle stays test code.
+- **Publication.** Prepare every clock successor and writable root slot
+  before commit. The same owner and complete inventory publish all rewritten
+  roots with the new geometry; segment qualification is invalidated normally.
+  Old prefixes retain their allocations, addresses and contents. Normal
+  allocation failure cannot select a different collection kind.
 
 #### 3.4.3 Cold slots
 
-Cold slots do not move in a minor collection, so no external word is
-rewritten:
+Cold slot indices and generations stay stable during Minor:
 
-- The B5 header's former origin vector field holds the young cold-slot index
-  list: indices of slots whose age is `Fresh` or `Survivor`, appended at
-  installation.
+- The owner keeps one young-slot index for enumeration and membership, with
+  `Fresh` or `Survivor` age and transient marks. Installation and reuse admit
+  its storage before publishing the slot. Absence from this index means a
+  qualified occupied slot is old; a Minor stops without inspecting it.
 - Evacuation marks a young cold slot live when a word reaches it and
-  evacuates its children words (descriptor children are separate allocations
-  under `&mut owner`). After the scan, each listed slot is either live (its
-  age advances, `HeapObjectAge::after_collection`, and it leaves the list once
-  `Old`) or dead (its payload drops, it becomes vacant, its
-  `DescriptorSlotGeneration` advances, and it joins a per-kind free list for
-  reuse by the next installation of that kind).
+  prepares its resident-child rewrites under `&mut owner`. After the scan,
+  each listed slot either advances age and leaves the index once `Old`, or
+  becomes vacant with an advanced `DescriptorSlotGeneration`. Its dead
+  payload enters contained retirement and its slot joins a per-kind free
+  list for reuse by the next installation of that kind.
 - `Old` slots are never visited. Their children cannot name young storage
   (G1).
-- Full and Hibernate collections keep compacting cold slots and rewriting
-  external words, as today, and rebuild the lists empty.
+- Exclusive off-heap unread slots remain young until receive, just like their
+  direct objects. Shared ordinary slots retain ordinary aging.
+- Full and Hibernate collections compact cold slots and rewrite external
+  words through the same safe owner. They rebuild the young index from their
+  actual survivors, including the unread suffix; it is not implicitly empty.
 
-Free-list heads and the young list's packing are reversible layout policy
+Free-list heads and the young index's packing are reversible layout policy
 (ADR 0051). The design fixes three invariants: a minor collection visits no
 `Old` slot; a dead young slot and its record bytes are reusable before the
 next Full; reuse advances the slot generation.
@@ -988,7 +1069,26 @@ Binary leases already carry their generation; promotion moves young lease
 bytes into `bin_old_vheap` exactly as the replacement collector does
 (`binary_vheap_policy.after_minor`, gc `heap/collection.rs:1129-1133`).
 Fragment-placed young words become heap-placed on evacuation
-(`HeapObjectPlacement::after_collection`, `storage.rs:1789-1798`).
+when they have been received. Exclusive off-heap unread objects retain their
+separate fragment contribution and stay outside the promoted region.
+
+The geometry model's old semantic top and the existing binary-vheap owner are
+committed allocation authorities. Allocation, import, promotion, receive,
+queue-mode conversion and Full supply their exact extent changes at the same
+commit. Minor must not reconstruct old totals from descriptors or an origin
+graph. Old unreachable occupancy remains until Full, as in OTP; excluding a
+new unread copy does not subtract the abandoned original from the old top.
+Mailbox exclusion marks visit only the young graph after 3.4.1's conversion
+invariant, rather than tracing old ordinary and unread roots to compute a
+shared-graph delta.
+
+Physical accounting sums the boxed core, both word/start buffers, cold-vector
+capacity, young index and owned record-child storage, preserving each
+allocation's original allocator. It includes unpublished candidate buffers
+while live. Binary backing and literal-area ownership keep their independent
+shared-resource accounting. Exact Rust requested bytes do not become OTP
+heap-size or allocator-block claims. Safe containers retain their own
+deallocation authority; a Minor never reconstructs or retires old storage.
 
 #### 3.4.5 Old-to-young edges
 
@@ -1047,11 +1147,13 @@ transitions are `erl_gc.c` line for line:
   (`:219-234`), with `adjust_size` the words moved by a shrink or grow, which
   DREAM computes from the model even though its physical move differs.
 
-The physical collector follows the model's decision: a minor the model admits
-runs the in-place commit if the old section's physical capacity covers the
-mature region, and grows the allocation first otherwise (the model's new old
-block). A major or hibernate runs the existing replacement collector. Physical
-capacities never feed an observable number.
+The physical collector follows the model's decision. An admitted Minor
+prepares independent new young storage regardless of the existing young
+capacity. It creates old storage only when the model creates an old block;
+the bound in 3.4.1 covers all later admitted promotions into that same block.
+Full and Hibernate prepare a replacement graph under the same safe owner.
+Physical capacity cannot force Full or a fabricated allocation refusal, and
+never feeds an observable number.
 
 `process_info` reads the model: `heap_size` is `heap_sz`; `total_heap_size`
 is `heap_sz + old_heap_sz + mbuf_sz` (`erl_bif_info.c:2021-2043`);
@@ -1067,13 +1169,25 @@ OTP's predicate.
 
 #### 3.4.7 What is deleted
 
-Minor-mode old-root enumeration (`collection.rs:452-466`), the minor branch of
-`extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
+The direct cutover covers every constructor, append/build/import writer,
+lexical reader, segment, stopped relocation, root holder, collector, transfer,
+observation and retirement path using `RegionSetOwner`. It replaces the
+coallocated header/offset/typed-record authority, rather than retaining B5 as
+a selector or fallback. Major and literal-release replacement keep their
+semantic transaction and rollback law while consuming the new owned buffers
+and typed records. Tagged execution words and canonical Fragment ownership
+remain unchanged; ADR 0049's one-allocation physical selection is amended.
+
+Delete Minor-mode old-root enumeration (`collection.rs:452-466`), the minor
+branch of `extend_implicit_old_cold_reachability` (`:865-925`), the `Minor` arms of
 `B5CollectionPlan::prepare` and `replacement_descriptor`
 (`:1135-1149`, `:1300-1316`), `size_limits_after_minor`
 (`sizing.rs:478-494`), the parallel `max_heap_limits` and `MaxHeapSizeLimits`
-sizing, and `old_full`. `B5CollectionMode::Minor` remains as the name of the
-in-place commit.
+sizing, and `old_full`. Remove coallocation-derived projection and
+deallocation machinery after the last consumer moves. No inactive physical
+peer or new unsafe writer remains. The selected tagged-word foundation still
+requires its existing provenance and Miri proof; the safe owner needs property,
+fault, allocator, density and pinned-OTP evidence for its actual whole cut.
 
 ### 3.5 Part E: literal areas
 
@@ -1120,8 +1234,10 @@ slot (3.4.3). Full collection compacts and rewrites it like any cold slot.
 `heap_word_observation` counts no words for it, so `heap_size`,
 `total_heap_size` and max-heap totals exclude literals, as OTP's do.
 `erts_debug:same/2` on two fetches of one literal compares equal words.
+The complete module and persistent-value producer/carrier/release cut deletes
 `B5Header::literal_origins`, `ResidentLiteralOrigin` and the origin rewrite in
-collection are deleted (ADR 0049 amendment).
+collection (ADR 0049 amendment). Removing the module path alone does not
+retire the persistent-value metadata consumer.
 
 #### 3.5.4 Carriers
 
@@ -1223,9 +1339,8 @@ pub struct FenceToken {
 
 // dreamvm-sched, beside EffectWorkspace
 pub(crate) struct MinorScratch {
-    words: Vec<ExecutionWord>,
-    starts: Vec<DirectStartMetadata>,
     queue: Vec<u32>,
+    // Young forwarding and update-plan storage, never process backing.
 }
 ```
 
@@ -1246,10 +1361,10 @@ their own consumer and take that qualified claim by reference.
 | Hot purge while a process holds literals | Release epoch set; copy-literals tasks; holders copy before dropping their slot; fenced holders defer; staged carriers copy into their own Fragment. A holder the purge misses keeps the area alive through its `Arc`. |
 | Purge while a fenced continuation holds literal words | The process's copy task is saved until the fence lifts, so the continuation never sees its words rewritten. |
 | `max_heap_size` | Checked by the geometry model at every collection exactly where OTP checks (`erl_gc.c:1399-1424`, `:1858-1872`, `:1166-1180` for literal GC). Not checked at a decode claim, as OTP does not check at `HAlloc`. Literals never count. |
-| `fullsweep_after` | `gen_gcs` against `max_gen_gcs`; `fullsweep_after = 0` makes every collection major, so the in-place minor never runs. |
+| `fullsweep_after` | `gen_gcs` against `max_gen_gcs`; `fullsweep_after = 0` makes every collection major, so preserving Minor never runs. |
 | Old section too small for the mature region | The model escalates to major, as OTP returns `-1`. |
-| Scratch reservation fails | The minor is refused before any write and the request becomes a Full replacement, which has its own fallible preparation. If that fails too, today's allocation-failure terminal applies. |
-| Panic inside the in-place commit | An invariant failure. Panic containment leaves one terminal owner (ADR 0049); no partially committed owner is reused. |
+| Young-buffer or workspace reservation fails | The original owner and roots remain unchanged; report the actual allocation refusal through the existing terminal path. Do not relabel layout shortage as OTP Full escalation. |
+| Panic inside the preserving commit | An invariant failure. Panic containment leaves one terminal owner; no partially committed owner is reused. |
 | Relation stack growth fails | `system_limit` for that call; no state to unwind. |
 | Malformed storage in a relation | `RelationRejection::Malformed`, raised as today's storage rejection. A cycle (R4 violated) is caught by a debug assertion; in release it is the same class of invariant failure as any corrupted interior. |
 | Deep or exponential relation | Runs to completion without yielding, as OTP's `eq()`. Latency equals OTP's. |
@@ -1307,15 +1422,18 @@ section S5:
   "Suspension and completion ownership" sentence that a continuation retains
   only scalar state and `YieldingRootId`s is narrowed to unfenced
   continuations.
-- **ADR 0049, amended.** The literal-origin vector is deleted and its header
-  field holds the young cold-slot list, so the header stays 56 bytes. A
-  minor collection commits in place within the same allocation through one new
-  audited primitive in `storage.rs`, the in-place section writer, with
-  Miri, property and fault obligations; Full and Hibernate keep the
-  replacement path and its rollback law. Literal areas are a narrowed,
-  immutable attachment; slice 5c stays closed for mailbox and public values.
-- **ADR 0058, clarified.** Its instruction to investigate preserving old
-  storage within B5 is answered: B5 holds it, and only the commit changes.
+- **ADR 0049, amended.** Part E deletes weak literal origins before Part D
+  replaces coallocation with one safe owner of independent storage. Complete
+  constructor, reader, writer, collector and retirement cutover replaces the
+  raw physical authority without a selector or new unsafe grant. Full and
+  Hibernate retain their complete-root replacement and rollback contract.
+  Literal areas remain a narrowed immutable attachment; slice 5c stays closed
+  for general mailbox attachment and public values. Fresh density and
+  lifecycle proof qualify the actual replacement.
+- **ADR 0058, clarified.** Inspection proves current coallocation cannot
+  preserve old addresses for every OTP-admitted Minor with young growth.
+  Independent buffers answer that correctness requirement; existing unsafe
+  permission is not extended.
 - **ADR 0060, related.** The kernel is a segment client and adds no segment
   API beyond the collector's existing accessors.
 - **ADR 0061, amended.** A fenced receiver uses detached arrival ownership
@@ -1415,13 +1533,18 @@ collections. After every collection a test-only oracle detaches every root,
 and the model asserts structural equality and internal identity (equal words
 for shared subgraphs) against the pre-collection detachment, the hash of old
 words and old start bytes is unchanged by every minor, and every young
-`Old`-aged slot invariant of 3.4.3 holds. A missed old-to-young edge shows as
+slot satisfies 3.4.3. Retain a real old-to-old graph while forcing young
+growth, post-peak shrink and repeated Minor with the same nonempty old block.
+Assert unchanged old allocations and zero old word, start and cold-record
+visits across preparation, commit and accounting. Include off-heap unread
+growth, shared roots, both queue-mode transitions and receive after repeated
+collections. A missed old-to-young edge shows as
 a dangling or changed root after a minor. The oracle is test scaffolding and
 never compiles into the runtime.
 
 ### 8.5 Fault injection
 
-Allocation failure at the relation stack, the minor scratch and queue, the
+Allocation failure at the relation stack, the minor young buffers and queue, the
 decode claim, the literal slot install and every release copy; panic inside a
 relation, inside the minor commit and inside a fenced slice; kill at every
 slice of encode, decode and split; exit while a GC request is deferred. Assert
@@ -1430,11 +1553,13 @@ lost reply.
 
 ### 8.6 Miri
 
-The in-place section writer (old tail write, young prefix write, start-byte
-clear, forwarding words), cold slot vacancy and reuse, the
-`ResidentLiteralArea` record with its `Arc`, and a fabricated stale literal
+Existing tagged-word operations with pointers derived from each independent
+live buffer, young replacement while old-to-old words remain live, safe old
+tail initialization, cold-vector growth between loans, slot vacancy and reuse,
+the `ResidentLiteralArea` record with its `Arc`, and a fabricated stale literal
 word rejected after its slot is vacated. Miri must report no undefined
-behavior.
+behavior. This is representation and integration evidence, not permission for
+a new raw collector writer.
 
 ### 8.7 Interop
 
@@ -1527,17 +1652,19 @@ commit 6)
 
 **S5c: literal areas** (after S3 commit 7, S4 commit 6)
 
-The plan's diagram orders the preserving collector before the literal range.
-This series reverses the two: the literal cut deletes `literal_origins`, whose
-header field the preserving collector then takes, and the existing replacement
-collector already traces and compacts a literal slot like any cold slot, so the
-literal cut needs nothing from the in-place commit.
+The older diagram orders preserving collection before literals. This series
+requires the complete literal producer, carrier, persistent-value and release
+cut first: zero-semantic copied literal bodies cannot fit a physical-old bound
+derived from OTP heap geometry. The current replacement collector already
+traces and compacts cold slots; the current release consumer uses a completed
+Major followed by replacement relocation. Neither requires preserving Minor.
 
 11. **feat(runtime)!: name module literals through literal-area slots.**
     `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
-    collection skip, accounting exclusion; deletes `literal_origins`,
-    `ResidentLiteralOrigin`, `try_reuse_activated_module_literals` and the
-    literal-operand install. Files: term `region_set/storage.rs` (descriptor
+    collection skip, accounting exclusion; deletes module-origin production,
+    `try_reuse_activated_module_literals` and the literal-operand install.
+    Persistent-value weak origins remain until their complete cut in step 14.
+    Files: term `region_set/storage.rs` (descriptor
     kind, header), `storage/owner_import.rs`, `storage/term_ref.rs`,
     `storage/collection.rs` (skip rule), `term_domain/module_literal.rs`; gc
     `heap/scope_install.rs`; interp `resident/lexical.rs` operand resolution,
@@ -1557,21 +1684,28 @@ literal cut needs nothing from the in-place commit.
     (literal GC); term `fragment_copy.rs`.
 14. **feat(dreamvm-persistent-term): store values as literal areas.** 3.5.7.
     Coordinated with the boot track, which owns the crate; lands after its
-    bounded detach.
+    bounded detach. Delete the remaining `literal_origins`,
+    `ResidentLiteralOrigin` and origin rewrite authority when the last
+    immutable producer and release consumer have switched.
 
-**S5d: preserving minor collection** (after S4 commit 4, commit 11)
+**S5d: preserving minor collection** (after S4 commit 4 and complete S5c)
 
-15. **feat(dreamvm-term)!: track young cold slots and reuse vacant ones.**
-    The header field freed by commit 11, vacancy and per-kind reuse,
-    generation advance; Miri 8.6 (vacancy). Files: term
-    `region_set/storage.rs` (header, cold slot section),
-    `storage/collection.rs`.
-16. **perf(dreamvm-term, dreamvm-gc)!: commit minor collections in place.**
-    `MinorScratch`, the in-place section writer, the two-phase commit; 3.4.7
-    deletions; property 8.4 and Miri 8.6 (writer). Laws: zero old words
-    visited, zero replacements. Files: term `region_set/storage.rs`
-    (collection section and the new audited writer), `storage/collection.rs`;
-    gc `heap/collection.rs`; sched slot driver for the scratch.
+15. **refactor(dreamvm-term)!: own young, old and cold storage independently.**
+    Replace the coallocated physical authority in all constructors, readers,
+    builders, imports, segments, observations, transfers and retirement paths;
+    retain one owner and the complete-root replacement collector. Include the
+    young cold index, vacancy and generation reuse. Files: term
+    `region_set/storage.rs` and its owning child modules; gc scoped consumers.
+    Fresh property, fault, allocator, Miri and density evidence qualify this
+    complete owner cut; no new unsafe primitive or runtime peer.
+16. **perf(runtime)!: preserve old storage through every admitted Minor.**
+    Young-only preparation and commit, exact physical-old bound, unread suffix
+    and actual queue-mode conversion; 3.4.7 deletions; property 8.4 and Miri
+    8.6. Laws: zero old word, start and cold-record visits, stable old storage
+    through independent young growth. Files: term collector; gc
+    `heap/collection.rs`; scheduler queue-mode conversion and root-range
+    consumers, including native homes; slot traversal scratch. This and the
+    safe-owner change form one integrated production candidate.
 17. **docs: accept ADR 0063.** ADR statuses (0041, 0049, 0058, 0061 status
     lines; decisions README); scope docs for `dreamvm-term`, `dreamvm-gc`,
     `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
@@ -1619,7 +1753,7 @@ ETF by phase, per iteration:
 | --- | ---: | ---: | ---: | --- |
 | `=:=` | 5.38M | 273.3M | 5M to 11M | kernel at 1 to 2 times historical per value |
 | `term_to_binary` | 4.48M | 66.4M | 5M to 7M | raw frames, no slab, no GC between slices |
-| GC | 5.99M | 40.8M | 5M to 9M | in-place minors; count equals OTP's |
+| GC | 5.99M | 40.8M | 5M to 9M | preserving minors; count equals OTP's |
 | `binary_to_term` | 9.98M | 15.4M | 9M to 12M | recipe plus one claimed fill |
 | slices | 0.02M | 2.06M | under 0.3M | fewer slices, in-slot continuation |
 | total | 26.0M | 398.6M | 25M to 40M | |
@@ -1640,9 +1774,10 @@ literal falls from 128M to the cost of the live non-literal heap;
 `=:=` on a 2,000-element list from about 28k to under 270 per element.
 
 Memory: a process touching a large literal stops carrying a private copy
-(about 4 MB per process for the 20,000-entry probe); the B5 header stays 56
-bytes; `ProcessHeap` gains the fence word (8 bytes) inside the S2 policy
-struct. Commit 16's run record includes the 10K and 100K process density rows.
+(about 4 MB per process for the 20,000-entry probe). Independent owner backing
+needs fresh accounting and density evidence. `ProcessHeap` gains the fence
+word (8 bytes) inside the S2 policy struct. Commit 16's run record includes
+the 10K and 100K process density rows.
 
 What S5 does not reach: map construction and update settlement (the 43 times
 `#{a=>N,b=>N}` probe), interpreter dispatch self time, and the rows the
@@ -1688,10 +1823,10 @@ counter-law test on a real `.beam` fixture and an OTP differential.
 
 1. **LiteralArea type.** Wrap the activated cohort's immutable Fragment and
    HAMT stores in one `Arc`. Add the cold-slot descriptor kind holding the
-   `Arc`. Delete the `B5Header` literal-origin vector; the field becomes the
-   young cold-slot list and the header stays 56 bytes. Measure: header size
-   assert, density baseline unchanged, the `erts_debug:same/2` identity
-   differential (L2) still passes. Owners: `dreamvm-term` storage and
+   `Arc`. Retain weak origin metadata only for producers not yet converted;
+   delete it after the complete persistent-value and release cut, before
+   preserving Minor. Measure actual owner and slot sizes and retain the
+   `erts_debug:same/2` identity differential (L2). Owners: `dreamvm-term` storage and
    `module_literal.rs`; the loader's activation call site.
 2. **External literal words.** A literal operand becomes an external word
    (slot plus object offset) instead of `try_reuse_activated_module_literals`
