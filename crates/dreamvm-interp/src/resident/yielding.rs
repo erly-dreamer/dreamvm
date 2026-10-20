@@ -567,6 +567,7 @@ impl ResidentYieldingTraceChangePurpose {
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
 pub(crate) struct ResidentYieldingBif {
+    pub(crate) encode_fence: Option<dreamvm_gc::ProcessHeapEncodeFence>,
     pub(crate) continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     pub(crate) roots: ResidentYieldingRootSlab,
     pub(crate) origin: Option<ResidentYieldingBifOrigin>,
@@ -637,6 +638,7 @@ impl ResidentYieldingBif {
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
             .bind(&ids, &map_snapshot_ids)?;
         Ok(Self {
+            encode_fence: None,
             continuation: Some(continuation),
             roots,
             origin: origin_bif.map(|(bif, site)| ResidentYieldingBifOrigin {
@@ -894,6 +896,100 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.yielding_bif.is_some()
     }
 
+    /// Rejoin the original encode holder to its actual process heap.
+    #[doc(hidden)]
+    pub fn validate_resident_encode_fence(
+        &self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let holder = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?;
+        match holder.encode_fence.as_ref() {
+            Some(claim) => scope
+                .validate_encode_fence(lease, holder.roots.wrapper_generation(), claim)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::BackendInvariant),
+            None if scope.is_encode_fenced() => {
+                Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Run one raw encode slice under the original argument and heap loan.
+    #[doc(hidden)]
+    pub fn with_resident_etf_encode_reader(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        source: dreamvm_error::YieldingRootId,
+        visit: &mut dyn FnMut(
+            &dreamvm_term::RegionSetTermReadLoan<'_>,
+            dreamvm_term::ExecutionWord,
+            u32,
+        ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.validate_resident_encode_fence(scope, lease)?;
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?
+            .roots
+            .word(source)?;
+        let remaining = u32::try_from(self.fcalls.max(0)).unwrap_or(u32::MAX);
+        let retained = scope.with_term_read_loan(|reader| visit(reader, word, remaining))?;
+        if retained {
+            self.arm_resident_encode_fence(scope, lease)
+        } else {
+            self.release_resident_encode_fence(scope, lease)
+        }
+    }
+
+    /// Arm the original holder only when its codec retains raw traversal.
+    #[doc(hidden)]
+    pub fn arm_resident_encode_fence(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.validate_resident_encode_fence(scope, lease)?;
+        let holder = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?;
+        if holder.encode_fence.is_none() {
+            holder.encode_fence = Some(
+                scope
+                    .arm_encode_fence(lease, holder.roots.wrapper_generation())
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::BackendInvariant)?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Release after raw traversal and its lexical reads have retired.
+    #[doc(hidden)]
+    pub fn release_resident_encode_fence(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.validate_resident_encode_fence(scope, lease)?;
+        let holder = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::AlreadyTerminal)?;
+        if let Some(claim) = holder.encode_fence.as_ref() {
+            scope
+                .release_encode_fence(lease, holder.roots.wrapper_generation(), claim)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+            holder.encode_fence = None;
+        }
+        Ok(())
+    }
+
     /// Move the continuation body out for one bounded resume while retaining
     /// its canonical root slab in the complete resident inventory.
     #[doc(hidden)]
@@ -978,6 +1074,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .yielding_bif
             .take()
             .expect("a yielding terminal retires one resident wrapper");
+        assert!(
+            wrapper.encode_fence.is_none(),
+            "raw encode state retires before its holder"
+        );
         if let Some(source) = wrapper
             .trace_change
             .as_mut()

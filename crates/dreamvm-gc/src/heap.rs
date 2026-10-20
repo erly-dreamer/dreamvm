@@ -47,6 +47,7 @@ use crate::rootset::Rootset;
 use crate::stats::GcStats;
 
 mod collection;
+mod fence;
 pub use collection::{
     ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
     ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
@@ -55,6 +56,7 @@ pub use collection::{
     ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection,
 };
+pub use fence::{ProcessHeapEncodeFence, ProcessHeapEncodeFenceFailure};
 mod owner_transfer;
 pub use owner_transfer::{
     ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
@@ -412,6 +414,8 @@ pub struct ProcessHeap {
 /// Everything about a heap except its storage: the sizing and collection
 /// policy a scope updates beside the owner it holds as a segment.
 pub(crate) struct ProcessHeapPolicy {
+    /// Generation of the yielding holder retaining raw encode traversal.
+    encode_fence: Option<core::num::NonZeroU64>,
     /// Capacity limit for the young generation before triggering GC.
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
@@ -438,7 +442,7 @@ pub(crate) struct ProcessHeapPolicy {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: [(); 104] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 112] = [(); core::mem::size_of::<ProcessHeap>()];
 
 /// Inert custody of the exact heap admitted for a complete resident handoff.
 ///
@@ -1101,6 +1105,7 @@ impl ProcessHeap {
         Ok(Self {
             region_set: RegionSetOwner::new_empty(lease)?,
             policy: ProcessHeapPolicy {
+                encode_fence: None,
                 young_limit: initial_young,
                 old_limit: 0,
                 max_heap_limits: MaxHeapSizeLimits {

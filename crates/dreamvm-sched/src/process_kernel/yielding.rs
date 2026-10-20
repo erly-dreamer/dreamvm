@@ -2041,6 +2041,23 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
     }
 
+    fn with_etf_encode_reader(
+        &mut self,
+        source: dreamvm_error::YieldingRootId,
+        visit: &mut dyn FnMut(
+            &dreamvm_term::RegionSetTermReadLoan<'_>,
+            dreamvm_term::ExecutionWord,
+            u32,
+        ) -> Result<bool, dreamvm_error::YieldingResumeFailure>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.with_resident_etf_encode_reader(
+            self.heap_scope,
+            self.resident.context.state.term_domain_lease(),
+            source,
+            visit,
+        )
+    }
+
     fn etf_term_class(
         &mut self,
         root: dreamvm_error::YieldingRootId,

@@ -879,6 +879,23 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Run one encode slice under its original heap's immutable reader.
+    /// The callback returns whether raw traversal remains after this slice.
+    /// The destination joins and updates the existing holder's movement claim
+    /// before relinquishing either exclusive owner borrow.
+    fn with_etf_encode_reader(
+        &mut self,
+        source: YieldingRootId,
+        visit: &mut dyn FnMut(
+            &dreamvm_term::RegionSetTermReadLoan<'_>,
+            dreamvm_term::ExecutionWord,
+            u32,
+        ) -> Result<bool, YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (source, visit);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project the BEAM-visible family of one retained ETF source.
     fn etf_term_class(
         &mut self,
@@ -1686,6 +1703,25 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .advance_portable_hash(source, algorithm, work_budget)
+    }
+
+    /// Walk encoding under one qualified immutable loan and the actual call
+    /// budget. No borrow survives this callback. Returning `true` retains raw
+    /// traversal and arms the exact original holder's heap fence.
+    ///
+    /// # Errors
+    /// Rejects terminal contexts, foreign claims and invalid source roots.
+    pub fn with_etf_encode_reader(
+        &mut self,
+        source: YieldingRootId,
+        visit: &mut dyn FnMut(
+            &dreamvm_term::RegionSetTermReadLoan<'_>,
+            dreamvm_term::ExecutionWord,
+            u32,
+        ) -> Result<bool, YieldingResumeFailure>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.with_etf_encode_reader(source, visit)
     }
 
     /// Read the lexical class of one retained ETF source.

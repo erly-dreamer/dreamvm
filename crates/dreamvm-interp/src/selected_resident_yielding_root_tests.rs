@@ -55,6 +55,7 @@ fn process_exit_between_slices_drops_host_state_with_the_exact_root_wrapper() {
             .unwrap()
     });
     let mut wrapper = ResidentYieldingBif {
+        encode_fence: None,
         continuation: Some(Box::new(DropProbe(Arc::clone(&dropped)))),
         roots: ResidentYieldingRootSlab::from_slots(
             NonZeroU64::new(9).unwrap(),

@@ -2840,6 +2840,7 @@ fn yielding_semantic_pair_root_bank_downgrades_on_capacity() {
     )
     .unwrap();
     process.yielding_bif = Some(ResidentYieldingBif {
+        encode_fence: None,
         continuation: None,
         roots,
         origin: None,
@@ -6995,6 +6996,7 @@ fn yielding_roots_named_by_open_work_cannot_be_released_or_taken() {
     };
     let mut process = make_process();
     process.yielding_bif = Some(ResidentYieldingBif {
+        encode_fence: None,
         continuation: None,
         roots: ResidentYieldingRootSlab::from_slots(
             wrapper_generation,
@@ -10352,6 +10354,7 @@ fn debugger_inspection_yielding_bif() {
     process.ip = 3;
 
     process.yielding_bif = Some(ResidentYieldingBif {
+        encode_fence: None,
         continuation: None,
         roots: ResidentYieldingRootSlab::from_slots(wrapper_generation, vec![slot(10), slot(20)])
             .unwrap(),

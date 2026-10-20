@@ -59,6 +59,7 @@ fn dynamic_snapshot_retirement_rejects_stale_ids_and_reuses_nonwrapping_generati
 fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
     let proof = dreamvm_term::execution_word_proof();
     let mut wrapper = ResidentYieldingBif {
+        encode_fence: None,
         continuation: None,
         roots: ResidentYieldingRootSlab::from_slots(
             NonZeroU64::new(7).unwrap(),

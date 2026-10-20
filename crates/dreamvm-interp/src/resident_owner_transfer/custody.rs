@@ -3365,6 +3365,7 @@ impl crate::resident_owner_transfer::Custody for ResidentTraceRetirement {
 }
 
 pub(crate) struct ResidentYieldingBifOwnerFlight {
+    encode_fence: Option<dreamvm_gc::ProcessHeapEncodeFence>,
     continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     roots: ResidentYieldingRootSlab,
     origin: Option<ResidentYieldingBifOrigin>,
@@ -3408,6 +3409,15 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
+        if let Some(claim) = self.encode_fence.as_ref() {
+            scope
+                .validate_encode_fence(lease, self.roots.wrapper_generation(), claim)
+                .map_err(|_| {
+                    dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Root(
+                        dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
+                    )
+                })?;
+        }
         let (map_snapshots_forward, map_snapshots_inverse) =
             <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::prepare(
                 &self.map_snapshots,
@@ -3457,6 +3467,15 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(claim) = source.encode_fence.as_ref() {
+            scope
+                .validate_encode_fence(lease, source.roots.wrapper_generation(), claim)
+                .map_err(|_| {
+                    dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Root(
+                        dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
+                    )
+                })?;
+        }
         let map_snapshots_storage = <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::prepare_restore(&source.map_snapshots, scope, lease)?;
         let semantic_pair_storage = <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::prepare_restore(&source.semantic_pair, scope, lease)?;
         let portable_hash_storage = <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::prepare_restore(&source.portable_hash, scope, lease)?;
@@ -3476,6 +3495,15 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(claim) = source.encode_fence.as_ref() {
+            scope
+                .validate_encode_fence(lease, source.roots.wrapper_generation(), claim)
+                .map_err(|_| {
+                    dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Root(
+                        dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
+                    )
+                })?;
+        }
         <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::validate_restore(&source.map_snapshots, scope, lease)?;
         <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::validate_restore(&source.semantic_pair, scope, lease)?;
         <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::validate_restore(&source.portable_hash, scope, lease)?;
@@ -3493,6 +3521,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose_storage,
         ) = storage;
         let ResidentYieldingBif {
+            encode_fence,
             continuation,
             roots,
             origin,
@@ -3508,7 +3537,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose,
             _thread_bound,
         } = self;
-        ResidentYieldingBifOwnerFlight { continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::withdraw(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::withdraw(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::withdraw(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::withdraw(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::withdraw(parked_purpose, parked_purpose_storage), _thread_bound: () }
+        ResidentYieldingBifOwnerFlight { encode_fence, continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::withdraw(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::withdraw(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::withdraw(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::withdraw(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::withdraw(parked_purpose, parked_purpose_storage), _thread_bound: () }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -3520,6 +3549,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose_storage,
         ) = storage;
         let ResidentYieldingBifOwnerFlight {
+            encode_fence,
             continuation,
             roots,
             origin,
@@ -3535,7 +3565,7 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingBif {
             parked_purpose,
             _thread_bound,
         } = source;
-        ResidentYieldingBif { continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::restore(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::restore(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::restore(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::restore(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::restore(parked_purpose, parked_purpose_storage), _thread_bound: core::marker::PhantomData }
+        ResidentYieldingBif { encode_fence, continuation, roots, origin, trace_origin, match_spec_origin, match_spec_diagnostic_origin, map_snapshots: <ResidentYieldingMapSnapshotSlab as crate::resident_owner_transfer::Custody>::restore(map_snapshots, map_snapshots_storage), semantic_pair: <ResidentYieldingSemanticPair as crate::resident_owner_transfer::Custody>::restore(semantic_pair, semantic_pair_storage), portable_hash: <ResidentYieldingPortableHash as crate::resident_owner_transfer::Custody>::restore(portable_hash, portable_hash_storage), trace_change: <Option<ResidentYieldingTraceChange> as crate::resident_owner_transfer::Custody>::restore(trace_change, trace_change_storage), trace_admission, trace_admission_retry, parked_purpose: <Option<ResidentYieldingParkedPurpose> as crate::resident_owner_transfer::Custody>::restore(parked_purpose, parked_purpose_storage), _thread_bound: core::marker::PhantomData }
     }
 }
 
