@@ -43,6 +43,70 @@ struct ProcessRegionCollectionBefore {
     started: Instant,
 }
 
+/// Capacity policy selected from the original marked collection, published
+/// only after its complete replacement and roots commit.
+#[derive(Clone, Copy, Debug)]
+struct SelectedCollectionLimits {
+    young: usize,
+    old: usize,
+}
+
+fn select_collection_limits(
+    policy: &ProcessHeapPolicy,
+    before: ProcessRegionCollectionBefore,
+    facts: dreamvm_term::RegionSetCollectionMarkedFacts,
+) -> SelectedCollectionLimits {
+    let excluded = facts.excluded;
+    let young_before = before.words.young_words.checked_sub(excluded.young_heap_words_before)
+        .expect("exclusive young roots are a subset of the original heap");
+    let old_before = before.words.old_words.checked_sub(excluded.old_heap_words_before)
+        .expect("exclusive old roots are a subset of the original heap");
+    let young_after = facts.heap_words_after.young_words.checked_sub(excluded.young_heap_words_after)
+        .expect("exclusive young roots are a subset of the marked heap");
+    let old_after = facts.heap_words_after.old_words.checked_sub(excluded.old_heap_words_after)
+        .expect("exclusive old roots are a subset of the marked heap");
+    let request = before.request;
+    let mut limits = SelectedCollectionLimits { young: policy.young_limit, old: policy.old_limit };
+    match request.kind {
+        RegionSetCollectionKind::Minor => size_limits_after_minor(
+            young_before, &mut limits.young, &mut limits.old, young_after,
+            old_before, old_after,
+            before.words.young_survivor_words.saturating_sub(excluded.young_survivor_words_before),
+            request.min_heap_size, request.capacity,
+        ),
+        RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
+            limits.old = 0;
+            limits.young = if request.kind == RegionSetCollectionKind::Hibernate {
+                hibernate_region_set_young_limit(young_after)
+            } else {
+                full_collection_young_limit(young_before, old_before, young_after,
+                    request.min_heap_size, request.capacity)
+            };
+        }
+    }
+    let required = young_after.saturating_add(request.capacity.reserved_young_words);
+    if required > limits.young {
+        limits.young = grow_to_fit(limits.young, required);
+    }
+    limits
+}
+
+impl SelectedCollectionLimits {
+    fn physical_young_floor(
+        self,
+        kind: RegionSetCollectionKind,
+        facts: dreamvm_term::RegionSetCollectionMarkedFacts,
+    ) -> usize {
+        if kind == RegionSetCollectionKind::Hibernate {
+            return 0;
+        }
+        let semantic_after = facts.heap_words_after.young_words
+            .checked_sub(facts.excluded.young_heap_words_after)
+            .expect("exclusive young roots are a subset of the marked heap");
+        facts.destination_young_words.saturating_add(self.young.saturating_sub(semantic_after))
+    }
+}
+
 /// Original admission ordering when an unsuccessful Minor precedes Full.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +124,7 @@ pub struct ProcessRegionDeferredCollection {
     pub admission: ProcessRegionMaxHeapAdmission,
     pub stage: ProcessRegionCollectionAdmissionStage,
     excluded: RegionSetCollectionExcludedReachability,
+    limits: SelectedCollectionLimits,
 }
 
 impl core::fmt::Debug for ProcessRegionDeferredCollection {
@@ -1481,12 +1546,28 @@ impl HeapParts<'_> {
             .try_reserve_exact(roots.len())
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
         words.extend(roots.iter().copied());
-        let commit = self.region_set.compact_stopped_roots_with_excluded_range(
-            lease,
-            kind,
-            &mut words,
-            excluded_roots,
-        )?;
+        let policy = &*self.policy;
+        let before = ProcessRegionCollectionBefore {
+            request: ProcessRegionCollectionRequest {
+                kind, min_heap_size, capacity,
+                max_heap: ProcessRegionMaxHeapPolicy {
+                    limit: None, kill: false, include_shared_binaries: false,
+                    off_heap_mailbox: false, check_minor_before_full: false,
+                },
+            },
+            observation: before_observation, words: heap_before, excluded_roots, started,
+        };
+        let mut selected_limits = None;
+        let commit = self.region_set.compact_stopped_roots_with_retained_admission(
+            lease, kind, &mut words, excluded_roots, |facts| {
+                let limits = select_collection_limits(policy, before, facts);
+                selected_limits = Some(limits);
+                dreamvm_term::RegionSetCollectionLayoutAdmission {
+                    allow: true, young_capacity_floor: limits.physical_young_floor(kind, facts),
+                }
+            },
+        )?.expect("unconditional original collection admission cannot defer");
+        let limits = selected_limits.expect("the original marks select collection geometry once");
         self.finish_region_set_collection(
             lease,
             kind,
@@ -1502,6 +1583,7 @@ impl HeapParts<'_> {
             heap_before,
             binary_young_before,
             commit,
+            limits,
             collection_max_heap_admission(
                 ProcessRegionCollectionBefore {
                     request: ProcessRegionCollectionRequest {
@@ -1548,6 +1630,7 @@ impl HeapParts<'_> {
         heap_before: dreamvm_term::RegionSetHeapWordObservation,
         binary_young_before: usize,
         commit: dreamvm_term::RegionSetCollectionCommit,
+        limits: SelectedCollectionLimits,
         admission: ProcessRegionMaxHeapAdmission,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
         self.policy.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
@@ -1568,47 +1651,16 @@ impl HeapParts<'_> {
             .young_words
             .checked_sub(report.excluded.young_heap_words_after)
             .expect("exclusive young roots cannot exceed post-GC young occupancy");
-        let semantic_old_after = heap_after
-            .old_words
-            .checked_sub(report.excluded.old_heap_words_after)
-            .expect("exclusive old roots cannot exceed post-GC old occupancy");
+        self.policy.young_limit = limits.young;
+        self.policy.old_limit = limits.old;
         match kind {
             RegionSetCollectionKind::Minor => {
-                size_limits_after_minor(
-                    semantic_young_before,
-                    &mut self.policy.young_limit,
-                    &mut self.policy.old_limit,
-                    semantic_young_after,
-                    semantic_old_before,
-                    semantic_old_after,
-                    heap_before
-                        .young_survivor_words
-                        .saturating_sub(report.excluded.young_survivor_words_before),
-                    min_heap_size,
-                    capacity,
-                );
-                self.policy.binary_vheap_policy = self
-                    .policy
-                    .binary_vheap_policy
+                self.policy.binary_vheap_policy = self.policy.binary_vheap_policy
                     .after_minor(report.young_binary_words, report.promoted_binary_words);
                 self.policy.minor_gc_count = self.policy.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
-                self.policy.old_limit = 0;
-                self.policy.young_limit = if kind == RegionSetCollectionKind::Hibernate {
-                    hibernate_region_set_young_limit(semantic_young_after)
-                } else {
-                    full_collection_young_limit(
-                        semantic_young_before,
-                        semantic_old_before,
-                        semantic_young_after,
-                        min_heap_size,
-                        capacity,
-                    )
-                };
-                self.policy.binary_vheap_policy = self
-                    .policy
-                    .binary_vheap_policy
+                self.policy.binary_vheap_policy = self.policy.binary_vheap_policy
                     .after_full_sweep(binary_young_before, report.young_binary_words);
                 self.policy.minor_gc_count = 0;
             }
@@ -1629,10 +1681,6 @@ impl HeapParts<'_> {
                 capacity,
             },
         );
-        let semantic_required = semantic_young_after.saturating_add(capacity.reserved_young_words);
-        if semantic_required > self.policy.young_limit {
-            self.policy.young_limit = grow_to_fit(self.policy.young_limit, semantic_required);
-        }
         let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
             (0, 0)
         } else {
@@ -1726,10 +1774,12 @@ impl HeapParts<'_> {
         }
         words.extend(roots.iter().copied());
         let request = before.request;
-        let (commit, admission) = match phase {
+        let (commit, limits, admission) = match phase {
             ProcessRegionCollectionAdmission::Prepare(request) => {
                 let mut admission = None;
                 let mut original_excluded = None;
+                let mut selected_limits = None;
+                let policy = &*self.policy;
                 let preliminary = request.max_heap.check_minor_before_full;
                 match self
                     .region_set
@@ -1738,7 +1788,10 @@ impl HeapParts<'_> {
                         request.kind,
                         &mut words,
                         excluded_roots,
-                        |excluded| {
+                        |facts| {
+                            let excluded = facts.excluded;
+                            let limits = select_collection_limits(policy, before, facts);
+                            selected_limits = Some(limits);
                             let mut phase_before = before;
                             if preliminary {
                                 phase_before.request.kind = RegionSetCollectionKind::Minor;
@@ -1751,11 +1804,15 @@ impl HeapParts<'_> {
                                     .is_none_or(|limit| selected.total_words <= limit);
                             admission = Some(selected);
                             original_excluded = Some(excluded);
-                            allow
+                            dreamvm_term::RegionSetCollectionLayoutAdmission {
+                                allow,
+                                young_capacity_floor: limits.physical_young_floor(request.kind, facts),
+                            }
                         },
                     ) {
                     Ok(Ok(commit)) => (
                         commit,
+                        selected_limits.expect("the original marks select collection geometry once"),
                         admission.expect("the original trace selects admission once"),
                     ),
                     Ok(Err(term)) => {
@@ -1763,6 +1820,7 @@ impl HeapParts<'_> {
                             ProcessRegionDeferredCollection {
                                 term,
                                 before,
+                                limits: selected_limits.expect("the deferred marks retain selected geometry"),
                                 admission: admission
                                     .expect("the deferred trace selects admission once"),
                                 stage: if preliminary {
@@ -1787,6 +1845,7 @@ impl HeapParts<'_> {
                     admission,
                     stage,
                     excluded,
+                    limits,
                 } = deferred;
                 if stage == ProcessRegionCollectionAdmissionStage::MinorBeforeFull {
                     // The same marks belong to the eventual Full collection.
@@ -1799,6 +1858,7 @@ impl HeapParts<'_> {
                             admission: collection_max_heap_admission(before, excluded),
                             stage: ProcessRegionCollectionAdmissionStage::Collection,
                             excluded,
+                            limits,
                         },
                     ));
                 }
@@ -1806,7 +1866,7 @@ impl HeapParts<'_> {
                     .region_set
                     .resume_deferred_collection(lease, &mut words, term)
                 {
-                    Ok(commit) => (commit, admission),
+                    Ok(commit) => (commit, limits, admission),
                     Err((term, error)) => {
                         return Err((
                             ProcessRegionCollectionAdmission::Resume(
@@ -1816,6 +1876,7 @@ impl HeapParts<'_> {
                                     admission,
                                     stage,
                                     excluded,
+                                    limits,
                                 },
                             ),
                             error,
@@ -1841,6 +1902,7 @@ impl HeapParts<'_> {
                 before.words,
                 before.observation.bin_vheap,
                 commit,
+                limits,
                 admission,
             )
             .expect("committed collection settlement is infallible");

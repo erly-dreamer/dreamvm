@@ -101,7 +101,7 @@ impl RegionSetOwner {
             mode,
             excluded,
             faults,
-            |_| true,
+            |_| true.into(),
         )? {
             B5CollectionOutcome::Collected(success) => Ok(success),
             B5CollectionOutcome::Refused { .. } => {
@@ -117,16 +117,27 @@ impl RegionSetOwner {
         mode: B5CollectionMode,
         excluded: Option<RegionSetCollectionRootRange>,
         faults: RelocationFaultSelector,
-        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
     ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
+        let mut admit = Some(admit);
+        let mut empty_admission = None;
         if self.is_empty() == Ok(true) {
-            if !admit(RegionSetCollectionExcludedReachability::default()) {
+            let selected = admit.take().expect("one original collection admission")(
+                RegionSetCollectionMarkedFacts::default(),
+            );
+            if !selected.allow {
                 return Ok(B5CollectionOutcome::Refused {
                     owner: self,
                     roots,
                     trace: None,
+                    young_capacity_floor: selected.young_capacity_floor,
                 });
             }
+            if selected.young_capacity_floor != 0
+                && matches!(mode, B5CollectionMode::Minor | B5CollectionMode::Full)
+            {
+                empty_admission = Some(selected);
+            } else {
             return Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
                 owner: self,
                 roots,
@@ -149,6 +160,7 @@ impl RegionSetOwner {
                 },
                 retirement_incident: None,
             }));
+            }
         }
         #[cfg(feature = "test-observability")]
         let _observation =
@@ -160,14 +172,18 @@ impl RegionSetOwner {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
         let prepared = match self.prepare_stopped_collection_with_admission(
-            lease, &roots, mode, excluded, &faults, admit,
+            lease, &roots, mode, excluded, &faults, |facts| {
+                empty_admission.unwrap_or_else(||
+                    admit.take().expect("one original collection admission")(facts))
+            },
         ) {
             Ok(PreparedB5CollectionAttempt::Ready(prepared)) => prepared,
-            Ok(PreparedB5CollectionAttempt::Deferred(trace)) => {
+            Ok(PreparedB5CollectionAttempt::Deferred(trace, young_capacity_floor)) => {
                 return Ok(B5CollectionOutcome::Refused {
                     owner: self,
                     roots,
                     trace: Some(trace),
+                    young_capacity_floor,
                 });
             }
             Err(rejection) => {
@@ -432,11 +448,11 @@ impl RegionSetOwner {
             mode,
             excluded_range,
             faults,
-            |_| true,
+            |_| true.into(),
         )
         .map(|prepared| match prepared {
             PreparedB5CollectionAttempt::Ready(prepared) => prepared,
-            PreparedB5CollectionAttempt::Deferred(_) => {
+            PreparedB5CollectionAttempt::Deferred(_, _) => {
                 unreachable!("unconditional collection admission cannot refuse")
             }
         })
@@ -449,7 +465,7 @@ impl RegionSetOwner {
         mode: B5CollectionMode,
         excluded_range: Option<RegionSetCollectionRootRange>,
         faults: &RelocationFaultSelector,
-        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
     ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
@@ -578,19 +594,33 @@ impl RegionSetOwner {
             reachability,
             excluded,
         };
-        if !admit(excluded) {
-            return Ok(PreparedB5CollectionAttempt::Deferred(trace));
+        faults.check(RelocationFaultPoint::AfterReachability)?;
+        let collection = B5CollectionPlan::prepare(&source, &trace.reachability, mode, None)?;
+        let literals = literal_reachability_marks(&source)?;
+        let heap_words_after = b5_reachability_totals(
+            &source, &trace.reachability, literals.as_ref(),
+        )?.heap_words.after_collection(mode)?;
+        let selected = admit(RegionSetCollectionMarkedFacts {
+            excluded,
+            heap_words_after,
+            destination_young_words: collection.destination_live_words(DirectSpace::Young)?,
+        });
+        if !selected.allow {
+            return Ok(PreparedB5CollectionAttempt::Deferred(trace, selected.young_capacity_floor));
         }
-        self.finish_stopped_collection_trace(lease, roots, source, &trace, None, faults)
-            .map(PreparedB5CollectionAttempt::Ready)
+        self.finish_stopped_collection_plan(
+            lease, roots, source, &trace, collection, selected.young_capacity_floor, faults,
+        ).map(PreparedB5CollectionAttempt::Ready)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the original retained trace selects one unpublished replacement")]
     pub(super) fn finish_stopped_collection_trace(
         &self,
         lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],
         source: LiveB5Source<'_>,
         trace: &PreparedB5CollectionTrace,
+        young_capacity_floor: usize,
         released_source: Option<
             &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
         >,
@@ -599,19 +629,33 @@ impl RegionSetOwner {
         let generation = trace.generation;
         let descriptor = trace.descriptor;
         let mode = trace.mode;
-        let minor_roots = &trace.minor_roots;
         let reachability = &trace.reachability;
-        let excluded = trace.excluded;
         if generation != source.marker().generation() || descriptor != source.descriptor {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
-        let traced_roots = if mode == B5CollectionMode::Minor {
-            minor_roots.as_slice()
-        } else {
-            roots
-        };
         faults.check(RelocationFaultPoint::AfterReachability)?;
         let collection = B5CollectionPlan::prepare(&source, reachability, mode, released_source)?;
+        self.finish_stopped_collection_plan(
+            lease, roots, source, trace, collection, young_capacity_floor, faults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the original collection plan and selected geometry prepare one unpublished candidate")]
+    fn finish_stopped_collection_plan(
+        &self,
+        lease: Option<&SchedulerTermLease>,
+        roots: &[ExecutionWord],
+        source: LiveB5Source<'_>,
+        trace: &PreparedB5CollectionTrace,
+        collection: B5CollectionPlan,
+        young_capacity_floor: usize,
+        faults: &RelocationFaultSelector,
+    ) -> Result<PreparedB5Collection, B5RelocationRejection> {
+        let mode = trace.mode;
+        let minor_roots = &trace.minor_roots;
+        let reachability = &trace.reachability;
+        let excluded = trace.excluded;
+        let traced_roots = if mode == B5CollectionMode::Minor { minor_roots.as_slice() } else { roots };
         let expected_binary_vheap = match &collection.literal_release {
             Some(release) => release.binary_vheap,
             None => reachability
@@ -619,10 +663,14 @@ impl RegionSetOwner {
                 .after_collection(mode, reachability.young_binary_survivors)?,
         };
 
-        let replacement_descriptor = collection.replacement_descriptor(&source)?;
+        let replacement_descriptor = collection.replacement_descriptor(&source, young_capacity_floor)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
             .then_some(replacement_descriptor);
-        let reserve = if mode == B5CollectionMode::Hibernate || descriptor_for_layout.is_none() {
+        let empty_replacement = replacement_descriptor.young_len == 0
+            && replacement_descriptor.old_len == 0 && replacement_descriptor.cold_len == 0;
+        let reserve = if mode == B5CollectionMode::Hibernate || descriptor_for_layout.is_none()
+            || (mode != B5CollectionMode::Preserve && empty_replacement)
+        {
             0
         } else if mode == B5CollectionMode::Full {
             // Garbage removal does not admit new typed-record byte credits.
@@ -1319,16 +1367,19 @@ impl B5CollectionPlan {
     fn replacement_descriptor(
         &self,
         source: &LiveB5Source<'_>,
+        young_capacity_floor: usize,
     ) -> Result<CanonicalDescriptor, B5RelocationRejection> {
         let young_len = self.destination_live_words(DirectSpace::Young)?;
         let old_len = self.destination_live_words(DirectSpace::Old)?;
         let cold_len = self.cold.record_kinds.len();
-        if self.mode != B5CollectionMode::Preserve
-            && young_len == 0
-            && old_len == 0
-            && cold_len == 0
-        {
-            return Ok(CanonicalDescriptor::default());
+        let empty = young_len == 0 && old_len == 0 && cold_len == 0;
+        if self.mode != B5CollectionMode::Preserve && empty {
+            return Ok(CanonicalDescriptor {
+                young_capacity: if matches!(self.mode, B5CollectionMode::Minor | B5CollectionMode::Full) {
+                    young_capacity_floor
+                } else { 0 },
+                ..CanonicalDescriptor::default()
+            });
         }
         let (young_capacity, old_capacity) = match self.mode {
             B5CollectionMode::Preserve => (
@@ -1336,10 +1387,10 @@ impl B5CollectionPlan {
                 source.descriptor.old_capacity.max(old_len),
             ),
             B5CollectionMode::Minor => (
-                source.descriptor.young_capacity,
+                source.descriptor.young_capacity.max(young_capacity_floor),
                 source.descriptor.old_capacity.max(old_len),
             ),
-            B5CollectionMode::Full => (source.descriptor.young_capacity.max(young_len), 0),
+            B5CollectionMode::Full => (source.descriptor.young_capacity.max(young_len).max(young_capacity_floor), 0),
             B5CollectionMode::Hibernate => (young_len, 0),
         };
         Ok(CanonicalDescriptor {

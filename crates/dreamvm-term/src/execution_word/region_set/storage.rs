@@ -2215,6 +2215,7 @@ enum B5CollectionOutcome {
         owner: RegionSetOwner,
         roots: Box<[ExecutionWord]>,
         trace: Option<PreparedB5CollectionTrace>,
+        young_capacity_floor: usize,
     },
 }
 
@@ -2304,6 +2305,34 @@ pub struct RegionSetCollectionReport {
     /// Exact reachability attributable only to the caller-selected root
     /// subrange. The values are zero when no subrange was selected.
     pub excluded: RegionSetCollectionExcludedReachability,
+}
+
+/// Exact inert facts from the original stopped collection plan.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RegionSetCollectionMarkedFacts {
+    /// Original root-exclusive attribution across the generation transition.
+    pub excluded: RegionSetCollectionExcludedReachability,
+    /// Canonical marked semantic occupancy, including the excluded subrange.
+    pub heap_words_after: RegionSetHeapWordObservation,
+    /// Complete physical young destination, including retained literal words.
+    pub destination_young_words: usize,
+}
+
+/// Original admission verdict and physical young floor for its replacement.
+/// The term owner applies geometry only; the caller owns collection policy.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct RegionSetCollectionLayoutAdmission {
+    /// Whether this original trace may prepare its destination now.
+    pub allow: bool,
+    /// Required physical young capacity, applied only to ordinary collections.
+    pub young_capacity_floor: usize,
+}
+impl From<bool> for RegionSetCollectionLayoutAdmission {
+    fn from(allow: bool) -> Self {
+        Self { allow, young_capacity_floor: 0 }
+    }
 }
 
 /// Physical literal relocation after the target's completed ordinary Major.
@@ -6403,7 +6432,7 @@ struct PreparedB5CollectionTrace {
 
 enum PreparedB5CollectionAttempt {
     Ready(PreparedB5Collection),
-    Deferred(PreparedB5CollectionTrace),
+    Deferred(PreparedB5CollectionTrace, usize),
 }
 
 /// A one-use original collection trace awaiting admission. It holds only
@@ -6415,6 +6444,7 @@ pub struct RegionSetDeferredCollection {
     kind: RegionSetCollectionKind,
     roots: Box<[ExecutionWord]>,
     trace: Option<PreparedB5CollectionTrace>,
+    young_capacity_floor: usize,
 }
 
 impl core::fmt::Debug for RegionSetDeferredCollection {
@@ -10553,11 +10583,11 @@ impl RegionSetOwner {
                 B5CollectionMode::Preserve,
                 None,
                 faults,
-                |_| false,
+                |_| false.into(),
             )
             .map_err(map_production_collection_rejection)?
         {
-            PreparedB5CollectionAttempt::Deferred(trace) => trace,
+            PreparedB5CollectionAttempt::Deferred(trace, _) => trace,
             PreparedB5CollectionAttempt::Ready(_) => unreachable!("literal copy retains its trace"),
         };
         let prepared = self
@@ -10566,6 +10596,7 @@ impl RegionSetOwner {
                 roots,
                 source,
                 &trace,
+                0,
                 Some(release.source()),
                 faults,
             )
@@ -10620,7 +10651,8 @@ impl RegionSetOwner {
         excluded: Option<RegionSetCollectionRootRange>,
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
     ) -> Result<Option<RegionSetCollectionCommit>, RegionSetCollectionRejection> {
-        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded, admit)
+        self.compact_stopped_roots_with_retained_admission(lease, kind, roots, excluded,
+            |facts| admit(facts.excluded).into())
             .map(Result::ok)
     }
 
@@ -10629,6 +10661,8 @@ impl RegionSetOwner {
     /// or is discarded, the caller must keep the source heap and its complete
     /// root inventory quiescent. Scalar source validation does not authorize
     /// in-place mutation between these operations.
+    /// The callback selects the original physical young floor from inert
+    /// marked facts; refusal retains that floor with this original trace.
     /// This preserves admission and reachability semantics; resumption still
     /// uses the original checked layout and complete candidate validation.
     ///
@@ -10642,7 +10676,7 @@ impl RegionSetOwner {
         kind: RegionSetCollectionKind,
         roots: &mut [ExecutionWord],
         excluded: Option<RegionSetCollectionRootRange>,
-        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        admit: impl FnOnce(RegionSetCollectionMarkedFacts) -> RegionSetCollectionLayoutAdmission,
     ) -> Result<
         Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
         RegionSetCollectionRejection,
@@ -10715,6 +10749,7 @@ impl RegionSetOwner {
                 mut owner,
                 roots: original_roots,
                 trace,
+                young_capacity_floor,
             }) => {
                 self.handle = owner.handle.take();
                 debug_assert_eq!(roots, original_roots.as_ref());
@@ -10723,6 +10758,7 @@ impl RegionSetOwner {
                     kind,
                     roots: original_roots,
                     trace,
+                    young_capacity_floor,
                 }))
             }
             Err(mut failure) => {
@@ -10783,6 +10819,7 @@ impl RegionSetOwner {
                 roots,
                 source,
                 trace,
+                deferred.young_capacity_floor,
                 None,
                 &RelocationFaultSelector::default(),
             ) {
@@ -10796,7 +10833,23 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
-            None
+            if deferred.young_capacity_floor != 0
+                && matches!(deferred.kind, RegionSetCollectionKind::Minor | RegionSetCollectionKind::Full)
+            {
+                match self.prepare_stopped_collection_with_admission(
+                    Some(lease), roots, deferred.kind.into(), None,
+                    &RelocationFaultSelector::default(),
+                    |_| RegionSetCollectionLayoutAdmission {
+                        allow: true, young_capacity_floor: deferred.young_capacity_floor,
+                    },
+                ) {
+                    Ok(PreparedB5CollectionAttempt::Ready(prepared)) => Some(prepared),
+                    Ok(PreparedB5CollectionAttempt::Deferred(_, _)) => unreachable!("the original empty collection is admitted"),
+                    Err(error) => return Err((deferred, map_production_collection_rejection(error))),
+                }
+            } else {
+                None
+            }
         };
         let handle = self
             .handle
@@ -10816,7 +10869,10 @@ impl RegionSetOwner {
                     deferred.kind.into(),
                     None,
                     RelocationFaultSelector::default(),
-                    |_| true,
+                    |_| RegionSetCollectionLayoutAdmission {
+                        allow: true,
+                        young_capacity_floor: deferred.young_capacity_floor,
+                    },
                 )
                 .map(|outcome| match outcome {
                     B5CollectionOutcome::Collected(success) => success,

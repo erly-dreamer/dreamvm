@@ -422,6 +422,13 @@ Each item says what a missed qualification would look like.
    segment path and the heap built by today's rooted path must be structurally
    equal, with the same word counts. `young_range_is_vacant` must hold past
    `young_len` after every instruction.
+   Ordinary collection prepares physical young headroom from the same marked
+   facts that select its next semantic capacity. The floor covers the actual
+   destination plus semantic free words, including retained literal direct
+   words and excluding mailbox-only or cold-object policy charges. It is
+   admitted before publication and retained across deferred max-heap service;
+   Hibernate still shrinks exactly. The real call round-trip construction
+   ceiling remains zero, including its server's small reply tuple.
 4. **Obligations differential (test configuration).** A `cfg(test)` switch
    forces `bits = !0`, so every iteration takes the slow path. The interp
    corpus and the trace, debugger, save_calls, purge-retirement, hibernate,

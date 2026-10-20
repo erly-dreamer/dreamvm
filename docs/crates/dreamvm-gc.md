@@ -165,6 +165,19 @@ full-sweep resize path, preserving OTP's zero minor-GC count. The scalar is
 updated only after collection commits. Root inventory slots do not add to
 physical heap occupancy.
 
+Collection selects its next young and old limits from the original marked
+facts before allocating replacement storage. The same pure sizing transition
+serves ordinary and deferred collection. Deferred admission retains the
+selected limits with its original request, and publishes them only after the
+replacement and complete roots commit. The term owner reserves physical young
+space for the selected semantic free headroom above the actual young
+destination, including retained literal words. Mailbox-exclusive reachability
+and semantic cold-object charges do not become additional direct-word seats.
+Nonempty ordinary collections preserve existing physical capacity; an
+all-dead ordinary replacement retains only its selected floor. Hibernate
+keeps its intentional exact-live shrink. This geometry does not request
+another collection or change semantic limits, max-heap verdicts or GC charges.
+
 ## Process heap contract
 
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)

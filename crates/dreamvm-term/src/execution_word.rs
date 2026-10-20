@@ -194,6 +194,7 @@ pub use region_set::{
     PreparedTermBuildPlan, PreparedTermBuildPlanTransfer, PreparedTermBuildTransfer,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
     RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
+    RegionSetCollectionMarkedFacts, RegionSetCollectionLayoutAdmission,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
     RegionSetCollectionRootRange, RegionSetDeferredCollection, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
