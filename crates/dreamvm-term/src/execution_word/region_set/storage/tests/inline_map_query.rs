@@ -586,6 +586,198 @@ mod hamt {
         unequal.close();
     }
 
+    fn assert_order_pair(
+        left: &RegionSetOwner,
+        left_word: ExecutionWord,
+        right: &RegionSetOwner,
+        right_word: ExecutionWord,
+        total: core::cmp::Ordering,
+        arithmetic: core::cmp::Ordering,
+    ) {
+        left.with_owner_term_ref(left_word, |left| {
+            right
+                .with_owner_term_ref(right_word, |right| {
+                    assert_eq!(left.total_cmp(&right), Ok(total));
+                    assert_eq!(right.total_cmp(&left), Ok(total.reverse()));
+                    assert_eq!(left.arithmetic_cmp(&right), Ok(arithmetic));
+                    assert_eq!(right.arithmetic_cmp(&left), Ok(arithmetic.reverse()));
+                })
+                .unwrap();
+        })
+        .unwrap();
+    }
+
+    fn assert_hybrid(owner: &RegionSetOwner, word: ExecutionWord, base: usize, overlay: usize) {
+        let descriptor = owner.map_update_hamt_descriptor(word).unwrap();
+        assert!(matches!(
+            descriptor.semantic,
+            HamtSemanticAuthority::Hybrid { .. }
+        ));
+        assert_eq!(descriptor.store.len(), base);
+        assert_eq!(descriptor.origins.len(), overlay);
+    }
+
+    #[test]
+    fn borrowed_order_hybrid_compares_all_base_and_overlay_keys_before_values() {
+        use core::cmp::Ordering::Less;
+        let domain = Domain::new();
+        let entry = |key, value| OverlayEntry {
+            hash: hash_of(&domain, &Shape::Small(key)),
+            key: Shape::Small(key),
+            value,
+        };
+        // The first value orders the other way. A later key difference in
+        // either partition must still decide the comparison first.
+        for change_base in [false, true] {
+            let (left, left_word, _) = fixture(
+                &domain,
+                &[(Shape::Small(2), 0), (Shape::Small(4), 0)],
+                &[entry(3, 0), entry(1, 900)],
+                &[],
+            );
+            let right_base = if change_base { 5 } else { 4 };
+            let right_overlay = if change_base { 3 } else { 5 };
+            let flat = Shape::Map(vec![
+                (Shape::Small(1), Shape::Small(-900)),
+                (Shape::Small(2), Shape::Small(0)),
+                (Shape::Small(right_base), Shape::Small(0)),
+                (Shape::Small(right_overlay), Shape::Small(0)),
+            ]);
+            let (right, right_word, probes) = fixture(
+                &domain,
+                &[(Shape::Small(2), 0), (Shape::Small(right_base), 0)],
+                &[entry(1, -900), entry(right_overlay, 0)],
+                &[flat],
+            );
+            assert_hybrid(&left, left_word, 2, 2);
+            assert_hybrid(&right, right_word, 2, 2);
+            assert_order_pair(&left, left_word, &right, right_word, Less, Less);
+            assert_order_pair(&left, left_word, &right, probes[0], Less, Less);
+            left.close();
+            right.close();
+        }
+    }
+
+    #[test]
+    fn borrowed_order_hybrid_sorts_values_and_restores_arithmetic_mode() {
+        use core::cmp::Ordering::{Equal, Less};
+        let domain = Domain::new();
+        let pairs = (0..8)
+            .map(|key| (Shape::Small(key), key))
+            .collect::<Vec<_>>();
+        let overlay = |start: usize| {
+            pairs[start..]
+                .iter()
+                .rev()
+                .map(|(key, value)| OverlayEntry {
+                    hash: hash_of(&domain, key),
+                    key: key.clone(),
+                    value: *value,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (left, left_word, _) = fixture(&domain, &pairs[..4], &overlay(4), &[]);
+        let (right, right_word, _) =
+            fixture_with_numeric_values(&domain, &pairs[..2], &overlay(2), &[], true);
+        assert_hybrid(&left, left_word, 4, 4);
+        assert_hybrid(&right, right_word, 2, 6);
+        assert_order_pair(&left, left_word, &right, right_word, Less, Equal);
+        // The least differing value is in the base on the left and overlay
+        // on the right. A later value differs in the opposite direction.
+        let mut changed = overlay(2);
+        changed
+            .iter_mut()
+            .find(|entry| structurally_equal(&entry.key, &Shape::Small(2)))
+            .unwrap()
+            .value = 3;
+        changed
+            .iter_mut()
+            .find(|entry| structurally_equal(&entry.key, &Shape::Small(7)))
+            .unwrap()
+            .value = -1;
+        let (unequal, unequal_word, _) = fixture(&domain, &pairs[..2], &changed, &[]);
+        assert_order_pair(&left, left_word, &unequal, unequal_word, Less, Less);
+        left.close();
+        right.close();
+        unequal.close();
+    }
+
+    #[test]
+    fn borrowed_order_hybrid_keeps_numeric_keys_exact_in_arithmetic_mode() {
+        use core::cmp::Ordering::Less;
+        let domain = Domain::new();
+        let entry = |key: Shape, value| OverlayEntry {
+            hash: hash_of(&domain, &key),
+            key,
+            value,
+        };
+        let base = [(Shape::Small(0), 100)];
+        let (left, left_word, _) = fixture(&domain, &base, &[entry(Shape::Small(1), 900)], &[]);
+        let (right, right_word, _) = fixture(&domain, &base, &[entry(float(1.0), -900)], &[]);
+        assert_hybrid(&left, left_word, 1, 1);
+        assert_hybrid(&right, right_word, 1, 1);
+        assert_order_pair(&left, left_word, &right, right_word, Less, Less);
+        left.close();
+        right.close();
+    }
+
+    #[test]
+    fn borrowed_order_hybrid_base_replacement_does_not_duplicate_the_key() {
+        use core::cmp::Ordering::Equal;
+        let domain = Domain::new();
+        let (mut owner, source, probes) = fixture(
+            &domain,
+            &[(Shape::Small(1), -100)],
+            &[OverlayEntry {
+                hash: hash_of(&domain, &Shape::Small(3)),
+                key: Shape::Small(3),
+                value: 30,
+            }],
+            &[Shape::Map(vec![
+                (Shape::Small(1), Shape::Small(7)),
+                (Shape::Small(3), Shape::Small(30)),
+            ])],
+        );
+        assert_hybrid(&owner, source, 1, 1);
+        let key = ExecutionWord::small(1).unwrap();
+        let value = ExecutionWord::small(7).unwrap();
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                81,
+                1,
+                source,
+                2,
+                key,
+                3,
+                value,
+                hash_of(&domain, &Shape::Small(1)),
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                81,
+                vec![probes[0], source, key, value].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            ..
+        } = commit
+        else {
+            panic!("the base value must change");
+        };
+        assert_hybrid(&owner, roots[1], 0, 2);
+        assert_order_pair(&owner, roots[1], &owner, roots[0], Equal, Equal);
+        owner.close();
+    }
+
     #[derive(Debug, PartialEq)]
     enum Truth {
         Overlay(i64),
