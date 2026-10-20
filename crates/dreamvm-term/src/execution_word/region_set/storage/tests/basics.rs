@@ -419,6 +419,14 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
         for (bits, flags) in [
             (60, ResidentBinaryMatchFlags::default()),
             (61, ResidentBinaryMatchFlags::default()),
+            (64, ResidentBinaryMatchFlags::default()),
+            (
+                64,
+                ResidentBinaryMatchFlags {
+                    little: true,
+                    ..Default::default()
+                },
+            ),
             (
                 32,
                 ResidentBinaryMatchFlags {
@@ -450,12 +458,12 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
             } else {
                 magnitude
             };
-            let Some(PreparedResidentBinaryMatchValue::Integer(value)) =
-                source.get_integer(bits, flags)
-            else {
-                panic!("non-scalar field must retain the arbitrary-width conversion");
+            let actual = match source.get_integer(bits, flags) {
+                Some(PreparedResidentBinaryMatchValue::Small(value)) => NumBigInt::from(value),
+                Some(PreparedResidentBinaryMatchValue::Integer(value)) => value,
+                _ => panic!("integer field must retain its decoded value"),
             };
-            assert_eq!(value, expected);
+            assert_eq!(actual, expected);
             assert_eq!(source.bit_position(), position + bits);
         }
     }
@@ -477,6 +485,331 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
             .is_none()
     );
     assert_eq!(source.bit_position(), 72);
+
+    let mut source = make_source();
+    assert!(source.set_bit_position(0));
+    let expected = source.unsigned_at(0, 70, ResidentBinaryMatchFlags::default());
+    let actual = match source
+        .get_integer(70, ResidentBinaryMatchFlags::default())
+        .unwrap()
+    {
+        PreparedResidentBinaryMatchValue::Small(value) => NumBigInt::from(value),
+        PreparedResidentBinaryMatchValue::Integer(value) => value,
+        _ => panic!("wide integer must retain its decoded value"),
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(source.bit_position(), 70);
+}
+
+fn unaligned_binary_match_source(
+    payload: &[u8],
+    prefix_bits: u64,
+) -> PreparedResidentBinaryMatchSource {
+    let payload_bits = u64::try_from(payload.len()).unwrap() * 8;
+    let bit_end = prefix_bits + payload_bits;
+    let byte_len = usize::try_from(bit_end.div_ceil(8)).unwrap();
+    let mut bytes = vec![0; byte_len];
+    for bit in 0..payload_bits {
+        let source_byte = payload[usize::try_from(bit / 8).unwrap()];
+        let source_bit = (source_byte >> (7 - (bit % 8))) & 1;
+        if source_bit != 0 {
+            let target = prefix_bits + bit;
+            bytes[usize::try_from(target / 8).unwrap()] |= 1 << (7 - (target % 8));
+        }
+    }
+    PreparedResidentBinaryMatchSource {
+        root_alias_eligible: false,
+        original_context_cursor: None,
+        backing: PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes)),
+        bit_len: bit_end,
+        bit_position: prefix_bits,
+        bit_end,
+    }
+}
+
+fn match_integer_value(value: PreparedResidentBinaryMatchValue) -> NumBigInt {
+    match value {
+        PreparedResidentBinaryMatchValue::Small(value) => NumBigInt::from(value),
+        PreparedResidentBinaryMatchValue::Integer(value) => value,
+        _ => panic!("expected an integer match value"),
+    }
+}
+
+#[test]
+fn fixed_width_binary_match_reads_preserve_sign_endian_and_cursor_bounds() {
+    for (payload, flags, expected) in [
+        (
+            vec![0x7f],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                ..Default::default()
+            },
+            127_i64,
+        ),
+        (
+            vec![0xff],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                ..Default::default()
+            },
+            -1,
+        ),
+        (
+            vec![0x80, 0x00],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                ..Default::default()
+            },
+            -32_768,
+        ),
+        (
+            vec![0x00, 0x80],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                little: true,
+                ..Default::default()
+            },
+            -32_768,
+        ),
+        (
+            vec![0x00, 0x7f],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                little: true,
+                ..Default::default()
+            },
+            32_512,
+        ),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        let value = source.get_integer(payload.len() as u64 * 8, flags).unwrap();
+        assert_eq!(match_integer_value(value), NumBigInt::from(expected));
+        assert_eq!(source.bit_position(), source.bit_end());
+    }
+
+    for (payload, flags, expected) in [
+        (
+            vec![0x00],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                ..Default::default()
+            },
+            0_i64,
+        ),
+        (
+            vec![0xff],
+            ResidentBinaryMatchFlags {
+                signed: true,
+                little: true,
+                ..Default::default()
+            },
+            -1,
+        ),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        let value = source.get_integer(8, flags).unwrap();
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        assert!(matches!(value, PreparedResidentBinaryMatchValue::Small(_)));
+        assert_eq!(match_integer_value(value), NumBigInt::from(expected));
+    }
+
+    let mut source = unaligned_binary_match_source(&[0x00], 3);
+    assert!(
+        source
+            .get_integer(9, ResidentBinaryMatchFlags::default())
+            .is_none()
+    );
+    assert_eq!(source.bit_position(), 3);
+}
+
+#[test]
+fn fixed_width_binary_match_floats_decode_supported_sizes_and_reject_nonfinite_values() {
+    let mut source = unaligned_binary_match_source(&[], 3);
+    assert!(matches!(
+        source.get_float(0, ResidentBinaryMatchFlags::default()),
+        Some(PreparedResidentBinaryMatchValue::Float(0.0))
+    ));
+    assert_eq!(source.bit_position(), 3);
+
+    for (payload, bit_len, flags, expected) in [
+        (
+            vec![0x3c, 0x00],
+            16,
+            ResidentBinaryMatchFlags::default(),
+            1.0,
+        ),
+        (
+            vec![0x00, 0x3c],
+            16,
+            ResidentBinaryMatchFlags {
+                little: true,
+                ..Default::default()
+            },
+            1.0,
+        ),
+        (
+            vec![0x3f, 0x80, 0x00, 0x00],
+            32,
+            ResidentBinaryMatchFlags::default(),
+            1.0,
+        ),
+        (
+            vec![0x3f, 0xf0, 0, 0, 0, 0, 0, 0],
+            64,
+            ResidentBinaryMatchFlags::default(),
+            1.0,
+        ),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        let Some(PreparedResidentBinaryMatchValue::Float(value)) = source.get_float(bit_len, flags)
+        else {
+            panic!("finite fixed-width float must decode");
+        };
+        assert_eq!(value, expected);
+        assert_eq!(source.bit_position(), source.bit_end());
+    }
+
+    for (payload, bit_len) in [
+        (vec![0x7c, 0x00], 16),
+        (vec![0x7e, 0x00], 16),
+        (vec![0x7f, 0x80, 0, 0], 32),
+        (vec![0x7f, 0xf0, 0, 0, 0, 0, 0, 0], 64),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(
+            source
+                .get_float(bit_len, ResidentBinaryMatchFlags::default())
+                .is_none()
+        );
+        assert_eq!(source.bit_position(), 3);
+    }
+
+    let mut source = unaligned_binary_match_source(&[0x3c], 3);
+    assert!(
+        source
+            .get_float(16, ResidentBinaryMatchFlags::default())
+            .is_none()
+    );
+    assert!(
+        source
+            .get_float(12, ResidentBinaryMatchFlags::default())
+            .is_none()
+    );
+    assert_eq!(source.bit_position(), 3);
+}
+
+#[test]
+fn utf_match_get_and_skip_validate_before_advancing_unaligned_sources() {
+    for (payload, expected) in [
+        (vec![0x41], 0x41),
+        (vec![0xe2, 0x82, 0xac], 0x20ac),
+        (vec![0xf0, 0x9f, 0x98, 0x80], 0x1f600),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert_eq!(
+            match_integer_value(source.get_utf8().unwrap()),
+            NumBigInt::from(expected)
+        );
+        assert_eq!(source.bit_position(), 3 + payload.len() as u64 * 8);
+
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(source.skip_utf8());
+        assert_eq!(source.bit_position(), 3 + payload.len() as u64 * 8);
+    }
+
+    for payload in [
+        vec![0x80],
+        vec![0xc0, 0x80],
+        vec![0xe0, 0x80, 0x80],
+        vec![0xed, 0xa0, 0x80],
+        vec![0xf4, 0x90, 0x80, 0x80],
+        vec![0xf0, 0x9f, 0x98],
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(source.get_utf8().is_none());
+        assert_eq!(source.bit_position(), 3);
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(!source.skip_utf8());
+        assert_eq!(source.bit_position(), 3);
+    }
+
+    for (payload, flags) in [
+        (
+            vec![0xd8, 0x3d, 0xde, 0x00],
+            ResidentBinaryMatchFlags::default(),
+        ),
+        (
+            vec![0x3d, 0xd8, 0x00, 0xde],
+            ResidentBinaryMatchFlags {
+                little: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert_eq!(
+            match_integer_value(source.get_utf16(flags).unwrap()),
+            NumBigInt::from(0x1f600_u32)
+        );
+        assert_eq!(source.bit_position(), 35);
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(source.skip_utf16(flags));
+        assert_eq!(source.bit_position(), 35);
+    }
+
+    for payload in [vec![0xdc, 0x00], vec![0xd8, 0x00, 0x00, 0x41], vec![0xd8]] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(
+            source
+                .get_utf16(ResidentBinaryMatchFlags::default())
+                .is_none()
+        );
+        assert_eq!(source.bit_position(), 3);
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(!source.skip_utf16(ResidentBinaryMatchFlags::default()));
+        assert_eq!(source.bit_position(), 3);
+    }
+
+    for (payload, flags) in [
+        (
+            vec![0x00, 0x01, 0xf6, 0x00],
+            ResidentBinaryMatchFlags::default(),
+        ),
+        (
+            vec![0x00, 0xf6, 0x01, 0x00],
+            ResidentBinaryMatchFlags {
+                little: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert_eq!(
+            match_integer_value(source.get_utf32(flags).unwrap()),
+            NumBigInt::from(0x1f600_u32)
+        );
+        assert_eq!(source.bit_position(), 35);
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(source.skip_utf32(flags));
+        assert_eq!(source.bit_position(), 35);
+    }
+
+    for payload in [
+        vec![0x00, 0x00, 0xd8, 0x00],
+        vec![0x00, 0x11, 0x00, 0x00],
+        vec![0x00, 0x00, 0x41],
+    ] {
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(
+            source
+                .get_utf32(ResidentBinaryMatchFlags::default())
+                .is_none()
+        );
+        assert_eq!(source.bit_position(), 3);
+        let mut source = unaligned_binary_match_source(&payload, 3);
+        assert!(!source.skip_utf32(ResidentBinaryMatchFlags::default()));
+        assert_eq!(source.bit_position(), 3);
+    }
 }
 
 #[test]

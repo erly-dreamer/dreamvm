@@ -363,7 +363,7 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf8 => {
-                if source.get_utf8().is_none() {
+                if !source.skip_utf8() {
                     return Ok(None);
                 }
                 true
@@ -376,7 +376,7 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf16 { flags } => {
-                if source.get_utf16(Self::flags(*flags)).is_none() {
+                if !source.skip_utf16(Self::flags(*flags)) {
                     return Ok(None);
                 }
                 true
@@ -389,7 +389,7 @@ impl ResidentBinaryMatchAnswer {
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf32 { flags } => {
-                if source.get_utf32(Self::flags(*flags)).is_none() {
+                if !source.skip_utf32(Self::flags(*flags)) {
                     return Ok(None);
                 }
                 true

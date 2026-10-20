@@ -325,6 +325,62 @@ impl ResidentBinaryMatchSource<'_> {
         byte
     }
 
+    #[cfg(dreamvm_resident_binary_reader_candidate)]
+    fn fixed_width_unsigned_at(
+        &self,
+        position: u64,
+        bit_len: u64,
+        flags: ResidentBinaryMatchFlags,
+    ) -> Option<u64> {
+        fn big_endian_bits(
+            source: &ResidentBinaryMatchSource<'_>,
+            position: u64,
+            bit_len: u64,
+        ) -> Option<u64> {
+            if bit_len > 64 || position.checked_add(bit_len)? > source.bit_end {
+                return None;
+            }
+            let mut absolute = source.backing_bit_start().checked_add(position)?;
+            let mut remaining = bit_len;
+            let mut value = 0_u64;
+            while remaining != 0 {
+                let bit_offset = absolute % 8;
+                let width = (8 - bit_offset).min(remaining);
+                let byte_index = usize::try_from(absolute / 8).ok()?;
+                let byte = *source.bytes().get(byte_index)?;
+                let shift = 8 - (bit_offset + width);
+                let mask = (1_u16 << width) - 1;
+                let chunk = (u16::from(byte) >> shift) & mask;
+                value = (value << width) | u64::from(chunk);
+                absolute = absolute.checked_add(width)?;
+                remaining -= width;
+            }
+            Some(value)
+        }
+
+        if bit_len > 64 || position.checked_add(bit_len)? > self.bit_end {
+            return None;
+        }
+        if !flags.resolved_little() || bit_len < 8 {
+            return big_endian_bits(self, position, bit_len);
+        }
+
+        let full_bytes = bit_len / 8;
+        let remaining = bit_len % 8;
+        let mut value = 0_u64;
+        for index in 0..full_bytes {
+            let offset = index.checked_mul(8)?;
+            let chunk = big_endian_bits(self, position.checked_add(offset)?, 8)?;
+            value |= chunk << offset;
+        }
+        if remaining != 0 {
+            let offset = full_bytes.checked_mul(8)?;
+            let chunk = big_endian_bits(self, position.checked_add(offset)?, remaining)?;
+            value |= chunk << offset;
+        }
+        Some(value)
+    }
+
     fn unsigned_big_endian(&self, position: u64, bit_len: u64) -> NumBigInt {
         let mut bytes = Vec::with_capacity(
             usize::try_from(bit_len.div_ceil(8)).expect("binary limit fits host storage"),
@@ -380,6 +436,23 @@ impl ResidentBinaryMatchSource<'_> {
     ) -> Option<PreparedResidentBinaryMatchValue> {
         if bit_len > self.bits_remaining() {
             return None;
+        }
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        if bit_len <= 64 {
+            let magnitude = self.fixed_width_unsigned_at(self.bit_position, bit_len, flags)?;
+            let value = if flags.signed && bit_len != 0 && magnitude & (1_u64 << (bit_len - 1)) != 0
+            {
+                i128::from(magnitude) - (1_i128 << bit_len)
+            } else {
+                i128::from(magnitude)
+            };
+            if (i128::from(crate::execution_word::SMALL_MIN)
+                ..=i128::from(crate::execution_word::SMALL_MAX))
+                .contains(&value)
+            {
+                self.bit_position += bit_len;
+                return Some(PreparedResidentBinaryMatchValue::Small(value as i64));
+            }
         }
         // Only unsigned big-endian fields guaranteed to fit the canonical
         // small range use this scalar path. All other shapes retain the
@@ -438,6 +511,9 @@ impl ResidentBinaryMatchSource<'_> {
         let value = if bit_len == 0 {
             0.0
         } else {
+            #[cfg(dreamvm_resident_binary_reader_candidate)]
+            let magnitude = self.fixed_width_unsigned_at(self.bit_position, bit_len, flags)?;
+            #[cfg(not(dreamvm_resident_binary_reader_candidate))]
             let magnitude = self
                 .unsigned_at(self.bit_position, bit_len, flags)
                 .to_u64()?;
@@ -533,8 +609,7 @@ impl ResidentBinaryMatchSource<'_> {
         (start.checked_add(8)? <= self.bit_end).then(|| self.stream_byte(start, 8))
     }
 
-    /// Decode one UTF-8 scalar and advance only on success.
-    pub fn get_utf8(&mut self) -> Option<PreparedResidentBinaryMatchValue> {
+    fn decode_utf8(&mut self) -> Option<u32> {
         let b0 = self.peek_byte(0)?;
         let (codepoint, bytes) = match b0 {
             0x00..=0x7f => (u32::from(b0), 1),
@@ -584,17 +659,33 @@ impl ResidentBinaryMatchSource<'_> {
             }
             _ => return None,
         };
-        self.bit_position += bytes * 8;
-        Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
-            codepoint,
-        )))
+        self.bit_position = self.bit_position.checked_add(bytes * 8)?;
+        Some(codepoint)
     }
 
-    /// Decode one UTF-16 scalar and advance only on success.
-    pub fn get_utf16(
-        &mut self,
-        flags: ResidentBinaryMatchFlags,
-    ) -> Option<PreparedResidentBinaryMatchValue> {
+    /// Decode one UTF-8 scalar and advance only on success.
+    pub fn get_utf8(&mut self) -> Option<PreparedResidentBinaryMatchValue> {
+        let codepoint = self.decode_utf8()?;
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        let value = PreparedResidentBinaryMatchValue::Small(i64::from(codepoint));
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        let value = PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(codepoint));
+        Some(value)
+    }
+
+    /// Validate and skip one UTF-8 scalar.
+    pub fn skip_utf8(&mut self) -> bool {
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        {
+            self.decode_utf8().is_some()
+        }
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        {
+            self.get_utf8().is_some()
+        }
+    }
+
+    fn decode_utf16(&mut self, flags: ResidentBinaryMatchFlags) -> Option<u32> {
         let little = flags.resolved_little();
         let word = prepared_match_u16(self.peek_byte(0)?, self.peek_byte(1)?, little);
         let (codepoint, bytes) = if !(0xd800..=0xdfff).contains(&word) {
@@ -611,10 +702,49 @@ impl ResidentBinaryMatchSource<'_> {
         } else {
             return None;
         };
-        self.bit_position += bytes * 8;
-        Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
-            codepoint,
-        )))
+        self.bit_position = self.bit_position.checked_add(bytes * 8)?;
+        Some(codepoint)
+    }
+
+    /// Decode one UTF-16 scalar and advance only on success.
+    pub fn get_utf16(
+        &mut self,
+        flags: ResidentBinaryMatchFlags,
+    ) -> Option<PreparedResidentBinaryMatchValue> {
+        let codepoint = self.decode_utf16(flags)?;
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        let value = PreparedResidentBinaryMatchValue::Small(i64::from(codepoint));
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        let value = PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(codepoint));
+        Some(value)
+    }
+
+    /// Validate and skip one UTF-16 scalar.
+    pub fn skip_utf16(&mut self, flags: ResidentBinaryMatchFlags) -> bool {
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        {
+            self.decode_utf16(flags).is_some()
+        }
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        {
+            self.get_utf16(flags).is_some()
+        }
+    }
+
+    fn decode_utf32(&mut self, flags: ResidentBinaryMatchFlags) -> Option<u32> {
+        if self.bits_remaining() < 32 {
+            return None;
+        }
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        let raw =
+            u32::try_from(self.fixed_width_unsigned_at(self.bit_position, 32, flags)?).ok()?;
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        let raw = self.unsigned_at(self.bit_position, 32, flags).to_u32()?;
+        if raw > 0x10ffff || (0xd800..=0xdfff).contains(&raw) {
+            return None;
+        }
+        self.bit_position += 32;
+        Some(raw)
     }
 
     /// Decode one UTF-32 scalar and advance only on success.
@@ -622,17 +752,24 @@ impl ResidentBinaryMatchSource<'_> {
         &mut self,
         flags: ResidentBinaryMatchFlags,
     ) -> Option<PreparedResidentBinaryMatchValue> {
-        if self.bits_remaining() < 32 {
-            return None;
+        let codepoint = self.decode_utf32(flags)?;
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        let value = PreparedResidentBinaryMatchValue::Small(i64::from(codepoint));
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        let value = PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(codepoint));
+        Some(value)
+    }
+
+    /// Validate and skip one UTF-32 scalar.
+    pub fn skip_utf32(&mut self, flags: ResidentBinaryMatchFlags) -> bool {
+        #[cfg(dreamvm_resident_binary_reader_candidate)]
+        {
+            self.decode_utf32(flags).is_some()
         }
-        let raw = self.unsigned_at(self.bit_position, 32, flags).to_u32()?;
-        if raw > 0x10ffff || (0xd800..=0xdfff).contains(&raw) {
-            return None;
+        #[cfg(not(dreamvm_resident_binary_reader_candidate))]
+        {
+            self.get_utf32(flags).is_some()
         }
-        self.bit_position += 32;
-        Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
-            raw,
-        )))
     }
 }
 
