@@ -275,7 +275,7 @@ fn law(label: &str, entry: &str, shape: impl Fn(i64) -> Vec<i64> + Sync, bound: 
 
 #[test]
 fn a_ring_hop_stays_inside_one_dispatcher_run() {
-    // Measured 1.02 runs, 0 settlement stops, 4.5 mallocs.
+    // Measured 1.04 runs, 0 settlement stops, 5.0 mallocs.
     law(
         "ring_hop",
         "ring_hops",
@@ -292,6 +292,7 @@ fn a_ring_hop_stays_inside_one_dispatcher_run() {
 fn an_on_heap_self_send_stays_inside_the_dispatcher() {
     // self() remains a separate process BIF settlement in this fixture.
     // The send itself must not request owning settlement.
+    // Measured 1.05 runs, 1.04 stops and 9.3 mallocs per round.
     let cost = law(
         "self_send",
         "self_sends",
@@ -299,7 +300,7 @@ fn an_on_heap_self_send_stays_inside_the_dispatcher() {
         Bound {
             dispatcher_runs: 1.1,
             settlement_stops: 1.1,
-            mallocs: 75.0,
+            mallocs: 10.0,
         },
     );
     assert!(
@@ -315,6 +316,7 @@ fn an_on_heap_self_send_stays_inside_the_dispatcher() {
 
 #[test]
 fn a_hoisted_self_send_has_no_effect_settlement() {
+    // Measured 0.01 runs, 0 settlement stops and 0.4 mallocs per round.
     law(
         "self_send_hoisted",
         "self_sends_hoisted",
@@ -322,7 +324,7 @@ fn a_hoisted_self_send_has_no_effect_settlement() {
         Bound {
             dispatcher_runs: 0.1,
             settlement_stops: 0.1,
-            mallocs: 75.0,
+            mallocs: 1.0,
         },
     );
 }
@@ -358,59 +360,65 @@ fn a_self_sent_heap_word_survives_collection_and_offheap_copies() {
 }
 
 #[test]
-fn an_alias_reply_costs_one_send_and_one_signal_boundary() {
-    // Measured 2.02 runs, 2.00 stops (SelectedSendRequested,
-    // ResidentSignalServiceBoundary), 53.6 mallocs.
+fn a_self_alias_reply_keeps_one_send_settlement() {
+    // Measured 2.01 runs, 1.00 settlement stop and 53.2 mallocs.
+    // The original send settles once; the separate ordered signal boundary
+    // contributes a dispatcher entry, not another owning settlement.
     law(
         "alias_reply",
         "alias_replies",
         |n| vec![n],
         Bound {
             dispatcher_runs: 2.1,
-            settlement_stops: 2.1,
-            mallocs: 60.0,
+            settlement_stops: 1.1,
+            mallocs: 56.0,
         },
     );
 }
 
 #[test]
-fn a_monitor_and_demonitor_cost_two_bif_settlements() {
-    // Measured 2.00 runs, 2.00 stops (ProcessBifSettlementReady twice), 15.1 mallocs.
+fn local_monitor_and_demonitor_stay_inside_the_dispatcher() {
+    // Measured 0.01 runs, 0.01 settlement stops and 13.1 mallocs.
+    // Eligible local relationship effects share the original result terminal
+    // and remain in the Dispatcher, apart from ordinary budget yields.
     law(
         "monitor_demonitor",
         "monitor_cycles",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 2.1,
-            settlement_stops: 2.1,
-            mallocs: 17.0,
+            dispatcher_runs: 0.1,
+            settlement_stops: 0.1,
+            mallocs: 14.0,
         },
     );
-    // The alias option adds a reservation, not a stop. Measured 16.1 mallocs.
+    // The alias option adds a reservation, not a stop. Measured 0.01 runs,
+    // 0.01 settlement stops and 15.1 mallocs.
     law(
         "monitor_alias_demonitor",
         "monitor_alias_cycles",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 2.1,
-            settlement_stops: 2.1,
-            mallocs: 18.0,
+            dispatcher_runs: 0.1,
+            settlement_stops: 0.1,
+            mallocs: 16.0,
         },
     );
 }
 
 #[test]
-fn a_gen_call_round_trip_settles_each_effect_once() {
-    // Monitor with alias, request send, reply send, demonitor, and the two
-    // receives. Measured 7.13 runs, 5.07 settlement stops, 216 mallocs.
+fn a_gen_call_round_trip_bounds_owning_settlements() {
+    // The complete loop includes monitor with alias, self(), request and reply
+    // sends, demonitor, and both receives. Measured 6.01 runs, 4.00 owning
+    // settlement stops and 152.8 mallocs. The measured stops are three process
+    // BIF settlements and one request send; the qualified alias reply fits.
     law(
         "gen_call",
         "gen_calls",
         |n| vec![n],
         Bound {
-            dispatcher_runs: 7.5,
-            settlement_stops: 5.5,
-            mallocs: 235.0,
+            dispatcher_runs: 6.1,
+            settlement_stops: 4.1,
+            mallocs: 160.0,
         },
     );
 }
