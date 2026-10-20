@@ -9,30 +9,67 @@ fn bounded_map_fixture(
     domain: &Domain,
     unrelated_cold_slots: usize,
 ) -> (RegionSetOwner, ExecutionWord) {
+    // Keep a small address-like tuple in the immutable Store, and add a
+    // resident overlay value that points to a nested FlatMap. The latter
+    // exercises the candidate's borrowed-source compound projection without
+    // adding a fixture-only resident tuple constructor.
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (address_tuple, _tuple_backing_probe) = fragments.tuple_root(&[6, 60]);
+    let mut base_pairs = (0..3)
+        .map(|key| (persistent_small(key), persistent_small(key * 10 + 1)))
+        .collect::<Vec<_>>();
+    base_pairs.push((persistent_small(4), address_tuple));
     let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            (0..3)
-                .map(|key| (persistent_small(key), persistent_small(key * 10 + 1)))
-                .collect(),
+        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), base_pairs).unwrap(),
+    );
+    let origin_slot = unrelated_cold_slots;
+    let nested_map_slot = origin_slot + 1;
+    let hamt_slot = nested_map_slot + 1;
+    let root_slot = u32::try_from(hamt_slot + 1).unwrap();
+    let one_based_origin_slot = u32::try_from(origin_slot + 1).unwrap();
+    let nested_map_one_based_slot = u32::try_from(nested_map_slot + 1).unwrap();
+    let overlay_hash = store
+        .map_update_hash_for_test(&persistent_small(3))
+        .unwrap();
+    let mut resident_descriptors = (0..unrelated_cold_slots)
+        .map(|index| Some(float(index as f64)))
+        .collect::<Vec<_>>();
+    resident_descriptors.push(Some(ResidentDescriptorInput::MapOrigin(
+        ResidentMapOriginDescriptor::new([
+            ExecutionWord::small(3).unwrap(),
+            external_word(nested_map_one_based_slot),
+        ]),
+    )));
+    resident_descriptors.push(Some(ResidentDescriptorInput::FlatMap(
+        ResidentFlatMapDescriptor::new(
+            1,
+            FlatMapPhysicalOrder::CanonicalAtBuild,
+            vec![
+                ExecutionWord::small(6).unwrap(),
+                ExecutionWord::small(60).unwrap(),
+            ]
+            .into_boxed_slice(),
         )
         .unwrap(),
-    );
+    )));
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: (0..unrelated_cold_slots)
-                .map(|index| Some(float(index as f64)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
-            descriptor_capacity: unrelated_cold_slots + 1,
+            resident_descriptors: resident_descriptors.into_boxed_slice(),
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
+                store,
+                hamt_slot,
+                one_based_origin_slot,
+                overlay_hash,
+            )]
+            .into_boxed_slice(),
+            descriptor_capacity: unrelated_cold_slots + 3,
         },
     )
     .unwrap();
-    (owner, external_word(1))
+    (owner, external_word(root_slot))
 }
 
 fn active_writers_fixture(
@@ -141,7 +178,7 @@ fn assert_fixture_map_projection(projection: RegionSetBoundedMapProjection) {
         LexicalBoundedMapField::Small(value) => *value,
         _ => panic!("the fixture map uses small integer keys"),
     });
-    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs.len(), 5);
     assert_eq!(
         pairs[0],
         (
@@ -163,6 +200,20 @@ fn assert_fixture_map_projection(projection: RegionSetBoundedMapProjection) {
             LexicalBoundedMapField::Small(21)
         )
     );
+    assert_eq!(
+        pairs[3],
+        (
+            LexicalBoundedMapField::Small(3),
+            LexicalBoundedMapField::Other
+        )
+    );
+    assert_eq!(
+        pairs[4],
+        (
+            LexicalBoundedMapField::Small(4),
+            LexicalBoundedMapField::SmallTuple(vec![6, 60].into_boxed_slice())
+        )
+    );
 }
 
 fn measurement_usize(name: &str, default: usize) -> usize {
@@ -176,12 +227,12 @@ fn measurement_usize(name: &str, default: usize) -> usize {
 fn local_map_projection_skips_unrelated_malformed_cold_slot_but_standalone_does_not() {
     let domain = Domain::new();
     let (mut owner, map) = bounded_map_fixture(&domain, 1);
-    let original_locator = owner.corrupt_descriptor_locator_for_test(1).unwrap();
+    let original_locator = owner.corrupt_descriptor_locator_for_test(0).unwrap();
 
     #[cfg(feature = "test-observability")]
     crate::storage_access_observation::reset();
     let local = owner.with_owner_term_read_loan(|loan| {
-        loan.with_term_ref(map, |term| term.bounded_map_pairs(3, 2))
+        loan.with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
             .unwrap()
     });
     #[cfg(feature = "test-observability")]
@@ -190,13 +241,13 @@ fn local_map_projection_skips_unrelated_malformed_cold_slot_but_standalone_does_
         if cfg!(dreamvm_active_local_opener_candidate) {
             1
         } else {
-            2
+            4
         }
     );
 
-    let standalone = standalone_term(&owner, map).bounded_map_pairs(3, 2);
+    let standalone = standalone_term(&owner, map).bounded_map_pairs(5, 2);
     owner
-        .restore_descriptor_locator_for_test(1, original_locator)
+        .restore_descriptor_locator_for_test(0, original_locator)
         .unwrap();
     #[cfg(all(test, dreamvm_active_local_opener_candidate))]
     assert_fixture_map_projection(local.unwrap());
@@ -336,11 +387,11 @@ fn measure_local_published_opener_baseline_or_candidate() {
             owner.with_owner_term_read_loan(|loan| {
                 for _ in 0..repetitions {
                     let observed = loan
-                        .with_term_ref(map, |term| term.bounded_map_pairs(3, 2))
+                        .with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
                         .unwrap()
                         .unwrap();
                     assert_fixture_map_projection(observed);
-                    digest = digest_step(digest, 3);
+                    digest = digest_step(digest, 5);
                 }
             });
             #[cfg(feature = "test-observability")]
