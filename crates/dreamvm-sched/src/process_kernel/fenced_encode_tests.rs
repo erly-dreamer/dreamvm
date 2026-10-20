@@ -736,24 +736,13 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
                 _ => {}
             }
         }
+        let peer = scheduler.test_admit_resident(SpawnOpts::default());
+        assert!(scheduler.test_with_resident_ops(|residents| residents.link(&pid, &peer)));
         let before = scheduler
             .test_selected_process_heap_observation(&pid)
             .unwrap();
         assert!(scheduler.test_deliver_owned_message(&pid, payload));
-        scheduler
-            .test_with_resident_mut_preserving_membership(&pid, |process| {
-                assert!(process.flags.trap_exit);
-                process.push_signal(dreamvm_process::Signal::Exit {
-                    from: pid.clone(),
-                    origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                    reason: dreamvm_process::ExitReason::Normal,
-                    link_exit: false,
-                    normal_kills: false,
-                    trace_token: None,
-                    priority: false,
-                });
-            })
-            .unwrap();
+        scheduler.terminate_process_immediately(&peer, dreamvm_process::ExitReason::Normal);
         assert!(scheduler.test_deliver_owned_message(
             &pid,
             dreamvm_term::OwnedTerm::portable_small(88).unwrap()
@@ -772,6 +761,9 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
             before.allocated_backing_bytes,
             after.allocated_backing_bytes
         );
+        assert_eq!(scheduler.test_with_resident(&pid, |process| {
+            !process.rare_opt().is_some_and(|rare| rare.links.contains(&peer))
+        }), Some(true), "linked exit metadata folds before its deferred message is built");
         let expected = Term::Tuple(vec![
             Term::Atom(Atom::known("true")),
             Term::Binary(expected_bytes),
@@ -780,7 +772,7 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
                     first,
                     Term::Tuple(vec![
                         Term::Atom(Atom::known("EXIT")),
-                        Term::Pid(pid.to_erly()),
+                        Term::Pid(peer.to_erly()),
                         Term::Atom(Atom::known("normal")),
                     ]),
                     Term::SmallInteger(88),
