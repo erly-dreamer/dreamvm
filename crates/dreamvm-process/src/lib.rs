@@ -333,7 +333,7 @@ pub use process_services::ProcessServices;
 #[doc(hidden)]
 pub use resident_ops::ProcessTermContext;
 #[doc(hidden)]
-pub use resident_ops::{FittingOwnerLocalSend, FittingOwnerLocalSendTarget};
+pub use resident_ops::{FittingOwnerLocalEffectResult, FittingOwnerLocalSendTarget, FittingOwnerLocalEffect, FittingProcessBifTerminal};
 
 #[doc(hidden)]
 pub use resident_ops::ResidentWritableAppendFailure;

@@ -289,7 +289,7 @@ impl<C> ResidentCallbacks<C> {
 /// Result of the original lexical OwnerLocal send transaction.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FittingOwnerLocalSend {
+pub enum FittingOwnerLocalEffectResult {
     /// No publication occurred; preserve the original owning request.
     Miss,
     /// The original receiver owns the message and dispatch can continue.
@@ -308,21 +308,40 @@ pub enum FittingOwnerLocalSendTarget<'a> {
     Alias(&'a DreamRef),
 }
 
+/// One stack-local result installer, called before a selected effect commits.
 #[doc(hidden)]
-pub type FittingOwnerLocalSendCallback<'call, C> = dyn FnMut(
+pub type FittingProcessBifTerminal<'call> =
+    dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>) -> bool + 'call;
+
+/// Borrowed work for the original slot's owner-local effect consumer.
+#[doc(hidden)]
+pub enum FittingOwnerLocalEffect<'call> {
+    /// Publish an ordinary PID or alias send.
+    Send {
+        target: FittingOwnerLocalSendTarget<'call>,
+        message: ExecutionWord,
+        priority: bool,
+    },
+    /// Prepare a relationship, install its original result, then commit once.
+    Relationship {
+        effect: &'call crate::SelectedProcessBifEffect,
+        install: &'call mut FittingProcessBifTerminal<'call>,
+    },
+}
+
+#[doc(hidden)]
+pub type FittingOwnerLocalEffectCallback<'call, C> = dyn FnMut(
         &mut C,
         &mut dreamvm_gc::ProcessTermScope<'_>,
         &Pid,
-        FittingOwnerLocalSendTarget<'_>,
-        ExecutionWord,
-        bool,
-    ) -> FittingOwnerLocalSend
+        FittingOwnerLocalEffect<'_>,
+    ) -> FittingOwnerLocalEffectResult
     + 'call;
 
 pub(super) struct CallbackBackend<'context, 'callbacks, C> {
     pub(super) context: &'context mut C,
     pub(super) callbacks: &'callbacks ResidentCallbacks<C>,
-    pub(super) fitting_send: Option<&'context mut FittingOwnerLocalSendCallback<'context, C>>,
+    pub(super) fitting_send: Option<&'context mut FittingOwnerLocalEffectCallback<'context, C>>,
 }
 
 /// One caller-held callback backend, for a consumer that needs a
@@ -348,10 +367,10 @@ pub struct ResidentCallbackBackend<'context, 'callbacks, C> {
 impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
     /// Bind the original slot's send consumer beside its existing callbacks.
     #[doc(hidden)]
-    pub fn with_fitting_send(
+    pub fn with_fitting_effects(
         context: &'context mut C,
         callbacks: &'callbacks ResidentCallbacks<C>,
-        send: &'context mut FittingOwnerLocalSendCallback<'context, C>,
+        send: &'context mut FittingOwnerLocalEffectCallback<'context, C>,
     ) -> Self {
         Self {
             inner: CallbackBackend {
@@ -378,17 +397,15 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
-    fn try_fitting_owner_local_send(
+    fn try_fitting_owner_local_effect(
         &mut self,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,
         sender: &Pid,
-        target: FittingOwnerLocalSendTarget<'_>,
-        message: ExecutionWord,
-        priority: bool,
-    ) -> FittingOwnerLocalSend {
+        effect: FittingOwnerLocalEffect<'_>,
+    ) -> FittingOwnerLocalEffectResult {
         match self.fitting_send.as_deref_mut() {
-            Some(send) => send(self.context, source, sender, target, message, priority),
-            None => FittingOwnerLocalSend::Miss,
+            Some(consume) => consume(self.context, source, sender, effect),
+            None => FittingOwnerLocalEffectResult::Miss,
         }
     }
 

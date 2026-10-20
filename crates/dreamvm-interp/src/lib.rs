@@ -20394,10 +20394,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             (outcome, result)
         };
         match outcome {
-            (dreamvm_process::FittingOwnerLocalSend::Miss, _) => {
+            (dreamvm_process::FittingOwnerLocalEffectResult::Miss, _) => {
                 Err(InterpError::SelectedSendRequested { request })
             }
-            (dreamvm_process::FittingOwnerLocalSend::Published, result) => {
+            (dreamvm_process::FittingOwnerLocalEffectResult::Published, result) => {
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     ctx.resident_ops.record_saved_call(
                         &self.process.pid,
@@ -20407,7 +20407,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.complete_selected_send(request, result);
                 Ok(DispatchStep::Continue)
             }
-            (dreamvm_process::FittingOwnerLocalSend::PublishedStop, result) => {
+            (dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop, result) => {
                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                     ctx.resident_ops.record_saved_call(
                         &self.process.pid,

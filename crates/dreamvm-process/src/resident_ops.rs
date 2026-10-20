@@ -94,7 +94,7 @@ use backend::ResidentSemanticBackend;
 pub use backend::ResidentSemanticCallbacks;
 use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
-    CurrentResident, FittingOwnerLocalSend, FittingOwnerLocalSendTarget, ResidentCallbackBackend,
+    CurrentResident, FittingOwnerLocalEffectResult, FittingOwnerLocalSendTarget, FittingOwnerLocalEffect, FittingProcessBifTerminal, ResidentCallbackBackend,
     ResidentCallbacks,
 };
 mod custody;
@@ -177,15 +177,13 @@ pub enum ResidentInstructionAction {
 }
 
 trait ResidentBackend: ResidentSemanticBackend {
-    fn try_fitting_owner_local_send(
+    fn try_fitting_owner_local_effect(
         &mut self,
         _source: &mut dreamvm_gc::ProcessTermScope<'_>,
         _sender: &Pid,
-        _target: FittingOwnerLocalSendTarget<'_>,
-        _message: ExecutionWord,
-        _priority: bool,
-    ) -> FittingOwnerLocalSend {
-        FittingOwnerLocalSend::Miss
+        _effect: FittingOwnerLocalEffect<'_>,
+    ) -> FittingOwnerLocalEffectResult {
+        FittingOwnerLocalEffectResult::Miss
     }
 
     fn visit_process(

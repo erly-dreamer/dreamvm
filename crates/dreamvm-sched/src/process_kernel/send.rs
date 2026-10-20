@@ -404,8 +404,8 @@ pub(crate) fn try_dispatcher_owner_local_send(
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     retained: &mut Option<PreparedRunningProcessBifContainment>,
-) -> dreamvm_process::FittingOwnerLocalSend {
-    use dreamvm_process::FittingOwnerLocalSend as Outcome;
+) -> dreamvm_process::FittingOwnerLocalEffectResult {
+    use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
     if retained
         .as_ref()
         .is_some_and(|containment| containment.terminal.holder_drop_panic.is_some())
@@ -622,8 +622,8 @@ fn try_dispatcher_self_send(
     message: dreamvm_term::ExecutionWord,
     priority: bool,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
-) -> dreamvm_process::FittingOwnerLocalSend {
-    use dreamvm_process::FittingOwnerLocalSend as Outcome;
+) -> dreamvm_process::FittingOwnerLocalEffectResult {
+    use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
     let ResidentAccess::Current(resident) = &mut context.residents else {
         return Outcome::Miss;
     };

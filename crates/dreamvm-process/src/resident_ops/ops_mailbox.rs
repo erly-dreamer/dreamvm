@@ -11,21 +11,40 @@ impl<'a> ResidentOps<'a> {
         target: FittingOwnerLocalSendTarget<'_>,
         message: ExecutionWord,
         priority: bool,
-    ) -> FittingOwnerLocalSend {
+    ) -> FittingOwnerLocalEffectResult {
         let Some(current) = self.current else {
-            return FittingOwnerLocalSend::Miss;
+            return FittingOwnerLocalEffectResult::Miss;
         };
         let Some(source) = self.current_heap else {
-            return FittingOwnerLocalSend::Miss;
+            return FittingOwnerLocalEffectResult::Miss;
         };
-        let mut result = FittingOwnerLocalSend::Miss;
+        let mut result = FittingOwnerLocalEffectResult::Miss;
         source.with_fitting_send_source(&mut |scope| {
-            result = self.backend.try_fitting_owner_local_send(
+            result = self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
-                target,
-                message,
-                priority,
+                FittingOwnerLocalEffect::Send { target, message, priority },
+            );
+        });
+        result
+    }
+
+    /// Lend a selected relationship and its original synchronous result installer.
+    /// A miss leaves the original invocation with its owning caller.
+    #[doc(hidden)]
+    pub fn try_fitting_process_bif_relationship<'call>(
+        &mut self,
+        effect: &'call crate::SelectedProcessBifEffect,
+        install: &'call mut FittingProcessBifTerminal<'call>,
+    ) -> FittingOwnerLocalEffectResult {
+        let (Some(current), Some(source)) = (self.current, self.current_heap) else {
+            return FittingOwnerLocalEffectResult::Miss;
+        };
+        let mut result = FittingOwnerLocalEffectResult::Miss;
+        source.with_fitting_send_source(&mut |scope| {
+            result = self.backend.try_fitting_owner_local_effect(
+                scope, current.pid,
+                FittingOwnerLocalEffect::Relationship { effect, install: &mut *install },
             );
         });
         result
