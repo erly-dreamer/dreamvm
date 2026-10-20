@@ -26,7 +26,9 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
     let erlang = dreamvm_loader::parse_beam(erlang).unwrap();
     let erlang = dreamvm_ir::lower(&erlang, &bifs).unwrap();
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs).unwrap();
-    scheduler.activate_portable_module(Arc::new(erlang)).unwrap();
+    scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .unwrap();
     let module = scheduler
         .activate_portable_module(Arc::new(lowered))
         .unwrap();
