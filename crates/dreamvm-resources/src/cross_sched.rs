@@ -551,7 +551,7 @@ impl OwnedMessageBuildRecipe {
             Self::PrimTtySelect { tty, reader_token } => {
                 let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
                     let tag = builder.atom(native_recipe_atoms::select())?;
-                    let tty = builder.resource(tty)?;
+                    let tty = builder.resource_magic_reference(tty)?;
                     let reader_token = builder.existing(
                         roots
                             .get(0)
