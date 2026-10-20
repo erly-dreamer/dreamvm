@@ -145,40 +145,10 @@ impl<'store> SelectedNativeRunLease<'store> {
         self.lease
             .with_active_beam(|scope| {
                 let (task, _heap, _store, _resident) = scope.into_parts();
-                task.parked_native_callers
-                    .retain(NativeExternalCallerControl::is_live);
-                task.parked_native_callers.try_reserve(1).map_err(|_| {
-                    SelectedNativeLoanRefusal::Entry(
-                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
-                    )
-                })?;
-                let allocation_refusal = || {
-                    SelectedNativeLoanRefusal::Entry(
-                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
-                    )
-                };
-                let control = NativeExternalCallerControl(
-                    triomphe::Arc::try_new(Mutex::new(None)).map_err(|_| allocation_refusal())?,
-                );
-                let mut exact = Vec::new();
-                exact
-                    .try_reserve_exact(1)
-                    .map_err(|_| allocation_refusal())?;
-                if exact.capacity() != 1 {
-                    return Err(allocation_refusal());
-                }
-                exact.push(ExternalCallerRetirement {
-                    control: control.clone(),
-                    returned: false,
-                });
-                let retirement: Box<[ExternalCallerRetirement; 1]> = exact
-                    .into_boxed_slice()
-                    .try_into()
-                    .map_err(|_| allocation_refusal())?;
-                task.interp
-                    .prepare_external_caller_storage(request, retirement)
-                    .map_err(SelectedNativeLoanRefusal::Entry)?;
-                Ok(PreparedNativeExternalCaller(control))
+                prepare_external_caller(&mut task.parked_native_callers, |retirement| {
+                    task.interp
+                        .prepare_external_caller_storage(request, retirement)
+                })
             })
             .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
     }
@@ -288,6 +258,7 @@ impl<'store> SelectedNativeRunLease<'store> {
 #[doc(hidden)]
 pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
+    parked_native_callers: Option<&'scope mut Vec<NativeExternalCallerControl>>,
     epoch: &'scope std::sync::atomic::AtomicU64,
     trace_generation: Option<&'scope std::sync::atomic::AtomicU64>,
     quiet_refill: Option<&'scope mut NativeQuietRefill<'scope>>,
@@ -345,6 +316,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 identity_domain,
             },
             epoch,
+            parked_native_callers: None,
             trace_generation: None,
             quiet_refill: None,
         }
@@ -356,6 +328,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
         epoch: &'scope std::sync::atomic::AtomicU64,
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
+        parked_native_callers: &'scope mut Vec<NativeExternalCallerControl>,
     ) -> Self {
         Self {
             source: SelectedNativeRunScopeSource::Dispatcher {
@@ -363,6 +336,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 identity_runtime_owner,
             },
             epoch,
+            parked_native_callers: Some(parked_native_callers),
             trace_generation: None,
             quiet_refill: None,
         }
@@ -403,6 +377,43 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 dispatcher.with_native_binding(callback)
             }
         }
+    }
+
+    /// Observe the original code epoch for a cold scalar projection.
+    #[doc(hidden)]
+    pub fn observed_code_epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Consume the matching original parked caller before rebinding a return.
+    #[doc(hidden)]
+    pub fn take_returned_caller(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Option<Box<dyn SelectedNativeContinuation>> {
+        let callers = self.parked_native_callers.as_deref_mut()?;
+        let index = callers
+            .iter()
+            .rposition(|control| control.matches(request))?;
+        callers.remove(index).take()
+    }
+
+    /// Preadmit one external caller while the original Dispatcher stays live.
+    #[doc(hidden)]
+    pub fn prepare_external_caller(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Result<PreparedNativeExternalCaller, SelectedNativeLoanRefusal> {
+        let callers = self
+            .parked_native_callers
+            .as_deref_mut()
+            .ok_or(SelectedNativeLoanRefusal::NotBeam)?;
+        let SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } = &mut self.source else {
+            return Err(SelectedNativeLoanRefusal::NotBeam);
+        };
+        prepare_external_caller(callers, |retirement| {
+            dispatcher.prepare_external_caller_storage(request, retirement)
+        })
     }
     /// Lend the sealed term invocation with this quantum's original services.
     ///
@@ -565,22 +576,25 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 dispatcher,
                 identity_runtime_owner,
             } => dispatcher
-                .with_native_local_call_entry(
-                    request,
-                    *identity_runtime_owner,
-                    |loan, context| {
-                        let mut poll = |loan: &mut dreamvm_interp::NativeLocalCallLoan<'_, '_, crate::LatencyPolicy>, observed_epoch, stack_words, remaining| {
-                            if epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
-                                return None;
-                            }
-                            let refill = refill.as_deref_mut()?;
-                            loan.with_native_quiet_budget(|process, heap| {
-                                refill(process, context, heap, stack_words, remaining)
-                            })
-                        };
-                        callback(loan, &mut poll)
-                    },
-                )
+                .with_native_local_call_entry(request, *identity_runtime_owner, |loan, context| {
+                    let mut poll = |loan: &mut dreamvm_interp::NativeLocalCallLoan<
+                        '_,
+                        '_,
+                        crate::LatencyPolicy,
+                    >,
+                                    observed_epoch,
+                                    stack_words,
+                                    remaining| {
+                        if epoch.load(std::sync::atomic::Ordering::Acquire) != observed_epoch {
+                            return None;
+                        }
+                        let refill = refill.as_deref_mut()?;
+                        loan.with_native_quiet_budget(|process, heap| {
+                            refill(process, context, heap, stack_words, remaining)
+                        })
+                    };
+                    callback(loan, &mut poll)
+                })
                 .map_err(SelectedNativeLoanRefusal::Entry),
         }
     }
@@ -656,6 +670,38 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
 /// Preadmitted custody for one generated caller, with no retained term banks.
 #[doc(hidden)]
 pub struct PreparedNativeExternalCaller(NativeExternalCallerControl);
+fn prepare_external_caller(
+    callers: &mut Vec<NativeExternalCallerControl>,
+    store: impl FnOnce(
+        Box<dyn dreamvm_interp::NativeExternalCallerRetirement>,
+    ) -> Result<(), dreamvm_interp::NativeLocalCallEntryRefusal>,
+) -> Result<PreparedNativeExternalCaller, SelectedNativeLoanRefusal> {
+    callers.retain(NativeExternalCallerControl::is_live);
+    let allocation_refusal = || {
+        SelectedNativeLoanRefusal::Entry(dreamvm_interp::NativeLocalCallEntryRefusal::Allocation)
+    };
+    callers.try_reserve(1).map_err(|_| allocation_refusal())?;
+    let control = NativeExternalCallerControl(
+        triomphe::Arc::try_new(Mutex::new(None)).map_err(|_| allocation_refusal())?,
+    );
+    let mut exact = Vec::new();
+    exact
+        .try_reserve_exact(1)
+        .map_err(|_| allocation_refusal())?;
+    if exact.capacity() != 1 {
+        return Err(allocation_refusal());
+    }
+    exact.push(ExternalCallerRetirement {
+        control: control.clone(),
+        returned: false,
+    });
+    let retirement: Box<[ExternalCallerRetirement; 1]> = exact
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| allocation_refusal())?;
+    store(retirement).map_err(SelectedNativeLoanRefusal::Entry)?;
+    Ok(PreparedNativeExternalCaller(control))
+}
 impl PreparedNativeExternalCaller {
     /// Install the original move-only control without another allocation.
     pub fn park(
@@ -719,9 +765,8 @@ impl Drop for ExternalCallerRetirement {
 pub trait SelectedNativeContinuation: Send + Sync {
     /// Borrow its original invocation solely for an exact restored-frame join.
     fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest;
-    /// Whether resume needs the original slot's shared term context.
-    ///
-    /// Integer continuations keep the direct heap-scope entry path.
+    /// Whether resume needs the original slot Dispatcher and shared term context.
+    /// Integer and term continuations use that Dispatcher for native reentry.
     fn requires_process_term_context(&self) -> bool {
         false
     }

@@ -2859,9 +2859,7 @@ impl PendingResidentCallTrace {
             Some(PendingResidentCustomCallTrace::CallbackInFlight)
         ));
         self.custom = Some(match event {
-            SelectedCallTraceCallback::Event(event) => {
-                PendingResidentCustomCallTrace::Event(event)
-            }
+            SelectedCallTraceCallback::Event(event) => PendingResidentCustomCallTrace::Event(event),
             SelectedCallTraceCallback::MetaEmission(emission) => {
                 PendingResidentCustomCallTrace::MetaEmission(emission)
             }
@@ -3096,7 +3094,12 @@ impl PendingRoutedPortTrace {
                     else {
                         unreachable!("same original trace frame refused");
                     };
-                    if table.selected_port_home(&frame.port).ok().flatten().is_some() {
+                    if table
+                        .selected_port_home(&frame.port)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
                         self.frame = Some(frame);
                         return false;
                     }
@@ -3703,7 +3706,9 @@ impl PendingSelectedPortTrace {
             Event::Atom(erly_symbols::Atom::known(operation)),
         )?;
         match &self.parts {
-            Parts::GarbageCollection { operation, info, .. } => {
+            Parts::GarbageCollection {
+                operation, info, ..
+            } => {
                 let fields = operation.fields(*info);
                 push_port_trace_header(&mut segments, &[108, 0, 0, 0, fields.len() as u8])?;
                 for (key, value) in fields {
@@ -4849,15 +4854,22 @@ impl<P: SchedulingPolicy> Task<P> {
             &'scope mut ProcessImpl<P>,
             &'scope mut Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
             &'scope Arc<ActivatedExecutionModule>,
+            &'scope mut Vec<crate::selected_native_execution::NativeExternalCallerControl>,
         ) -> R,
     {
         let Self {
             interp,
             module,
             lexical_semantic_workspace,
+            parked_native_callers,
             ..
         } = self;
-        lend(interp, lexical_semantic_workspace, module)
+        lend(
+            interp,
+            lexical_semantic_workspace,
+            module,
+            parked_native_callers,
+        )
     }
 
     /// Whether this task must resume its same-IP semantic Service barrier.

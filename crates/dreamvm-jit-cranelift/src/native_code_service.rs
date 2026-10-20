@@ -4301,9 +4301,9 @@ mod tests {
             "original continuation resumed: {counts:?}"
         );
         assert_eq!(
-            counts.scoped_resumes + counts.quiet_refills,
-            counts.resumes,
-            "every resumed machine call uses its original slot or a quiet refill: {counts:?}"
+            counts.scoped_entries + counts.quiet_refills,
+            counts.calls,
+            "every generated call uses a Dispatcher entry or a quiet refill: {counts:?}"
         );
         assert!(
             counts.quiet_refills > 0,

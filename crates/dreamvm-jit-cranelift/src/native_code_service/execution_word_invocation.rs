@@ -374,12 +374,28 @@ impl SelectedNativeExecutor for Executor {
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
+            if request.is_return_resume() {
+                let continuation = scope.take_returned_caller(&request)?;
+                return Some(continuation.resume_in_scope(scope));
+            }
             let service = self.service.upgrade()?;
             let binding = scope.with_native_binding(|server, bifs| {
                 bind_requested_entry(&service, server, bifs, &request)
             })??;
             drop(service);
             let scratch = Scratch::new(&binding)?;
+            let external_calls = binding
+                .binding
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.integer_packet())
+                .is_some_and(|packet| packet.has_external_calls());
+            let external = if external_calls {
+                Some(scope.prepare_external_caller(&request).ok()?)
+            } else {
+                None
+            };
+            let scalar_calls = prepare_scalar_calls_in_scope(&mut scope, &binding);
             return Some(
                 Box::new(Continuation {
                     request,
@@ -387,8 +403,8 @@ impl SelectedNativeExecutor for Executor {
                     #[cfg(test)]
                     deep_entered: false,
                     scratch: Some(scratch),
-                    external: None,
-                    scalar_calls: None,
+                    external,
+                    scalar_calls,
                 })
                 .resume_in_scope(scope),
             );
@@ -532,8 +548,26 @@ fn prepare_scalar_calls(
     lease: &mut SelectedNativeRunLease<'_>,
     binding: &CodeBindingLease,
 ) -> Option<ScalarCalls> {
-    let packet = binding.binding.artifact.as_ref()?.integer_packet()?;
     let epoch = lease.observed_code_epoch();
+    let calls =
+        lease.with_native_binding(|server, bifs| project_scalar_calls(binding, server, bifs))?;
+    (epoch == lease.observed_code_epoch()).then_some(ScalarCalls { epoch, calls })
+}
+fn prepare_scalar_calls_in_scope(
+    scope: &mut SelectedNativeRunScope<'_, '_, '_>,
+    binding: &CodeBindingLease,
+) -> Option<ScalarCalls> {
+    let epoch = scope.observed_code_epoch();
+    let calls =
+        scope.with_native_binding(|server, bifs| project_scalar_calls(binding, server, bifs))??;
+    (epoch == scope.observed_code_epoch()).then_some(ScalarCalls { epoch, calls })
+}
+fn project_scalar_calls(
+    binding: &CodeBindingLease,
+    server: &mut dreamvm_code_server::CodeServer,
+    bifs: &BifTable,
+) -> Option<Vec<ScalarCall>> {
+    let packet = binding.binding.artifact.as_ref()?.integer_packet()?;
     let module = binding
         .binding
         .generation
@@ -542,103 +576,102 @@ fn prepare_scalar_calls(
         .as_ref()?
         .module()
         .module();
-    let calls = lease.with_native_binding(|server, bifs| {
-        let mut calls = Vec::new();
-        for site in packet.sites() {
-            let ip = site.source().offset.index();
-            if matches!(
-                module.instructions.get(ip),
-                Some(
-                    Instruction::BsStartMatch3 { .. }
-                        | Instruction::BsStartMatch4 { .. }
-                        | Instruction::BsMatch { .. }
-                )
-            ) {
-                let successor = ip.checked_add(1)?;
-                // The emitter prepares these exact zero-debit reload targets
-                // as it already does for an external-call successor. A source
-                // marker has no cold exit and therefore no packet.sites row.
-                calls.try_reserve(1).ok()?;
-                calls.push(ScalarCall {
+    let mut calls = Vec::new();
+    for site in packet.sites() {
+        let ip = site.source().offset.index();
+        if matches!(
+            module.instructions.get(ip),
+            Some(
+                Instruction::BsStartMatch3 { .. }
+                    | Instruction::BsStartMatch4 { .. }
+                    | Instruction::BsMatch { .. }
+            )
+        ) {
+            let successor = ip.checked_add(1)?;
+            // The emitter prepares these exact zero-debit reload targets
+            // as it already does for an external-call successor. A source
+            // marker has no cold exit and therefore no packet.sites row.
+            calls.try_reserve(1).ok()?;
+            calls.push(ScalarCall {
+                source: site.source(),
+                successor,
+                operation: ProjectedCallOperation::Binary {
                     source: site.source(),
-                    successor,
-                    operation: ProjectedCallOperation::Binary {
-                        source: site.source(),
-                    },
-                    cost: 0,
-                });
-                continue;
-            }
-            let Some(action) = packet.external_call(site.source()) else {
-                continue;
-            };
-            let dreamvm_ir::ControlFlowEdgeKind::CallReturn {
-                target: dreamvm_ir::CallTarget::External { target },
-            } = &action.kind
-            else {
-                continue;
-            };
-            if target.arity == 3
-                && let Some(bif) = bifs.lookup(
-                    target.module.as_str(),
-                    target.function.as_str(),
-                    target.arity,
-                )
-                && bifs.is_selected_counters_add(bif)
-            {
-                let atom = bifs.selected_nonreplayable_fixed_return_atom(bif)?;
-                let index = dreamvm_term::atom_registry::try_intern_atom(&atom).ok()?;
-                let result = execution_word_proof().atom(index.index()).ok()?;
-                calls.try_reserve(1).ok()?;
-                calls.push(ScalarCall {
-                    source: site.source(),
-                    successor: action.target?.offset().index(),
-                    operation: ProjectedCallOperation::FixedCounter { bif, result },
-                    cost: 0,
-                });
-                continue;
-            }
-            if let Some(bif) = bifs.lookup(
+                },
+                cost: 0,
+            });
+            continue;
+        }
+        let Some(action) = packet.external_call(site.source()) else {
+            continue;
+        };
+        let dreamvm_ir::ControlFlowEdgeKind::CallReturn {
+            target: dreamvm_ir::CallTarget::External { target },
+        } = &action.kind
+        else {
+            continue;
+        };
+        if target.arity == 3
+            && let Some(bif) = bifs.lookup(
                 target.module.as_str(),
                 target.function.as_str(),
                 target.arity,
-            ) && bifs.is_selected_argument_forwarding(bif)
-            {
-                calls.try_reserve(1).ok()?;
-                calls.push(ScalarCall {
-                    source: site.source(),
-                    successor: action.target?.offset().index(),
-                    operation: ProjectedCallOperation::Forward { bif },
-                    cost: 0,
-                });
-                continue;
-            }
-            let Some(callee) = server.current_module(&target.module) else {
-                continue;
-            };
-            let module = callee.module();
-            let Some(entry) = module.resolve_exported_function(&target.function, target.arity)
-            else {
-                continue;
-            };
-            let Some((op, a, b, cost)) = scalar_leaf(module, entry, target.arity, bifs) else {
-                continue;
-            };
+            )
+            && bifs.is_selected_counters_add(bif)
+        {
+            let atom = bifs.selected_nonreplayable_fixed_return_atom(bif)?;
+            let index = dreamvm_term::atom_registry::try_intern_atom(&atom).ok()?;
+            let result = execution_word_proof().atom(index.index()).ok()?;
             calls.try_reserve(1).ok()?;
             calls.push(ScalarCall {
                 source: site.source(),
                 successor: action.target?.offset().index(),
-                operation: ProjectedCallOperation::Arithmetic { op, a, b },
-                cost,
+                operation: ProjectedCallOperation::FixedCounter { bif, result },
+                cost: 0,
             });
+            continue;
         }
-        Some(calls)
-    })?;
-    (epoch == lease.observed_code_epoch()).then_some(ScalarCalls { epoch, calls })
+        if let Some(bif) = bifs.lookup(
+            target.module.as_str(),
+            target.function.as_str(),
+            target.arity,
+        ) && bifs.is_selected_argument_forwarding(bif)
+        {
+            calls.try_reserve(1).ok()?;
+            calls.push(ScalarCall {
+                source: site.source(),
+                successor: action.target?.offset().index(),
+                operation: ProjectedCallOperation::Forward { bif },
+                cost: 0,
+            });
+            continue;
+        }
+        let Some(callee) = server.current_module(&target.module) else {
+            continue;
+        };
+        let module = callee.module();
+        let Some(entry) = module.resolve_exported_function(&target.function, target.arity) else {
+            continue;
+        };
+        let Some((op, a, b, cost)) = scalar_leaf(module, entry, target.arity, bifs) else {
+            continue;
+        };
+        calls.try_reserve(1).ok()?;
+        calls.push(ScalarCall {
+            source: site.source(),
+            successor: action.target?.offset().index(),
+            operation: ProjectedCallOperation::Arithmetic { op, a, b },
+            cost,
+        });
+    }
+    Some(calls)
 }
 impl SelectedNativeContinuation for Continuation {
     fn invocation(&self) -> &NativeLocalCallEntryRequest {
         &self.request
+    }
+    fn requires_process_term_context(&self) -> bool {
+        true
     }
     fn resume_in_scope(
         mut self: Box<Self>,
@@ -713,7 +746,7 @@ impl SelectedNativeContinuation for Continuation {
         };
         #[cfg(test)]
         if matches!(result, Ok(Ok(_))) {
-            observation::record_scoped_resume(
+            observation::record_scoped_entry(
                 self.request
                     .callable()
                     .module()
@@ -1531,7 +1564,7 @@ pub(super) mod observation {
         pub term_pending: u64,
         pub term_returns: u64,
         pub resumes: u64,
-        pub scoped_resumes: u64,
+        pub scoped_entries: u64,
         pub quiet_refills: u64,
         pub exits: [u64; 5],
         pub prepared_entries: u64,
@@ -1552,7 +1585,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,quiet_refills:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -1567,7 +1600,7 @@ pub(super) mod observation {
                 term_pending: 0,
                 term_returns: 0,
                 resumes: 0,
-                scoped_resumes: 0,
+                scoped_entries: 0,
                 quiet_refills: 0,
                 exits: [0; 5],
                 prepared_entries: 0,
@@ -1707,10 +1740,10 @@ pub(super) mod observation {
             256
         }
     }
-    pub(super) fn record_scoped_resume(source: BeamSourceIdentity) {
+    pub(super) fn record_scoped_entry(source: BeamSourceIdentity) {
         let mut watch = WATCH.get();
         if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
-            watch.counts.scoped_resumes += 1;
+            watch.counts.scoped_entries += 1;
             WATCH.set(watch);
         }
     }

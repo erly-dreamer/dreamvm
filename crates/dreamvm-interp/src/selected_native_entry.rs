@@ -2070,6 +2070,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         retirement: Box<dyn NativeExternalCallerRetirement>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         self.validate_native_local_call_entry(request)?;
+        self.prepare_validated_external_caller_storage(retirement)
+    }
+
+    fn prepare_validated_external_caller_storage(
+        &mut self,
+        retirement: Box<dyn NativeExternalCallerRetirement>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
         if let Some(spare) = &mut self.native_local_call.external_spare {
             spare.retirement = Some(retirement);
         } else {
@@ -3023,9 +3030,12 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
         let stack_words = state
             .base_words
-            .checked_add(frame.parent_count.checked_mul(2).ok_or(
-                NativeLocalCallEntryRefusal::Publication,
-            )?)
+            .checked_add(
+                frame
+                    .parent_count
+                    .checked_mul(2)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?,
+            )
             .and_then(|words| words.checked_add(usize::from(frame.frame_words)))
             .and_then(|words| words.checked_add(usize::from(site.frame_open())))
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
@@ -3768,6 +3778,22 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
 }
 
 impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    /// Preadmit one caller attachment against this dispatcher's retained owner.
+    ///
+    /// The cold scoped entry has no parked ProcessImpl dispatch owner. Validate
+    /// against the actual current module before allocating its spare storage.
+    #[doc(hidden)]
+    pub fn prepare_external_caller_storage(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        retirement: Box<dyn NativeExternalCallerRetirement>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        self.process
+            .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
+        self.process
+            .prepare_validated_external_caller_storage(retirement)
+    }
+
     /// Run one original native continuation under this dispatcher's retained
     /// module owner, then restore that owner before publishing any outcome.
     ///
@@ -4519,12 +4545,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_deref_mut()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         Ok(term_context.with_current_scope(|heap| {
-            callback(NativeLocalCallLoan {
-                process,
-                heap,
-                request,
-                published: false,
-            }, context)
+            callback(
+                NativeLocalCallLoan {
+                    process,
+                    heap,
+                    request,
+                    published: false,
+                },
+                context,
+            )
         }))
     }
 

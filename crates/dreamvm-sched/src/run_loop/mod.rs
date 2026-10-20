@@ -1482,6 +1482,8 @@ enum DispatcherSlotOutcome {
 fn run_dispatcher_with_native_term_entry(
     dispatcher: &mut Dispatcher<'_, '_, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
+    mut initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
+    parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
     epoch: &AtomicU64,
     trace_generation: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
@@ -1492,9 +1494,12 @@ fn run_dispatcher_with_native_term_entry(
     };
 
     loop {
-        let request = match dispatcher.run_for_native_term_entry() {
-            Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
-            result => return DispatcherSlotOutcome::Interpreter(result),
+        let request = match initial_request.take() {
+            Some(request) => request,
+            None => match dispatcher.run_for_native_term_entry() {
+                Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+                result => return DispatcherSlotOutcome::Interpreter(result),
+            },
         };
         if request.is_return_resume()
             && !matches!(
@@ -1515,6 +1520,7 @@ fn run_dispatcher_with_native_term_entry(
                     dispatcher,
                     epoch,
                     Some(identity_runtime_owner),
+                    parked_native_callers,
                 )
                 .with_trace_generation(trace_generation)
                 .with_quiet_refill(quiet_refill),
@@ -1541,6 +1547,8 @@ fn run_dispatcher_with_native_term_entry(
 fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     dispatcher: &mut Dispatcher<'_, 'ctx, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
+    initial_request: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
+    parked_native_callers: &mut Vec<crate::NativeExternalCallerControl>,
     epoch: &AtomicU64,
     trace_generation: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
@@ -1552,9 +1560,12 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
     };
-    let request = match dispatcher.run_for_native_term_entry() {
-        Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
-        result => return DispatcherSlotOutcome::Interpreter(result),
+    let request = match initial_request {
+        Some(request) => request,
+        None => match dispatcher.run_for_native_term_entry() {
+            Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+            result => return DispatcherSlotOutcome::Interpreter(result),
+        },
     };
     if request.is_return_resume()
         && !matches!(
@@ -1576,6 +1587,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     dispatcher,
                     epoch,
                     Some(identity_runtime_owner),
+                    parked_native_callers,
                 )
                 .with_trace_generation(trace_generation)
                 .with_quiet_refill(quiet_refill),
@@ -1591,6 +1603,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             None => run_dispatcher_with_native_term_entry(
                 dispatcher,
                 Some(executor),
+                None,
+                parked_native_callers,
                 epoch,
                 trace_generation,
                 identity_runtime_owner,
@@ -1608,6 +1622,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     dispatcher,
                     epoch,
                     Some(identity_runtime_owner),
+                    parked_native_callers,
                 )
                 .with_trace_generation(trace_generation)
                 .with_quiet_refill(quiet_refill),
@@ -1624,6 +1639,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         return run_dispatcher_with_native_term_entry(
             dispatcher,
             Some(executor),
+            None,
+            parked_native_callers,
             epoch,
             trace_generation,
             identity_runtime_owner,
@@ -1641,6 +1658,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 return run_dispatcher_with_native_term_entry(
                     dispatcher,
                     Some(executor),
+                    None,
+                    parked_native_callers,
                     epoch,
                     trace_generation,
                     identity_runtime_owner,
@@ -1659,6 +1678,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     dispatcher,
                     epoch,
                     Some(identity_runtime_owner),
+                    parked_native_callers,
                 )
                 .with_trace_generation(trace_generation)
                 .with_quiet_refill(quiet_refill),
@@ -1676,6 +1696,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             run_dispatcher_with_native_term_entry(
                 dispatcher,
                 Some(executor),
+                None,
+                parked_native_callers,
                 epoch,
                 trace_generation,
                 identity_runtime_owner,
@@ -7064,10 +7086,8 @@ impl Scheduler {
 
                 if resuming_slot.is_none() {
                     // Reset reduction budget for this slot.
-                    reduction_accounting.begin_turn(
-                        &mut task.interp,
-                        &slot.env.vm_registries.runtime_metrics,
-                    );
+                    reduction_accounting
+                        .begin_turn(&mut task.interp, &slot.env.vm_registries.runtime_metrics);
 
                     // Admission of the in edge gates the body, even when the tracer
                     // destination needs a later capacity retry. A published exact
@@ -8061,6 +8081,15 @@ impl Scheduler {
                         } else {
                             None
                         };
+                        let (mut initial_native_request, native_pending) = match native_pending {
+                            Some(InterpError::NativeLocalCallEntryRequested(request))
+                                if request.entry_mode()
+                                    == dreamvm_interp::NativeLocalCallEntryMode::Direct =>
+                            {
+                                (Some(request), None)
+                            }
+                            other => (None, other),
+                        };
                         let pre_iteration_fcalls = task.interp.fcalls;
                         let mut fitting_send_containment = None;
                         let (
@@ -8100,7 +8129,7 @@ impl Scheduler {
 
                             {
                                 task.with_lexical_semantic_workspace_slot(
-                                    |interp, workspace_slot, home_module| {
+                                    |interp, workspace_slot, home_module, parked_native_callers| {
                                         // Every resident view is created below the Task's
                                         // higher-ranked loan. `ProcessBifCtx` is invariant
                                         // over this lifetime because it holds mutable
@@ -8284,6 +8313,7 @@ impl Scheduler {
                                                                         dispatcher,
                                                                         slot.env.code_load_epoch.as_atomic(),
                                                                         Some(slot.identity_runtime_owner),
+                                                                        parked_native_callers,
                                                                     ).with_quiet_refill(&mut quiet_refill),
                                                                 )
                                                             },
@@ -8307,6 +8337,7 @@ impl Scheduler {
                                                                 dispatcher,
                                                                 slot.env.code_load_epoch.as_atomic(),
                                                                 Some(slot.identity_runtime_owner),
+                                                                parked_native_callers,
                                                             ).with_quiet_refill(&mut quiet_refill),
                                                         )
                                                     });
@@ -8369,6 +8400,8 @@ impl Scheduler {
                                                     match run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
+                                                        initial_native_request.take(),
+                                                        parked_native_callers,
                                                         slot.env.code_load_epoch.as_atomic(),
                                                         &slot.env.vm_registries
                                                             .selected_trace_pattern_generation,
@@ -8410,6 +8443,8 @@ impl Scheduler {
                                             match run_dispatcher_with_lazy_native_term_workspace(
                                                 &mut dispatcher,
                                                 slot.env.native_executor.as_deref(),
+                                                initial_native_request.take(),
+                                                parked_native_callers,
                                                 slot.env.code_load_epoch.as_atomic(),
                                                 &slot.env.vm_registries
                                                     .selected_trace_pattern_generation,
