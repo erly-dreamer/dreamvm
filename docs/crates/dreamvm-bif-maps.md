@@ -126,10 +126,13 @@ selected-runtime oracle wiring, not an active Rust BIF-table test.
 
 The real `maps_yielding` fixture supplies the original million-entry map
 argument from pinned OTP's `maps_SUITE` to the direct large-map ETF decode
-regression. OTP prepares and exports that argument to test scratch; DREAM
-decodes the same bytes and reports its actual cardinality under the same
-one-minute cap. No large input data is committed. This qualifies valid-input
-acceptance, not map constructor or enumeration completion and fairness.
+and yielding scheduling differential regressions. OTP prepares and exports
+that argument to test scratch; DREAM decodes the same bytes, runs
+`maps:from_keys/2`, `maps:from_list/1`, `maps:keys/1`, and `maps:values/1`, and
+asserts completion, fairness, paired yields, and co-scheduled tracer progress
+against OTP under the same bounded execution budget. No large input data is
+committed. This qualifies valid-input acceptance and completes large-operation
+scheduling qualification.
 
 Full-VM real BEAM probes in `crates/dreamvm/tests` cover point updates,
 enumeration order, and sustained map churn. Keep differential

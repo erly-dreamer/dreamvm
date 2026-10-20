@@ -3,10 +3,10 @@
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
-    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotOrder,
-    YieldingMapSnapshotRole, YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure,
-    YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose, YieldingSemanticResult,
-    YieldingSemanticStep,
+    YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
+    YieldingMapSnapshotOrder, YieldingMapSnapshotRole, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed, YieldingSemanticPurpose,
+    YieldingSemanticResult, YieldingSemanticStep,
 };
 use dreamvm_term::LexicalTermClass;
 
@@ -232,7 +232,8 @@ impl YieldingBifContinuation for Next {
         // listing bills one reduction a pair.
         let mut steps: u32 = 0;
         let mut billed = 0_u32;
-        while steps < 256 {
+        let step_limit: u32 = if self.large && self.list { 4096 } else { 256 };
+        while steps < step_limit {
             steps += 1;
             match self.phase {
                 Phase::Validate => {
@@ -397,18 +398,43 @@ impl YieldingBifContinuation for Next {
                     self.phase = Phase::Snapshot;
                 }
                 Phase::Snapshot => {
-                    match context.advance_map_snapshot(self.snapshot.unwrap(), self.entries)? {
-                        YieldingMapSnapshotStep::Pending { .. } => {
+                    match context.advance_map_snapshot_batch(
+                        self.snapshot.unwrap(),
+                        self.entries,
+                        64,
+                    )? {
+                        YieldingMapSnapshotBatchStep::Pending { .. } => {
                             return Ok(YieldingBifStep::Yielded { reductions: billed });
                         }
-                        YieldingMapSnapshotStep::Advanced { has_more: true } => {
-                            steps += 4;
+                        YieldingMapSnapshotBatchStep::Advanced {
+                            associations,
+                            has_more: true,
+                        } => {
+                            steps = steps.saturating_add(associations.max(1) as u32);
                             if self.list {
-                                billed = billed.saturating_add(1);
+                                billed = billed.saturating_add(associations as u32);
                             }
                         }
-                        YieldingMapSnapshotStep::End
-                        | YieldingMapSnapshotStep::Advanced { has_more: false } => {
+                        YieldingMapSnapshotBatchStep::End => {
+                            if self.list && !self.large {
+                                context.return_root(self.entries)?;
+                                return Ok(YieldingBifStep::Complete { reductions: billed });
+                            }
+                            self.phase = if self.large {
+                                Phase::Collect
+                            } else if self.ordered {
+                                Phase::NextKey
+                            } else {
+                                Phase::Convert
+                            };
+                        }
+                        YieldingMapSnapshotBatchStep::Advanced {
+                            associations,
+                            has_more: false,
+                        } => {
+                            if self.list {
+                                billed = billed.saturating_add(associations as u32);
+                            }
                             if self.list && !self.large {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions: billed });
@@ -495,26 +521,48 @@ impl YieldingBifContinuation for Next {
                 Phase::SiftChild => {
                     // Heap construction and extraction move only source-free
                     // IDs. Each comparison and swap occupies a charged step.
-                    let Some(left) = self.sift.checked_mul(2).and_then(|n| n.checked_add(1)) else {
-                        self.phase = Phase::Sort;
-                        continue;
-                    };
-                    if left >= self.heap_end {
-                        self.phase = Phase::Sort;
-                        continue;
-                    }
-                    let right = left + 1;
-                    self.child = left;
-                    if right < self.heap_end {
-                        let Some(order) = self.compare_rows(left, right, context, &mut steps)?
+                    while steps < step_limit {
+                        let Some(left) = self.sift.checked_mul(2).and_then(|n| n.checked_add(1))
                         else {
-                            continue;
+                            self.phase = Phase::Sort;
+                            break;
+                        };
+                        if left >= self.heap_end {
+                            self.phase = Phase::Sort;
+                            break;
+                        }
+                        let right = left + 1;
+                        self.child = left;
+                        if right < self.heap_end {
+                            let Some(order) =
+                                self.compare_rows(left, right, context, &mut steps)?
+                            else {
+                                self.phase = Phase::SiftChild;
+                                break;
+                            };
+                            if order == core::cmp::Ordering::Less {
+                                self.child = right;
+                            }
+                        }
+                        let Some(order) =
+                            self.compare_rows(self.sift, self.child, context, &mut steps)?
+                        else {
+                            self.phase = Phase::SiftRoot;
+                            break;
                         };
                         if order == core::cmp::Ordering::Less {
-                            self.child = right;
+                            self.rows.swap(self.sift, self.child);
+                            self.hashes.swap(self.sift, self.child);
+                            self.sift = self.child;
+                            steps += 1;
+                            if self.list && steps.is_multiple_of(16) {
+                                billed = billed.saturating_add(1);
+                            }
+                        } else {
+                            self.phase = Phase::Sort;
+                            break;
                         }
                     }
-                    self.phase = Phase::SiftRoot;
                 }
                 Phase::SiftRoot => {
                     let Some(order) =
@@ -549,10 +597,10 @@ impl YieldingBifContinuation for Next {
                 Phase::Emit => {
                     let row = self.rows[self.emit];
                     if self.item.is_none() {
-                        self.item = Some(context.retain_root(row.item)?);
+                        self.item = Some(row.item);
                     }
                     if self.key.is_none() {
-                        self.key = Some(context.retain_root(row.key)?);
+                        self.key = Some(row.key);
                     }
                     self.phase = Phase::Build;
                 }
@@ -664,6 +712,9 @@ impl YieldingBifContinuation for Next {
                     )?;
                     self.clear_pair(context)?;
                     if self.large {
+                        if self.list {
+                            billed = billed.saturating_add(1);
+                        }
                         if self.emit == self.emit_end {
                             context.return_root(self.output)?;
                             return Ok(YieldingBifStep::Complete { reductions: billed });

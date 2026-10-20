@@ -1867,9 +1867,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         purpose: dreamvm_error::YieldingSemanticPurpose,
         work_budget: u32,
     ) -> Result<dreamvm_error::YieldingSemanticStep, dreamvm_error::YieldingResumeFailure> {
+        let heap_scope = &mut *self.heap_scope;
+        if let Some(step) = self
+            .task
+            .interp
+            .try_immediate_scalar_semantic_step(heap_scope, left, right, purpose)?
+        {
+            return Ok(step);
+        }
         let task = &mut *self.task;
         let resident = &mut *self.resident;
-        let heap_scope = &mut *self.heap_scope;
         if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash {
             let mut access = RunningYieldingSemanticPairAccess::ExactHash(heap_scope);
             drive_running_yielding_semantic_pair(
@@ -2953,11 +2960,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         roots
             .try_reserve_exact(pairs.len().saturating_mul(2))
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
-        let mut seen = std::collections::HashSet::new();
-        seen.try_reserve(pairs.len().saturating_mul(2))
+        let mut seen_keys = std::collections::HashSet::new();
+        seen_keys
+            .try_reserve(pairs.len())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         for (key, value) in pairs.iter().copied() {
-            if key == target || value == target || !seen.insert(key) || !seen.insert(value) {
+            if key == target || value == target || !seen_keys.insert(key) {
                 return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
             }
             roots.push(key);

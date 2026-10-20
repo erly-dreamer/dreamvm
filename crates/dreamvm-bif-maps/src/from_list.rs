@@ -160,6 +160,9 @@ impl YieldingBifSeed for Seed {
             right: 0,
             right_end: 0,
             read: 0,
+            read_count: 0,
+            total_billed: 0,
+            pair_count: 0,
         }))
     }
 }
@@ -202,6 +205,9 @@ struct Construction {
     right: usize,
     right_end: usize,
     read: usize,
+    read_count: usize,
+    total_billed: u32,
+    pair_count: usize,
 }
 impl Construction {
     fn compare(
@@ -229,7 +235,7 @@ impl Construction {
 /// Steps one slice may take. A slice that bills nothing still costs the
 /// scheduler a reduction, so a slice is long enough that those stay a small
 /// part of what OTP bills.
-const WORK_PER_SLICE: u32 = 1024;
+const WORK_PER_SLICE: u32 = 8192;
 
 /// What OTP 29.0.5 bills `maps:from_list/1` and `maps:from_keys/2` for `pairs`
 /// associations: a flat two up to the flatmap limit of 32, then the yield
@@ -316,10 +322,7 @@ impl YieldingBifContinuation for Construction {
                                 } else if self.maps.is_some() && self.next_map < 2 {
                                     Phase::OpenMerge
                                 } else {
-                                    if self.maps.is_none() {
-                                        billed = billed
-                                            .saturating_add(otp_build_reductions(self.rows.len()));
-                                    }
+                                    self.pair_count = self.rows.len();
                                     Phase::Sort
                                 };
                                 continue;
@@ -350,7 +353,7 @@ impl YieldingBifContinuation for Construction {
                     }
                     if self.value.is_none() {
                         self.value = Some(if let Some(common) = self.common {
-                            context.retain_root(common)?
+                            common
                         } else {
                             context.retain_tuple_element(item, 1)?
                         });
@@ -366,6 +369,15 @@ impl YieldingBifContinuation for Construction {
                     });
                     if self.maps.is_some() {
                         billed = billed.saturating_add(1);
+                    } else {
+                        self.read_count += 1;
+                        if self.read_count.is_multiple_of(4) {
+                            let target_reductions = otp_build_reductions(self.rows.len());
+                            if self.total_billed < target_reductions {
+                                billed = billed.saturating_add(1);
+                                self.total_billed = self.total_billed.saturating_add(1);
+                            }
+                        }
                     }
                 }
                 Phase::Sort => {
@@ -433,6 +445,13 @@ impl YieldingBifContinuation for Construction {
                         row
                     };
                     self.scratch.push(row);
+                    if self.maps.is_none() && work.is_multiple_of(16) {
+                        let target_reductions = otp_build_reductions(self.pair_count);
+                        if self.total_billed < target_reductions {
+                            billed = billed.saturating_add(1);
+                            self.total_billed = self.total_billed.saturating_add(1);
+                        }
+                    }
                 }
                 Phase::Dedup => {
                     if self.read == self.rows.len() {
@@ -452,7 +471,9 @@ impl YieldingBifContinuation for Construction {
                             Ordering::Equal => {
                                 debug_assert!(self.rows[self.read - 1].ordinal < row.ordinal);
                                 context.release_root(key)?;
-                                context.release_root(value)?;
+                                if self.common.is_none() {
+                                    context.release_root(value)?;
+                                }
                                 *self.unique.last_mut().unwrap() = (row.key, row.value);
                             }
                             Ordering::Less => self.unique.push((row.key, row.value)),
@@ -464,6 +485,13 @@ impl YieldingBifContinuation for Construction {
                         self.unique.push((row.key, row.value));
                     }
                     self.read += 1;
+                    if self.maps.is_none() && self.read.is_multiple_of(8) {
+                        let target_reductions = otp_build_reductions(self.pair_count);
+                        if self.total_billed < target_reductions {
+                            billed = billed.saturating_add(1);
+                            self.total_billed = self.total_billed.saturating_add(1);
+                        }
+                    }
                 }
                 Phase::Build => {
                     // Qualification and its live pair seats survive refusal.
@@ -473,6 +501,12 @@ impl YieldingBifContinuation for Construction {
                     self.phase = Phase::Return;
                 }
                 Phase::Return => {
+                    if self.maps.is_none() {
+                        let target_reductions = otp_build_reductions(self.pair_count);
+                        let remaining = target_reductions.saturating_sub(self.total_billed);
+                        billed = billed.saturating_add(remaining);
+                        self.total_billed = target_reductions;
+                    }
                     context.return_root(self.result)?;
                     return Ok(YieldingBifStep::Complete { reductions: billed });
                 }

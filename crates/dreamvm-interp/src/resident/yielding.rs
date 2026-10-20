@@ -2552,6 +2552,159 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Fast path for immediate scalar comparisons and hashes in yielding operations.
+    ///
+    /// When no multi-step semantic pair is currently active, immediate scalars
+    /// (`Small`, `Atom`, `Nil`) can be compared or hashed directly without
+    /// constructing a general semantic loan or touching `semantic_pair`.
+    #[doc(hidden)]
+    pub fn try_immediate_scalar_semantic_step(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+    ) -> Result<Option<dreamvm_error::YieldingSemanticStep>, dreamvm_error::YieldingResumeFailure>
+    {
+        let wrapper = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.semantic_pair.identity.is_some() {
+            return Ok(None);
+        }
+        let left_word = wrapper.roots.word(left)?;
+        let right_word = wrapper.roots.word(right)?;
+
+        match purpose {
+            dreamvm_error::YieldingSemanticPurpose::TotalOrder
+            | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
+                let order = scope
+                    .with_term_ref_pair(left_word, right_word, |left_ref, right_ref| {
+                        let left_small = left_ref.as_small();
+                        let right_small = right_ref.as_small();
+                        let left_atom = left_ref.atom_registry_index();
+                        let right_atom = right_ref.atom_registry_index();
+                        let left_nil = left_ref.is_nil();
+                        let right_nil = right_ref.is_nil();
+
+                        let left_scalar = left_small.is_some() || left_atom.is_some() || left_nil;
+                        let right_scalar =
+                            right_small.is_some() || right_atom.is_some() || right_nil;
+                        if !left_scalar || !right_scalar {
+                            return Ok(None);
+                        }
+
+                        let order = if let (Some(l), Some(r)) = (left_small, right_small) {
+                            l.cmp(&r)
+                        } else if let (Some(l_idx), Some(r_idx)) = (left_atom, right_atom) {
+                            if l_idx == r_idx {
+                                core::cmp::Ordering::Equal
+                            } else {
+                                let l_entry = dreamvm_term::atom_registry::resolve(l_idx)
+                                    .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                                let r_entry = dreamvm_term::atom_registry::resolve(r_idx)
+                                    .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                                l_entry.atom_index().cmp(r_entry.atom_index())
+                            }
+                        } else if left_nil && right_nil {
+                            core::cmp::Ordering::Equal
+                        } else {
+                            // BEAM total term order: number < atom < ... < nil
+                            let left_pri = if left_small.is_some() {
+                                0
+                            } else if left_atom.is_some() {
+                                1
+                            } else {
+                                2
+                            };
+                            let right_pri = if right_small.is_some() {
+                                0
+                            } else if right_atom.is_some() {
+                                1
+                            } else {
+                                2
+                            };
+                            left_pri.cmp(&right_pri)
+                        };
+                        Ok::<Option<core::cmp::Ordering>, dreamvm_term::RegionSetTermProjectionRejection>(Some(order))
+                    })
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+
+                match order {
+                    Some(order) => Ok(Some(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Ordering(order),
+                        reductions: 0,
+                    })),
+                    None => Ok(None),
+                }
+            }
+            dreamvm_error::YieldingSemanticPurpose::ExactHash => {
+                if left != right {
+                    return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+                }
+                let hash = scope
+                    .with_term_ref(left_word, |left_ref| {
+                        let is_scalar = left_ref.as_small().is_some()
+                            || left_ref.atom_registry_index().is_some()
+                            || left_ref.is_nil();
+                        if !is_scalar {
+                            return Ok(None);
+                        }
+                        left_ref.exact_hash().map(Some)
+                    })
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+
+                match hash {
+                    Some(hash) => Ok(Some(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Hash(hash),
+                        reductions: 0,
+                    })),
+                    None => Ok(None),
+                }
+            }
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality
+            | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+                let equal = scope
+                    .with_term_ref_pair(left_word, right_word, |left_ref, right_ref| {
+                        let left_small = left_ref.as_small();
+                        let right_small = right_ref.as_small();
+                        let left_atom = left_ref.atom_registry_index();
+                        let right_atom = right_ref.atom_registry_index();
+                        let left_nil = left_ref.is_nil();
+                        let right_nil = right_ref.is_nil();
+
+                        let left_scalar = left_small.is_some() || left_atom.is_some() || left_nil;
+                        let right_scalar =
+                            right_small.is_some() || right_atom.is_some() || right_nil;
+                        if !left_scalar || !right_scalar {
+                            return None;
+                        }
+
+                        let equal = match (left_small, right_small) {
+                            (Some(l), Some(r)) => l == r,
+                            _ => match (left_atom, right_atom) {
+                                (Some(l_idx), Some(r_idx)) => l_idx == r_idx,
+                                _ => left_nil && right_nil,
+                            },
+                        };
+                        Some(equal)
+                    })
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+
+                match equal {
+                    Some(equal) => Ok(Some(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Equality(equal),
+                        reductions: 0,
+                    })),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
     /// Advance one bounded rooted semantic pair retained by the yielding BIF.
     #[doc(hidden)]
     pub fn start_or_resume_resident_yielding_semantic_pair(
@@ -5005,15 +5158,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .yielding_bif
             .as_mut()
             .expect("a published canonical map retains its yielding wrapper");
-        for (key, value) in pairs.iter().copied() {
-            wrapper
-                .roots
-                .release(key)
-                .expect("a validated canonical-map key remains occupied until commit");
-            wrapper
-                .roots
-                .release(value)
-                .expect("a validated canonical-map value remains occupied until commit");
+        let first_value = pairs.first().map(|p| p.1);
+        let same_value = first_value.is_some_and(|first| pairs.iter().all(|p| p.1 == first));
+        if same_value {
+            if let Some(val) = first_value {
+                wrapper
+                    .roots
+                    .release(val)
+                    .expect("a validated canonical-map value remains occupied until commit");
+            }
+            for (key, _) in pairs.iter().copied() {
+                wrapper
+                    .roots
+                    .release(key)
+                    .expect("a validated canonical-map key remains occupied until commit");
+            }
+        } else {
+            let mut released = std::collections::HashSet::new();
+            for (key, value) in pairs.iter().copied() {
+                wrapper
+                    .roots
+                    .release(key)
+                    .expect("a validated canonical-map key remains occupied until commit");
+                if released.insert(value) {
+                    wrapper
+                        .roots
+                        .release(value)
+                        .expect("a validated canonical-map value remains occupied until commit");
+                }
+            }
         }
     }
 
