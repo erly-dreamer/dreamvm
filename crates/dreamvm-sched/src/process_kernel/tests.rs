@@ -2025,6 +2025,31 @@ fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
             "closing authority does not grant an idle live read"
         );
     });
+    assert!(
+        kernel
+            .residents
+            .process_heap_observation(&pid)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        kernel
+            .residents
+            .with_resident(&pid, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        kernel
+            .residents
+            .resident_pid_if_alive(&pid, false)
+            .unwrap()
+            .is_none()
+    );
+    kernel.with_resident_ops(|residents| {
+        assert!(residents.process_summary(&pid).is_none());
+        assert!(!residents.is_alive(&pid));
+    });
     assert_eq!(kernel.pending_owner_exit_retry_deadline(), Some(retry_due));
     let prepared = match kernel.drive_due_pending_owner_exit(retry_due) {
         Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,

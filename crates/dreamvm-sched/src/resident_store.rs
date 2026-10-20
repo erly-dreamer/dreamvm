@@ -5726,7 +5726,7 @@ impl ResidentStore {
         pid: &Pid,
         observe_pending_fatal_exit: bool,
     ) -> Result<Option<&Pid>, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
+        let Some(address) = self.live_observation_address(pid)? else {
             return Ok(None);
         };
         let process = &self.arena[address.slot.index()]
@@ -5760,7 +5760,7 @@ impl ResidentStore {
         pid: &Pid,
         read: impl FnOnce(&Process) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
+        let Some(address) = self.live_observation_address(pid)? else {
             #[cfg(feature = "test-observability")]
             self.resident_observation.record_read(false);
             return Ok(None);
@@ -6366,7 +6366,7 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<Option<dreamvm_process::ProcessHeapObservation>, ResidentSeatError> {
-        let Some(address) = self.observe(pid)? else {
+        let Some(address) = self.live_observation_address(pid)? else {
             return Ok(None);
         };
         Ok(Some(self.resident_body(address).heap_observation()))
