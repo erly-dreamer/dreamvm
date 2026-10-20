@@ -20,6 +20,7 @@ struct Probe {
     refusal_armed: bool,
     initial_budget: Option<i32>,
     charged_steps: Vec<u32>,
+    sort_traps: Vec<(u32, usize)>,
     reader_calls: usize,
     option_refusal_pending: bool,
     option_refusals: usize,
@@ -142,9 +143,24 @@ pub(super) fn resume_observing_encode(
     });
     let refused_before = yielding_plan_refusal::snapshot().1;
     let option_refusals_before = PROBE.with(|probe| probe.borrow().option_refusals);
+    let comparisons_before = dreamvm_term::storage_access_observation::snapshot().order_comparisons;
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
     let terminal = context.into_terminal();
+    if let Ok(YieldingBifStep::Yielded { reductions }) = &step {
+        if *reductions != 0
+            && dreamvm_term::storage_access_observation::snapshot().order_comparisons
+                > comparisons_before
+        {
+            assert!(destination.heap_scope.is_encode_fenced());
+            assert!(matches!(terminal, YieldingResumeTerminal::Active));
+            PROBE.with(|probe| {
+                let mut probe = probe.borrow_mut();
+                let host_yields = probe.zero_charge_slices;
+                probe.sort_traps.push((*reductions, host_yields));
+            });
+        }
+    }
     if let Ok(YieldingBifStep::Yielded { reductions } | YieldingBifStep::Complete { reductions }) =
         &step
     {
@@ -374,6 +390,80 @@ fn real_encode_options_keep_first_tiny_budget_through_refusal_and_host_refill() 
                 Some(&7),
                 "first work trap exhausts only original allowance"
             );
+            assert!(probe.fenced_slices > 2);
+        });
+    });
+}
+
+#[test]
+fn real_deterministic_map_sort_keeps_tiny_budget_across_host_refills() {
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+    with_named_fixture("fenced_etf_encode", |scheduler, module| {
+        scheduler.test_surrender_slot_per_yielded_slice(true);
+        // Size-first traversal fits the original 256 work units. Its frame
+        // walk still crosses host yields before deterministic sorting spends
+        // the remaining allowance, so the first semantic trap is in sorting.
+        let pairs: Vec<_> = (256..320)
+            .map(|key| {
+                (
+                    Term::Tuple(vec![Term::Integer(key)]),
+                    Term::SmallInteger(42),
+                )
+            })
+            .collect();
+        let expected = erly_etf::encode_with_prefix(&Term::Map(pairs.clone()));
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode").unwrap(),
+                &[
+                    Term::Map(pairs.into_iter().rev().collect()),
+                    Term::List {
+                        elements: vec![Term::Atom(Atom::known("deterministic"))],
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+            )
+            .unwrap();
+        let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+        PROBE.with(|probe| {
+            let mut probe = probe.borrow_mut();
+            probe.pid = Some(pid.clone());
+            probe.initial_budget = Some(8);
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "map sort absolute deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
+                    if exited == pid =>
+                {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        Term::Binary(expected)
+                    );
+                    break;
+                }
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("deterministic map sort: {error:?}")
+                }
+                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
+                    panic!("deterministic map sort stopped VM")
+                }
+                _ => {}
+            }
+        }
+        PROBE.with(|probe| {
+            let probe = probe.borrow();
+            assert_eq!(probe.resume_fcalls[0], 8);
+            assert!(probe.resume_fcalls[1..].contains(&4000));
+            assert_eq!(probe.charged_steps.first(), Some(&8));
+            let &(reductions, host_yields) = probe
+                .sort_traps
+                .first()
+                .expect("the real comparator runs before the first paid sort trap");
+            assert_eq!(reductions, 8, "host refills retain the original allowance");
+            assert!(host_yields >= 2, "map collection crosses real host refills");
             assert!(probe.fenced_slices > 2);
         });
     });
