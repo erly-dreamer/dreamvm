@@ -325,6 +325,14 @@ impl ResidentTraceRetirement {
                 self.attempt = Some((attempt, rollback));
             }
             ResidentCodeMutationRetirement::TraceCleanup(other) => {
+                if let Some(body) = other.yielding_continuation {
+                    assert!(
+                        self.yielding_continuation.is_none(),
+                        "one yielding body retires after its lease"
+                    );
+                    self.yielding_continuation = Some(body);
+                }
+
                 if let Some(messages) = other.deferred_monitor_messages {
                     assert!(
                         self.deferred_monitor_messages.is_none(),
@@ -756,17 +764,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         visit: impl FnOnce(&mut dreamvm_process::DeferredMonitorFlushRetirement) -> R,
     ) -> R {
-        let Some(ResidentCodeMutationRetirement::TraceCleanup(cleanup)) =
+        if let Some(ResidentCodeMutationRetirement::TraceCleanup(cleanup)) =
             self.gates.resident_code_mutation_retirement_mut().as_mut()
-        else {
-            panic!("monitor cancellation retains its original cleanup carrier")
-        };
-        visit(
-            cleanup
-                .deferred_monitor_messages
-                .as_mut()
-                .expect("monitor cancellation preadmits its original retirement seats"),
-        )
+            && let Some(retirement) = cleanup.deferred_monitor_messages.as_mut()
+        {
+            return visit(retirement);
+        }
+        // A flush with no converted sources needs no cleanup holder. The
+        // process terminal checks capacity before any source withdrawal, so
+        // this empty local cannot acquire an owner that needs postlease Drop.
+        visit(&mut dreamvm_process::DeferredMonitorFlushRetirement::default())
     }
 
     pub(crate) fn withdraw_selected_meta_callback(&mut self) {

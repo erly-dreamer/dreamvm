@@ -4087,6 +4087,14 @@ pub struct DeferredMonitorFlushRetirement {
     retired: Vec<(DeferredMessageEntry, Box<Signal>)>,
 }
 
+impl Default for DeferredMonitorFlushRetirement {
+    fn default() -> Self {
+        Self {
+            retired: Vec::new(),
+        }
+    }
+}
+
 impl DeferredMonitorFlushRetirement {
     #[doc(hidden)]
     pub fn has_reserved_capacity(&self) -> bool {

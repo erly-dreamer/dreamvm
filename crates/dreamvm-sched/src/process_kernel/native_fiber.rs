@@ -3670,6 +3670,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         SelectedNativeFiberPrepublication::Continue
     }
 
+    /// Preadmit the complete cancellation cohort before any terminal effect.
+    /// The original interpreter cleanup holder owns source retirement already
+    /// when the inbox terminal starts withdrawing builders and tokens.
+    pub(crate) fn prepare_running_deferred_monitor_flush(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        references: &[DreamRef],
+    ) -> Result<dreamvm_process::PreparedDeferredMonitorFlush, ()> {
+        let (prepared, retirement) = self
+            .process_mut()
+            .prepare_deferred_monitor_flushes(references)?;
+        task.interp
+            .retain_deferred_monitor_flush_retirement(retirement);
+        Ok(prepared)
+    }
+
+    pub(crate) fn commit_running_deferred_monitor_flush(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        prepared: dreamvm_process::PreparedDeferredMonitorFlush,
+    ) {
+        task.interp
+            .with_deferred_monitor_flush_retirement(|retirement| {
+                self.process_mut()
+                    .commit_deferred_monitor_flush(prepared, retirement);
+            });
+    }
+
     pub(crate) fn cleanup_selected_fiber_gen_call_monitor(
         &mut self,
         reply_ref: &DreamRef,
@@ -3679,7 +3707,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentFiberMonitorAdmission;
 
         let observer = self.process().pid.clone();
-        match monitor {
+        let incident = (|| match monitor {
             PendingResidentFiberMonitorAdmission::Resident => {
                 server.with_monitor_pid(|target| {
                     let _ = ResidentCallbackContext::commit_selected_process_demonitor(
@@ -3687,7 +3715,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &observer,
                         Some(target),
                         reply_ref,
-                        true,
                     );
                 });
                 None
@@ -3734,7 +3761,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
-        }
+        })();
+        // Deferred sources have already moved into the original postlease
+        // carrier. Published words and resident signals retain their original
+        // allocation-free flush authority.
+        self.process_mut()
+            .inbox
+            .remove_delivered_monitor_down(reply_ref);
+        self.process_mut().inbox.flush_down_signal(reply_ref);
+        incident
     }
 
     /// Advance one selected BEAM-fiber receive under this exact run lease.
@@ -3830,6 +3865,63 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             // Like BEAM receive after 0, inspect all queued candidates
                             // before allowing the unchanged deadline to win.
                             if deadline_abs.is_some_and(|deadline| now_ms >= deadline) {
+                                let cleanup_refs = match &purpose {
+                                    PendingResidentFiberReceivePurpose::Message => &[][..],
+                                    PendingResidentFiberReceivePurpose::GenCall {
+                                        reply_ref,
+                                        ..
+                                    }
+                                    | PendingResidentFiberReceivePurpose::GenCallReady {
+                                        reply_ref,
+                                        ..
+                                    } => {
+                                        if refs.as_slice() != std::slice::from_ref(reply_ref) {
+                                            self.complete_receive_removal_service();
+                                            return SelectedFiberReceiveDrive::Fatal {
+                                                incident: None,
+                                            };
+                                        }
+                                        refs.as_slice()
+                                    }
+                                    PendingResidentFiberReceivePurpose::MultiCall {
+                                        monitors,
+                                        ..
+                                    }
+                                    | PendingResidentFiberReceivePurpose::MultiCallReady {
+                                        monitors,
+                                        ..
+                                    } => {
+                                        if monitors.len() != refs.len()
+                                            || !monitors.iter().zip(&refs).all(
+                                                |(monitor, reference)| {
+                                                    &monitor.reply_ref == reference
+                                                },
+                                            )
+                                        {
+                                            self.complete_receive_removal_service();
+                                            return SelectedFiberReceiveDrive::Fatal {
+                                                incident: None,
+                                            };
+                                        }
+                                        refs.as_slice()
+                                    }
+                                };
+                                let flush = match self
+                                    .prepare_running_deferred_monitor_flush(task, cleanup_refs)
+                                {
+                                    Ok(flush) => flush,
+                                    Err(()) => {
+                                        task.pending_fiber_receive =
+                                            Some(PendingResidentFiberReceive::Waiting {
+                                                refs,
+                                                select_any,
+                                                deadline_abs,
+                                                purpose,
+                                            });
+                                        return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                                    }
+                                };
+                                self.commit_running_deferred_monitor_flush(task, flush);
                                 let timer = self.process_mut().take_fiber_wake_timer();
                                 if let Some(timer) = timer {
                                     self.with_resident_ops(heap_scope, |residents| {
@@ -4194,6 +4286,67 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
 
+        // Freeze the complete original cancellation before trace publication,
+        // receive removal, timer changes, or relationship teardown. One reply
+        // completes one target; a timeout above admits the entire remaining
+        // MultiCall reference cohort in a single inbox rewrite.
+        let cleanup_refs = match &purpose {
+            PendingResidentFiberReceivePurpose::Message => None,
+            PendingResidentFiberReceivePurpose::GenCallReady { reply_ref, .. } => {
+                if refs.as_slice() != std::slice::from_ref(reply_ref) {
+                    self.complete_receive_removal_service();
+                    return SelectedFiberReceiveDrive::Fatal { incident: None };
+                }
+                Some(std::slice::from_ref(reply_ref))
+            }
+            PendingResidentFiberReceivePurpose::MultiCallReady {
+                monitors,
+                watched_index: prepared_index,
+                ..
+            } => {
+                if *prepared_index != watched_index
+                    || watched_index >= monitors.len()
+                    || watched_index >= refs.len()
+                    || refs[watched_index] != monitors[watched_index].reply_ref
+                {
+                    self.complete_receive_removal_service();
+                    return SelectedFiberReceiveDrive::Fatal { incident: None };
+                }
+                Some(std::slice::from_ref(&monitors[watched_index].reply_ref))
+            }
+            PendingResidentFiberReceivePurpose::GenCall { .. }
+            | PendingResidentFiberReceivePurpose::MultiCall { .. } => {
+                unreachable!("payload selection precedes cancellation admission")
+            }
+        };
+        let flush = if let Some(cleanup_refs) = cleanup_refs {
+            let prepared = self.with_resident_ops(heap_scope, |residents| {
+                residents.prepare_exact_current_fiber_receive_monitor_flush(&removal, cleanup_refs)
+            });
+            match prepared {
+                Ok((prepared, retirement)) => {
+                    task.interp
+                        .retain_deferred_monitor_flush_retirement(retirement);
+                    Some(prepared)
+                }
+                Err(()) => {
+                    task.pending_fiber_receive = Some(PendingResidentFiberReceive::Prepared {
+                        refs,
+                        select_any,
+                        deadline_abs,
+                        removal,
+                        message,
+                        trace,
+                        watched_index,
+                        kind,
+                        purpose,
+                    });
+                    return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                }
+            }
+        } else {
+            None
+        };
         let mut publication_incident = None;
         if let Some(trace) = trace {
             let (tracer, recipe) = trace.into_parts();
@@ -4248,9 +4401,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
-        let timer = self.with_resident_ops(heap_scope, |residents| {
-            residents.commit_exact_current_fiber_receive_removal(removal)
-        });
+        let timer = match flush {
+            Some(flush) => task
+                .interp
+                .with_deferred_monitor_flush_retirement(|retirement| {
+                    self.with_resident_ops(heap_scope, |residents| {
+                        residents.commit_exact_current_fiber_receive_monitor_flush(
+                            removal, flush, retirement,
+                        )
+                    })
+                }),
+            None => self.with_resident_ops(heap_scope, |residents| {
+                residents.commit_exact_current_fiber_receive_removal(removal)
+            }),
+        };
         if let Some(timer) = timer {
             self.context.cancel_receive_timer_ref(&timer);
         }
@@ -5377,11 +5541,31 @@ impl ProcessKernel {
                 None => None,
             };
         }
+        let mut flush_retirement = None;
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             pending_selected_timer_delivery: None,
+        };
+        let prepared_flush = if flush {
+            match context.prepare_selected_process_demonitor_flush(observer, &reply_ref) {
+                Ok(Some((prepared, retirement))) => {
+                    flush_retirement = Some(retirement);
+                    Some(prepared)
+                }
+                Ok(None) => None,
+                Err(()) => {
+                    #[allow(
+                        clippy::drop_non_drop,
+                        reason = "restore kernel loans before retrying the original cleanup"
+                    )]
+                    drop(context);
+                    return retry(self, server, reply_ref, continuation, progressed);
+                }
+            }
+        } else {
+            None
         };
         if let Some(delivery) = delivery
             && let Err(incident) =
@@ -5396,18 +5580,35 @@ impl ProcessKernel {
             self.terminate_process(observer, ExitReason::SystemLimit);
             return None;
         }
-        let _ = ResidentCallbackContext::commit_selected_process_demonitor(
-            &mut context,
-            observer,
-            co_resident.then_some(&server),
-            &reply_ref,
-            flush,
-        );
+        if let Some(prepared) = prepared_flush {
+            let _ = context.commit_prepared_selected_process_demonitor(
+                observer,
+                co_resident.then_some(&server),
+                &reply_ref,
+                prepared,
+                flush_retirement
+                    .as_mut()
+                    .expect("the original outer carrier is preadmitted"),
+            );
+        } else {
+            let _ = context.commit_selected_process_demonitor(
+                observer,
+                co_resident.then_some(&server),
+                &reply_ref,
+            );
+        }
         #[allow(
             clippy::drop_non_drop,
             reason = "release the callback kernel loans before settling the retained cleanup continuation"
         )]
         drop(context);
+        if let Some(retirement) = flush_retirement
+            && let Err(incident) = retirement.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            self.terminate_process(observer, ExitReason::SystemLimit);
+            return None;
+        }
         match continuation {
             NativeCallCleanupContinuation::Single(resume) => {
                 let _ = self.with_resident_mut(observer, |process| process.take_fiber_wake_timer());
