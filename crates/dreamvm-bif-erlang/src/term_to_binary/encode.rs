@@ -218,13 +218,17 @@ pub(super) fn advance(
                         let trailing = if bit_len.is_multiple_of(8) {
                             None
                         } else {
-                            Some(required(project(reader.etf_encode_binary_chunk(
-                                &source, bit_len - bit_len % 8,
-                            ))?)?)
+                            Some(required(project(
+                                reader.etf_encode_binary_chunk(&source, bit_len - bit_len % 8),
+                            )?)?)
                         };
-                        let prefix = range.checked_driver_byte_subrange(
-                            0, usize::try_from(bit_len / 8).map_err(|_| YieldingResumeFailure::Projection)?,
-                        ).map_err(|_| YieldingResumeFailure::Projection)?;
+                        let prefix = range
+                            .checked_driver_byte_subrange(
+                                0,
+                                usize::try_from(bit_len / 8)
+                                    .map_err(|_| YieldingResumeFailure::Projection)?,
+                            )
+                            .map_err(|_| YieldingResumeFailure::Projection)?;
                         let result = SelectedEtfContinuation::encode_event_result(
                             stream.push_iovec_binary_range(&prefix, trailing),
                         );
