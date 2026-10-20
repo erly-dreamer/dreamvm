@@ -750,6 +750,16 @@ impl SelectedNativeContinuation for Continuation {
             })
             .flatten()
     }
+    fn materialize_retained_for_frame_observer(
+        &self,
+        process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> bool {
+        let packet = self.binding.binding.artifact.as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+            .expect("integer continuation retains its original packet");
+        process.materialize_retained_native_caller(&self.request, packet, heap)
+    }
     fn materialize_for_frame_observer(
         &self,
         process: &mut dreamvm_interp::ProcessImpl<dreamvm_sched::LatencyPolicy>,
@@ -814,6 +824,10 @@ impl SelectedNativeContinuation for Continuation {
                 );
             };
             scope.with_native_local_call_entry(request, |mut loan, quiet_poll| {
+                if loan.take_external_materialization_request() {
+                    materialize_frozen_integer_bank(binding, &mut loan)?;
+                    return Ok(NativeExit::Bytecode);
+                }
                 let mut private_resume = false;
                 loop {
                     let result = execute(

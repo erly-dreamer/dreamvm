@@ -7042,7 +7042,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for slot in &mut self.y_stack[..y_extent] {
             visit(InterpreterExecutionRootRole::YStack, slot);
         }
-        self.visit_frozen_native_banks_mut(|bank, parents| {
+        let mut visit_bank = |bank: &'roots mut NativeIntegerBank, parents: usize| {
             for (index, slot) in bank.x.iter_mut().enumerate() {
                 if bank.live_x & (1 << index) != 0 {
                     visit(InterpreterExecutionRootRole::NativeIntegerX, slot);
@@ -7059,7 +7059,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     &mut parent.y0,
                 );
             }
-        });
+        };
+        if let Some(bank) = self.native_local_call.bank.as_mut()
+            && bank.frozen
+        {
+            let parents = self.native_local_call.active.as_ref()
+                .expect("frozen active bank has original state").parents;
+            visit_bank(bank, parents);
+        }
+        if let Some(attachment) = self.native_local_call.pending_external.as_mut()
+            && let Some((bank, parents)) = attachment.frozen_bank_mut()
+        {
+            visit_bank(bank, parents);
+        }
+        for frame in &mut self.call_stack {
+            if let Some(attachment) = frame.native_caller.as_mut()
+                && let Some((bank, parents)) = attachment.frozen_bank_mut()
+            {
+                visit_bank(bank, parents);
+            }
+        }
         for (key, value) in &mut self.pdict {
             visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
             visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
@@ -9585,6 +9604,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
+        if self.retained_external_caller_requires_materialization() {
+            let request = self.reopen_retained_external_caller(None);
+            return Err(InterpError::NativeLocalCallEntryRequested(request));
+        }
         if self
             .process
             .gates
@@ -9767,6 +9790,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.restore_module_activation_retry_x0();
 
         if self.process.has_resident_exception() {
+            if self.process.has_retained_native_callers() {
+                self.save_dispatch_module();
+                return Err(InterpError::ResidentExceptionReady);
+            }
             self.process.terminate_on_resume = false;
             self.process.resume_via_sentinel_return = false;
             self.process.cancel_direct_process_bif_tail_return();
@@ -19478,6 +19505,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
         prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
+        if self.retained_external_caller_requires_materialization() {
+            let paid = P::CostModel::cost(&module.module().instructions[self.process.ip]);
+            let request = self.reopen_retained_external_caller(Some(paid));
+            return Err(InterpError::NativeLocalCallEntryRequested(request));
+        }
         #[cfg(feature = "test-observability")]
         let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]

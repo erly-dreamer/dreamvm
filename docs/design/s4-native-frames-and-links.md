@@ -334,6 +334,15 @@ autoload and other call targets still use the original interpreter dispatch;
 the first cut materializes before a fallback target's first effect unless its
 actual completion, trap and return paths also consume the retained caller.
 
+Qualification reuses the activated caller's existing immutable BIF-table
+miss fact and positive remote-target cache under the current code epoch. Only
+warmed nonintercept user-module sites retain their caller. Cold sites, cache
+misses, changed epochs and intercepted modules materialize through the original
+path. The Dispatcher requalifies the original source, owner, epoch, positive
+target and trace/prebody gates before the call funnel can perform an effect.
+A refusal reopens the original bank and move-only Task control solely to
+materialize the unchanged source, preserving its already paid debit.
+
 The existing `NativeExternalCallerAttachment` is the move-only handoff. On a
 qualified non-tail external site, preadmit the ordinary return frame,
 attachment and bank storage before changing the native bank. Reuse
@@ -363,7 +372,17 @@ holds only term words, scalar coordinates, the original dispatch owner and
 the attached return custody. No `CodeBindingLease` enters `dreamvm-interp`.
 Fresh bank capacity and the return frame's place in the stack are admitted
 before the existing caller bank moves; failure leaves the caller and its
-control intact. Every bank normalizes dead X to nil and inactive Y to
+control intact. The original native control records the exact missing
+Y and return-frame storage reserved for retained attachments. Ordinary stack
+growth preserves that slack before its existing infallible mutation; explicit
+fallible stack reservations include it as well. Pop, truncation, return and
+one-way materialization release the corresponding reservation. These storage
+counters do not add logical BEAM stack words: the sealed source already
+accounts for the retained Y and continuation words. Frame observers append
+through the original verified publisher into this admitted storage, rotate the
+published extent below the live callee, and repair the actual catch, return,
+saved-X and nested-native base indexes before any canonical walker proceeds.
+ Every bank normalizes dead X to nil and inactive Y to
 NonValue before becoming a GC-visible attachment. The call's sealed
 continuation roles, not its pre-call live-X mask or every physical cell,
 select suspended caller roots. Return moves X0 from the callee's canonical

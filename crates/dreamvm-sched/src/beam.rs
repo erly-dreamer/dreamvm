@@ -5439,6 +5439,16 @@ impl Scheduler {
             .unwrap_or(false)
     }
 
+    /// Inspect actual pending and frame-attached native banks without a view.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_retained_native_integer_banks(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<(usize, usize, usize, Option<dreamvm_term::ExecutionWord>)> {
+        self.kernel.with_beam_task(pid, |task| task.interp.test_retained_native_integer_banks())
+    }
+
     /// Exercise the installed trace/code barrier before native reentry.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

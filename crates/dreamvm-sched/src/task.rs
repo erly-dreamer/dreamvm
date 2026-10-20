@@ -9716,3 +9716,30 @@ impl PendingResidentMailboxAwaitStartFlight {
         })
     }
 }
+
+#[cfg(feature = "beam")]
+impl Task<crate::LatencyPolicy> {
+    pub(crate) fn materialize_native_frames(
+        &mut self,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) {
+        if let Some(continuation) = self.pending_native_execution.as_ref() {
+            continuation.materialize_for_frame_observer(&mut self.interp, heap);
+        }
+        for control in &self.parked_native_callers {
+            control.materialize_retained_for_frame_observer(&mut self.interp, heap);
+        }
+    }
+
+    pub(crate) fn take_retired_native_caller(
+        &mut self,
+    ) -> Option<Box<dyn crate::SelectedNativeContinuation>> {
+        for index in 0..self.parked_native_callers.len() {
+            if let Some(retired) = self.parked_native_callers[index].take_retired() {
+                self.parked_native_callers.remove(index);
+                return Some(retired);
+            }
+        }
+        None
+    }
+}

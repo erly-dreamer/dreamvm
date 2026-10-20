@@ -3847,8 +3847,22 @@ undef and registry-free resolution preserve their existing paths.
 
 ## External generated caller attachment
 
-Before-instruction external publication parks only original native scalar
-control and its exact source/debit. Ordinary successful user-module dispatch
+Cold external publication parks original native scalar control and its exact
+source/debit. Warmed nonintercept non-tail user-module sites can instead move
+the sealed bank into that same attachment, using the activated module's
+existing BIF misses and positive current-epoch remote target. The Dispatcher
+requalifies those original facts and observation gates before effects. A miss
+reopens the original bank solely for materialization at its unchanged source.
+The root visitor and count plan include active, pending and frame-attached
+banks by their sealed masks and actual active parent prefix. Missing physical
+Y and return-frame storage remains reserved through ordinary stack growth.
+Normal return installs actual X0 in the original bank and resumes its original
+control without collecting native parents from canonical frames. Canonical
+frame observers publish retained extents once and repair interleaved stack
+indexes before reading them.
+
+Published cold callers retain scalar control and its exact source/debit.
+Ordinary successful user-module dispatch
 moves the pending attachment onto its actual normal ReturnFrame, or retires it
 for a tail transition. Paid instruction consumption preserves pending control
 while consuming its original debit once. Autoload can retain the same pending
@@ -3856,8 +3870,9 @@ source; a changed source/owner or exception materialization retires it.
 
 The normal Return consumer restores its original owner/Y/stack state before
 issuing reentry. No pre-call X bank is retained. X0 comes from the actual callee,
-X1 is clobbered, and all ancestor terms remain in the ordinary root inventory.
-Frame drop retires the backend control immediately during unwind. These
+X1 is clobbered, and published ancestors remain in the ordinary root inventory.
+Frame drop marks the backend control for retirement outside the heap lender.
+These
 attachments move with the existing complete stopped interpreter owner.
 
 Fresh selected integer entry checks its actual X argument prefix through the

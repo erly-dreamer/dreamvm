@@ -2138,6 +2138,8 @@ impl ProcessKernel {
                 };
             }
         };
+        self.retire_marked_native_callers(pid)
+            .map_err(SelectedIntrospectTargetBuildFailure::Contained)?;
         let settled = completion
             .map(|completion| {
                 self.with_resident_owner(|owner| {
@@ -2333,9 +2335,8 @@ impl ProcessKernel {
                     task.interp
                         .seed_activated_dispatch_module(&task.module);
                     if crate::process_kernel::introspect::selected_introspect_requires_canonical_frames(&parsed)
-                        && let Some(continuation) = task.pending_native_execution.as_ref()
                     {
-                        continuation.materialize_for_frame_observer(&mut task.interp, &mut heap_scope);
+                        task.materialize_native_frames(&mut heap_scope);
                     }
                     let mut execution = match task
                         .interp
