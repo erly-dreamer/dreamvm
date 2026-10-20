@@ -278,6 +278,10 @@ impl<'a> ResidentOps<'a> {
     /// Reserve one original inbox terminal for the selected fiber receive and
     /// every deferred notification canceled by its complete reference cohort.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "refusal keeps the original receive and notification owners intact"
+    )]
     pub fn prepare_exact_current_fiber_receive_monitor_flush(
         &mut self,
         receive: &PreparedResidentFiberReceiveRemoval,
@@ -328,6 +332,10 @@ impl<'a> ResidentOps<'a> {
 
     /// Reserve the original selected await and all matching converted sources.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "refusal keeps the original receive and notification owners intact"
+    )]
     pub fn prepare_exact_current_mailbox_await_monitor_flush(
         &mut self,
         generation: core::num::NonZeroU64,

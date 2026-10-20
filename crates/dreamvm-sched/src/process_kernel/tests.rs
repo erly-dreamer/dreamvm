@@ -9824,7 +9824,6 @@ fn deferred_dead_monitor_has_no_down_until_commit() {
     );
 }
 
-#[cfg(not(feature = "beam"))]
 fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<OwnedTerm> {
     let key = LocalPidKey::validated(kernel.state.identity_domain(), pid).unwrap();
     for attempt in 0..64 {
@@ -12102,5 +12101,190 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                     .contains_key(&reference)
             );
         })
+        .unwrap();
+}
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
+fn ordinary_and_absent_origin_demonitor_flush_run_the_original_actor_and_erts_loop() {
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            use erly_etf::Term;
+            fn activate(
+                scheduler: &mut crate::Scheduler,
+                name: &str,
+            ) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+                let beam =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let module =
+                    dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                        .unwrap();
+                scheduler
+                    .activate_portable_module(Arc::new(module))
+                    .unwrap()
+            }
+            fn reply(scheduler: &mut crate::Scheduler, observer: &DreamPid) -> Term {
+                for _ in 0..128 {
+                    scheduler.kernel.drain_native_process_signals(observer);
+                    if let Some(message) =
+                        take_native_fixture_message(&mut scheduler.kernel, observer)
+                    {
+                        return dreamvm_etf::owned_to_etf(message).unwrap();
+                    }
+                    match scheduler.run_one() {
+                        crate::RunResult::Exception(pid, failure) => panic!("{pid:?}: {failure:?}"),
+                        crate::RunResult::Exited(pid, reason, _) => {
+                            panic!("unexpected {pid:?} exit: {reason:?}")
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("the original actor must publish its bounded reply");
+            }
+            for active in [false, true] {
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+                for dependency in ["otp/erlang", "otp/erts_internal"] {
+                    activate(&mut scheduler, dependency);
+                }
+                let module = activate(&mut scheduler, "selected_mesh_monitor");
+                let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+                let target = scheduler.kernel.spawn_resident(SpawnOpts::default());
+                let function = scheduler.atom_table().intern("run").unwrap();
+                let entry = scheduler
+                    .prepare_selected_direct_entry(function, &[Term::Pid(observer.to_erly())])
+                    .unwrap();
+                let actor = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+                assert_eq!(
+                    reply(&mut scheduler, &observer),
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("ready")),
+                        Term::Pid(actor.to_erly())
+                    ])
+                );
+                let reference = scheduler.kernel.state.mint_ref();
+                if active {
+                    assert!(
+                        scheduler
+                            .kernel
+                            .with_resident_owner(|owner| {
+                                owner.monitor(&actor, &target, reference.clone(), None)
+                            })
+                            .is_some()
+                    );
+                }
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let cancel = builder.atom(erly_symbols::Atom::known("cancel"))?;
+                    let reference = builder.reference(reference.clone())?;
+                    let flush = builder.atom(erly_symbols::Atom::known("true"))?;
+                    let command = builder.tuple(&[cancel, reference, flush])?;
+                    builder.select_result(command)
+                })
+                .unwrap();
+                let (command, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                    scheduler.kernel.state.term_domain_lease(),
+                    plan,
+                    |atom: erly_symbols::Atom| scheduler.kernel.atom_table.intern(atom.as_str()),
+                )
+                .unwrap();
+                assert!(!incident);
+                assert!(scheduler.kernel.test_deliver_owned_message(&actor, command));
+                scheduler.kernel.drain_native_process_signals(&actor);
+                // Retain an original DOWN after the already admitted command.
+                // This constructed protocol input exercises the real actor's BIF,
+                // relationship selection, and loaded OTP flush continuation.
+                let route = scheduler
+                    .kernel
+                    .state
+                    .prepare_resident_delivery_route(&actor)
+                    .unwrap()
+                    .unwrap();
+                let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+                    reference.clone(),
+                    MonitorObject::Pid(target.clone()),
+                    dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_atom(
+                        erly_symbols::Atom::known("normal"),
+                    )])
+                    .unwrap(),
+                )
+                .unwrap();
+                let delivery = route
+                    .prepare_signal_recipe_recover(recipe)
+                    .unwrap_or_else(|_| panic!("original DOWN admission"));
+                scheduler.kernel.with_resident_owner(|owner| {
+                    assert!(
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                            .unwrap()
+                    );
+                });
+                scheduler
+                    .kernel
+                    .with_resident_mut(&actor, |process| {
+                        let owner = process
+                            .take_arrival_owner_claim()
+                            .expect("the original signal ingress is retained");
+                        let mut drain =
+                            dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                        let front = drain
+                            .claim_front()
+                            .expect("the original DOWN is at ingress front");
+                        process
+                            .admit_fenced_staged_signal_fold(front)
+                            .unwrap_or_else(|_| panic!("owned fold admission"));
+                        let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
+                            process.admit_next_resident_signal_fold(true)
+                        else {
+                            panic!("the ordered fold keeps its original coordinate");
+                        };
+                        process
+                            .defer_resident_signal_fold_message(
+                                request,
+                                false,
+                                Some(reference.clone()),
+                            )
+                            .unwrap();
+                        assert!(process.has_deferred_monitor_down(&reference));
+                    })
+                    .unwrap();
+                assert_eq!(
+                    reply(&mut scheduler, &observer),
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("cancelled")),
+                        Term::Pid(actor.to_erly()),
+                        Term::Reference(reference.to_erly()),
+                        Term::Atom(erly_symbols::Atom::known(if active {
+                            "true"
+                        } else {
+                            "false"
+                        })),
+                    ])
+                );
+                assert_eq!(
+                    scheduler.kernel.with_resident(&actor, |process| {
+                        !process.has_deferred_monitor_down(&reference)
+                            && !process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.monitors_out.contains_key(&reference))
+                    }),
+                    Some(true)
+                );
+                assert!(scheduler.kernel.test_deliver_owned_message(
+                    &actor,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("take_down"))
+                ));
+                assert_eq!(
+                    reply(&mut scheduler, &observer),
+                    Term::Tuple(vec![
+                        Term::Atom(erly_symbols::Atom::known("taken")),
+                        Term::Pid(actor.to_erly()),
+                        Term::Atom(erly_symbols::Atom::known("none")),
+                    ])
+                );
+            }
+        })
+        .unwrap()
+        .join()
         .unwrap();
 }

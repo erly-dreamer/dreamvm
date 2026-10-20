@@ -4083,16 +4083,9 @@ pub struct PreparedDeferredMonitorFlush {
 /// Any resident words inside these sources are inert and are never projected.
 #[doc(hidden)]
 #[must_use = "removed deferred messages retire after restoring heap custody"]
+#[derive(Default)]
 pub struct DeferredMonitorFlushRetirement {
     retired: Vec<(DeferredMessageEntry, Box<Signal>)>,
-}
-
-impl Default for DeferredMonitorFlushRetirement {
-    fn default() -> Self {
-        Self {
-            retired: Vec::new(),
-        }
-    }
 }
 
 impl DeferredMonitorFlushRetirement {
@@ -10347,9 +10340,15 @@ impl Process {
     /// Read the original DOWN purpose while its payload remains deferred.
     #[doc(hidden)]
     pub fn has_deferred_monitor_down(&self, reference: &DreamRef) -> bool {
-        let builders = self.rare_opt().map(|rare| &rare.deferred_message_builders);
+        let Some(builders) = self
+            .rare_opt()
+            .map(|rare| &rare.deferred_message_builders)
+            .filter(|builders| !builders.is_empty())
+        else {
+            return false;
+        };
         self.inbox.has_deferred_message_matching(|id| {
-            matches!(builders.and_then(|builders| builders.get(&id))
+            matches!(builders.get(&id)
                 .and_then(|entry| entry.monitor_flush.as_ref()),
                 Some(DeferredMonitorMessagePurpose::Down(candidate)) if candidate == reference)
         })
@@ -10357,6 +10356,10 @@ impl Process {
 
     /// Preadmit cancellation before any monitor or mailbox mutation.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "source-free admission refusal preserves the original monitor cohort"
+    )]
     pub fn prepare_deferred_monitor_flush(
         &mut self,
         monitor_ref: &DreamRef,
@@ -10368,6 +10371,10 @@ impl Process {
     /// cohort. Duplicate references select the same first DOWN only once.
     /// The caller keeps this cohort and its relationships stable until commit.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "source-free admission refusal preserves the original monitor cohort"
+    )]
     pub fn prepare_deferred_monitor_flushes(
         &mut self,
         monitor_refs: &[DreamRef],
@@ -10380,6 +10387,17 @@ impl Process {
         monitor_refs: &[DreamRef],
         receive: Option<crate::inbox::DeferredMonitorReceive>,
     ) -> Result<(PreparedDeferredMonitorFlush, DeferredMonitorFlushRetirement), ()> {
+        if receive.is_none()
+            && (monitor_refs.is_empty()
+                || self
+                    .rare_opt()
+                    .is_none_or(|rare| rare.deferred_message_builders.is_empty()))
+        {
+            return Ok((
+                PreparedDeferredMonitorFlush { inbox: None },
+                DeferredMonitorFlushRetirement::default(),
+            ));
+        }
         // Allocate all selection state before reserving the original inbox.
         // One slot per supplied role avoids a second reference authority.
         let mut terminal_selected = Vec::new();
@@ -13974,6 +13992,32 @@ mod migration_tests {
     }
 
     #[test]
+    fn deferred_monitor_flush_empty_builder_or_reference_cohort_keeps_original_owner() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let reference = process.identity_domain.mint_ref([214, 0, 0]).unwrap();
+        let (prepared, retirement) = process.prepare_deferred_monitor_flush(&reference).unwrap();
+        assert!(prepared.inbox.is_none());
+        assert!(!retirement.has_reserved_capacity());
+        assert!(process.rare_opt().is_none());
+        assert!(!process.has_deferred_monitor_down(&reference));
+        retirement.retire().unwrap();
+        defer_test_monitor_signal(process, &reference, false);
+        crate::inbox::refuse_deferred_monitor_flush_match_for_test(1);
+        let (prepared, mut retirement) = process.prepare_deferred_monitor_flushes(&[]).unwrap();
+        assert!(prepared.inbox.is_none());
+        assert!(!retirement.has_reserved_capacity());
+        process.commit_deferred_monitor_flush(prepared, &mut retirement);
+        assert_eq!(process.inbox.message_len(), 1);
+        assert!(process.has_deferred_monitor_down(&reference));
+        assert!(
+            process.prepare_deferred_monitor_flush(&reference).is_err(),
+            "empty preparation never consumes the original matching-source refusal"
+        );
+        assert_eq!(process.inbox.message_len(), 1);
+    }
+
+    #[test]
     fn deferred_monitor_flush_duplicate_refs_withdraw_down_once_and_all_changes() {
         let mut fixture = process_admission();
         let process = fixture.0.process_mut();
@@ -14010,6 +14054,7 @@ mod migration_tests {
         struct Payload {
             loaned: Arc<AtomicBool>,
             drops: Arc<AtomicUsize>,
+            panics: Arc<AtomicUsize>,
             panic: bool,
         }
         impl Drop for Payload {
@@ -14019,7 +14064,10 @@ mod migration_tests {
                     "original resource retires after the actual heap scope"
                 );
                 self.drops.fetch_add(1, Ordering::SeqCst);
-                assert!(!self.panic, "injected original source retirement panic");
+                if self.panic {
+                    self.panics.fetch_add(1, Ordering::SeqCst);
+                    panic!("injected original source retirement panic");
+                }
             }
         }
         impl dreamvm_term::ErasedResource for Payload {
@@ -14035,12 +14083,14 @@ mod migration_tests {
             let (mut admission, lease, _owner, _runtime) = process_admission();
             let loaned = Arc::new(AtomicBool::new(false));
             let drops = Arc::new(AtomicUsize::new(0));
+            let panics = Arc::new(AtomicUsize::new(0));
             let mut references = Vec::new();
             for ordinal in 0..2 {
                 let resource = dreamvm_term::ResourceRef::from_erased(
                     Arc::new(Payload {
                         loaned: Arc::clone(&loaned),
                         drops: Arc::clone(&drops),
+                        panics: Arc::clone(&panics),
                         panic: ordinal == 0,
                     }),
                     "deferred_monitor_cancellation",
@@ -14118,9 +14168,13 @@ mod migration_tests {
                 0,
                 "unwind retains the original outer carrier"
             );
-            assert!(
-                retirement.retire().is_err(),
-                "the first source panic remains explicit"
+            // TERM's selected ContainedResourceRef owns destructor panic
+            // containment. The outer source carrier preserves that result.
+            assert!(retirement.retire().is_ok());
+            assert_eq!(
+                panics.load(Ordering::SeqCst),
+                1,
+                "the real first resource destructor panics once"
             );
             assert_eq!(
                 drops.load(Ordering::SeqCst),

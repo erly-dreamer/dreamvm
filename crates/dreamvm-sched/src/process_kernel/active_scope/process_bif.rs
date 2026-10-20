@@ -2559,11 +2559,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     }
                 }
-                let deferred_monitor_flush = match clock_relationship {
-                    Some(PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
-                        reference,
-                        flush: true,
-                    }) => Some(
+                let deferred_monitor_flush = match (demonitor_flush.is_some(), clock_relationship) {
+                    (
+                        true,
+                        Some(
+                            PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
+                                reference,
+                                ..
+                            }
+                            | PreparedSelectedProcessBifRelationship::Demonitor {
+                                reference: Some(reference),
+                                ..
+                            },
+                        ),
+                    ) => Some(
                         self.prepare_running_deferred_monitor_flush(
                             task,
                             std::slice::from_ref(reference),
