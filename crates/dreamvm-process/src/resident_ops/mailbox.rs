@@ -915,6 +915,14 @@ pub(super) fn commit_prepared_resident_receive_payload_from(
         .current_resident_receive_candidate(prepared.generation)
         .expect("a prepared selected receive candidate remains exact");
     let token = process.inbox.commit_resident_receive_candidate(candidate);
+    commit_prepared_resident_receive_token_from(process, prepared, token);
+}
+
+pub(super) fn commit_prepared_resident_receive_token_from(
+    process: &mut Process,
+    prepared: PreparedResidentReceiveRemoval,
+    token: ResidentInboxMsgToken,
+) {
     process.push_saved_call(crate::SavedCallEvent::Receive);
     let PreparedResidentReceiveRemoval {
         generation: _,

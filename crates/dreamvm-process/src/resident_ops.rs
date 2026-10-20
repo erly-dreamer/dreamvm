@@ -69,7 +69,8 @@ use mailbox::{
     NativeMailboxTakeMode, NativeMailboxTaken, ResidentNativeMailboxCandidate,
     commit_prepared_resident_fiber_receive_removal_from,
     commit_prepared_resident_receive_payload_from, commit_prepared_resident_receive_removal_from,
-    commit_selected_mailbox_await_token, take_native_mailbox_message_owned_from,
+    commit_prepared_resident_receive_token_from, commit_selected_mailbox_await_token,
+    take_native_mailbox_message_owned_from,
 };
 pub use mailbox::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentFiberReceiveRemovalTransfer,

@@ -272,6 +272,54 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Reserve one original inbox terminal for the selected fiber receive and
+    /// every deferred notification canceled by its complete reference cohort.
+    #[doc(hidden)]
+    pub fn prepare_exact_current_fiber_receive_monitor_flush(
+        &mut self,
+        receive: &PreparedResidentFiberReceiveRemoval,
+        references: &[DreamRef],
+    ) -> Result<
+        (
+            crate::PreparedDeferredMonitorFlush,
+            crate::DeferredMonitorFlushRetirement,
+        ),
+        (),
+    > {
+        self.write_current_process(|process| {
+            let process = process.ok_or(())?;
+            let candidate = process
+                .inbox
+                .current_resident_receive_candidate(receive.removal.generation)
+                .map_err(|_| ())?;
+            process.prepare_deferred_monitor_flushes_with_receive(references, Some(candidate))
+        })
+    }
+
+    /// Consume the selected receive and its cancellation from the same inbox
+    /// snapshot. The caller seats the retirement carrier before this terminal.
+    #[doc(hidden)]
+    pub fn commit_exact_current_fiber_receive_monitor_flush(
+        &mut self,
+        receive: PreparedResidentFiberReceiveRemoval,
+        flush: crate::PreparedDeferredMonitorFlush,
+        retirement: &mut crate::DeferredMonitorFlushRetirement,
+    ) -> Option<DreamRef> {
+        self.write_current_process(|process| {
+            let process = process.expect("the exact current resident remains installed");
+            assert_eq!(
+                process.fiber_wake_timer(),
+                receive.fiber_wake_timer.as_ref(),
+                "the fused terminal retains the original fiber timer"
+            );
+            let token = process
+                .commit_deferred_monitor_flush_with_receive(flush, retirement)
+                .expect("the fused cancellation retains its original receive");
+            commit_prepared_resident_receive_token_from(process, receive.removal, token);
+            process.take_fiber_wake_timer()
+        })
+    }
+
     /// Commit the exact selected mailbox-await terminal after its return,
     /// cleanup, and optional receive tracing have been prepared.
     ///
