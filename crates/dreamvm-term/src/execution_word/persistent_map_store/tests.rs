@@ -9188,7 +9188,8 @@ fn selected_module_literal_hash_ignores_unrelated_cohort_maps() {
     let mut workspace = PersistentSemanticWorkspace::default();
     workspace.hash_root(&FixedMapKeyState, &root).unwrap();
     let work = workspace.work();
-    assert_eq!(work.object_visits, 1);
+    // The bounded path validates the root, then hashes it.
+    assert_eq!(work.object_visits, 2);
     assert_eq!(
         work.fragment_schedule_count, 0,
         "a selected empty tuple must not schedule its unrelated sibling maps"
