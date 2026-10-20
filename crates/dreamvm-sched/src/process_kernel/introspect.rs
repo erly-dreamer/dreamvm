@@ -521,6 +521,7 @@ pub(crate) fn selected_process_info_fields(
             "monitored_by" => fields.monitored_by = true,
             "suspending" => fields.suspending = true,
             "last_calls" => fields.last_calls = true,
+            "binary" => fields.binary = true,
             _ => {}
         }
     }
@@ -534,6 +535,7 @@ pub(crate) fn selected_process_info_fields(
 )]
 pub(crate) fn complete_selected_introspect_snapshot(
     snapshot: &mut dreamvm_process::SelectedProcessInfoSnapshot,
+    heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
     parsed: &dreamvm_interp::SelectedIntrospectParsedRequest,
     table: Option<&dreamvm_port::PortTable>,
     state: &ProcessState,
@@ -543,6 +545,12 @@ pub(crate) fn complete_selected_introspect_snapshot(
         dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "priority_messages")
     }) {
         snapshot.priority_messages |= state.has_priority_aliases(&snapshot.pid);
+    }
+    if parsed.keys.iter().any(|key| {
+        matches!(key,
+        dreamvm_interp::SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "binary")
+    }) {
+        snapshot.binary = heap_scope.collect_live_binary_process_info();
     }
     if !parsed.keys.iter().any(|key| {
         matches!(key,
@@ -830,7 +838,20 @@ pub(crate) fn prepare_selected_introspect_plan(
                             }
                             selected_introspect_list(builder, &values)?
                         }
-                        "binary" | "magic_ref" => builder.nil()?,
+                        "binary" => {
+                            let mut values = Vec::new();
+                            values
+                                .try_reserve_exact(process.binary.len())
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                            for &(id, size, refc) in &process.binary {
+                                let id = builder.unsigned_integer(id as u64)?;
+                                let size = builder.unsigned_integer(size as u64)?;
+                                let refc = builder.unsigned_integer(refc as u64)?;
+                                values.push(builder.tuple(&[id, size, refc])?);
+                            }
+                            selected_introspect_list(builder, &values)?
+                        }
+                        "magic_ref" => builder.nil()?,
                         "sequential_trace_token" => match &seq_trace {
                             Some(token) => {
                                 let flags = builder.signed_integer(token.flags)?;

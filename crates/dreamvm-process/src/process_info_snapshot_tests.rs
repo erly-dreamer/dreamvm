@@ -134,6 +134,7 @@ fn requested_snapshot_collections_preserve_order_status_and_live_relationships()
             monitored_by: true,
             suspending: true,
             last_calls: true,
+            binary: true,
         },
     ] {
         let selected = process.selected_process_info_snapshot_fields_at(heap, &observed, fields);

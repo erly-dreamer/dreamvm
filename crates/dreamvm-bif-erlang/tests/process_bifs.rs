@@ -185,6 +185,14 @@ fn process_info_last_calls_returns_false_stub() {
     ]));
 }
 
+#[test]
+fn process_info_binary_returns_empty_list_when_none() {
+    selected_case("info", "binary").expect_value(erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(erly_symbols::Atom::known("binary")),
+        erly_etf::Term::Nil,
+    ]));
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:flush_monitor_messages/3  (task #124)
 // ---------------------------------------------------------------------------

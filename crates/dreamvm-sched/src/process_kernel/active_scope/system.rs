@@ -210,6 +210,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .saturating_add(current_slot_spent);
         complete_selected_introspect_snapshot(
             &mut process_snapshot,
+            heap_scope,
             &parsed,
             port_table,
             self.context.state,

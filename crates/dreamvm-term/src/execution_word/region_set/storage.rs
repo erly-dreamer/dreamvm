@@ -10244,6 +10244,13 @@ impl RegionSetOwner {
             .0
     }
 
+    /// Return the list of live refc binaries for `process_info(Pid, binary)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn collect_live_binary_process_info(&self) -> Vec<(usize, usize, usize)> {
+        collection::collect_live_binary_process_info(self)
+    }
+
     /// Return occupied cold record storage in machine words.
     ///
     /// Vacant reserve, direct regions and descriptor slots are excluded.
@@ -21990,6 +21997,16 @@ fn extend_b5_reachability(
                         let descriptor =
                             unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
                         descriptor.validate()?;
+                        let count = if descriptor.pair_count == 0 {
+                            3
+                        } else {
+                            4 + 2 * descriptor.pair_count
+                        };
+                        reachability.cold_heap_words.include_cold(
+                            slot.age,
+                            slot.placement,
+                            count,
+                        )?;
                         for (child_index, child) in
                             descriptor.children.slots.iter().copied().enumerate()
                         {

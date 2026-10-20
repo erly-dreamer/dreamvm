@@ -1571,6 +1571,7 @@ pub struct SelectedProcessInfoSnapshot {
     pub parent: Option<Pid>,
     pub async_dist: bool,
     pub gc_info: GcInfoSnapshot,
+    pub binary: Vec<(usize, usize, usize)>,
 }
 
 /// Requested owned collections in a selected process-info snapshot.
@@ -1586,6 +1587,7 @@ pub struct SelectedProcessInfoFields {
     pub monitored_by: bool,
     pub suspending: bool,
     pub last_calls: bool,
+    pub binary: bool,
 }
 
 impl SelectedProcessInfoFields {
@@ -1595,6 +1597,7 @@ impl SelectedProcessInfoFields {
         monitored_by: true,
         suspending: true,
         last_calls: true,
+        binary: true,
     };
 }
 
@@ -5642,6 +5645,7 @@ impl Process {
             parent: self.parent.clone(),
             async_dist: self.flags.async_dist,
             gc_info: GcInfoSnapshot::from_gc(heap),
+            binary: Vec::new(),
         }
     }
 

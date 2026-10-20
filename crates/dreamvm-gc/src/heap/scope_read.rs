@@ -767,4 +767,11 @@ impl ProcessTermScope<'_> {
     pub fn set_min_bin_vheap_size(&mut self, value: usize) -> usize {
         self.policy.set_min_bin_vheap_size(value)
     }
+
+    /// Return the list of live refc binaries for `process_info(Pid, binary)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn collect_live_binary_process_info(&self) -> Vec<(usize, usize, usize)> {
+        self.region.owner().collect_live_binary_process_info()
+    }
 }

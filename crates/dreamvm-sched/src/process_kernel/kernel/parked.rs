@@ -2016,7 +2016,7 @@ impl ProcessKernel {
                     let mut snapshot = process.selected_process_info_snapshot_fields_at(
                         heap_observation, &observed_status, selected_process_info_fields(&parsed),
                     );
-                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &heap_scope, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         debugger_plan: None,
@@ -2280,7 +2280,7 @@ impl ProcessKernel {
                     let mut snapshot = resident.process().selected_process_info_snapshot_fields_at(
                         heap_observation, &observed_status, selected_process_info_fields(&parsed),
                     );
-                    complete_selected_introspect_snapshot(&mut snapshot, &parsed, port_table, state)?;
+                    complete_selected_introspect_snapshot(&mut snapshot, &heap_scope, &parsed, port_table, state)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
                     // A published direct-entry task can be inspected before its
                     // first dispatch. Use the same exact Task owner seeding as

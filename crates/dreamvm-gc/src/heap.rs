@@ -689,6 +689,13 @@ impl ProcessHeapPolicy {
 }
 
 impl ProcessHeap {
+    /// Return the list of live refc binaries for `process_info(Pid, binary)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn collect_live_binary_process_info(&self) -> Vec<(usize, usize, usize)> {
+        self.region_set.collect_live_binary_process_info()
+    }
+
     /// Cumulative committed construction words, excluding collection relocation.
     #[must_use]
     pub fn committed_allocation_words(&self) -> u64 {

@@ -1781,6 +1781,7 @@ pub(super) fn semantic_heap_observation(
                 | DescriptorRecordKind::ResidentPort
                 | DescriptorRecordKind::ResidentPid
                 | DescriptorRecordKind::ResidentBinaryLease
+                | DescriptorRecordKind::ResidentFlatMap
         ) {
             continue;
         }
@@ -1811,6 +1812,13 @@ pub(super) fn semantic_heap_observation(
             }
             ResidentDescriptorView::Pid(value) => {
                 usize::try_from(value.identity.beam_heap_words()).unwrap()
+            }
+            ResidentDescriptorView::FlatMap(map) => {
+                if map.pair_count == 0 {
+                    3
+                } else {
+                    4 + 2 * map.pair_count
+                }
             }
             ResidentDescriptorView::BinaryLease(value) => {
                 if value.borrowed_immutable {
@@ -1929,4 +1937,48 @@ impl RegionSetOwner {
         })();
         result.map_err(map_production_collection_rejection)
     }
+}
+
+pub(super) fn collect_live_binary_process_info(
+    owner: &RegionSetOwner,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let Ok(source) = LiveB5Source::open_detach_in(owner, None) else {
+        return out;
+    };
+    let Ok((owner_generation, scope_epoch)) = owner.owner_identity() else {
+        return out;
+    };
+    for index in 0..source.descriptor.cold_len {
+        let Ok((slot, plan, record)) = source.record_pointer(index) else {
+            continue;
+        };
+        if source.literal_origins.iter().any(|origin| {
+            matches!(origin.word.decode(), Ok(DecodedExecutionWord::External(reference))
+                if reference.owner_slot() as usize == index + 1)
+        }) {
+            continue;
+        }
+        if plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+            continue;
+        }
+        let Some(one_based_slot) = u32::try_from(index + 1).ok().and_then(NonZeroU32::new) else {
+            continue;
+        };
+        let reference = DescriptorReference {
+            one_based_slot,
+            owner_generation,
+            scope_epoch,
+            generation: slot.generation,
+            kind: plan.kind,
+        };
+        if let Ok(ResidentDescriptorView::BinaryLease(lease)) =
+            owner.project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
+            && !lease.borrowed_immutable
+        {
+            let info = lease.owner.refc_info();
+            out.push((info.id, info.size, info.refcount));
+        }
+    }
+    out
 }

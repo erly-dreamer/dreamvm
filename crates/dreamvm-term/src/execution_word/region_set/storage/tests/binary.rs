@@ -2290,6 +2290,10 @@ fn shared_binary_window_keeps_large_backing_and_copies_inline_head() {
             assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(4096));
         })
         .unwrap();
+    let binary_info = owner.collect_live_binary_process_info();
+    assert_eq!(binary_info.len(), 1);
+    assert_eq!(binary_info[0].1, 4096);
+    assert_eq!(binary_info[0].2, 1);
     owner.close();
 
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -2318,5 +2322,7 @@ fn shared_binary_window_keeps_large_backing_and_copies_inline_head() {
             assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(4));
         })
         .unwrap();
+    let binary_info = owner.collect_live_binary_process_info();
+    assert!(binary_info.is_empty());
     owner.close();
 }
