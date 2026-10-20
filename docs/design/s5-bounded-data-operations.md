@@ -272,7 +272,7 @@ force exact mode through their whole graph, including nested map values.
 Matched HAMT values restore the caller's mode after exact candidate matching.
 Scalar equivalence uses the existing precise integer/float comparison.
 The cut does not require the proposed native stack, scheduler scratch, or
-fence work. Ordering and runtime map queries retain their existing consumers.
+fence work. Runtime map queries retain their existing consumers.
 
 HAMT and Hybrid equality borrows physical entries and probes overlay then
 base using stored hashes. Different Hybrid partitions can compare equal.
@@ -280,6 +280,28 @@ Mixed arrays and HAMTs hash each array key once through the existing semantic
 hash law. Canonical Fragment schedules remain qualified by each actual
 borrowed root and enclosing publication plan; raw Fragment field order is
 never inferred. Collision comparisons and retry use explicit frames.
+
+The order consumer cut covers the four ordering operators, `min`, `max`,
+`erts_internal:cmp_term`, and interpreter `is_lt`/`is_ge`, including external
+and applied calls. It reuses the borrowed equality sources with a separate
+private iterative loop. Exact key order and arithmetic value order travel
+with pending pairs. All keys compare before any values, and a compound map
+key remains exact throughout its graph. Canonical indexed pairs use their
+existing semantic field schedules. Unordered Store and Hybrid maps gather
+borrowed coordinates once and merge-sort with comparisons on that same
+stack, including nested map keys. This adds no persistent sorted-map owner.
+
+OTP 29.0.5 `erl_utils.h` defines arithmetic and exact `erts_cmp` modes;
+`utils.c` restores the caller's mode after map keys. Native-record
+`field_order` restores definition order, as documented by `erl_record.h`;
+the existing borrowed record projection already supplies it.
+`erl_bif_guard.c::min_2` and `max_2` retain the first argument on numeric
+ties. The documented `cmp_term` atom-index FlatMap exception remains
+qualified in the BIF scope and upstream footguns. The operator continuation
+is deleted; unrelated map, hash, and list-operation continuations remain.
+Focused tests cover source forms, numeric precision, deep stack spill,
+scratch refusal, every dispatch site, and zero traversal reductions.
+Performance measurement remains a separate acceptance step.
 
 The wider relation design below remains proposed. `select_val` is not a
 compound-equality consumer: OTP validation restricts its choices to integers,

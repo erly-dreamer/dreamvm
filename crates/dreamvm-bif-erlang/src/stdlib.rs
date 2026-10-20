@@ -1569,18 +1569,12 @@ fn selected_is_map_key_exception<'call>(
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `max_2`:
 /// `CMP_LT(A, B) ? B : A`.
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "max",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "max", arity = 2, cost = 1)]
 pub fn bif_max_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_maximum())
+    crate::cmp::extremum(call, args, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,18 +1588,12 @@ pub fn bif_max_selected<'call>(
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `min_2`:
 /// `CMP_GT(A, B) ? B : A`.
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "min",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "min", arity = 2, cost = 1)]
 pub fn bif_min_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_minimum())
+    crate::cmp::extremum(call, args, false)
 }
 
 // ---------------------------------------------------------------------------

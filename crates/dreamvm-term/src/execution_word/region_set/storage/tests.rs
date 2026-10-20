@@ -16,6 +16,7 @@ mod pins;
 mod portable_hash;
 mod shared_copy_size;
 mod term_builder;
+mod term_order;
 #[cfg(miri)]
 use fragment_heap_copy::{
     fragment_heap_copy_binary_allocation_fault_is_pre_candidate_and_atomic,

@@ -1,10 +1,10 @@
 {module, comparison_bif_sites}.
 
-{exports, [{gc_bif_ne,2},{call_ext_ne,2},{equivalent_guard,2},{equivalent_ne_guard,2},{literal_right_equivalent_guard,1},{literal_left_equivalent_guard,1},{literal_right_equivalent_ne_guard,1},{literal_left_equivalent_ne_guard,1},{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2},{literal_right_exact_guard,1},{literal_left_exact_guard,1}]}.
+{exports, [{bif_lt,2},{gc_bif_lt,2},{call_ext_lt,2},{bif_gt,2},{gc_bif_gt,2},{call_ext_gt,2},{bif_le,2},{gc_bif_le,2},{call_ext_le,2},{bif_ge,2},{gc_bif_ge,2},{call_ext_ge,2},{lt_guard,2},{ge_guard,2},{literal_right_lt_guard,1},{literal_left_lt_guard,1},{gc_bif_ne,2},{call_ext_ne,2},{equivalent_guard,2},{equivalent_ne_guard,2},{literal_right_equivalent_guard,1},{literal_left_equivalent_guard,1},{literal_right_equivalent_ne_guard,1},{literal_left_equivalent_ne_guard,1},{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2},{bif_exact_eq,2},{gc_bif_exact_eq,2},{call_ext_exact_eq,2},{bif_exact_ne,2},{gc_bif_exact_ne,2},{call_ext_exact_ne,2},{exact_ne_guard,2},{literal_right_exact_guard,1},{literal_left_exact_guard,1}]}.
 
 {attributes, []}.
 
-{labels, 55}.
+{labels, 91}.
 
 %% OTP normally lowers comparison expressions to the allocation-free `bif`
 %% opcode. Assemble the other legal native-dispatch sites explicitly so the
@@ -203,5 +203,131 @@
     {move,{atom,true},{x,0}}.
     return.
   {label,54}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+%% Synchronous arithmetic order at each legal dispatch and guard site.
+
+{function, bif_lt, 2, 56}.
+  {label,55}.
+    {func_info,{atom,comparison_bif_sites},{atom,bif_lt},2}.
+  {label,56}.
+    {bif,'<',{f,0},[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, gc_bif_lt, 2, 58}.
+  {label,57}.
+    {func_info,{atom,comparison_bif_sites},{atom,gc_bif_lt},2}.
+  {label,58}.
+    {gc_bif,'<',{f,0},2,[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, call_ext_lt, 2, 60}.
+  {label,59}.
+    {func_info,{atom,comparison_bif_sites},{atom,call_ext_lt},2}.
+  {label,60}.
+    {call_ext_only,2,{extfunc,erlang,'<',2}}.
+
+{function, bif_gt, 2, 62}.
+  {label,61}.
+    {func_info,{atom,comparison_bif_sites},{atom,bif_gt},2}.
+  {label,62}.
+    {bif,'>',{f,0},[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, gc_bif_gt, 2, 64}.
+  {label,63}.
+    {func_info,{atom,comparison_bif_sites},{atom,gc_bif_gt},2}.
+  {label,64}.
+    {gc_bif,'>',{f,0},2,[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, call_ext_gt, 2, 66}.
+  {label,65}.
+    {func_info,{atom,comparison_bif_sites},{atom,call_ext_gt},2}.
+  {label,66}.
+    {call_ext_only,2,{extfunc,erlang,'>',2}}.
+
+{function, bif_le, 2, 68}.
+  {label,67}.
+    {func_info,{atom,comparison_bif_sites},{atom,bif_le},2}.
+  {label,68}.
+    {bif,'=<',{f,0},[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, gc_bif_le, 2, 70}.
+  {label,69}.
+    {func_info,{atom,comparison_bif_sites},{atom,gc_bif_le},2}.
+  {label,70}.
+    {gc_bif,'=<',{f,0},2,[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, call_ext_le, 2, 72}.
+  {label,71}.
+    {func_info,{atom,comparison_bif_sites},{atom,call_ext_le},2}.
+  {label,72}.
+    {call_ext_only,2,{extfunc,erlang,'=<',2}}.
+
+{function, bif_ge, 2, 74}.
+  {label,73}.
+    {func_info,{atom,comparison_bif_sites},{atom,bif_ge},2}.
+  {label,74}.
+    {bif,'>=',{f,0},[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, gc_bif_ge, 2, 76}.
+  {label,75}.
+    {func_info,{atom,comparison_bif_sites},{atom,gc_bif_ge},2}.
+  {label,76}.
+    {gc_bif,'>=',{f,0},2,[{x,0},{x,1}],{x,0}}.
+    return.
+
+{function, call_ext_ge, 2, 78}.
+  {label,77}.
+    {func_info,{atom,comparison_bif_sites},{atom,call_ext_ge},2}.
+  {label,78}.
+    {call_ext_only,2,{extfunc,erlang,'>=',2}}.
+
+{function, lt_guard, 2, 80}.
+  {label,79}.
+    {func_info,{atom,comparison_bif_sites},{atom,lt_guard},2}.
+  {label,80}.
+    {test,is_lt,{f,81},[{x,0},{x,1}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,81}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, ge_guard, 2, 83}.
+  {label,82}.
+    {func_info,{atom,comparison_bif_sites},{atom,ge_guard},2}.
+  {label,83}.
+    {test,is_ge,{f,84},[{x,0},{x,1}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,84}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_right_lt_guard, 1, 86}.
+  {label,85}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_right_lt_guard},1}.
+  {label,86}.
+    {test,is_lt,{f,87},[{x,0},{literal,{1.0,[2.0]}}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,87}.
+    {move,{atom,false},{x,0}}.
+    return.
+
+{function, literal_left_lt_guard, 1, 89}.
+  {label,88}.
+    {func_info,{atom,comparison_bif_sites},{atom,literal_left_lt_guard},1}.
+  {label,89}.
+    {test,is_lt,{f,90},[{literal,{1.0,[2.0]}},{x,0}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,90}.
     {move,{atom,false},{x,0}}.
     return.

@@ -5,190 +5,12 @@
 //! - `=:=` (exact equality): same type AND same value; `1 =:= 1.0` is `false`.
 //! - `==` (structural equality): numeric coercion; `1 == 1.0` is `true`.
 //!
-//! Equality decides inside the calling immutable borrow. Term order uses
-//! the process-owned yielding semantic workspace.
+//! Equality and ordering decide inside the calling immutable borrow without
+//! comparison continuations or traversal reduction charges.
 
 use std::cmp::Ordering;
 
 use dreamvm_bif_traits::{BifArgs, NativeCall, TermRef};
-
-use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
-    YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
-};
-
-// Selected yielding comparison authority.
-
-const COMPARISON_WORK_PER_SLICE: u32 = 64;
-
-#[derive(Clone, Copy)]
-enum ComparisonOperator {
-    Less,
-    Greater,
-    LessOrEqual,
-    GreaterOrEqual,
-    Maximum,
-    Minimum,
-    ExactOrder,
-}
-
-enum ComparisonTerminal {
-    Boolean(bool),
-    Root(YieldingRootId),
-    Integer(i64),
-}
-
-impl ComparisonOperator {
-    const fn purpose(self) -> YieldingSemanticPurpose {
-        match self {
-            Self::Less
-            | Self::Greater
-            | Self::LessOrEqual
-            | Self::GreaterOrEqual
-            | Self::Maximum
-            | Self::Minimum => YieldingSemanticPurpose::ArithmeticOrder,
-            Self::ExactOrder => YieldingSemanticPurpose::TotalOrder,
-        }
-    }
-
-    fn terminal(
-        self,
-        result: YieldingSemanticResult,
-        left: YieldingRootId,
-        right: YieldingRootId,
-    ) -> Option<ComparisonTerminal> {
-        match (self, result) {
-            (Self::Less, YieldingSemanticResult::Ordering(order)) => {
-                Some(ComparisonTerminal::Boolean(order == Ordering::Less))
-            }
-            (Self::Greater, YieldingSemanticResult::Ordering(order)) => {
-                Some(ComparisonTerminal::Boolean(order == Ordering::Greater))
-            }
-            (Self::LessOrEqual, YieldingSemanticResult::Ordering(order)) => {
-                Some(ComparisonTerminal::Boolean(order != Ordering::Greater))
-            }
-            (Self::GreaterOrEqual, YieldingSemanticResult::Ordering(order)) => {
-                Some(ComparisonTerminal::Boolean(order != Ordering::Less))
-            }
-            (Self::Maximum, YieldingSemanticResult::Ordering(Ordering::Less))
-            | (Self::Minimum, YieldingSemanticResult::Ordering(Ordering::Greater)) => {
-                Some(ComparisonTerminal::Root(right))
-            }
-            (Self::Maximum | Self::Minimum, YieldingSemanticResult::Ordering(_)) => {
-                Some(ComparisonTerminal::Root(left))
-            }
-            (Self::ExactOrder, YieldingSemanticResult::Ordering(order)) => {
-                Some(ComparisonTerminal::Integer(match order {
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                    Ordering::Greater => 1,
-                }))
-            }
-            _ => None,
-        }
-    }
-}
-
-struct ComparisonSeed(ComparisonOperator);
-
-impl YieldingBifSeed for ComparisonSeed {
-    fn root_seed_count(&self) -> usize {
-        2
-    }
-
-    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
-            .get(index)
-            .copied()
-    }
-
-    fn bind(
-        self: Box<Self>,
-        roots: &[YieldingRootId],
-        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
-    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [left, right] = roots else {
-            return Err(YieldingResumeFailure::InvalidRoot);
-        };
-        if !map_snapshots.is_empty() {
-            return Err(YieldingResumeFailure::InvalidRoot);
-        }
-        Ok(Box::new(ComparisonContinuation {
-            operator: self.0,
-            left: *left,
-            right: *right,
-        }))
-    }
-}
-
-struct ComparisonContinuation {
-    operator: ComparisonOperator,
-    left: YieldingRootId,
-    right: YieldingRootId,
-}
-
-impl YieldingBifContinuation for ComparisonContinuation {
-    fn resume(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        match context.advance_semantic_pair(
-            self.left,
-            self.right,
-            self.operator.purpose(),
-            COMPARISON_WORK_PER_SLICE,
-        )? {
-            YieldingSemanticStep::Pending { reductions } => {
-                Ok(YieldingBifStep::Yielded { reductions })
-            }
-            YieldingSemanticStep::Ready { result, reductions } => {
-                let terminal = self
-                    .operator
-                    .terminal(result, self.left, self.right)
-                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                match terminal {
-                    ComparisonTerminal::Boolean(value) => {
-                        context.return_term(&[], move |builder, roots| {
-                            debug_assert!(roots.is_empty());
-                            let value = builder.atom(erly_symbols::Atom::known(if value {
-                                "true"
-                            } else {
-                                "false"
-                            }))?;
-                            builder.select_result(value)
-                        })?;
-                    }
-                    ComparisonTerminal::Root(root) => context.return_root(root)?,
-                    ComparisonTerminal::Integer(value) => {
-                        context.return_term(&[], move |builder, roots| {
-                            debug_assert!(roots.is_empty());
-                            let value = builder.small(value)?;
-                            builder.select_result(value)
-                        })?;
-                    }
-                }
-                Ok(YieldingBifStep::Complete { reductions })
-            }
-        }
-    }
-}
-
-fn start_comparison(operator: ComparisonOperator) -> YieldingBifStart {
-    YieldingBifStart::new(ComparisonSeed(operator))
-}
-
-pub(crate) fn start_maximum() -> YieldingBifStart {
-    start_comparison(ComparisonOperator::Maximum)
-}
-
-pub(crate) fn start_minimum() -> YieldingBifStart {
-    start_comparison(ComparisonOperator::Minimum)
-}
-
-pub(crate) fn start_exact_order() -> YieldingBifStart {
-    start_comparison(ComparisonOperator::ExactOrder)
-}
 
 // Equality completes under the argument pair's immutable owner borrow.
 fn equality<'call>(
@@ -256,64 +78,74 @@ pub fn bif_exact_ne_selected<'call>(
     equality(call, args, |left, right| left.exact_equal(right), true)
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "<",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
-pub fn bif_lt_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(ComparisonOperator::Less))
+/// Decide one order before publishing any call terminal.
+fn order<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    exact: bool,
+) -> Result<Ordering, dreamvm_bif_traits::NativeOutcome<'call>> {
+    match args.with_term_ref_pair(0, 1, |left, right| {
+        if exact { left.total_cmp(right) } else { left.arithmetic_cmp(right) }
+    }) {
+        Ok(Ok(order)) => Ok(order),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => Err(call
+            .raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            .expect("ordering scratch refusal preserves the exception terminal")),
+        _ => Err(call.raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            .expect("invalid ordering operands preserve the exception terminal")),
+    }
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = ">",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
-pub fn bif_gt_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+fn predicate<'call>(
+    call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    test: fn(Ordering) -> bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
-        ComparisonOperator::Greater,
-    ))
+    let order = match order(call, args, false) { Ok(order) => order, Err(outcome) => return outcome };
+    call.return_bool(args, test(order)).unwrap_or_else(|_| {
+        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            .expect("ordering result refusal preserves the exception terminal")
+    })
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "=<",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
-pub fn bif_lte_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+pub(crate) fn extremum<'call>(
+    call: &mut NativeCall<'call>, args: BifArgs<'call>, maximum: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
-        ComparisonOperator::LessOrEqual,
-    ))
+    let order = match order(call, args, false) { Ok(order) => order, Err(outcome) => return outcome };
+    // OTP max_2/min_2 keep the first argument on arithmetic ties.
+    let second = if maximum { order == Ordering::Less } else { order == Ordering::Greater };
+    call.return_argument(args, usize::from(second)).unwrap_or_else(|_| {
+        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            .expect("extremum result refusal preserves the exception terminal")
+    })
 }
 
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = ">=",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
-pub fn bif_gte_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+pub(crate) fn total_order<'call>(
+    call: &mut NativeCall<'call>, args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
-        ComparisonOperator::GreaterOrEqual,
-    ))
+    let order = match order(call, args, true) { Ok(order) => order, Err(outcome) => return outcome };
+    let value = match order { Ordering::Less => -1, Ordering::Equal => 0, Ordering::Greater => 1 };
+    call.return_small(args, value).unwrap_or_else(|_| {
+        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            .expect("total-order result refusal preserves the exception terminal")
+    })
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "<", arity = 2, cost = 1)]
+pub fn bif_lt_selected<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    predicate(call, args, |order| order == Ordering::Less)
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = ">", arity = 2, cost = 1)]
+pub fn bif_gt_selected<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    predicate(call, args, |order| order == Ordering::Greater)
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "=<", arity = 2, cost = 1)]
+pub fn bif_lte_selected<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    predicate(call, args, |order| order != Ordering::Greater)
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = ">=", arity = 2, cost = 1)]
+pub fn bif_gte_selected<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    predicate(call, args, |order| order != Ordering::Less)
 }

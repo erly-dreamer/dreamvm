@@ -23,6 +23,10 @@ pub struct StorageAccessCounts {
     pub exact_comparisons: u64,
     /// Operand pairs actually dispatched by that kernel.
     pub exact_pairs: u64,
+    /// Entries to the synchronous borrowed ordering kernel.
+    pub order_comparisons: u64,
+    /// Operand pairs actually dispatched by that ordering kernel.
+    pub order_pairs: u64,
     /// Resident child roots actually installed for the legacy semantic engine.
     pub semantic_child_root_admissions: u64,
     /// New pair-visit rows actually inserted by legacy semantic engines.
@@ -38,6 +42,8 @@ thread_local! {
             pid_local_parts_calls: 0,
             exact_comparisons: 0,
             exact_pairs: 0,
+            order_comparisons: 0,
+            order_pairs: 0,
             semantic_child_root_admissions: 0,
             semantic_seen_insertions: 0,
         })
@@ -93,4 +99,12 @@ pub(crate) fn note_semantic_child_root_admission() {
 
 pub(crate) fn note_semantic_seen_insertion() {
     bump(|counts| counts.semantic_seen_insertions += 1);
+}
+
+pub(crate) fn note_order_comparison() {
+    bump(|counts| counts.order_comparisons += 1);
+}
+
+pub(crate) fn note_order_pair() {
+    bump(|counts| counts.order_pairs += 1);
 }

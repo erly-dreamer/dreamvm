@@ -1038,6 +1038,19 @@ loses nested Fragment-map qualification.
   prevent cycles in admitted terms. Test-only published-word mutation does
   not extend that contract; diagnostic hash and budgeted equality retain
   explicit cycle-rejection coverage.
+- `RegionSetTermRef::total_cmp`, `arithmetic_cmp`, and their activated
+  counterparts complete under the same immutable source loan. Activated pairs
+  use that reader directly. Their private order loop has fallible call-local
+  remainder frames, no child-root admission, no seen set, and no work cap.
+  Total order distinguishes integer and float keys; arithmetic order compares
+  their precise mathematical values. Maps compare every key before values.
+  Canonical indexed sources compare directly; Store and Hybrid coordinates
+  are collected once and merge-sorted using the same iterative order stack.
+  Nested map-key comparisons cannot reenter the Rust comparator recursively.
+  Native-record headers and fields retain definition order. Local scratch
+  refusal returns the typed allocation rejection before publication. Generic
+  budgeted semantic engines remain for independent map and list consumers
+  and for diagnostics, including malformed-cycle rejection.
 - `RegionSetTermRef::exact_map_query_bounded` decides one map query under the
   same read loan: `Present` with the owner-qualified resident value word (or
   no word when the value lives in an immutable Store base and would need

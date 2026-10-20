@@ -39,8 +39,15 @@ framework failure. OTP 29.0.5 `bif.tab` maps `=:=` to `seq_2` and `=/=` to
 `==` and `/=` use OTP's precise integer/float equivalence for values while
 all map keys remain exact, including values inside a map used as a key.
 OTP 29.0.5 `seqeq_2` and `sneqeq_2` call `CMP_EQ` and `CMP_NE`; their
-`CMP_EQ_ONLY` path selects `erts_cmp(..., 0, 1)`. Ordering retains its
-original rooted comparison continuation and semantic slices.
+`CMP_EQ_ONLY` path selects `erts_cmp(..., 0, 1)`.
+
+`<`, `>`, `=<`, `>=`, `min`, `max`, and `erts_internal:cmp_term` also
+complete under that immutable loan, with the same entry-only accounting.
+Ordering has no comparison continuation or traversal debit. Maps compare all
+exact keys before values; arithmetic comparisons restore numeric equivalence
+for values. `min` and `max` return the first argument on arithmetic ties,
+including ties inside compound values. Local ordering scratch refusal raises
+`system_limit` before a result is published.
 
 `term_to_binary/1` enters the same resident encoding continuation as its
 option-taking form. Bounded semantic slices preserve reduction charging,
@@ -2823,10 +2830,8 @@ The entry never projects a raw `Term`. `crc32/2` is the sole scalar preflight:
 it projects the previous unsigned checksum from argument zero before the
 iodata root is admitted, preserving the up-front `badarg` contract.
 
-The selected `erts_internal:cmp_term/2` row uses the same bounded comparison
-continuation as the ordinary comparison BIFs, retaining both arguments as
-resident roots and returning a signed scalar. It requests the selected exact
-total-order relation. For maps, that relation follows the comparison-operator
+The selected `erts_internal:cmp_term/2` row uses the borrowed synchronous
+order kernel and returns a signed scalar. It requests exact total order. For maps, that relation follows the comparison-operator
 order rather than pinned OTP's atom-index-dependent exact FlatMap shortcut;
 the term scope and upstream footgun record the deliberate exception.
 
@@ -2956,7 +2961,7 @@ occurrence of each right-side value while preserving left-side order. Its
 bounded merge sort and binary search use the selected total term comparison,
 so integer and floating-point keys remain distinct. Grouped right-side counts
 avoid quadratic repeated list scans or vector removal on large operands.
-Deep comparisons yield through the same semantic-pair authority as comparison
+Deep comparisons yield through the retained semantic-pair authority for list
 BIFs. Bounded destination chunks install the result before source roots retire;
 allocation and terminal refusal retain the exact continuation without replay.
 

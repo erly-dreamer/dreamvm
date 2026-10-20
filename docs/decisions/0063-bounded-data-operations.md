@@ -44,7 +44,7 @@ lane. This decision keeps OTP's reductions and changes what the engines are.
 
 ## Decision
 
-### Implemented equality scope
+### Implemented relation consumer scope
 
 The current cut covers `=:=`, `=/=`, `==`, `/=`, `is_eq_exact`,
 `is_ne_exact`, `is_eq`, and `is_ne`, including existing generated exact-guard
@@ -72,10 +72,32 @@ pairs and remainder frames retain that mode explicitly; a map used as a key
 keeps exact mode for its whole graph. Scalars reuse the existing precise
 integer/float significand and exponent comparison.
 
-Ordering, runtime map-query hash, fences, codecs, scans, collection and
-literals below remain proposed. Their existing consumers are not redirected
-or deleted by this equality cut. This decision remains Proposed until its
-broader scope is qualified.
+The order cut covers `<`, `>`, `=<`, `>=`, `min`, `max`,
+`erts_internal:cmp_term`, `is_lt`, and `is_ge` at their existing direct,
+external-call, apply, and interpreter guard boundaries. A separate private
+order loop reuses the equality kernel's borrowed source reader and uses one
+call-local fallible stack. Arithmetic order uses precise numeric comparison;
+exact key order distinguishes numeric types. Compound map keys retain exact
+mode through their entire graph. Maps compare size, then all keys in exact
+order, then values at the least differing key. Canonical indexed pairs
+compare directly. Store and Hybrid maps collect borrowed coordinates once
+and merge-sort them, with nested key comparisons on the same explicit stack.
+No child root, source owner, or publication plan is cloned.
+
+OTP 29.0.5 `erl_utils.h` selects `erts_cmp(..., 0, 0)` for arithmetic
+order and `erts_cmp(..., 1, 0)` for `CMP_TERM`. `utils.c` switches map keys
+to exact mode and restores the outer value mode. Its native-record path uses
+`field_order` to restore definition order, as specified by `erl_record.h`.
+`erl_bif_guard.c::min_2` and `max_2` keep the first argument on arithmetic
+ties. The documented `cmp_term` atom-intern-history exception remains:
+DREAM's canonical map comparator follows comparison-operator key order;
+this cut does not claim OTP's exact FlatMap shortcut on those inputs.
+
+Runtime map-query hash, other map-operation and list-operation continuation
+consumers, fences, codecs, scans, collection and literals below remain
+proposed. Their existing consumers are not redirected or deleted by this
+relation cut. This decision remains Proposed until its broader scope is
+qualified.
 
 ### Relations decide in one pass
 

@@ -3012,60 +3012,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         self.equal_activated_synchronous(other, SemanticEquality::Equivalent)
     }
 
-    /// Compare two resident values under the BEAM total-term order.
-    ///
-    /// # Errors
-    ///
-    /// Returns a projection rejection when either resident graph is malformed
-    /// or the bounded semantic workspace cannot be prepared.
-    pub fn total_cmp(
-        &self,
-        other: &RegionSetTermRef<'_>,
-    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
-        let operation = PreparedSemanticOperation::try_prepare(|_budget| {
-            Ok((self.semantic_source()?, other.semantic_source()?))
-        })
-        .map_err(map_live_semantic_rejection)?;
-        semantic_compare_prepared_operation(&operation)
-            .map(|(order, _)| order)
-            .map_err(map_live_semantic_rejection)
-    }
-
-    /// Compare one resident root with one activated value under BEAM order.
-    ///
-    /// # Errors
-    ///
-    /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
-    pub fn total_cmp_activated(
-        &self,
-        other: &ActivatedModuleLiteralTermRef<'_>,
-    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
-        let operation =
-            PreparedSemanticOperation::try_prepare(|_budget| Ok((self.semantic_source()?, other)))
-                .map_err(map_live_semantic_rejection)?;
-        semantic_compare_prepared_operation(&operation)
-            .map(|(ordering, _)| ordering)
-            .map_err(map_live_semantic_rejection)
-    }
-
-    /// Compare numeric equivalence before the BEAM total-term tie-break.
-    ///
-    /// # Errors
-    ///
-    /// Returns a projection rejection if either graph is malformed or the
-    /// bounded semantic workspace cannot be prepared.
-    pub fn arithmetic_cmp_activated(
-        &self,
-        other: &ActivatedModuleLiteralTermRef<'_>,
-    ) -> Result<core::cmp::Ordering, RegionSetTermProjectionRejection> {
-        if self.equivalent_equal_activated(other)? {
-            Ok(core::cmp::Ordering::Equal)
-        } else {
-            self.total_cmp_activated(other)
-        }
-    }
-
     /// Lend one whole-byte resident binary for this callback invocation.
     ///
     /// A byte-aligned lease is borrowed directly from its exact retained

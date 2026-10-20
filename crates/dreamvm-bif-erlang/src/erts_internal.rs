@@ -661,22 +661,16 @@ pub fn bif_erts_internal_term_to_string_selected<'call>(
 
 /// Compare resident terms and return -1, 0, or 1.
 ///
-/// The yielding comparison retains both arguments across bounded semantic work.
+/// The comparison completes under the original immutable argument loan.
 /// Map order follows the comparison operators. Pinned OTP's exact-mode
 /// flat-map shortcut can instead depend on atom intern order.
 
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "cmp_term",
-    arity = 2,
-    cost = 0,
-    charge_owner = "continuation"
-)]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "cmp_term", arity = 2, cost = 1)]
 pub fn bif_erts_internal_cmp_term_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_exact_order())
+    crate::cmp::total_order(call, args)
 }
 
 // ---------------------------------------------------------------------------

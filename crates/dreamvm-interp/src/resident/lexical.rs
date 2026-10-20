@@ -2007,50 +2007,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         left: &Operand,
         right: &Operand,
         ip: usize,
-        fcalls: &mut i32,
+        _fcalls: &mut i32,
     ) -> Result<std::cmp::Ordering, InterpError> {
-        let holder = &self.process.resident_lexical_semantic;
-        let clear = holder.identity.is_none()
-            && holder.roots.is_empty()
-            && holder.semantic_root_admission.is_none()
-            && holder.semantics.is_clear()
-            && self
-                .proc_ctx
-                .as_deref()
-                .and_then(|ctx| ctx.lexical_semantics.as_ref())
-                .is_some_and(|ctx| {
-                    ctx.workspace.is_clear() && !ctx.workspace.has_instruction_barrier()
-                });
-        let same_vm = self.proc_ctx.as_deref().is_some_and(|context| {
-            self.cur_module
-                .activated_module()
-                .belongs_to_vm(context.services.identity_domain())
+        let proc_ctx = self.proc_ctx.as_deref().ok_or(
+            InterpError::LexicalSemanticWorkspaceRequested { resume_ip: ip },
+        )?;
+        let terms = proc_ctx.term_context.ok_or(InterpError::MissingLexicalTermLender)?;
+        let module = self.cur_module.activated_module();
+        if !module.belongs_to_vm(proc_ctx.services.identity_domain()) {
+            return Err(InterpError::ForeignActivatedOperand);
+        }
+        let left = resolve_lexical_semantic_operand(left, self.process, module)?;
+        let right = resolve_lexical_semantic_operand(right, self.process, module)?;
+        let projection = |rejection| InterpError::LexicalSemanticFailure(match rejection {
+            RegionSetTermProjectionRejection::Allocation => PreparedLexicalSemanticWorkspaceRejection::Allocation,
+            _ => PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
         });
-        if clear
-            && same_vm
-            && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
-        {
-            let module = self.cur_module.activated_module();
-            let left_small = selected_operand_small(left, self.process, module, terms)?;
-            if let Some(left_small) = left_small {
-                let right_small = selected_operand_small(right, self.process, module, terms)?;
-                if let Some(right_small) = right_small {
-                    return Ok(left_small.cmp(&right_small));
-                }
-            }
-        }
-        match self.selected_semantic_pair(
-            left,
-            right,
-            ip,
-            fcalls,
-            PreparedLexicalSemanticPurpose::ArithmeticOrder,
-        )? {
-            PreparedLexicalSemanticResult::Ordering(order) => Ok(order),
-            _ => Err(InterpError::LexicalSemanticFailure(
-                PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-            )),
-        }
+        terms.with_term_read_loan(|loan| match (&left, &right) {
+            (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => loan
+                .with_term_ref_pair(*left, *right, |left, right| left.arithmetic_cmp(&right))
+                .map_err(|_| InterpError::MalformedLexicalOperand)?.map_err(projection),
+            (LexicalSemanticOperand::Resident(word), LexicalSemanticOperand::Activated(literal)) => loan
+                .with_term_ref(*word, |resident| literal.with_term_ref(|literal| resident.arithmetic_cmp_activated(&literal)))
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(|_| InterpError::MalformedLexicalOperand)?.map_err(projection),
+            (LexicalSemanticOperand::Activated(literal), LexicalSemanticOperand::Resident(word)) => loan
+                .with_term_ref(*word, |resident| literal.with_term_ref(|literal| resident.arithmetic_cmp_activated(&literal).map(std::cmp::Ordering::reverse)))
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(|_| InterpError::MalformedLexicalOperand)?.map_err(projection),
+            (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Activated(right)) => left
+                .with_term_ref(|left| right.with_term_ref(|right| left.arithmetic_cmp(&right)))
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(|_| InterpError::MalformedLexicalOperand)?.map_err(projection),
+        })
     }
 }
 

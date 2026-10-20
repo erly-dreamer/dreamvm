@@ -8,8 +8,6 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 
-#[cfg(feature = "test-observability")]
-use dreamvm_sched::EntryPoint;
 use dreamvm_sched::Scheduler;
 
 use dreamvm_sched::{RunResult, SchedulerExitReason};
@@ -637,6 +635,10 @@ fn equality_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
         (b"=/=".as_slice(), false, false),
         (b"==".as_slice(), true, true),
         (b"/=".as_slice(), false, true),
+        (b"<".as_slice(), false, true),
+        (b">".as_slice(), false, true),
+        (b"=<".as_slice(), true, true),
+        (b">=".as_slice(), true, true),
     ] {
         let value = EtfTerm::Tuple(vec![EtfTerm::Integer(1); 8_192]);
         let args = vec![
@@ -659,31 +661,6 @@ fn equality_dynamic_apply_uses_the_same_result_for_tail_and_nontail_sites() {
             .unwrap_or_else(|_| panic!("the apply fixture returns a proper boolean list"));
         assert_eq!(visitor.0, [expected.to_string(), "continued".to_owned()]);
     }
-}
-
-#[cfg(feature = "test-observability")]
-fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
-    assert!(
-        scheduler
-            .test_deliver_owned_message(requester, OwnedTerm::portable_atom(Atom::known("stop")),),
-        "comparison GC requester remains alive"
-    );
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, _) if &pid == requester => return,
-            RunResult::Exited(pid, reason, _) if &pid == requester => {
-                panic!("comparison GC requester exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if &pid == requester => {
-                panic!("comparison GC requester raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while draining comparison GC requester")
-            }
-            _ => {}
-        }
-    }
-    panic!("comparison GC requester exceeded its cleanup budget")
 }
 
 #[test]
@@ -717,158 +694,6 @@ fn selected_numeric_equality_preserves_small_float_precision() {
             arguments
         ));
     }
-}
-
-#[cfg(feature = "test-observability")]
-#[test]
-fn selected_nested_hybrid_order_accounts_semantic_slice_receipts() {
-    let (mut scheduler, owner) = scenario();
-    scheduler.test_surrender_slot_per_yielded_slice(true);
-    let function = scheduler
-        .atom_table()
-        .intern("nested_hybrid_order")
-        .expect("intern nested Hybrid comparison");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    let mut semantic_slice_receipts = Vec::new();
-    let mut observed = None;
-    let mut comparison_before = None;
-    for _ in 0..DRIVE_BUDGET {
-        let continuation_live = scheduler.test_has_resident_yielding_bif(&entry);
-        if continuation_live && comparison_before.is_none() {
-            comparison_before = Some(dreamvm_term::storage_access_observation::snapshot());
-        }
-        let reductions_before = scheduler
-            .test_with_resident(&entry, |process| process.reductions)
-            .unwrap_or(0);
-        match scheduler.run_one() {
-            RunResult::Yielded(pid) if pid == entry && continuation_live => {
-                let reductions_after = scheduler
-                    .test_with_resident(&entry, |process| process.reductions)
-                    .expect("yielded comparison remains resident");
-                let receipt = reductions_after.saturating_sub(reductions_before);
-                semantic_slice_receipts.push(receipt);
-            }
-            RunResult::Waiting(pid) if pid == entry => {
-                panic!("nested-map comparison must yield its semantic continuation")
-            }
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                observed = Some(decode_bool(value));
-                break;
-            }
-            RunResult::Exited(pid, reason, _) if pid == entry => {
-                panic!("selected Hybrid comparison exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("selected Hybrid comparison raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving selected Hybrid comparison")
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(observed, Some(true));
-    assert!(
-        semantic_slice_receipts.contains(&64),
-        "live nested-map comparison receipts: {semantic_slice_receipts:?}"
-    );
-    let before = comparison_before.expect("order comparison suspends with a live holder");
-    let after = dreamvm_term::storage_access_observation::snapshot();
-    assert_eq!(after.exact_comparisons, before.exact_comparisons);
-    assert!(
-        after.semantic_child_root_admissions > before.semantic_child_root_admissions,
-        "live order comparison proves child-admission hooks observe work"
-    );
-    assert!(
-        after.semantic_seen_insertions > before.semantic_seen_insertions,
-        "live order comparison proves pair-visit hooks observe work"
-    );
-}
-
-#[cfg(feature = "test-observability")]
-#[test]
-fn selected_nested_hybrid_order_survives_collection_while_pair_is_live() {
-    let (mut scheduler, owner) = scenario();
-    scheduler.test_surrender_slot_per_yielded_slice(true);
-    let requester_function = scheduler
-        .atom_table()
-        .intern("gc_requester")
-        .expect("intern comparison GC requester");
-    let requester = scheduler.spawn_activated_module(
-        Arc::clone(&owner),
-        EntryPoint {
-            function: requester_function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    assert!(matches!(
-        scheduler.run_one(),
-        RunResult::Waiting(pid) if pid == requester
-    ));
-
-    let function = scheduler
-        .atom_table()
-        .intern("nested_hybrid_order")
-        .expect("intern nested Hybrid comparison");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
-    let mut requested = false;
-    let mut observed = None;
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry => {
-                let pair_is_live = scheduler.test_has_resident_yielding_bif(&entry);
-                if pair_is_live && !requested {
-                    assert!(
-                        scheduler.test_request_major_gc(&entry, &requester, 91_001),
-                        "yielded comparison process accepts its major collection request"
-                    );
-                    requested = true;
-                }
-            }
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                observed = Some(decode_bool(value));
-                break;
-            }
-            RunResult::Exited(pid, reason, _) if pid == entry => {
-                panic!("selected Hybrid comparison exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("selected Hybrid comparison raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving selected Hybrid comparison")
-            }
-            _ => {}
-        }
-    }
-    assert_eq!(observed, Some(true));
-    assert!(
-        requested,
-        "collection is requested only while the pair holder is live"
-    );
-    assert_eq!(
-        scheduler.test_with_resident(&requester, |process| process.inbox.message_len()),
-        Some(1),
-        "the forced major collection publishes its completion before comparison exit",
-    );
-    assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections_before);
-    stop_gc_requester(&mut scheduler, &requester);
 }
 
 fn run_pinned_otp() -> Option<String> {
@@ -971,13 +796,14 @@ fn compare_cases_match_pinned_otp() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
+fn selected_relation_sites_use_no_rooted_engine_or_traversal_reductions() {
     fn measure(
         scheduler: &mut Scheduler,
         owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
         function: &str,
         width: usize,
         expected: bool,
+        ordering: bool,
     ) -> (
         u64,
         usize,
@@ -1011,11 +837,11 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
                     yielded += 1;
                     assert!(
                         !scheduler.test_has_resident_yielding_bif(&entry),
-                        "{function}: equality retains no suspended comparison"
+                        "{function}: relation retains no suspended comparison"
                     );
                     let now = dreamvm_term::storage_access_observation::snapshot();
                     assert_eq!(
-                        now.exact_pairs - before.exact_pairs,
+                        if ordering { now.order_pairs - before.order_pairs } else { now.exact_pairs - before.exact_pairs },
                         (width + 1) as u64,
                         "{function}: all operand pairs complete before yielding"
                     );
@@ -1040,6 +866,8 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
         let mut counts = dreamvm_term::storage_access_observation::snapshot();
         counts.exact_comparisons -= before.exact_comparisons;
         counts.exact_pairs -= before.exact_pairs;
+        counts.order_comparisons -= before.order_comparisons;
+        counts.order_pairs -= before.order_pairs;
         counts.semantic_child_root_admissions -= before.semantic_child_root_admissions;
         counts.semantic_seen_insertions -= before.semantic_seen_insertions;
         (
@@ -1052,28 +880,42 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
     let owner = scheduler
         .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
         .unwrap();
-    for (function, expected) in [
-        ("bif_eq", true),
-        ("gc_bif_eq", true),
-        ("call_ext_eq", true),
-        ("bif_ne", false),
-        ("gc_bif_ne", false),
-        ("call_ext_ne", false),
-        ("equivalent_guard", true),
-        ("equivalent_ne_guard", false),
-        ("bif_exact_eq", true),
-        ("gc_bif_exact_eq", true),
-        ("call_ext_exact_eq", true),
-        ("bif_exact_ne", false),
-        ("gc_bif_exact_ne", false),
-        ("call_ext_exact_ne", false),
-        ("exact_guard", true),
-        ("exact_ne_guard", false),
+    for (function, expected, ordering) in [
+        ("bif_eq", true, false),
+        ("gc_bif_eq", true, false),
+        ("call_ext_eq", true, false),
+        ("bif_ne", false, false),
+        ("gc_bif_ne", false, false),
+        ("call_ext_ne", false, false),
+        ("equivalent_guard", true, false),
+        ("equivalent_ne_guard", false, false),
+        ("bif_exact_eq", true, false),
+        ("gc_bif_exact_eq", true, false),
+        ("call_ext_exact_eq", true, false),
+        ("bif_exact_ne", false, false),
+        ("gc_bif_exact_ne", false, false),
+        ("call_ext_exact_ne", false, false),
+        ("exact_guard", true, false),
+        ("exact_ne_guard", false, false),
+        ("bif_lt", false, true),
+        ("gc_bif_lt", false, true),
+        ("call_ext_lt", false, true),
+        ("bif_gt", false, true),
+        ("gc_bif_gt", false, true),
+        ("call_ext_gt", false, true),
+        ("bif_le", true, true),
+        ("gc_bif_le", true, true),
+        ("call_ext_le", true, true),
+        ("bif_ge", true, true),
+        ("gc_bif_ge", true, true),
+        ("call_ext_ge", true, true),
+        ("lt_guard", false, true),
+        ("ge_guard", true, true),
     ] {
         let (tiny_reductions, tiny_yields, _) =
-            measure(&mut scheduler, &owner, function, 1, expected);
+            measure(&mut scheduler, &owner, function, 1, expected, ordering);
         let (large_reductions, yielded, counts) =
-            measure(&mut scheduler, &owner, function, 8_192, expected);
+            measure(&mut scheduler, &owner, function, 8_192, expected, ordering);
         assert_eq!(
             large_reductions, tiny_reductions,
             "{function}: completed traversal adds no reductions"
@@ -1083,11 +925,11 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
             "{function}: traversal adds no scheduler yields"
         );
         assert!(
-            counts.exact_comparisons > 0,
-            "{function}: selected equality kernel runs"
+            if ordering { counts.order_comparisons } else { counts.exact_comparisons } > 0,
+            "{function}: selected relation kernel runs"
         );
         assert!(
-            counts.exact_pairs > 4_096,
+            if ordering { counts.order_pairs } else { counts.exact_pairs } > 4_096,
             "{function}: useful work crosses the former bound"
         );
         assert_eq!(
@@ -1099,6 +941,17 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
             "{function}: no legacy pair memoization"
         );
     }
+    let owner = scheduler.activate_portable_module(Arc::new(lower_fixture(FIXTURE))).unwrap();
+    for function in ["min_first", "max_first", "cmp_equal"] {
+        let (tiny, tiny_yields, _) = measure(&mut scheduler, &owner, function, 1, true, true);
+        let (large, large_yields, counts) = measure(&mut scheduler, &owner, function, 8_192, true, true);
+        assert_eq!(large, tiny, "{function}: no traversal reduction charge");
+        assert_eq!(large_yields, tiny_yields, "{function}: no traversal yield");
+        assert!(counts.order_comparisons > 0 && counts.order_pairs > 4_096);
+        assert_eq!(counts.semantic_child_root_admissions, 0);
+        assert_eq!(counts.semantic_seen_insertions, 0);
+    }
+    let owner = scheduler.activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE))).unwrap();
     for (left, right, expected) in [
         (EtfTerm::Nil, EtfTerm::Nil, true),
         (EtfTerm::Integer(1), etf_float(1.0), false),
@@ -1119,4 +972,103 @@ fn selected_equality_sites_use_no_rooted_engine_or_traversal_reductions() {
             "the exact guard preserves both successor branches"
         );
     }
+}
+
+fn order_pairs() -> Vec<(EtfTerm, EtfTerm, i32, i32)> {
+    let int = EtfTerm::Integer;
+    let tuple = |value| EtfTerm::Tuple(vec![value]);
+    let map = |key, value| EtfTerm::Map(vec![(key, value)]);
+    let many = |last_key, first_value| EtfTerm::Map((0..40).rev().map(|index| (
+        int(if index == 39 { last_key } else { index }),
+        int(if index == 0 { first_value } else { index }),
+    )).collect());
+    let nested = |value| EtfTerm::Map((0..40).rev().map(|index| (
+        map(int(index), int(index)), int(if index == 0 { value } else { index }),
+    )).collect());
+    vec![
+        (int(1), etf_float(1.0), -1, 0),
+        (int(2), etf_float(1.0), -1, 1),
+        (int(-2), etf_float(-1.0), -1, -1),
+        (etf_float(-0.0), etf_float(0.0), -1, 0),
+        (int(9_007_199_254_740_993), etf_float(9_007_199_254_740_992.0), -1, 1),
+        (int(-9_007_199_254_740_993), etf_float(-9_007_199_254_740_992.0), -1, -1),
+        (tuple(int(2)), tuple(etf_float(1.0)), -1, 1),
+        (map(int(1), int(99)), map(etf_float(1.0), int(-99)), -1, -1),
+        (map(int(1), int(2)), map(int(1), etf_float(2.0)), -1, 0),
+        (map(tuple(int(1)), int(99)), map(tuple(etf_float(1.0)), int(-99)), -1, -1),
+        (map(map(int(1), int(2)), int(99)), map(map(int(1), etf_float(2.0)), int(-99)), -1, -1),
+        (many(40, 99), many(41, -99), -1, -1),
+        (many(40, -99), many(40, 99), -1, -1),
+        (nested(1), nested(2), -1, -1),
+        (EtfTerm::Binary(vec![0x80]), EtfTerm::Binary(vec![0x80, 0]), -1, -1),
+        (EtfTerm::Tuple(vec![int(99)]), EtfTerm::Tuple(vec![int(-1), int(-1)]), -1, -1),
+        (EtfTerm::List { elements: vec![int(1)], tail: Box::new(int(3)) },
+         EtfTerm::List { elements: vec![etf_float(1.0)], tail: Box::new(int(2)) }, -1, 1),
+    ]
+}
+
+#[test]
+fn selected_order_sites_keep_key_mode_numeric_ties_and_both_guard_branches() {
+    let (mut scheduler, owner) = scenario();
+    let sites = scheduler.activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE))).unwrap();
+    for (left, right, total, arithmetic) in order_pairs() {
+        for (left, right, total, arithmetic) in [
+            (left.clone(), right.clone(), total, arithmetic),
+            (right, left, -total, -arithmetic),
+        ] {
+            for (suffix, expected) in [("lt", arithmetic < 0), ("gt", arithmetic > 0), ("le", arithmetic <= 0), ("ge", arithmetic >= 0)] {
+                for prefix in ["bif", "gc_bif", "call_ext"] {
+                    let function = format!("{prefix}_{suffix}");
+                    assert_eq!(run_selected_bool(&mut scheduler, &sites, &function, vec![left.clone(), right.clone()]), expected, "{function}");
+                }
+                assert_eq!(run_selected_bool(&mut scheduler, &owner, suffix, vec![left.clone(), right.clone()]), expected, "source {suffix}");
+            }
+            for (function, expected) in [("lt_guard", arithmetic < 0), ("ge_guard", arithmetic >= 0)] {
+                assert_eq!(run_selected_bool(&mut scheduler, &sites, function, vec![left.clone(), right.clone()]), expected, "{function}");
+            }
+            for (function, expected) in [("cmp_less", total < 0), ("cmp_equal", total == 0), ("min_first", arithmetic <= 0), ("max_first", arithmetic >= 0)] {
+                assert_eq!(run_selected_bool(&mut scheduler, &owner, function, vec![left.clone(), right.clone()]), expected, "{function}");
+            }
+        }
+    }
+    for function in ["hybrid_key_order", "record_order"] {
+        assert!(run_selected_bool(&mut scheduler, &owner, function, vec![]), "{function}");
+    }
+    let operand = |last| EtfTerm::Tuple(vec![EtfTerm::Integer(1), EtfTerm::List { elements: vec![EtfTerm::Integer(last)], tail: Box::new(EtfTerm::Nil) }]);
+    for (last, right, left) in [(1, true, false), (2, false, false), (3, false, true)] {
+        assert_eq!(run_selected_bool(&mut scheduler, &sites, "literal_right_lt_guard", vec![operand(last)]), right);
+        assert_eq!(run_selected_bool(&mut scheduler, &sites, "literal_left_lt_guard", vec![operand(last)]), left);
+    }
+}
+
+#[test]
+fn borrowed_order_laws_match_pinned_otp_operators_and_qualified_cmp_term() {
+    let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
+        eprintln!("pinned OTP unavailable; order oracle excluded precisely");
+        return;
+    };
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    // These map keys have no direct atom-key FlatMap shortcut. The documented
+    // cmp_term atom-intern-history exception is not claimed by this oracle.
+    let eval = format!(r#"
+        {{module,compare}} = code:load_abs("{}"),
+        M=fun(K,V)->#{{K=>V}} end,
+        Many=fun(K,V)->maps:from_list([{{case I of 39->K; _->I end,case I of 0->V; _->I end}} || I<-lists:seq(0,39)]) end,
+        Nested=fun(V)->maps:from_list([{{#{{I=>I}},case I of 0->V; _->I end}} || I<-lists:seq(0,39)]) end,
+        P=[{{1,1.0}},{{2,1.0}},{{-2,-1.0}},{{-0.0,0.0}},
+           {{9007199254740993,9007199254740992.0}},{{-9007199254740993,-9007199254740992.0}},
+           {{{{2}},{{1.0}}}},{{M(1,99),M(1.0,-99)}},{{M(1,2),M(1,2.0)}},
+           {{M({{1}},99),M({{1.0}},-99)}},{{M(M(1,2),99),M(M(1,2.0),-99)}},
+           {{Many(40,99),Many(41,-99)}},{{Many(40,-99),Many(40,99)}},{{Nested(1),Nested(2)}},
+           {{<<128>>,<<128,0>>}},{{{{99}},{{-1,-1}}}},{{[1|3],[1.0|2]}}],
+        io:format("~w~n",[[{{erts_internal:cmp_term(A,B),if A<B->-1; A>B->1; true->0 end}} || {{A,B}}<-P]]),
+        io:format("~w~n",[{{compare:hybrid_key_order(),compare:record_order(),
+                            compare:min_first({{1}},{{1.0}}),compare:max_first({{1}},{{1.0}})}}]),
+        halt()."#,
+        fixture.display(),
+    );
+    let output = Command::new(otp.root().join("bin/erl")).args(["-noshell", "-eval"]).arg(eval).output().expect("run pinned order oracle");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let pairs = order_pairs().into_iter().map(|(_, _, total, arithmetic)| format!("{{{total},{arithmetic}}}")).collect::<Vec<_>>().join(",");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("[{pairs}]\n{{true,true,true,true}}\n"));
 }

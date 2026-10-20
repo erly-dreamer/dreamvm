@@ -17,7 +17,12 @@
     min_numeric_first/0,
     max_nested_hybrid_first/0,
     min_nested_hybrid_first/0,
-    gc_requester/0,
+    min_first/2,
+    max_first/2,
+    cmp_equal/2,
+    cmp_less/2,
+    hybrid_key_order/0,
+    record_order/0,
     capture/1,
     capture_tuple/1,
     capture_same_identity/0,
@@ -70,10 +75,26 @@ min_nested_hybrid_first() ->
     First = hybrid(1),
     erlang:min(First, hybrid(1.0)) =:= First.
 
-gc_requester() ->
-    receive
-        stop -> ok
-    end.
+%% The first argument survives both arithmetic ties and exact identity checks.
+min_first(A, B) -> erlang:min(A, B) =:= A.
+max_first(A, B) -> erlang:max(A, B) =:= A.
+cmp_equal(A, B) -> erts_internal:cmp_term(A, B) =:= 0.
+cmp_less(A, B) -> erts_internal:cmp_term(A, B) < 0.
+
+%% Physical base/overlay order cannot choose an early value difference before
+%% discovering a later differing key. The key sets choose the opposite result.
+hybrid_key_order() ->
+    Left = (hybrid(99))#{0 := zzz, 34 => inserted},
+    Right = (hybrid(-99))#{0 := aaa, 35 => inserted},
+    apply_compare('<', Left, Right).
+
+%% Native-record field_order restores definition order, including values.
+record_order() ->
+    Left = records:create(order_module, order_record,
+                          [{z, 1}, {a, 2}], #{is_exported => true}),
+    Right = records:create(order_module, order_record,
+                           [{a, 2}, {z, 1}], #{is_exported => true}),
+    Left > Right.
 
 %% Exported factory calls retain the same compiled fun identity while each
 %% invocation captures the actual supplied value in its environment.

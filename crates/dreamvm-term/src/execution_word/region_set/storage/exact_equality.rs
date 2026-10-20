@@ -9,6 +9,9 @@ use crate::execution_word::persistent_map_store::{
 };
 use crate::otp_hamt::{OtpHamtBorrowedCandidates, OtpHamtIter};
 
+#[path = "term_order.rs"]
+mod term_order;
+
 /// A persistent child retains its publication plan as well as its actual
 /// borrowed root. Raw Fragment pair order alone carries no semantic proof.
 #[derive(Clone, Copy)]

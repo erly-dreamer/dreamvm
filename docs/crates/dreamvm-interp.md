@@ -1,7 +1,8 @@
 # dreamvm-interp
 
-Exact guards decide through the same borrowed kernel as exact comparison
-BIFs, before requesting a lexical semantic workspace. They do not retain an
+Equality guards and arithmetic `is_lt`/`is_ge` guards decide through the
+same borrowed readers as comparison BIFs, before requesting a lexical
+semantic workspace. They do not retain an
 instruction barrier, yield for comparison work, admit child roots, or charge
 per-pair reductions. Generated term-control exact guards share that helper;
 other semantic operations retain their existing lexical workspace.
@@ -51,14 +52,6 @@ retains its own share in the existing retirement owner until caller lease
 restoration. Preparation refusal and rejected publication therefore cannot
 perform the final resource drop under that lease. Cancellation moves the
 original source and inert detach cancellation into the same retirement owner.
-
-Exact-equality instructions complete only bounded Small/Atom/Nil probes and
-class mismatches lexically. These primitive guards charge no reductions, as
-in OTP's JIT immediate comparison and branch. BIF comparison charging remains
-separate from instruction guard accounting.
-Compound values use the selected resumable operation with original root
-custody, work budget and per-slice receipts. No whole-graph immutable reader
-bypasses that operation, including equal packed words from distinct sources.
 
 Native catalog entries exclude generated builtin coordinates from exception
 frames. The original native-entry intercept distinguishes exported apply

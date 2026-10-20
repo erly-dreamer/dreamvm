@@ -1919,6 +1919,39 @@ fn compare_integer_float_step(
     ))
 }
 
+/// Compare arithmetic leaves without exposing a source cursor or charging work.
+/// The yielding reader below retains its per-limb cursor and calls the same
+/// integer/float arithmetic.
+pub(super) fn compare_arithmetic_scalars(
+    left: &SemanticScalar<'_>,
+    right: &SemanticScalar<'_>,
+) -> Result<Ordering, PersistentMapRejection> {
+    let (small, big, float, reverse) = match (left, right) {
+        (SemanticScalar::Small(integer), SemanticScalar::Float(float)) =>
+            (Some(integer.value()), None, *float, false),
+        (SemanticScalar::BigInt(integer), SemanticScalar::Float(float)) =>
+            (None, Some(*integer), *float, false),
+        (SemanticScalar::Float(float), SemanticScalar::Small(integer)) =>
+            (Some(integer.value()), None, *float, true),
+        (SemanticScalar::Float(float), SemanticScalar::BigInt(integer)) =>
+            (None, Some(*integer), *float, true),
+        (SemanticScalar::Float(left), SemanticScalar::Float(right)) => {
+            return Ok(f64::from_bits(left.0).partial_cmp(&f64::from_bits(right.0))
+                .expect("admitted arithmetic floats are finite"));
+        }
+        _ => return Ok(compare_scalars(left, right)),
+    };
+    let mut offset = 0;
+    loop {
+        match compare_integer_float_step(small, big, float, offset)? {
+            PreparedLexicalScalarPairStep::Pending { next_offset } => offset = next_offset,
+            PreparedLexicalScalarPairStep::Ordering(order) =>
+                return Ok(if reverse { order.reverse() } else { order }),
+            PreparedLexicalScalarPairStep::Equality(_) => unreachable!("numeric order returns order"),
+        }
+    }
+}
+
 fn resume_lexical_scalar_order(
     left_source: &PreparedLexicalSemanticSource<'_>,
     right_source: &PreparedLexicalSemanticSource<'_>,
