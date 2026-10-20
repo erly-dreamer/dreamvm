@@ -11434,6 +11434,7 @@ impl ActiveBeamResidentScope<'_> {
             || *self.pending_self_system_task
             || *self.pending_self_signal_drain
             || self.pending_service.is_some()
+            || self.has_current_pending_action()
         {
             return false;
         }

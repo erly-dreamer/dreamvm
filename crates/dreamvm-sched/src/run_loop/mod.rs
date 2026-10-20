@@ -226,6 +226,42 @@ impl SlotReductionAccounting {
         self.open = false;
         Some(spent)
     }
+
+    /// Complete one private native budget and open the next logical turn.
+    /// The original resident and mutable interpreter loan are both still
+    /// seated, so no physical dequeue or schedule trace edge occurs here.
+    fn quiet_refill(
+        &mut self,
+        process: &mut ProcessImpl<LatencyPolicy>,
+        resident_ops: &mut ResidentOps<'_>,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+        logical_slot_clock: &mut u64,
+        remaining: i32,
+    ) -> Option<i32> {
+        if !self.open
+            || remaining > 0
+            || remaining > process.fcalls
+            || remaining < -<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET
+        {
+            return None;
+        }
+        let prior = process.fcalls;
+        process.fcalls = remaining;
+        let spent = process.current_slot_reductions();
+        if !resident_ops.add_current_native_reductions(spent) {
+            process.fcalls = prior;
+            return None;
+        }
+        let spent = self
+            .take_spent(spent)
+            .expect("the admitted native turn retains open accounting");
+        metrics.add_reductions(spent);
+        process.reset_slot_reductions();
+        self.open();
+        metrics.add_context_switch();
+        *logical_slot_clock = logical_slot_clock.wrapping_add(1);
+        Some(process.fcalls)
+    }
 }
 
 /// One slot's observation that process cleanup may release a shared `+P`
@@ -1674,6 +1710,7 @@ struct BeamSlotDriver<'slot> {
     io: &'slot mut crate::io::SchedulerIo,
     code_service: &'slot dreamvm_interp::CodeServiceHandle,
     id: crate::SchedulerId,
+    logical_slot_clock: &'slot mut u64,
 
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
@@ -4369,7 +4406,7 @@ impl Scheduler {
             code_service,
             code_operations: _,
             id,
-            logical_slot_clock: _,
+            logical_slot_clock,
 
             deleted_modules_scratch,
             sched_profile_active,
@@ -4400,6 +4437,7 @@ impl Scheduler {
                 io,
                 code_service,
                 id: *id,
+                logical_slot_clock,
 
                 deleted_modules_scratch,
                 sched_profile_active,
@@ -8055,6 +8093,16 @@ impl Scheduler {
                                                 CurrentResident::new(&erl_pid, &current_pid_key),
                                                 &term_context,
                                             );
+                                        let (port_table, pending_halt, quiet_io) =
+                                            slot.io.split_native_quiet();
+                                        let quiet_vm = &slot.env.vm_registries;
+                                        let quiet_halt_cell = &slot.env.halt_cell;
+                                        let quiet_lifecycle = &slot.env.trace_lifecycle;
+                                        let quiet_code_pending = &slot.env.code_operation_pending;
+                                        let quiet_profile_events = &*slot.pending_profile_events;
+                                        let quiet_fiber_bootstraps = &*slot.pending_fiber_bootstraps;
+                                        let quiet_sched_profile = &*slot.sched_profile_active;
+                                        let quiet_logical_clock = &mut *slot.logical_slot_clock;
                                         let mut proc_ctx = ProcessBifCtx {
                                             resident_ops,
                                             term_context: Some(&term_context),
@@ -8099,8 +8147,8 @@ impl Scheduler {
                                             init_started_gate: Arc::clone(
                                                 &slot.env.init_started_gate,
                                             ),
-                                            port_table: Some(&mut slot.io.port_table),
-                                            halt_request: Some(&mut slot.io.pending_halt),
+                                            port_table: Some(port_table),
+                                            halt_request: Some(pending_halt),
                                             halt_caller: false,
                                             persistent_term_table: Some(Arc::clone(
                                                 &slot.env.persistent_term_table,
@@ -8125,6 +8173,40 @@ impl Scheduler {
                                                     .dist_buf_busy_limit
                                                     .load(std::sync::atomic::Ordering::Relaxed),
                                             }),
+                                        };
+                                        let mut quiet_refill = |process: &mut ProcessImpl<LatencyPolicy>,
+                                                                context: &mut ProcessBifCtx<'_>,
+                                                                heap: dreamvm_gc::ProcessHeapObservation,
+                                                                stack_words: usize,
+                                                                remaining: i32| {
+                                            let port_table = context.port_table.as_ref()?;
+                                            if quiet_io.has_pending()
+                                                || port_table.has_pending_messages()
+                                                || port_table.selected_port_profile_front().is_some()
+                                                || context.halt_request.as_ref().is_some_and(|halt| halt.is_some())
+                                                || quiet_halt_cell.is_pending()
+                                                || quiet_lifecycle.request().is_some()
+                                                || quiet_code_pending.load(Ordering::Acquire)
+                                                || quiet_profile_events.has_pending()
+                                                || !quiet_fiber_bootstraps.is_empty()
+                                                || *quiet_sched_profile
+                                                || dreamvm_bif_erlang::trace::system_profile_is_active_on(quiet_vm)
+                                                || dreamvm_bif_erlang::trace::system_monitor_any_on(quiet_vm)
+                                                || !quiet_vm.clock.time_until_update().is_ok_and(|until| !until.is_zero())
+                                            {
+                                                return None;
+                                            }
+                                            let now_ms = dreamvm_timer::now_ms();
+                                            if !context.resident_ops.native_quiet_ready(now_ms, stack_words, heap) {
+                                                return None;
+                                            }
+                                            reduction_accounting.quiet_refill(
+                                                process,
+                                                &mut context.resident_ops,
+                                                &quiet_vm.runtime_metrics,
+                                                quiet_logical_clock,
+                                                remaining,
+                                            )
                                         };
                                         if let Some(continuation) =
                                             context_native_continuation.take()
@@ -8163,7 +8245,7 @@ impl Scheduler {
                                                                         dispatcher,
                                                                         slot.env.code_load_epoch.as_atomic(),
                                                                         Some(slot.identity_runtime_owner),
-                                                                    ),
+                                                                    ).with_quiet_refill(&mut quiet_refill),
                                                                 )
                                                             },
                                                         );
@@ -8186,7 +8268,7 @@ impl Scheduler {
                                                                 dispatcher,
                                                                 slot.env.code_load_epoch.as_atomic(),
                                                                 Some(slot.identity_runtime_owner),
-                                                            ),
+                                                            ).with_quiet_refill(&mut quiet_refill),
                                                         )
                                                     });
                                                     (result, dispatcher.slot_steps())
@@ -8252,6 +8334,7 @@ impl Scheduler {
                                                         &slot.env.vm_registries
                                                             .selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
+                                                        &mut quiet_refill,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
@@ -8295,6 +8378,7 @@ impl Scheduler {
                                                 &mut lexical_semantic_read_used,
                                                 &mut zero_charge_lexical_root_admissions,
                                                 slot.identity_runtime_owner,
+                                                &mut quiet_refill,
                                             ) {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {
                                                     outcome

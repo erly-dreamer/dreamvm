@@ -900,6 +900,55 @@ pub struct SchedulerIo {
     pub(crate) spawn_module_load_intents: HashMap<(u32, u32), ModuleLoadIntentId>,
 }
 
+/// Read-only pending stages beside the two I/O fields lent to a running BIF.
+/// This contains references to the actual slot owners, not a snapshot of
+/// their readiness. A native quiet poll never drains or retires these stages.
+pub(crate) struct NativeQuietIo<'a> {
+    doorbell: &'a SchedulerDoorbell,
+    nodeup: &'a Option<PendingSelectedNodeUpFanout>,
+    dist_port_resume: &'a Option<PendingSelectedDistPortResume>,
+    nodedown: &'a Option<PendingSelectedNodeDownFanout>,
+    socket_deliveries: &'a Option<PendingSelectedSocketDeliveries>,
+    native_messages: &'a std::collections::VecDeque<(
+        DreamPid,
+        dreamvm_resources::OwnedMessageEnvelope,
+    )>,
+    os_signal: &'a Option<PendingSelectedOsSignalFanout>,
+    trace_completion: &'a Option<SelectedTraceDeliveredCompletion>,
+    trace_participants: &'a Option<OwnedBatchDrain<SelectedTraceDeliveredParticipant>>,
+    inet_quiescence: &'a Option<PendingSelectedInetControlQuiescence>,
+    node_termination: &'a Option<OwnedTerm>,
+    halt_drain: &'a Option<HaltDrain>,
+    device_apply_head: &'a Option<(u32, u32)>,
+    native_apply_head: &'a Option<(u32, u32)>,
+    native_apply_fun: &'a Option<PendingSelectedNativeApplyFun>,
+    apply_mfa: &'a Option<PendingSelectedApplyMfa>,
+}
+
+impl NativeQuietIo<'_> {
+    pub(crate) fn has_pending(&self) -> bool {
+        self.doorbell.has_pending()
+            || self.nodeup.is_some()
+            || self.dist_port_resume.is_some()
+            || self.nodedown.is_some()
+            || self.socket_deliveries.is_some()
+            || !self.native_messages.is_empty()
+            || self.os_signal.is_some()
+            || self.trace_completion.is_some()
+            || self
+                .trace_participants
+                .as_ref()
+                .is_some_and(|batch| !batch.is_empty())
+            || self.inet_quiescence.is_some()
+            || self.node_termination.is_some()
+            || self.halt_drain.is_some()
+            || self.device_apply_head.is_some()
+            || self.native_apply_head.is_some()
+            || self.native_apply_fun.is_some()
+            || self.apply_mfa.is_some()
+    }
+}
+
 
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
@@ -1127,6 +1176,35 @@ impl std::task::Wake for TrapCompletionWake {
 }
 
 impl SchedulerIo {
+    /// Lend the two BIF-owned mutable fields alongside the remaining actual
+    /// pending stages for a pure native quiet poll.
+    pub(crate) fn split_native_quiet(
+        &mut self,
+    ) -> (&mut PortTable, &mut Option<i32>, NativeQuietIo<'_>) {
+        (
+            &mut self.port_table,
+            &mut self.pending_halt,
+            NativeQuietIo {
+                doorbell: &self.doorbell,
+                nodeup: &self.pending_selected_nodeup,
+                dist_port_resume: &self.pending_selected_dist_port_resume,
+                nodedown: &self.pending_selected_nodedown,
+                socket_deliveries: &self.pending_selected_socket_deliveries,
+                native_messages: &self.pending_native_messages,
+                os_signal: &self.pending_selected_os_signal,
+                trace_completion: &self.pending_trace_delivered_completion,
+                trace_participants: &self.active_trace_delivered_participants,
+                inet_quiescence: &self.pending_inet_control_quiescence,
+                node_termination: &self.pending_node_termination,
+                halt_drain: &self.halt_drain,
+                device_apply_head: &self.pending_selected_device_apply_head,
+                native_apply_head: &self.pending_selected_native_apply_result_head,
+                native_apply_fun: &self.pending_selected_native_apply_fun,
+                apply_mfa: &self.pending_selected_apply_mfa,
+            },
+        )
+    }
+
     /// Construct scheduler I/O with fresh channels, empty queues, and the VM's
     /// shared port-ID sequence.
     pub fn new(

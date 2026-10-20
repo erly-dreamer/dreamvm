@@ -967,6 +967,10 @@ pub(crate) enum PendingSelectedSystemEvent {
 }
 
 impl PendingSelectedSystemProfiles {
+    pub(crate) fn has_pending(&self) -> bool {
+        self.len != 0
+    }
+
     pub(crate) fn new(vm: &Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>) -> Self {
         // Allocate the bounded seats during construction, without first
         // placing the complete terminal-event array on the caller's stack.

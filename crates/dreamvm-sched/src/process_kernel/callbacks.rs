@@ -366,9 +366,10 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 impl ResidentCallbackContext<'_, '_> {
     pub(crate) const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
-    /// Pure selected-slot readiness check used after a native heap loan
-    /// closes. Other callback contexts lack the actual removed timer head and
-    /// therefore cannot admit a private continuation.
+    /// Pure selected-slot readiness check while the original native heap loan
+    /// remains live. This reads Store and process metadata only; heap occupancy
+    /// is supplied as scalars from that loan. Other callback contexts lack the
+    /// actual removed timer head and cannot admit a private continuation.
     fn native_quiet_ready(
         &self,
         key: &LocalPidKey,
