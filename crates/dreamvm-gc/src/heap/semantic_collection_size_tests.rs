@@ -1058,7 +1058,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
 
 #[test]
 fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
-    for bytes in [8, 1024] {
+    for (bytes, fragmented) in [(8, false), (1024, false), (8, true), (1024, true)] {
         let runtime =
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -1069,14 +1069,54 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             builder.select_result(binary)
         })
         .unwrap();
-        let binary = build(&mut heap, &lease, plan);
+        let binary = if fragmented {
+            // Exhaust the receiver's original contiguous block. The actual
+            // mailbox installer must select Fragment placement for this copy.
+            let fill = PreparedTermBuildPlan::build(0, |builder, _| {
+                let item = builder.small(17)?;
+                let mut list = builder.nil()?;
+                for _ in 0..116 {
+                    list = builder.cons(item, list)?;
+                }
+                builder.select_result(list)
+            })
+            .unwrap();
+            let _dead = build(&mut heap, &lease, fill);
+            let mut sender = ProcessHeap::new_in_term_domain(&lease).unwrap();
+            let payload = build(&mut sender, &lease, plan);
+            let tag = AtomIndex::pack(erly_symbols::Atom::known("io_reply"), 0, 0);
+            let cohort = sender.with_term_scope(|mut scope| {
+                scope
+                    .detach_message_root_batch(&lease, payload, None, &tag)
+                    .unwrap()
+                    .into_mailbox()
+            });
+            let mut result = heap.with_term_scope(|scope| scope.nil());
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .prepare_fragment_root_install(&lease, |_| {
+                        Ok::<_, Infallible>(Rootset::with_capacity(0))
+                    })
+                    .unwrap()
+                    .install_prepared_mailbox_cohort(cohort, &mut result, None)
+                    .unwrap();
+            });
+            result
+        } else {
+            build(&mut heap, &lease, plan)
+        };
         let mut messages = [binary, binary];
+        // OTP erl_bits.h: HeapBits has two header words and its payload;
+        // a SubBits window has five words beside one three-word BinRef.
         let semantic_words = if bytes == 8 { 3 } else { 8 };
-        for kind in [
+        for (step, kind) in [
             RegionSetCollectionKind::Minor,
             RegionSetCollectionKind::Minor,
             RegionSetCollectionKind::Full,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let request = ProcessRegionCollectionRequest {
                 kind,
                 min_heap_size: INITIAL_HEAP_SIZE,
@@ -1108,14 +1148,21 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let ProcessRegionCollectionOutcome::Completed(commit) = outcome else {
                 panic!("unlimited collection completes");
             };
-            assert_eq!(messages[0], messages[1], "binary aliases survive relocation");
             assert_eq!(
-                commit.heap_before.young_words + commit.heap_before.old_words,
+                messages[0], messages[1],
+                "binary aliases survive relocation"
+            );
+            assert_eq!(
+                commit.excluded.young_heap_words_before + commit.excluded.old_heap_words_before,
                 semantic_words,
             );
             assert_eq!(
-                commit.excluded.young_heap_words_before,
-                commit.heap_before.young_words,
+                commit.excluded.young_fragment_words_before,
+                if fragmented && step == 0 {
+                    semantic_words
+                } else {
+                    0
+                },
             );
             assert_eq!(
                 commit.excluded.young_survivor_words_before,
@@ -1136,4 +1183,3 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
         }
     }
 }
-
