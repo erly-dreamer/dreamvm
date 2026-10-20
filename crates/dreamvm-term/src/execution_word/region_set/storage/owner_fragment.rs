@@ -915,6 +915,16 @@ impl RegionSetOwner {
         )
     }
 
+    fn retire_fragment_copy_sources(sources: Vec<FragmentHeapCopySource>) -> bool {
+        #[allow(
+            clippy::unnecessary_fold,
+            reason = "every original source must retire after an earlier incident"
+        )]
+        sources.into_iter().fold(false, |incident, source| {
+            source.retire_contained() || incident
+        })
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::result_large_err,
@@ -969,23 +979,44 @@ impl RegionSetOwner {
             }
         };
 
+        let expected = expected_exported_roots.unwrap_or_else(|| source.root_count());
+        let mut sources = Vec::new();
+        if sources.try_reserve_exact(1).is_err() {
+            let retirement_incident = source
+                .retire_contained()
+                .then_some(B5RetirementIncident::FragmentSource);
+            return Err(FragmentHeapCopyFailure {
+                owner: self,
+                existing_roots,
+                rejection: FragmentHeapCopyRejection::Allocation,
+                retirement_incident,
+            });
+        }
+        sources.push(source);
+        let mut output_plan = MultiFragmentOutputPlan::ExportSelectedRoots {
+            expected,
+            // A detached mailbox cohort supplies physical placement while
+            // retaining its original cross-role sharing contract. It is not
+            // the independently expanded Message-copy purpose.
+            incoming_message_copy: None,
+        };
         let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.prepare_fragment_heap_copy(
+            self.prepare_multi_fragment_heap_copy(
                 lease,
                 &destination,
                 &existing_roots,
-                &source,
+                &mut sources,
                 binary_vheap_base,
-                expected_exported_roots,
-                module_literal_hamt_state,
+                &mut output_plan,
                 incoming_message_allocation,
+                module_literal_hamt_state,
                 &copy_faults,
+                &OwnedTermImportBatchFaultSelector::default(),
             )
         })) {
-            Ok(Ok(prepared)) => prepared,
+            Ok(Ok((prepared, _source_root_counts))) => prepared,
             Ok(Err(rejection)) => {
-                let retirement_incident = source
-                    .retire_contained()
+                let retirement_incident = Self::retire_fragment_copy_sources(sources)
                     .then_some(B5RetirementIncident::FragmentSource);
                 return Err(FragmentHeapCopyFailure {
                     owner: self,
@@ -996,8 +1027,7 @@ impl RegionSetOwner {
             }
             Err(payload) => {
                 core::mem::forget(payload);
-                let retirement_incident = source
-                    .retire_contained()
+                let retirement_incident = Self::retire_fragment_copy_sources(sources)
                     .then_some(B5RetirementIncident::FragmentSource);
                 return Err(FragmentHeapCopyFailure {
                     owner: self,
@@ -1009,8 +1039,7 @@ impl RegionSetOwner {
         };
         if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch) {
             drop(prepared);
-            let retirement_incident = source
-                .retire_contained()
+            let retirement_incident = Self::retire_fragment_copy_sources(sources)
                 .then_some(B5RetirementIncident::FragmentSource);
             return Err(FragmentHeapCopyFailure {
                 owner: self,
@@ -1026,8 +1055,7 @@ impl RegionSetOwner {
             Ok(()) => {}
             Err(rejection) => {
                 drop(prepared);
-                let retirement_incident = source
-                    .retire_contained()
+                let retirement_incident = Self::retire_fragment_copy_sources(sources)
                     .then_some(B5RetirementIncident::FragmentSource);
                 return Err(FragmentHeapCopyFailure {
                     owner: self,
@@ -1041,8 +1069,7 @@ impl RegionSetOwner {
         }
         if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap) {
             drop(prepared);
-            let retirement_incident = source
-                .retire_contained()
+            let retirement_incident = Self::retire_fragment_copy_sources(sources)
                 .then_some(B5RetirementIncident::FragmentSource);
             return Err(FragmentHeapCopyFailure {
                 owner: self,
@@ -1070,8 +1097,7 @@ impl RegionSetOwner {
         update_test_lifecycle(|snapshot| {
             snapshot.fragment_copy_commits += 1;
         });
-        let source_incident = source
-            .retire_contained()
+        let source_incident = Self::retire_fragment_copy_sources(sources)
             .then_some(B5RetirementIncident::FragmentSource);
         Ok(FragmentHeapCopySuccess {
             imported_allocation_words,
@@ -1100,12 +1126,6 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
-        fn retire_sources(sources: Vec<FragmentHeapCopySource>) -> bool {
-            sources.into_iter().fold(false, |incident, source| {
-                source.retire_contained() || incident
-            })
-        }
-
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_attempts += 1);
         let (destination, _) = match self.begin_fragment_heap_copy(lease) {
@@ -1146,7 +1166,7 @@ impl RegionSetOwner {
                     rejection,
                     retirement_panicked,
                 }) => {
-                    let retirement_incident = retire_sources(sources)
+                    let retirement_incident = Self::retire_fragment_copy_sources(sources)
                         || remaining.fold(false, |incident, transit| {
                             transit.retire_contained() || incident
                         })
@@ -1170,13 +1190,15 @@ impl RegionSetOwner {
                 &mut sources,
                 binary_vheap_base,
                 &mut output_plan,
+                None,
+                None,
                 &copy_faults,
                 import_faults,
             )
         })) {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(rejection)) => {
-                let retirement_incident = retire_sources(sources);
+                let retirement_incident = Self::retire_fragment_copy_sources(sources);
                 return Err(MultiFragmentHeapCopyFailure {
                     owner: self,
                     rejection,
@@ -1186,7 +1208,7 @@ impl RegionSetOwner {
             }
             Err(payload) => {
                 core::mem::forget(payload);
-                let retirement_incident = retire_sources(sources);
+                let retirement_incident = Self::retire_fragment_copy_sources(sources);
                 return Err(MultiFragmentHeapCopyFailure {
                     owner: self,
                     rejection: FragmentHeapCopyRejection::PreparationPanicked,
@@ -1198,7 +1220,7 @@ impl RegionSetOwner {
         let (prepared, source_root_counts) = prepared;
         if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch) {
             drop(prepared);
-            let retirement_incident = retire_sources(sources);
+            let retirement_incident = Self::retire_fragment_copy_sources(sources);
             return Err(MultiFragmentHeapCopyFailure {
                 owner: self,
                 rejection,
@@ -1212,7 +1234,7 @@ impl RegionSetOwner {
         if let Err(rejection) = marker.validate_fragment_heap_copy_destination(&destination, lease)
         {
             drop(prepared);
-            let retirement_incident = retire_sources(sources);
+            let retirement_incident = Self::retire_fragment_copy_sources(sources);
             return Err(MultiFragmentHeapCopyFailure {
                 owner: self,
                 rejection: FragmentHeapCopyRejection::Admission(
@@ -1224,7 +1246,7 @@ impl RegionSetOwner {
         }
         if let Err(rejection) = copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap) {
             drop(prepared);
-            let retirement_incident = retire_sources(sources);
+            let retirement_incident = Self::retire_fragment_copy_sources(sources);
             return Err(MultiFragmentHeapCopyFailure {
                 owner: self,
                 rejection,
@@ -1249,8 +1271,8 @@ impl RegionSetOwner {
         ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
-        let source_incident =
-            retire_sources(sources).then_some(B5RetirementIncident::FragmentSource);
+        let source_incident = Self::retire_fragment_copy_sources(sources)
+            .then_some(B5RetirementIncident::FragmentSource);
         Ok(MultiFragmentHeapCopySuccess {
             imported_allocation_words,
             owner: self,
@@ -1354,352 +1376,6 @@ impl RegionSetOwner {
                 )
             }
         }
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the atomic copy plan keeps destination, roots, source, policy, and fault evidence explicit"
-    )]
-    fn prepare_fragment_heap_copy(
-        &self,
-        lease: &SchedulerTermLease,
-        destination_stamp: &FragmentHeapCopyDestination,
-        existing_roots: &[ExecutionWord],
-        fragment: &FragmentHeapCopySource,
-        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        expected_exported_roots: Option<usize>,
-        module_literal_hamt_state: Option<Option<usize>>,
-        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
-        copy_faults: &FragmentHeapCopyFaultSelector,
-    ) -> Result<PreparedFragmentCopy, FragmentHeapCopyRejection> {
-        copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_fragment_relocation_rejection)?;
-        for word in existing_roots.iter().copied() {
-            let decoded = word
-                .decode()
-                .map_err(|_| FragmentHeapCopyRejection::Destination)?;
-            match decoded {
-                DecodedExecutionWord::Direct(reference) => {
-                    source
-                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                        .map_err(|_| FragmentHeapCopyRejection::Destination)?;
-                }
-                DecodedExecutionWord::External(reference) => source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| FragmentHeapCopyRejection::Destination)?,
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil
-                | DecodedExecutionWord::NonValue => {}
-            }
-        }
-
-        let mut plan = FragmentCopyPlan::prepare_qualified(
-            fragment,
-            source.descriptor.young_len,
-            source.descriptor.cold_len,
-            copy_faults,
-            &source,
-            &lease.vm_identity_domain(),
-            module_literal_hamt_state.is_some(),
-            None,
-        )?;
-        let new_placement = incoming_message_allocation
-            .map_or(HeapObjectPlacement::Heap, |allocation| {
-                allocation.placement(plan.direct_message_copy_words())
-            });
-        if let Some(expected) = expected_exported_roots
-            && plan.exported().len() != expected
-        {
-            return Err(FragmentHeapCopyRejection::ExportedRootCountMismatch {
-                expected,
-                observed: plan.exported().len(),
-            });
-        }
-        copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
-        let young_len = source
-            .descriptor
-            .young_len
-            .checked_add(plan.direct_words)
-            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-        let cold_len = source
-            .descriptor
-            .cold_len
-            .checked_add(plan.descriptor_inputs.len())
-            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-        if cold_len > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
-            return Err(FragmentHeapCopyRejection::Capacity);
-        }
-        if young_len <= source.descriptor.young_capacity
-            && cold_len == source.descriptor.cold_len
-            && Self::is_direct_fragment_graph(&plan)
-        {
-            let fragments = core::slice::from_ref(fragment);
-            let plans = core::slice::from_ref(&plan);
-            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                plans,
-                young_len,
-                plan.exported().len(),
-                copy_faults,
-            )?;
-            tail.placement = new_placement;
-            return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                PreparedDirectFragmentAppend {
-                    imported_allocation_words: plan.imported_allocation_words,
-                    literal_origins: source
-                        .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
-                    tail,
-                    starts,
-                    exported_roots,
-                    binary_vheap_base,
-                },
-            ));
-        }
-        if young_len <= source.descriptor.young_capacity
-            && cold_len <= source.descriptor.cold_capacity
-            && Self::is_identity_fragment_graph(&plan)
-            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
-                &source,
-                core::slice::from_ref(&plan),
-                plan.descriptor_inputs.len(),
-            )?
-        {
-            let fragments = core::slice::from_ref(fragment);
-            let literal_origins = source.prepare_nonmoving_literal_origins(
-                lease,
-                fragments,
-                core::slice::from_ref(&plan),
-            )?;
-            let records = Self::prepare_fragment_tail_records(
-                &source,
-                fragments,
-                core::slice::from_mut(&mut plan),
-                &record_plans,
-                copy_faults,
-            )?;
-            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                core::slice::from_ref(&plan),
-                young_len,
-                plan.exported().len(),
-                copy_faults,
-            )?;
-            tail.records = records;
-            tail.placement = new_placement;
-            tail.cold_end = cold_len;
-            return Ok(PreparedFragmentCopy::DirectGraphAppend(
-                PreparedDirectFragmentAppend {
-                    imported_allocation_words: plan.imported_allocation_words,
-                    literal_origins,
-                    tail,
-                    starts,
-                    exported_roots,
-                    binary_vheap_base,
-                },
-            ));
-        }
-        drop(source);
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
-        if !source
-            .young_range_is_vacant(
-                source.descriptor.young_len,
-                source.descriptor.young_capacity,
-            )
-            .map_err(map_fragment_relocation_rejection)?
-        {
-            return Err(FragmentHeapCopyRejection::Destination);
-        }
-        // A shape or capacity miss retains the same admitted source and
-        // completes the canonical replacement within this install call.
-        let descriptor = CanonicalDescriptor {
-            young_len,
-            young_fragment_words: source
-                .descriptor
-                .young_fragment_words
-                .checked_add(if new_placement == HeapObjectPlacement::Fragment {
-                    plan.direct_words
-                } else {
-                    0
-                })
-                .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            young_survivor_words: source.descriptor.young_survivor_words,
-            young_capacity: if young_len > source.descriptor.young_capacity {
-                Self::term_build_growth_capacity(source.descriptor, plan.direct_words)
-                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?
-            } else {
-                source.descriptor.young_capacity
-            },
-            old_len: source.descriptor.old_len,
-            old_capacity: source.descriptor.old_capacity,
-            cold_len,
-            cold_capacity: Self::term_build_cold_capacity(source.descriptor, cold_len)
-                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-        };
-        validate_canonical_descriptor_for_build(descriptor)
-            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-        let mut record_kinds = Vec::new();
-        record_kinds
-            .try_reserve_exact(cold_len)
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        record_kinds.extend(source.record_kinds());
-        record_kinds.extend(plan.descriptor_inputs.iter().map(|input| {
-            input
-                .as_ref()
-                .expect("planned descriptor is present")
-                .kind()
-        }));
-        // Fitting replacements consume the existing typed-record reserve.
-        // Capacity growth or exhausted record bytes replenish vacant slots.
-        let reserve = source
-            .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
-            .map_err(map_fragment_relocation_rejection)?;
-        let reserve = if descriptor.young_capacity > source.descriptor.young_capacity
-            || descriptor.cold_capacity > source.descriptor.cold_capacity
-            || (reserve == 0 && cold_len > source.descriptor.cold_len)
-        {
-            B5LayoutPlan::resident_record_reserve(descriptor, reserve)
-                .map_err(map_fragment_build_rejection)?
-        } else {
-            reserve
-        };
-        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
-            Some(descriptor),
-            &record_kinds,
-            reserve,
-        )
-        .map_err(map_fragment_build_rejection)?;
-        let faults = copy_faults.relocation();
-        let (mut draft, direct) = begin_stopped_replacement(
-            Some(lease),
-            &source,
-            Some(descriptor),
-            layout,
-            &faults,
-            None,
-            Some((
-                core::slice::from_ref(fragment),
-                core::slice::from_ref(&plan),
-            )),
-        )
-        .map_err(map_fragment_relocation_rejection)?;
-        draft.new_object_placement = new_placement;
-        let mut work = B5RelocationWork::default();
-        initialize_relocated_direct_space(
-            &mut draft,
-            &source,
-            &direct,
-            DirectSpace::Young,
-            descriptor.young_capacity,
-            &faults,
-            &mut work,
-            DirectRelocationTail::AppendAtLiveEnd,
-        )
-        .map_err(map_fragment_relocation_rejection)?;
-        initialize_relocated_direct_space(
-            &mut draft,
-            &source,
-            &direct,
-            DirectSpace::Old,
-            descriptor.old_capacity,
-            &faults,
-            &mut work,
-            DirectRelocationTail::PreserveCapacity,
-        )
-        .map_err(map_fragment_relocation_rejection)?;
-        let existing_roots = rewrite_stopped_roots(
-            existing_roots,
-            &source,
-            draft.base(),
-            &direct,
-            &faults,
-            &mut work,
-        )
-        .map_err(map_fragment_relocation_rejection)?;
-        initialize_relocated_descriptors(&mut draft, &source, &direct, None, &faults, &mut work)
-            .map_err(map_fragment_relocation_rejection)?;
-        let mut plan = plan;
-        initialize_fragment_copy(
-            &mut draft,
-            &source,
-            &direct,
-            fragment,
-            &mut plan,
-            descriptor.young_capacity,
-            descriptor.young_len,
-            copy_faults,
-        )?;
-
-        let exported_roots = fragment_copy_roots(&plan, &draft, &direct, copy_faults)?;
-        draft
-            .validate_before_publication(Some(descriptor))
-            .map_err(|_| FragmentHeapCopyRejection::Destination)?;
-        let candidate = draft.publish();
-        let candidate_source =
-            LiveB5Source::open(&candidate).map_err(map_fragment_relocation_rejection)?;
-        candidate
-            .publication_marker()
-            .map_err(|_| FragmentHeapCopyRejection::Destination)?
-            .validate_stopped_replacement_destination(destination_stamp, lease)
-            .map_err(|rejection| {
-                FragmentHeapCopyRejection::Admission(FragmentHeapCopyAdmissionRejection::Binding(
-                    rejection,
-                ))
-            })?;
-        let reachability = trace_b5_reachability_charging_descriptor_suffix(
-            &candidate_source,
-            &exported_roots,
-            source.descriptor.cold_len,
-        )
-        .map_err(map_fragment_import_scan_rejection)?;
-        for object in plan.objects() {
-            if object.reused.is_some() {
-                continue;
-            }
-            match object.placement {
-                FragmentCopyPlacement::Direct { index, .. }
-                    if reachability.object_marks(DirectSpace::Young)[index] == 0 =>
-                {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
-                FragmentCopyPlacement::Cold { zero_based_slot }
-                    if reachability.descriptors[zero_based_slot] == 0 =>
-                {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
-                _ => {}
-            }
-            if let Some(slot) = object.binary_lease_slot
-                && reachability.descriptors.get(slot).copied() != Some(1)
-            {
-                return Err(FragmentHeapCopyRejection::InvalidReference);
-            }
-        }
-        if reachability.binary_vheap.old_words != 0 || reachability.binary_vheap.old_leases != 0 {
-            return Err(FragmentHeapCopyRejection::Destination);
-        }
-        let replacement_young_binary_words = binary_vheap_base
-            .young_binary_words
-            .checked_add(reachability.binary_vheap.young_words)
-            .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
-        let replacement_old_binary_words = binary_vheap_base.old_binary_words;
-        copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
-        Ok(PreparedFragmentCopy::Replacement(
-            PreparedFragmentHeapCopy {
-                imported_allocation_words: plan.imported_allocation_words,
-                candidate,
-                existing_roots,
-                exported_roots,
-                imported_binary_vheap: reachability.binary_vheap,
-                replacement_young_binary_words,
-                replacement_old_binary_words,
-                retirement: source.retirement_plan(),
-                placement: new_placement,
-            },
-        ))
     }
 
     fn is_direct_fragment_graph(plan: &FragmentCopyPlan) -> bool {
@@ -2063,6 +1739,8 @@ impl RegionSetOwner {
         fragments: &mut Vec<FragmentHeapCopySource>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         output_plan: &mut MultiFragmentOutputPlan,
+        incoming_message_allocation: Option<RegionSetIncomingMessageAllocation>,
+        selected_literal_state: Option<Option<usize>>,
         copy_faults: &FragmentHeapCopyFaultSelector,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<(PreparedFragmentCopy, Box<[usize]>), FragmentHeapCopyRejection> {
@@ -2150,6 +1828,13 @@ impl RegionSetOwner {
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let fragment = &fragments[source_index];
+            if source_index == 0
+                && selected_literal_state.is_some()
+                && fragment.module_literal_hamt_states().is_none()
+            {
+                return Err(FragmentHeapCopyRejection::InvalidRoot);
+            }
+
             let persistent_value = fragment.persistent_value_source().map(Arc::clone);
             let mut plan = FragmentCopyPlan::prepare_qualified(
                 fragment,
@@ -2303,7 +1988,12 @@ impl RegionSetOwner {
         // An absent on-heap fit belongs to the original off-heap Message.
         // Ordinary copies have no Message purpose at all.
         let new_placement = match incoming_message_copy {
-            None => HeapObjectPlacement::Heap,
+            None => incoming_message_allocation.map_or(HeapObjectPlacement::Heap, |allocation| {
+                let copied = plans.iter().try_fold(0_usize, |words, plan| {
+                    words.checked_add(plan.direct_message_copy_words()?)
+                });
+                allocation.placement(copied)
+            }),
             Some(message) => {
                 message
                     .allocation
