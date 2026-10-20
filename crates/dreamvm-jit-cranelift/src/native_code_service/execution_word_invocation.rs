@@ -685,7 +685,12 @@ impl SelectedNativeContinuation for Continuation {
                                 }
                                 #[cfg(test)]
                                 observation::record_quiet_refill(
-                                    request.callable().module().module().metadata.source_identity,
+                                    request
+                                        .callable()
+                                        .module()
+                                        .module()
+                                        .metadata
+                                        .source_identity,
                                 );
                                 scratch.metadata[0] = i64::from(budget) as u64;
                                 private_resume = true;
@@ -698,7 +703,7 @@ impl SelectedNativeContinuation for Continuation {
                             break publish_quiet_frame(binding, scratch, &mut loan, quiet)
                                 .or(Ok(NativeExit::PrivateInvariant));
                         }
-                        Ok(NativeExit::Bytecode) | Err(()) if private_resume => {
+                        Ok(NativeExit::Declined) | Err(()) if private_resume => {
                             break Ok(NativeExit::PrivateInvariant);
                         }
                         result => break result,
@@ -815,8 +820,12 @@ fn finish_invocation(
                 .expect("preadmitted external control");
             SelectedNativeOutcome::ParkExternal(prepared.park(continuation))
         }
-        Ok(Ok(NativeExit::Bytecode)) | Err(_) => SelectedNativeOutcome::ContinueBytecode,
-        Ok(Ok(NativeExit::Quiet(_) | NativeExit::PrivateDeopt(_) | NativeExit::PrivateInvariant)) => {
+        Ok(Ok(NativeExit::Bytecode | NativeExit::Declined)) | Err(_) => {
+            SelectedNativeOutcome::ContinueBytecode
+        }
+        Ok(Ok(
+            NativeExit::Quiet(_) | NativeExit::PrivateDeopt(_) | NativeExit::PrivateInvariant,
+        )) => {
             unreachable!("private quiet frames never leave the scoped dispatcher")
         }
         Ok(Err(())) => SelectedNativeOutcome::ProtocolFailure { displaced: None },
@@ -892,6 +901,7 @@ fn decode(bits: u64) -> Result<NativeIntegerSlot, ()> {
 #[derive(Clone, Copy)]
 enum NativeExit {
     Bytecode,
+    Declined,
     Yield,
     External,
     Quiet(QuietIntegerFrame),
@@ -945,18 +955,18 @@ fn execute(
     quiet_enabled: bool,
 ) -> Result<NativeExit, ()> {
     if !binding.matches_activation(loan.callable()) {
-        return Ok(NativeExit::Bytecode);
+        return Ok(NativeExit::Declined);
     }
     let artifact = binding.binding.artifact.as_ref().ok_or(())?;
     let packet = artifact.integer_packet().ok_or(())?;
     let module = request.callable().module().module();
     let Some(head) = module.function_at_ip(request.entry_ip()) else {
-        return Ok(NativeExit::Bytecode);
+        return Ok(NativeExit::Declined);
     };
     if head.arity != request.arity()
         || module.label_offsets.get(&head.entry) != Some(&request.entry_ip())
     {
-        return Ok(NativeExit::Bytecode);
+        return Ok(NativeExit::Declined);
     }
     let identity = dreamvm_native_code::NativeFunctionIdentity::new(
         head.entry.0,
@@ -968,7 +978,7 @@ fn execute(
         .ok_or(())?
         .integer_entry_bytes(identity)
     else {
-        return Ok(NativeExit::Bytecode);
+        return Ok(NativeExit::Declined);
     };
     let capacity = scratch.parents.len() / 2;
     let (entry_reductions, observed_epoch, resume, parent_count) = if private_resume {
@@ -986,16 +996,16 @@ fn execute(
     } else {
         let initial = match loan.frame(packet) {
             Ok(frame) => frame,
-            Err(_) => return Ok(NativeExit::Bytecode),
+            Err(_) => return Ok(NativeExit::Declined),
         };
         if initial.resume == 0
             && (initial.source.offset.index() != request.entry_ip()
                 || initial.source.function.entry != head.entry)
         {
-            return Ok(NativeExit::Bytecode);
+            return Ok(NativeExit::Declined);
         }
         if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
-            return Ok(NativeExit::Bytecode);
+            return Ok(NativeExit::Declined);
         }
         for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
             *word = encode(slot)?;
