@@ -1781,7 +1781,7 @@ impl PreparedTermBuildPlan {
     pub fn prepare_borrowed_owned_term_term_build<Resolve, ResolveError>(
         self,
         owned: &[OwnedTerm],
-        mut resolve_atom: Resolve,
+        resolve_atom: Resolve,
     ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<ResolveError>>
     where
         Resolve: AtomResolver<Error = ResolveError>,
