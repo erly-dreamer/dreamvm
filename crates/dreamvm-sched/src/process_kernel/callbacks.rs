@@ -625,6 +625,7 @@ impl ResidentCallbackContext<'_, '_> {
             state,
             residents,
             current_disposition: _,
+            pending_selected_timer_delivery: _,
         } = context;
         let identity_domain = state.identity_domain();
         let term_lease = state.term_domain_lease();
