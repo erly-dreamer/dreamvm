@@ -900,6 +900,7 @@ pub struct SchedulerIo {
     pub(crate) spawn_module_load_intents: HashMap<(u32, u32), ModuleLoadIntentId>,
 }
 
+
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
 /// is delivered to the route's sink.
@@ -1428,5 +1429,20 @@ impl SchedulerIo {
             }
             participant.acknowledge();
         }
+    }
+
+    /// A bounded slot-head drain may leave a published FIFO suffix. The
+    /// scheduler rings the same doorbell again before admitting quiet work.
+    pub(crate) fn has_queued_external_work(&self) -> bool {
+        !self.dist_inbox_rx.is_empty()
+            || !self.sched_inbox_rx.is_empty()
+            || !self.routed_pid_inbox_rx.is_empty()
+            || !self.arrival_inbox_rx.is_empty()
+            || !self.trace_delivered_start_rx.is_empty()
+            || !self.trace_delivered_participant_rx.is_empty()
+            || !self.trace_delivered_completion_rx.is_empty()
+            || !self.autoload_rx.is_empty()
+            || !self.code_operation_rx.is_empty()
+            || !self.inet_control_rx.is_empty()
     }
 }

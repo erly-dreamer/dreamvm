@@ -5896,6 +5896,10 @@ impl Scheduler {
                     return RunResult::TraceLifecycleWait;
                 }
 
+                // Claim the notice before any external drain. A producer that
+                // publishes after this exchange leaves the bit set for the
+                // running process's quiet-boundary poll or the next slot.
+                let external_work = self.io.doorbell.take();
                 self.io.begin_trace_delivered_ingress_pass();
 
                 if dreamvm_bif_erlang::trace::drain_selected_trace_session_retirements_on(
@@ -5905,6 +5909,7 @@ impl Scheduler {
                 {
                     // A full batch may leave queued finalizers. Keep the idle
                     // driver armed for another scheduler entry.
+                    self.io.doorbell.ring();
                     self.io.socket_delivery_notify.notify_one();
                 }
 
@@ -5948,6 +5953,9 @@ impl Scheduler {
                     self.drain_native_resource_finalizers();
 
                     if let Some(completion) = self.drain_pending_selected_owner_exits() {
+                        if external_work {
+                            self.io.doorbell.ring();
+                        }
                         return self.settle_active_beam_completion(completion);
                     }
 
@@ -6070,19 +6078,13 @@ impl Scheduler {
                     // dist coordinator in the previous cycle are visible to processes woken
                     // in this slot. This matches the BEAM slot-boundary semantics: messages
                     // queued externally are not visible until the next slot boundary.
-                    // Throttle feature-specific drains (module loads, dist, host
-                    // ops, rust hosts, substrate queries) to every 64th slot while
-                    // an outer drive loop still has compute work. An empty run
-                    // queue always drains: an off-thread completion may be the only
-                    // event capable of making a parked process runnable. The
-                    // run_one path (tests, one-shot) also always drains.
-                    // For workloads that don't use distribution or NodeSubstrate
-                    // (ring, gen_server, most compute), these channels are always
-                    // empty -- try_recv costs ~6% of ring's cycles.
-                    // Latency for a real dist/host message is bounded to ~64 slots.
+                    // The shared notice turns on the feature drains when an
+                    // off-thread producer actually publishes. A one-shot call
+                    // and an empty run queue still drain unconditionally.
                     if !outer_drive_loop
                         || self.kernel.runnable_resident_count() == 0
-                        || self.logical_slot_clock.is_multiple_of(64)
+                        || external_work
+                        || self.selected_native_continuation_pending()
                     {
                         // Module preparation is off-thread. Apply its typed
                         // completions before dequeue so staging, hooks,
@@ -6167,6 +6169,13 @@ impl Scheduler {
                         || !self.kernel.trace_delivered_source_prefix_pending()
                     {
                         self.io.finish_trace_delivered_ingress_pass();
+                    }
+
+                    // Each cross-home lane takes a bounded FIFO prefix. Keep
+                    // a remaining suffix visible to the next quiet poll and
+                    // ordinary slot even when its producers have gone idle.
+                    if external_work && self.io.has_queued_external_work() {
+                        self.io.doorbell.ring();
                     }
 
                     // Store dequeue validates the lane token, resident generation,

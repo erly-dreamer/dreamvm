@@ -3764,6 +3764,10 @@ impl Scheduler {
                 {
                     self.apply_host_op(op);
                     external_taken += 1;
+                    if external_taken == crate::process_kernel::EXTERNAL_INGRESS_BOUND {
+                        // A bounded pass may leave an accepted channel suffix.
+                        self.io.doorbell.ring();
+                    }
                     progressed = true;
                 }
                 if self.io.pending_selected_apply_mfa.is_some() {
