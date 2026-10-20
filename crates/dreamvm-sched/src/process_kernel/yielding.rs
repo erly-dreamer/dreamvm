@@ -2045,9 +2045,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         }
     }
 
-    fn etf_encode_reductions_remaining(
-        &self,
-    ) -> Result<u32, dreamvm_error::YieldingResumeFailure> {
+    fn etf_encode_reductions_remaining(&self) -> Result<u32, dreamvm_error::YieldingResumeFailure> {
         Ok(u32::try_from(self.task.interp.fcalls.max(0)).unwrap_or(u32::MAX))
     }
 

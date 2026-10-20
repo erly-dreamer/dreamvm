@@ -265,7 +265,9 @@ impl SelectedEtfEncodeBudget {
     reason = "the move-only encoder continuation stays inline so state transitions do not add allocations"
 )]
 enum SelectedEtfRuntime {
-    New { budget: Option<SelectedEtfEncodeBudget> },
+    New {
+        budget: Option<SelectedEtfEncodeBudget>,
+    },
     Encoding {
         stream: dreamvm_etf::SelectedEtfEncodeStream,
         frames: Vec<SelectedEtfEncodeFrame>,
@@ -650,12 +652,17 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
         flow: &mut SelectedEtfResumeFlow,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let runtime = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None });
+        let runtime =
+            core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None });
         match runtime {
             SelectedEtfRuntime::New { budget } => match self.purpose {
                 SelectedEtfPurpose::Encode => match self.start_encode(context) {
                     Ok(mut runtime) => {
-                        let SelectedEtfRuntime::Encoding { budget: output_budget, .. } = &mut runtime else {
+                        let SelectedEtfRuntime::Encoding {
+                            budget: output_budget,
+                            ..
+                        } = &mut runtime
+                        else {
                             unreachable!("encode setup prepares its original encoding receipt")
                         };
                         *output_budget = budget;
@@ -1561,7 +1568,10 @@ impl SelectedEtfContinuation {
                     Ok(true) => {
                         let SelectedEtfRuntime::EncodeMagicSave {
                             bytes, remaining, ..
-                        } = std::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None })
+                        } = std::mem::replace(
+                            &mut self.runtime,
+                            SelectedEtfRuntime::New { budget: None },
+                        )
                         else {
                             unreachable!("publication preserves the original request")
                         };

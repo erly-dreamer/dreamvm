@@ -145,14 +145,18 @@ pub(super) fn resume_observing_encode(
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
     let terminal = context.into_terminal();
-    if let Ok(YieldingBifStep::Yielded { reductions } | YieldingBifStep::Complete { reductions }) = &step {
+    if let Ok(YieldingBifStep::Yielded { reductions } | YieldingBifStep::Complete { reductions }) =
+        &step
+    {
         if *reductions != 0 {
             PROBE.with(|probe| probe.borrow_mut().charged_steps.push(*reductions));
         }
     }
     if PROBE.with(|probe| probe.borrow().option_refusals) != option_refusals_before {
-        assert!(matches!(step, Ok(YieldingBifStep::Yielded { reductions: 0 })),
-            "a tuple-option admission refusal returns immediately at zero debit");
+        assert!(
+            matches!(step, Ok(YieldingBifStep::Yielded { reductions: 0 })),
+            "a tuple-option admission refusal returns immediately at zero debit"
+        );
     }
     if yielding_plan_refusal::snapshot().1 != refused_before {
         assert!(
@@ -264,23 +268,35 @@ fn real_encoder_retains_original_publication_and_root_slab_across_host_yields() 
 
 fn with_fixture(
     test: impl FnOnce(&mut crate::Scheduler, Arc<dreamvm_code_server::ActivatedExecutionModule>)
-        + Send + 'static,
+    + Send
+    + 'static,
 ) {
-    std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn(move || {
-        let _reset = Reset;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let _entered = runtime.enter();
-        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
-        let mut bifs = dreamvm_bif_erlang::BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let parsed = dreamvm_loader::parse_beam(
-            dreamvm_test_fixtures::fixture_bytes("counters_magic_ref_etf"),
-        ).unwrap();
-        let lowered = dreamvm_ir::lower(&parsed, &bifs).unwrap();
-        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
-        let module = scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
-        test(&mut scheduler, module);
-    }).unwrap().join().unwrap();
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let _reset = Reset;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let parsed = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "counters_magic_ref_etf",
+            ))
+            .unwrap();
+            let lowered = dreamvm_ir::lower(&parsed, &bifs).unwrap();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(lowered))
+                .unwrap();
+            test(&mut scheduler, module);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -294,13 +310,22 @@ fn real_encode_options_keep_first_tiny_budget_through_refusal_and_host_refill() 
             tail: Box::new(Term::Nil),
         };
         let mut options = vec![Term::Tuple(vec![
-            Term::Atom(Atom::known("minor_version")), Term::SmallInteger(2),
+            Term::Atom(Atom::known("minor_version")),
+            Term::SmallInteger(2),
         ])];
         options.extend((0..1500).map(|_| Term::Atom(Atom::known("deterministic"))));
-        let entry = scheduler.prepare_selected_direct_entry(
-            scheduler.atom_table().intern("encode2_tail").unwrap(),
-            &[term, Term::List { elements: options, tail: Box::new(Term::Nil) }],
-        ).unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode2_tail").unwrap(),
+                &[
+                    term,
+                    Term::List {
+                        elements: options,
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+            )
+            .unwrap();
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
         PROBE.with(|probe| {
             let mut probe = probe.borrow_mut();
@@ -310,11 +335,22 @@ fn real_encode_options_keep_first_tiny_budget_through_refusal_and_host_refill() 
         });
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            assert!(Instant::now() < deadline, "option allowance absolute deadline");
+            assert!(
+                Instant::now() < deadline,
+                "option allowance absolute deadline"
+            );
             match scheduler.run_one() {
-                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, _) if exited == pid => break,
-                crate::RunResult::Exception(exited, error) if exited == pid => panic!("long options: {error:?}"),
-                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("long options stopped VM"),
+                crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, _)
+                    if exited == pid =>
+                {
+                    break;
+                }
+                crate::RunResult::Exception(exited, error) if exited == pid => {
+                    panic!("long options: {error:?}")
+                }
+                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
+                    panic!("long options stopped VM")
+                }
                 _ => {}
             }
         }
@@ -322,8 +358,15 @@ fn real_encode_options_keep_first_tiny_budget_through_refusal_and_host_refill() 
             let probe = probe.borrow();
             assert_eq!(probe.option_refusals, 1);
             assert_eq!(probe.resume_fcalls[0], 7);
-            assert!(probe.resume_fcalls[1..].contains(&4000), "real physical slot refill occurs");
-            assert_eq!(probe.charged_steps.first(), Some(&7), "first work trap exhausts only original allowance");
+            assert!(
+                probe.resume_fcalls[1..].contains(&4000),
+                "real physical slot refill occurs"
+            );
+            assert_eq!(
+                probe.charged_steps.first(),
+                Some(&7),
+                "first work trap exhausts only original allowance"
+            );
             assert!(probe.fenced_slices > 2);
         });
     });
@@ -335,22 +378,33 @@ fn real_encode_malformed_options_refuse_before_source_projection_or_fencing() {
     use erly_symbols::Atom;
     with_fixture(|scheduler, module| {
         let options = Term::List {
-            elements: vec![Term::Atom(Atom::from_utf8(b"invalid_encode_option").unwrap())],
+            elements: vec![Term::Atom(
+                Atom::from_utf8(b"invalid_encode_option").unwrap(),
+            )],
             tail: Box::new(Term::Nil),
         };
-        let entry = scheduler.prepare_selected_direct_entry(
-            scheduler.atom_table().intern("encode2_tail").unwrap(),
-            &[Term::Binary(vec![0x5a; 1024]), options],
-        ).unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("encode2_tail").unwrap(),
+                &[Term::Binary(vec![0x5a; 1024]), options],
+            )
+            .unwrap();
         let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
         PROBE.with(|probe| probe.borrow_mut().pid = Some(pid.clone()));
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            assert!(Instant::now() < deadline, "option refusal absolute deadline");
+            assert!(
+                Instant::now() < deadline,
+                "option refusal absolute deadline"
+            );
             match scheduler.run_one() {
                 crate::RunResult::Exception(exited, _) if exited == pid => break,
-                crate::RunResult::Exited(exited, reason, _) if exited == pid => panic!("malformed options returned: {reason:?}"),
-                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => panic!("malformed options stopped VM"),
+                crate::RunResult::Exited(exited, reason, _) if exited == pid => {
+                    panic!("malformed options returned: {reason:?}")
+                }
+                crate::RunResult::NodeTerminated(_) | crate::RunResult::HaltRequested(_) => {
+                    panic!("malformed options stopped VM")
+                }
                 _ => {}
             }
         }
