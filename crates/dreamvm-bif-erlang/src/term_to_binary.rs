@@ -1576,14 +1576,14 @@ impl SelectedEtfContinuation {
                     unreachable!("the original iovec output was restored before reading")
                 };
                 if *next_segment == self.iovec_segments.len() {
-                    if let dreamvm_etf::SelectedEtfEncodedBytes::Chunks(chunks) = bytes {
-                        if !chunks.is_empty() {
-                            self.encode_finish_retirement
-                                .as_mut()
-                                .ok_or(YieldingResumeFailure::BackendInvariant)?
-                                .retain_completed_iovec_chunks(chunks)
-                                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                        }
+                    if let dreamvm_etf::SelectedEtfEncodedBytes::Chunks(chunks) = bytes
+                        && !chunks.is_empty()
+                    {
+                        self.encode_finish_retirement
+                            .as_mut()
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?
+                            .retain_completed_iovec_chunks(chunks)
+                            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
                     }
                     let source = dreamvm_term::PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes_in_place(copied);
                     return match source {
@@ -2143,16 +2143,15 @@ impl SelectedEtfContinuation {
         base_reductions: u32,
         flow: &mut SelectedEtfResumeFlow,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if matches!(self.purpose, SelectedEtfPurpose::Encode) {
-            if let SelectedEtfRuntime::New { budget } = &mut self.runtime {
-                if budget.is_none() {
-                    // Reading fcalls does not inspect the source. OTP validates
-                    // all options before starting source sizing or disabling GC.
-                    *budget = Some(SelectedEtfEncodeBudget::new(
-                        context.etf_encode_reductions_remaining()?,
-                    ));
-                }
-            }
+        if matches!(self.purpose, SelectedEtfPurpose::Encode)
+            && let SelectedEtfRuntime::New { budget } = &mut self.runtime
+            && budget.is_none()
+        {
+            // Reading fcalls does not inspect the source. OTP validates
+            // all options before starting source sizing or disabling GC.
+            *budget = Some(SelectedEtfEncodeBudget::new(
+                context.etf_encode_reductions_remaining()?,
+            ));
         }
         if self.options.is_some() {
             match self.parse_one_option(context)? {
