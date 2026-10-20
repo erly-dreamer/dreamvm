@@ -1847,7 +1847,7 @@ fn selected_inet_open_control_commits_only_after_reply_installation() {
     assert_eq!(parsed_bind.requested_port(), 0);
     assert_eq!(parsed_bind.socket_generation(), 1);
     assert_eq!(
-        parsed_bind.address().as_socket(),
+        parsed_bind.address().and_then(|addr| addr.as_socket()),
         Some(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
     );
     assert_eq!(

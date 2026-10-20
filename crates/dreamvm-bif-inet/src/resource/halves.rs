@@ -228,7 +228,7 @@ impl AcceptedStream {
 /// families, or a `{local, Path}` for a Unix-domain socket (an empty path is the
 /// unnamed autobind end).
 #[derive(Clone, Debug)]
-pub(crate) enum Endpoint {
+pub enum Endpoint {
     Inet(SocketAddr),
     /// AF_UNIX path bytes; empty means unnamed (the autobind end).
     Unix(Vec<u8>),

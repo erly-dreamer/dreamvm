@@ -1568,12 +1568,16 @@ impl PortTable {
     ) -> Result<Option<PreparedInetPortControl<'_>>, crate::ResidentPortControlError> {
         const INET_CONTROL_MAGIC: u32 = 0x03f1_a300;
         const INET_REQ_OPEN: u32 = 1;
+        const INET_REQ_PEER: u32 = 4;
         const INET_REQ_NAME: u32 = 5;
         const INET_REQ_SETOPTS: u32 = 7;
         const INET_REQ_GETOPTS: u32 = 8;
         const INET_REQ_GETFD: u32 = 14;
         const INET_REQ_GETTYPE: u32 = 15;
         const INET_REQ_GETSTATUS: u32 = 16;
+        const INET_REQ_SETNAME: u32 = 19;
+        const INET_REQ_SETPEER: u32 = 20;
+        const TCP_REQ_UNRECV: u32 = 43;
 
         let port_id = self
             .require_local_port(port)
@@ -1728,6 +1732,93 @@ impl PortTable {
                         PreparedInetPortControlEffect::None,
                         PreparedInetPortControlEffect::Open,
                     ),
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_PEER) => {
+                let mut reply = Vec::new();
+                reply
+                    .try_reserve_exact(1 + b"enotconn".len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                reply.push(0);
+                reply.extend_from_slice(b"enotconn");
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
+                }))
+            }
+            Some(INET_REQ_SETNAME) => match dreamvm_bif_inet::parse_endpoint_wire(data) {
+                Ok(endpoint) => {
+                    driver.set_name_override(endpoint);
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(1)
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    reply.push(1);
+                    Ok(Some(PreparedInetPortControl {
+                        reply,
+                        effect: PreparedInetPortControlEffect::None,
+                        profile_activity: None,
+                    }))
+                }
+                Err(err) => {
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(1 + err.len())
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    reply.push(0);
+                    reply.extend_from_slice(err.as_bytes());
+                    Ok(Some(PreparedInetPortControl {
+                        reply,
+                        effect: PreparedInetPortControlEffect::None,
+                        profile_activity: None,
+                    }))
+                }
+            },
+            Some(INET_REQ_SETPEER) => match dreamvm_bif_inet::parse_endpoint_wire(data) {
+                Ok(endpoint) => {
+                    driver.set_peer_override(endpoint);
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(1)
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    reply.push(1);
+                    Ok(Some(PreparedInetPortControl {
+                        reply,
+                        effect: PreparedInetPortControlEffect::None,
+                        profile_activity: None,
+                    }))
+                }
+                Err(err) => {
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(1 + err.len())
+                        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                    reply.push(0);
+                    reply.extend_from_slice(err.as_bytes());
+                    Ok(Some(PreparedInetPortControl {
+                        reply,
+                        effect: PreparedInetPortControlEffect::None,
+                        profile_activity: None,
+                    }))
+                }
+            },
+            Some(TCP_REQ_UNRECV) => {
+                let err: &[u8] = if driver.protocol() == dreamvm_bif_inet::InetDriverProtocol::Udp {
+                    b"exbadport"
+                } else {
+                    b"enotconn"
+                };
+                let mut reply = Vec::new();
+                reply
+                    .try_reserve_exact(1 + err.len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                reply.push(0);
+                reply.extend_from_slice(err);
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
                     profile_activity: None,
                 }))
             }

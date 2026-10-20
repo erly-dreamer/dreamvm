@@ -1854,6 +1854,34 @@ impl PortTable {
         wake.notify.notify_one();
     }
 
+    /// Wake the TCP input reader task and scheduler notification after UNRECV.
+    #[doc(hidden)]
+    pub fn notify_classic_tcp_wake(&mut self, port: &DreamPort) {
+        let Ok(key) = self.require_local_port(port) else {
+            return;
+        };
+        if let Some(ClassicPortSeat::Live {
+            port: actual,
+            accepts: Some(bank),
+            ..
+        }) = self.classic_ports.get_mut(&key)
+            && actual == port
+        {
+            if bank
+                .tcp_input
+                .as_ref()
+                .is_some_and(|input| !input.is_passive())
+            {
+                bank.tcp_setopts = Some(ClassicTcpSetoptsPhase::BufferedThenRead);
+            }
+            if let Some(wake) = bank.tcp_wake.as_ref() {
+                wake.nominated.store(true, Ordering::Release);
+                wake.notify.notify_one();
+            }
+        }
+        self.data_notify.notify_one();
+    }
+
     // OTP tcp_close_check dispatches pending replies by the current role.
     // Completed sources keep their original result and FIFO position.
     pub(super) fn close_classic_accept_operations(

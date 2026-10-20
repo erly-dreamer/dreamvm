@@ -1650,7 +1650,7 @@ impl PortTable {
             if actual == port && &pending.port == port && pending.reference.is_none()
                 && matches!((operation, &pending.outcome),
                     (0x03f1_a303 | 0x03f1_a30d, Some(ClassicIoOutcome::Connect(InetDriverConnectOutcome::Connected)))
-                    | (0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d, Some(ClassicIoOutcome::DatagramBound))
+                    | (0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d | 0x03f1_a302, Some(ClassicIoOutcome::DatagramBound))
                     | (0x03f1_a31b, Some(ClassicIoOutcome::ListenerBound))))
     }
 
@@ -1871,6 +1871,12 @@ impl PortTable {
             // Replace only the backing. Canonical Port membership, owner links,
             // monitors and opaque port data remain at their original identity.
             let old = self.inet_drivers.remove(&key).expect("same original row");
+            if let Some(name) = old.0.name_override() {
+                resource.set_name_override(Some(name));
+            }
+            if let Some(peer) = old.0.peer_override() {
+                resource.set_peer_override(Some(peer));
+            }
             self.classic_ports.insert(
                 key,
                 ClassicPortSeat::Live {

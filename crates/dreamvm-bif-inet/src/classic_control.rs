@@ -42,6 +42,9 @@ pub(crate) fn query(
         Some(4 | 5) => name(resource, command == Some(4)),
         Some(14) => descriptor_fd(resource),
         Some(15) => descriptor_type(resource),
+        Some(19) => set_name(resource, data),
+        Some(20) => set_peer(resource, data),
+        Some(43) => unrecv(resource, data),
         _ => return Ok(None),
     };
     match reply {
@@ -112,6 +115,16 @@ fn endpoint(
     peer: bool,
 ) -> Result<crate::resource::Endpoint, ClassicControlFailure> {
     use ClassicControlFailure as Error;
+    if peer {
+        if !resource.is_connected() {
+            return Err(Error::Driver("enotconn"));
+        }
+        if let Some(endpoint) = resource.peer_override() {
+            return Ok(endpoint);
+        }
+    } else if let Some(endpoint) = resource.name_override() {
+        return Ok(endpoint);
+    }
     match resource.original_resource() {
         ClassicResource::Connected(socket) => socket
             .with_value(|state| {
@@ -142,6 +155,144 @@ fn endpoint(
             .flatten(),
     }
     .ok_or(Error::Driver(if peer { "enotconn" } else { "einval" }))
+}
+
+fn set_name(resource: &ClassicPortResource, data: &[u8]) -> Result<Vec<u8>, ClassicControlFailure> {
+    use ClassicControlFailure as Error;
+    let endpoint = parse_endpoint_wire(data).map_err(Error::Driver)?;
+    resource.set_name_override(endpoint);
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(1).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    Ok(reply)
+}
+
+fn set_peer(resource: &ClassicPortResource, data: &[u8]) -> Result<Vec<u8>, ClassicControlFailure> {
+    use ClassicControlFailure as Error;
+    let endpoint = parse_endpoint_wire(data).map_err(Error::Driver)?;
+    resource.set_peer_override(endpoint);
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(1).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    Ok(reply)
+}
+
+fn unrecv(resource: &ClassicPortResource, data: &[u8]) -> Result<Vec<u8>, ClassicControlFailure> {
+    use ClassicControlFailure as Error;
+    match resource.original_resource() {
+        ClassicResource::Connected(socket) => socket
+            .with_value(|state| {
+                let inner = state.inner();
+                if inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+                    || !inner.socket_fd.has_descriptor()
+                    || !matches!(
+                        *inner.role.lock().expect("TCP role mutex poisoned"),
+                        crate::resource::TcpRole::Connected
+                    )
+                {
+                    return Err(Error::Driver("enotconn"));
+                }
+                if !data.is_empty() {
+                    let mut guard = None;
+                    for _ in 0..100 {
+                        if let Ok(g) = inner.recv_buf.try_lock() {
+                            guard = Some(g);
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    let mut buf = guard.ok_or(Error::Driver("einval"))?;
+                    buf.reserve(data.len());
+                    buf.splice(0..0, data.iter().copied());
+                }
+                inner.rearm.notify_one();
+                Ok(())
+            })
+            .map_err(|_| Error::Driver("enotconn"))??,
+        ClassicResource::Listener(_) => return Err(Error::Driver("enotconn")),
+        ClassicResource::Datagram(_) => return Err(Error::Driver("exbadport")),
+    }
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(1).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    Ok(reply)
+}
+
+/// Parse an address buffer from SETNAME / SETPEER wire format.
+///
+/// # Errors
+///
+/// Returns `Err("einval")` on length or value error, or `Err("eafnosupport")`
+/// on an unknown or unsupported family tag.
+pub fn parse_endpoint_wire(data: &[u8]) -> Result<Option<crate::resource::Endpoint>, &'static str> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    if data.len() < 2 {
+        return Err("einval");
+    }
+    let family_tag = data[0];
+    let rest = &data[1..];
+    match family_tag {
+        1 => {
+            if rest.len() < 6 {
+                return Err("einval");
+            }
+            let port = u16::from_be_bytes([rest[0], rest[1]]);
+            let ip = std::net::Ipv4Addr::new(rest[2], rest[3], rest[4], rest[5]);
+            Ok(Some(crate::resource::Endpoint::Inet(
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(ip, port)),
+            )))
+        }
+        2 => {
+            if rest.len() < 18 {
+                return Err("einval");
+            }
+            let port = u16::from_be_bytes([rest[0], rest[1]]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&rest[2..18]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            Ok(Some(crate::resource::Endpoint::Inet(
+                std::net::SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0)),
+            )))
+        }
+        3 => {
+            if rest.len() < 2 {
+                return Err("einval");
+            }
+            let port = u16::from_be_bytes([rest[0], rest[1]]);
+            Ok(Some(crate::resource::Endpoint::Inet(
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                    port,
+                )),
+            )))
+        }
+        4 => {
+            if rest.len() < 2 {
+                return Err("einval");
+            }
+            let port = u16::from_be_bytes([rest[0], rest[1]]);
+            Ok(Some(crate::resource::Endpoint::Inet(
+                std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                )),
+            )))
+        }
+        5 => {
+            if rest.is_empty() {
+                return Err("einval");
+            }
+            let len = rest[0] as usize;
+            if rest.len() < 1 + len || len > 107 {
+                return Err("einval");
+            }
+            let path = rest[1..1 + len].to_vec();
+            Ok(Some(crate::resource::Endpoint::Unix(path)))
+        }
+        _ => Err("eafnosupport"),
+    }
 }
 
 fn name(resource: &ClassicPortResource, peer: bool) -> Result<Vec<u8>, ClassicControlFailure> {

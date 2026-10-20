@@ -27,6 +27,8 @@ pub struct ClassicPortResource {
     identity_domain: dreamvm_term::VmIdentityDomain,
     monitors: std::sync::Arc<crate::monitor::InetMonitorRegistry>,
     deliveries: std::sync::Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+    name_override: std::sync::Mutex<Option<crate::resource::Endpoint>>,
+    peer_override: std::sync::Mutex<Option<crate::resource::Endpoint>>,
 }
 
 #[derive(Clone)]
@@ -296,13 +298,20 @@ impl ClassicPortResource {
         let ClassicResource::Datagram(socket) = &self.resource else {
             return Ok(Err(einval));
         };
-        if data.len() < 6 {
-            return Ok(Err(einval));
-        }
         let inner = match socket.with_value(UdpSocketState::clone_inner) {
             Ok(inner) => inner,
             Err(_) => return Ok(Err(erly_symbols::Atom::known("closed"))),
         };
+        if data.is_empty() {
+            self.set_peer_override(None);
+            let future = crate::udp::linked_datagram_disconnect(inner)?;
+            return Ok(Ok(PreparedClassicDatagramConnect {
+                future: Box::pin(future),
+            }));
+        }
+        if data.len() < 6 {
+            return Ok(Err(einval));
+        }
         let family = match inner.observed_local_endpoint() {
             Some(crate::resource::Endpoint::Inet(address)) if address.is_ipv4() => Some(1),
             Some(crate::resource::Endpoint::Inet(_)) => Some(2),
@@ -594,7 +603,7 @@ impl ClassicPortResource {
                 0x03f1_a303 | 0x03f1_a30d | 0x03f1_a32a,
                 ClassicResource::Connected(_)
             ) | (
-                0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d,
+                0x03f1_a306 | 0x03f1_a303 | 0x03f1_a30d | 0x03f1_a302,
                 ClassicResource::Datagram(_)
             ) | (0x03f1_a31b, ClassicResource::Listener(_))
         )
@@ -797,7 +806,61 @@ impl ClassicPortResource {
             resource,
             monitors,
             deliveries,
+            name_override: std::sync::Mutex::new(None),
+            peer_override: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Active alias override for local sockname, if set via SETNAME.
+    #[must_use]
+    pub fn name_override(&self) -> Option<crate::resource::Endpoint> {
+        self.name_override.lock().ok()?.clone()
+    }
+
+    /// Update the local sockname alias override.
+    pub fn set_name_override(&self, endpoint: Option<crate::resource::Endpoint>) {
+        if let Ok(mut guard) = self.name_override.lock() {
+            *guard = endpoint;
+        }
+    }
+
+    /// Active alias override for peername, if set via SETPEER.
+    #[must_use]
+    pub fn peer_override(&self) -> Option<crate::resource::Endpoint> {
+        self.peer_override.lock().ok()?.clone()
+    }
+
+    /// Update the peername alias override.
+    pub fn set_peer_override(&self, endpoint: Option<crate::resource::Endpoint>) {
+        if let Ok(mut guard) = self.peer_override.lock() {
+            *guard = endpoint;
+        }
+    }
+
+    /// Whether this resource currently represents an established connected socket.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal TCP role mutex is poisoned.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        match &self.resource {
+            ClassicResource::Connected(socket) => socket
+                .with_value(|state| {
+                    let inner = state.inner();
+                    !inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+                        && inner.socket_fd.has_descriptor()
+                        && matches!(
+                            *inner.role.lock().expect("TCP role mutex poisoned"),
+                            crate::resource::TcpRole::Connected
+                        )
+                })
+                .unwrap_or(false),
+            ClassicResource::Datagram(socket) => socket
+                .with_value(|state| !state.inner().is_closed() && state.connected_peer().is_some())
+                .unwrap_or(false),
+            ClassicResource::Listener(_) => false,
+        }
     }
 
     /// Borrow the original callback and reader source from this same resource.
@@ -988,7 +1051,15 @@ impl ClassicPortResource {
                 })
                 .ok(),
             ClassicResource::Datagram(resource) => resource
-                .with_value(|state| if state.inner().is_closed() { 0 } else { 1 })
+                .with_value(|state| {
+                    if state.inner().is_closed() {
+                        0
+                    } else if state.connected_peer().is_some() {
+                        1 | 4
+                    } else {
+                        1
+                    }
+                })
                 .ok(),
         }
     }

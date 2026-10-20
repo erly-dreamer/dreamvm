@@ -3903,6 +3903,57 @@ pub(crate) fn linked_datagram_connect(
     })
 }
 
+async fn udp_disconnect(inner: &UdpInner) -> UdpTrapReply {
+    let _serial = inner.reconnect.serial.lock().await;
+    if inner.is_closed() {
+        return UdpTrapReply::Error(atom_closed());
+    }
+    let mut transition = inner.begin_reconnect();
+    inner.wait_active_reader_quiescent().await;
+    if inner.is_closed() {
+        return UdpTrapReply::Error(atom_closed());
+    }
+    let io_guard = inner.reconnect.io_gate.write().await;
+    if inner.is_closed() {
+        return UdpTrapReply::Error(atom_closed());
+    }
+    let guard = inner.socket.lock().await;
+    if inner.is_closed() {
+        return UdpTrapReply::Error(atom_closed());
+    }
+    let Some(sock) = &*guard else {
+        drop(guard);
+        drop(io_guard);
+        transition.rearm();
+        return UdpTrapReply::Error(atom_closed());
+    };
+    if !matches!(sock.as_ref(), DatagramSocket::Sctp(_)) {
+        if inner.is_closed() {
+            return UdpTrapReply::Error(atom_closed());
+        }
+        let _ = crate::raw_sockopt::disconnect_datagram_peer_ordinal(sock.as_raw_fd());
+    }
+    if !transition.publish(None) {
+        return UdpTrapReply::Error(atom_closed());
+    }
+    drop(guard);
+    drop(io_guard);
+    transition.rearm();
+    UdpTrapReply::Atom(atom_ok())
+}
+
+pub(crate) fn linked_datagram_disconnect(
+    inner: UdpInner,
+) -> Result<impl std::future::Future<Output = Result<(), erly_symbols::Atom>> + Send, ()> {
+    Ok(async move {
+        match udp_disconnect(&inner).await {
+            UdpTrapReply::Atom(_) => Ok(()),
+            UdpTrapReply::Error(reason) => Err(reason),
+            UdpTrapReply::Ip(_) => unreachable!("disconnect returns its operation status"),
+        }
+    })
+}
+
 // gen_udp:connect/3
 // ---------------------------------------------------------------------------
 

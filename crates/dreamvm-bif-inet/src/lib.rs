@@ -108,7 +108,7 @@ mod classic_shutdown;
 #[doc(hidden)]
 pub use classic_shutdown::{PreparedClassicShutdownCallback, PreparedClassicShutdownControl};
 mod classic_setopts;
-pub use classic_control::PreparedClassicControlQuery;
+pub use classic_control::{PreparedClassicControlQuery, parse_endpoint_wire};
 pub use classic_setopts::{PreparedClassicSetoptsCallback, PreparedClassicSetoptsControl};
 mod classic_command;
 #[doc(hidden)]

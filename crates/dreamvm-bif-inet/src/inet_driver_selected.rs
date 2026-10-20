@@ -36,6 +36,8 @@ pub struct InetDriverPort {
     state: InetDriverState,
     local_options: InetDriverLocalOptions,
     next_reference: u16,
+    name_override: Option<crate::resource::Endpoint>,
+    peer_override: Option<crate::resource::Endpoint>,
 }
 
 /// Host socket state needed by linked-driver control and later accept.
@@ -228,17 +230,23 @@ pub enum InetDriverConnectStart {
 /// must validate `socket_generation` against the same live PortTable slot
 /// immediately before binding the sole socket.
 pub struct InetDriverBindRequest {
-    address: socket2::SockAddr,
+    address: Option<socket2::SockAddr>,
     requested_port: u16,
     socket_generation: u64,
     state: InetDriverState,
 }
 
 impl InetDriverBindRequest {
-    /// Owned host address to pass to the admitted socket bind.
+    /// Owned host address to pass to the admitted socket bind, or None if disconnecting.
     #[must_use]
-    pub fn address(&self) -> &socket2::SockAddr {
-        &self.address
+    pub fn address(&self) -> Option<&socket2::SockAddr> {
+        self.address.as_ref()
+    }
+
+    /// Whether this request represents a datagram disconnect.
+    #[must_use]
+    pub fn is_disconnect(&self) -> bool {
+        self.address.is_none()
     }
 
     /// Requested network port, or zero for a local socket path.
@@ -485,7 +493,31 @@ impl InetDriverPort {
             state: InetDriverState::Unopened,
             local_options: InetDriverLocalOptions::default(),
             next_reference: 0,
+            name_override: None,
+            peer_override: None,
         }
+    }
+
+    /// Active alias override for local sockname, if set via SETNAME.
+    #[must_use]
+    pub fn name_override(&self) -> Option<crate::resource::Endpoint> {
+        self.name_override.clone()
+    }
+
+    /// Update the local sockname alias override.
+    pub fn set_name_override(&mut self, endpoint: Option<crate::resource::Endpoint>) {
+        self.name_override = endpoint;
+    }
+
+    /// Active alias override for peername, if set via SETPEER.
+    #[must_use]
+    pub fn peer_override(&self) -> Option<crate::resource::Endpoint> {
+        self.peer_override.clone()
+    }
+
+    /// Update the peername alias override.
+    pub fn set_peer_override(&mut self, endpoint: Option<crate::resource::Endpoint>) {
+        self.peer_override = endpoint;
     }
 
     /// Bind the original Port's callback and later stream accounting at birth.
@@ -673,6 +705,38 @@ impl InetDriverPort {
     pub fn local_name_reply(&self) -> Result<Vec<u8>, InetDriverNameError> {
         use InetDriverNameError as Error;
         use std::net::SocketAddr;
+
+        if let Some(endpoint) = &self.name_override {
+            let size = match endpoint {
+                crate::resource::Endpoint::Inet(address) => {
+                    if address.is_ipv4() {
+                        8
+                    } else {
+                        20
+                    }
+                }
+                crate::resource::Endpoint::Unix(path) => 3 + path.len(),
+            };
+            let mut reply = Vec::new();
+            reply.try_reserve_exact(size).map_err(|_| Error::Storage)?;
+            reply.push(1);
+            match endpoint {
+                crate::resource::Endpoint::Inet(address) => {
+                    reply.push(if address.is_ipv4() { 1 } else { 2 });
+                    reply.extend_from_slice(&address.port().to_be_bytes());
+                    match address.ip() {
+                        std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+                        std::net::IpAddr::V6(ip) => reply.extend_from_slice(&ip.octets()),
+                    }
+                }
+                crate::resource::Endpoint::Unix(path) => {
+                    let size = u8::try_from(path.len()).map_err(|_| Error::Invalid)?;
+                    reply.extend_from_slice(&[5, size]);
+                    reply.extend_from_slice(path);
+                }
+            }
+            return Ok(reply);
+        }
 
         let socket = self.socket.as_ref().ok_or(Error::Unopened)?;
         let address = socket.local_addr().map_err(Error::Host)?;
@@ -1240,7 +1304,8 @@ impl InetDriverPort {
             return Err(InetDriverBindError::Invalid);
         }
         let timeout = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        let address = self.prepare_bind_request(&data[4..])?.address;
+        let bind_request = self.prepare_bind_request(&data[4..])?;
+        let address = bind_request.address.ok_or(InetDriverBindError::Invalid)?;
         Ok(InetDriverConnectRequest {
             address,
             generation: self.socket_generation,
@@ -1417,7 +1482,7 @@ impl InetDriverPort {
         }
         let (address, requested_port) = linked_address(data, self.opened_family)?;
         Ok(InetDriverBindRequest {
-            address,
+            address: Some(address),
             requested_port,
             socket_generation: self.socket_generation,
             state: self.state,
@@ -1436,6 +1501,14 @@ impl InetDriverPort {
         if self.protocol != InetDriverProtocol::Udp || self.state == InetDriverState::Unopened {
             return Err(InetDriverBindError::BadPort);
         }
+        if data.is_empty() {
+            return Ok(InetDriverBindRequest {
+                address: None,
+                requested_port: 0,
+                socket_generation: self.socket_generation,
+                state: self.state,
+            });
+        }
         if data.len() < 6 {
             return Err(InetDriverBindError::Invalid);
         }
@@ -1452,6 +1525,7 @@ impl InetDriverPort {
         &mut self,
         request: &InetDriverBindRequest,
     ) -> InetDriverBindEffectResult {
+        use std::os::fd::AsRawFd;
         let Some(socket) = self.socket.as_ref() else {
             return InetDriverBindEffectResult::Stale;
         };
@@ -1461,9 +1535,17 @@ impl InetDriverPort {
         {
             return InetDriverBindEffectResult::Stale;
         }
+        if request.is_disconnect() {
+            let _ = crate::raw_sockopt::disconnect_datagram_peer_ordinal(socket.as_raw_fd());
+            self.peer_override = None;
+            return InetDriverBindEffectResult::Finished(Ok(0));
+        }
+        let Some(addr) = request.address() else {
+            return InetDriverBindEffectResult::Stale;
+        };
         InetDriverBindEffectResult::Finished(
             socket
-                .connect(request.address())
+                .connect(addr)
                 .map(|()| 0)
                 .map_err(InetDriverBindError::Host),
         )
@@ -1486,7 +1568,10 @@ impl InetDriverPort {
         if request.state != self.state || request.socket_generation != self.socket_generation {
             return InetDriverBindEffectResult::Stale;
         }
-        if let Err(error) = socket.bind(request.address()) {
+        let Some(addr) = request.address() else {
+            return InetDriverBindEffectResult::Stale;
+        };
+        if let Err(error) = socket.bind(addr) {
             return InetDriverBindEffectResult::Finished(Err(InetDriverBindError::Host(error)));
         }
         let port = if request.requested_port() == 0 {

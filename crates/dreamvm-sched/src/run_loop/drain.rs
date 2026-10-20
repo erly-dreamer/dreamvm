@@ -5660,7 +5660,7 @@ impl Scheduler {
                 | 0x03f1_a306
                 | 0x03f1_a31b
                 | 0x03f1_a30d
-        ) {
+        ) || (operation == 0x03f1_a302 && data.is_empty()) {
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return Ok((terminal(Err(Error::Badarg), false), None));
             };
@@ -5671,7 +5671,7 @@ impl Scheduler {
                     .io
                     .port_table
                     .prepare_linked_fdopen(port, caller, &data, directory, handle),
-                0x03f1_a303 => match self.io.port_table.prepare_linked_tcp_connect(
+                0x03f1_a303 | 0x03f1_a302 => match self.io.port_table.prepare_linked_tcp_connect(
                     port,
                     caller,
                     &data,
@@ -6037,6 +6037,9 @@ impl Scheduler {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(activity)))
             {
                 retain_incident(&mut incident, payload);
+            }
+            if operation == 0x03f1_a32b && reply.as_slice() == [1] {
+                self.io.port_table.notify_classic_tcp_wake(port);
             }
             return Ok((terminal(Ok(reply), false), incident));
         }
@@ -8205,7 +8208,7 @@ impl Scheduler {
                 return;
             }
             SelectedPortHomeCall::Control { operation, data } => {
-                if operation == 0x03f1_a303 {
+                if operation == 0x03f1_a303 || (operation == 0x03f1_a302 && data.is_empty()) {
                     let prepared = tokio::runtime::Handle::try_current().ok().map(|handle| {
                         self.io
                             .port_table

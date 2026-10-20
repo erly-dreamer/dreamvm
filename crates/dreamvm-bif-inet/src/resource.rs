@@ -49,10 +49,11 @@ use framing::FrameError;
 use framing::try_extract_frame;
 pub(crate) use framing::try_extract_frame_limited;
 pub(crate) use framing::{FrameMode, try_buffered_frame};
+pub use halves::Endpoint;
 #[cfg(test)]
 use halves::poll_retrying_transient;
 pub(crate) use halves::{
-    AcceptedStream, Endpoint, ListenerKind, OwnedReadHalf, OwnedWriteHalf, SocketDescriptor,
+    AcceptedStream, ListenerKind, OwnedReadHalf, OwnedWriteHalf, SocketDescriptor,
     bound_unix_socket, classic_unix_sockaddr, socket2_endpoint, unix_addr_path, unix_sockaddr,
 };
 #[cfg(any(test, not(feature = "getopts-requested-kernel")))]
