@@ -9543,10 +9543,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|context| context.running_slot)
                 .is_some_and(|slot| slot.drain_high_priority_signals_before_dispatch)
+            && let Some(context) = self.proc_ctx.as_deref_mut()
         {
-            if let Some(context) = self.proc_ctx.as_deref_mut() {
-                drain_signals(context)?;
-            }
+            drain_signals(context)?;
         }
 
         if let Some(holder) = self.process.completed_return.as_ref() {
@@ -9638,10 +9637,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|ctx| ctx.resident_ops.has_deferred_message_builders(fallback))
         };
 
-        if deferred_message {
-            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx)?;
-            }
+        if deferred_message && let Some(ctx) = self.proc_ctx.as_deref_mut() {
+            drain_signals(ctx)?;
         }
 
         // Apply pending signals before either hibernate continuation resumes.
@@ -9662,10 +9659,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `{dont_wake_me, [{erlang, error, 1, []}]}` and logged a crash report
         // per victim. `ets_SUITE:evil_rename` kills 30 000 such processes
         // through `wait_for_test_procs(true)`.
-        if self.process.hibernate_park.is_some() {
-            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                drain_signals(ctx)?;
-            }
+        if self.process.hibernate_park.is_some()
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            drain_signals(ctx)?;
         }
 
         // Clear the parked lifecycle immediately before resumed code runs.
@@ -18671,7 +18668,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let outcome = ctx
             .resident_ops
             .try_fitting_process_bif_relationship(effect, &mut install);
-        drop(install);
         if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
             // The original call is complete, as at ProcessBifSettlementReady.
             // Reentry must neither reuse its opcode payment nor invoke it again.
