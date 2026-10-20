@@ -10447,6 +10447,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .expect("a completed CallExt advances one instruction");
                             self.process.ip = ip;
                             self.process.fcalls = fcalls;
+                            // The direct terminal completes this original call,
+                            // including any admission debit retained on retry.
+                            if self.process.gates.paid_call_source().is_some() {
+                                *self.process.gates.paid_call_source_mut() = None;
+                            }
 
                             self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                             continue;
