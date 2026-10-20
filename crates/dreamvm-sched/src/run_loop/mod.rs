@@ -214,6 +214,16 @@ impl SlotReductionAccounting {
         self.open = true;
     }
 
+    fn begin_turn(
+        &mut self,
+        process: &mut ProcessImpl<LatencyPolicy>,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+    ) {
+        process.reset_slot_reductions();
+        self.open();
+        metrics.add_context_switch();
+    }
+
     fn current_spent(&self, reported: u64) -> u64 {
         if self.open { reported } else { 0 }
     }
@@ -225,6 +235,25 @@ impl SlotReductionAccounting {
         let spent = self.current_spent(reported);
         self.open = false;
         Some(spent)
+    }
+
+    /// Fold one logical turn into its resident and VM counters exactly once.
+    /// A quiet turn may refuse if its exact backend disappears, leaving this
+    /// phase open for the real boundary to publish.
+    fn fold(
+        &mut self,
+        reported: u64,
+        metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
+        charge_resident: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        if !self.open || !charge_resident(self.current_spent(reported)) {
+            return false;
+        }
+        let spent = self
+            .take_spent(reported)
+            .expect("an admitted turn retains open accounting");
+        metrics.add_reductions(spent);
+        true
     }
 
     /// Complete one private native budget and open the next logical turn.
@@ -248,18 +277,16 @@ impl SlotReductionAccounting {
         let prior = process.fcalls;
         process.fcalls = remaining;
         let spent = process.current_slot_reductions();
-        if !resident_ops.add_current_native_reductions(spent) {
+        if !self.fold(spent, metrics, |spent| {
+            resident_ops.add_current_native_reductions(spent)
+        }) {
             process.fcalls = prior;
             return None;
         }
-        let spent = self
-            .take_spent(spent)
-            .expect("the admitted native turn retains open accounting");
-        metrics.add_reductions(spent);
-        process.reset_slot_reductions();
-        self.open();
-        metrics.add_context_switch();
+        self.begin_turn(process, metrics);
         *logical_slot_clock = logical_slot_clock.wrapping_add(1);
+        #[cfg(all(feature = "beam", feature = "test-observability"))]
+        crate::effect_counters::record_native_quiet_refill();
         Some(process.fcalls)
     }
 }
@@ -1706,6 +1733,9 @@ fn selected_native_step_from_outcome(
 struct BeamSlotDriver<'slot> {
     identity_runtime_owner: &'slot dreamvm_term::VmIdentityRuntimeOwner,
     env: &'slot Arc<crate::Environment>,
+    native_resource_domain: &'slot dreamvm_resources::NativeResourceDomain,
+    on_load_terminal_effects:
+        &'slot std::collections::VecDeque<crate::task::OnLoadCoordinatorTerminalEffect>,
     slot_context_cache: &'slot mut crate::SlotContextCache,
     io: &'slot mut crate::io::SchedulerIo,
     code_service: &'slot dreamvm_interp::CodeServiceHandle,
@@ -4396,7 +4426,7 @@ impl Scheduler {
             kernel,
             env,
             trace_lifecycle_owner: _,
-            native_resource_domain: _,
+            native_resource_domain,
             _native_resource_scheduler: _,
             slot_context_cache,
             runtime_helper_pid: _,
@@ -4424,7 +4454,7 @@ impl Scheduler {
             pending_fiber_bootstraps,
             drive_ledger: _,
             _identity_runtime_owner,
-            on_load_terminal_effects: _,
+            on_load_terminal_effects,
             process_capacity_notifies: _,
             process_capacity_notified_epoch: _,
         } = self;
@@ -4433,6 +4463,8 @@ impl Scheduler {
             BeamSlotDriver {
                 identity_runtime_owner: _identity_runtime_owner,
                 env,
+                native_resource_domain,
+                on_load_terminal_effects,
                 slot_context_cache,
                 io,
                 code_service,
@@ -6387,14 +6419,15 @@ impl Scheduler {
                 }
                 macro_rules! fold_slot_reductions {
                     () => {{
-                        if let Some(spent) =
-                            reduction_accounting.take_spent(task.interp.current_slot_reductions())
-                        {
-                            let metrics = &slot.env.vm_registries.runtime_metrics;
-                            metrics.add_reductions(spent);
-                            let process = active_kernel.process_mut();
-                            process.reductions = process.reductions.saturating_add(spent);
-                        }
+                        reduction_accounting.fold(
+                            task.interp.current_slot_reductions(),
+                            &slot.env.vm_registries.runtime_metrics,
+                            |spent| {
+                                let process = active_kernel.process_mut();
+                                process.reductions = process.reductions.saturating_add(spent);
+                                true
+                            },
+                        );
                     }};
                 }
                 macro_rules! finish_slot {
@@ -7031,9 +7064,10 @@ impl Scheduler {
 
                 if resuming_slot.is_none() {
                     // Reset reduction budget for this slot.
-                    task.interp.reset_slot_reductions();
-                    reduction_accounting.open();
-                    slot.env.vm_registries.runtime_metrics.add_context_switch();
+                    reduction_accounting.begin_turn(
+                        &mut task.interp,
+                        &slot.env.vm_registries.runtime_metrics,
+                    );
 
                     // Admission of the in edge gates the body, even when the tracer
                     // destination needs a later capacity retry. A published exact
@@ -8101,8 +8135,9 @@ impl Scheduler {
                                         let quiet_code_pending = &slot.env.code_operation_pending;
                                         let quiet_profile_events = &*slot.pending_profile_events;
                                         let quiet_fiber_bootstraps = &*slot.pending_fiber_bootstraps;
-                                        let quiet_sched_profile = &*slot.sched_profile_active;
                                         let quiet_logical_clock = &mut *slot.logical_slot_clock;
+                                        let quiet_resource_domain = slot.native_resource_domain;
+                                        let quiet_on_load_effects = slot.on_load_terminal_effects;
                                         let mut proc_ctx = ProcessBifCtx {
                                             resident_ops,
                                             term_context: Some(&term_context),
@@ -8179,19 +8214,23 @@ impl Scheduler {
                                                                 heap: dreamvm_gc::ProcessHeapObservation,
                                                                 stack_words: usize,
                                                                 remaining: i32| {
-                                            let port_table = context.port_table.as_ref()?;
+                                            let port_table = context.port_table.as_deref_mut()?;
                                             if quiet_io.has_pending()
                                                 || port_table.has_pending_messages()
                                                 || port_table.selected_port_profile_front().is_some()
+                                                || !port_table.guard_monitor_downs().is_empty()
+                                                || port_table.guard_busy_suspends().front().is_some()
                                                 || context.halt_request.as_ref().is_some_and(|halt| halt.is_some())
                                                 || quiet_halt_cell.is_pending()
                                                 || quiet_lifecycle.request().is_some()
                                                 || quiet_code_pending.load(Ordering::Acquire)
                                                 || quiet_profile_events.has_pending()
                                                 || !quiet_fiber_bootstraps.is_empty()
-                                                || *quiet_sched_profile
+                                                || !quiet_on_load_effects.is_empty()
+                                                || quiet_resource_domain.has_pending_finalizers()
                                                 || dreamvm_bif_erlang::trace::system_profile_is_active_on(quiet_vm)
                                                 || dreamvm_bif_erlang::trace::system_monitor_any_on(quiet_vm)
+                                                || dreamvm_bif_erlang::msacc::is_enabled_on(quiet_vm)
                                                 || !quiet_vm.clock.time_until_update().is_ok_and(|until| !until.is_zero())
                                             {
                                                 return None;
@@ -10396,6 +10435,11 @@ impl Scheduler {
                 };
                 let result = match result {
                     Err(InterpError::NativeLocalCallEntryRequested(request)) => {
+                        assert_ne!(
+                            request.entry_mode(),
+                            dreamvm_interp::NativeLocalCallEntryMode::Direct,
+                            "Direct entry stays in the original Dispatcher slot"
+                        );
                         native_step.replace(Some(request));
                         Err(InterpError::Yielded {
                             resume_ip: task.interp.ip,

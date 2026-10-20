@@ -38,6 +38,11 @@ impl ProcessKernel {
         request: dreamvm_interp::NativeLocalCallEntryRequest,
         zero_charge_lexical_root_admissions: &mut usize,
     ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
+        assert_ne!(
+            request.entry_mode(),
+            dreamvm_interp::NativeLocalCallEntryMode::Direct,
+            "Direct entry has only its in-slot Dispatcher consumer"
+        );
         let executor = environment
             .native_executor
             .as_deref()

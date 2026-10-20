@@ -909,10 +909,8 @@ pub(crate) struct NativeQuietIo<'a> {
     dist_port_resume: &'a Option<PendingSelectedDistPortResume>,
     nodedown: &'a Option<PendingSelectedNodeDownFanout>,
     socket_deliveries: &'a Option<PendingSelectedSocketDeliveries>,
-    native_messages: &'a std::collections::VecDeque<(
-        DreamPid,
-        dreamvm_resources::OwnedMessageEnvelope,
-    )>,
+    native_messages:
+        &'a std::collections::VecDeque<(DreamPid, dreamvm_resources::OwnedMessageEnvelope)>,
     os_signal: &'a Option<PendingSelectedOsSignalFanout>,
     trace_completion: &'a Option<SelectedTraceDeliveredCompletion>,
     trace_participants: &'a Option<OwnedBatchDrain<SelectedTraceDeliveredParticipant>>,
@@ -948,7 +946,6 @@ impl NativeQuietIo<'_> {
             || self.apply_mfa.is_some()
     }
 }
-
 
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)

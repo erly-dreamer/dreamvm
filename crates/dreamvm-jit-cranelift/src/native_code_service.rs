@@ -4289,8 +4289,13 @@ mod tests {
             "original continuation resumed: {counts:?}"
         );
         assert_eq!(
-            counts.scoped_resumes, counts.resumes,
-            "retained fib resumes use the original active quantum: {counts:?}"
+            counts.scoped_resumes + counts.quiet_refills,
+            counts.resumes,
+            "every resumed machine call uses its original slot or a quiet refill: {counts:?}"
+        );
+        assert!(
+            counts.quiet_refills > 0,
+            "the real fib fixture continues after a budget without a slot exit: {counts:?}"
         );
         assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
     }

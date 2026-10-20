@@ -396,6 +396,9 @@ impl ResidentCallbackContext<'_, '_> {
             return false;
         }
         let process = lease.process();
+        if process.flags.effective_trace_flags() != 0 {
+            return false;
+        }
         let fragments = process.inbox.received_fragment_words();
         let geometry = dreamvm_gc::OtpHeapGeometry::new(
             heap.young_limit,
@@ -409,17 +412,14 @@ impl ResidentCallbackContext<'_, '_> {
             && heap.bin_vheap <= heap.bin_vheap_size
             && !geometry.should_collect_minor(0)
             && fragments <= heap.young_limit.saturating_sub(geometry.young_occupancy())
-            && !process
-                .flags
-                .max_heap_size
-                .is_some_and(|limit| {
-                    geometry.exceeds_max_heap(limit)
-                        || geometry
-                            .young_occupancy()
-                            .saturating_add(geometry.old_used)
-                            .saturating_add(geometry.fragment_words)
-                            > limit
-                })
+            && !process.flags.max_heap_size.is_some_and(|limit| {
+                geometry.exceeds_max_heap(limit)
+                    || geometry
+                        .young_occupancy()
+                        .saturating_add(geometry.old_used)
+                        .saturating_add(geometry.fragment_words)
+                        > limit
+            })
     }
 
     fn with_term_domain_lease(

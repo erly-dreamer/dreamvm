@@ -683,6 +683,10 @@ impl SelectedNativeContinuation for Continuation {
                                 if budget <= 0 {
                                     break Ok(NativeExit::PrivateInvariant);
                                 }
+                                #[cfg(test)]
+                                observation::record_quiet_refill(
+                                    request.callable().module().module().metadata.source_identity,
+                                );
                                 scratch.metadata[0] = i64::from(budget) as u64;
                                 private_resume = true;
                                 continue;
@@ -1518,6 +1522,7 @@ pub(super) mod observation {
         pub term_returns: u64,
         pub resumes: u64,
         pub scoped_resumes: u64,
+        pub quiet_refills: u64,
         pub exits: [u64; 5],
         pub prepared_entries: u64,
         pub prepared_effects: u64,
@@ -1537,7 +1542,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_resumes:0,quiet_refills:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -1553,6 +1558,7 @@ pub(super) mod observation {
                 term_returns: 0,
                 resumes: 0,
                 scoped_resumes: 0,
+                quiet_refills: 0,
                 exits: [0; 5],
                 prepared_entries: 0,
                 prepared_effects: 0,
@@ -1695,6 +1701,13 @@ pub(super) mod observation {
         let mut watch = WATCH.get();
         if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
             watch.counts.scoped_resumes += 1;
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_quiet_refill(source: BeamSourceIdentity) {
+        let mut watch = WATCH.get();
+        if matches!(source,BeamSourceIdentity::RawBeam(source) if Some(source)==watch.source) {
+            watch.counts.quiet_refills += 1;
             WATCH.set(watch);
         }
     }

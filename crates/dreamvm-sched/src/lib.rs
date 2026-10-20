@@ -257,6 +257,8 @@ pub mod effect_counters {
         /// Dispatcher entries. A slot is entered once and re-entered once per
         /// settlement or same-slot resumption.
         pub dispatcher_runs: u64,
+        /// Native logical turns refilled without another Dispatcher entry.
+        pub native_quiet_refills: u64,
         /// Fresh terminal cleanup preparations for fitting Dispatcher effects.
         pub fitting_effect_containment_preparations: u64,
         /// Fitting Dispatcher sends that publish without a caught incident.
@@ -348,6 +350,10 @@ pub mod effect_counters {
 
     pub(crate) fn record_dispatcher_run() {
         COUNTS.with(|counts| counts.borrow_mut().dispatcher_runs += 1);
+    }
+
+    pub(crate) fn record_native_quiet_refill() {
+        COUNTS.with(|counts| counts.borrow_mut().native_quiet_refills += 1);
     }
 
     pub(crate) fn record_stop<T>(result: &Result<T, dreamvm_interp::InterpError>) {
