@@ -6757,6 +6757,7 @@ mod tests {
         retained_parents: usize,
         max_owned_controls: usize,
         collections: u64,
+        collection_ends: Vec<(u64, Option<dreamvm_process::ProcessHeapObservation>)>,
         put_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
         nested_execution: Option<execution_word_invocation::observation::Counts>,
     }
@@ -6906,6 +6907,7 @@ mod tests {
             retained_parents: 0,
             max_owned_controls: 0,
             collections: 0,
+            collection_ends: Vec::new(),
             put_boundary: None,
             nested_execution: None,
         };
@@ -6961,7 +6963,17 @@ mod tests {
                 execution_word_invocation::deep_external_observation::begin(sources);
             }
             for _ in 0..20000 {
+                let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
                 let step = scheduler.run_one();
+                let collections_after = scheduler.vm_registries().gc_accounting.totals().0;
+                if depth != 0 && collections_after != collections_before {
+                    // This scalar observation does not publish a native bank.
+                    // The running collection commits at the physical slot end.
+                    result.collection_ends.push((
+                        collections_after - collections_before,
+                        scheduler.test_selected_process_heap_observation(&pid),
+                    ));
+                }
                 if head == "hold_pause"
                     && inspected.is_none()
                     && scheduler.test_at_receive_boundary(
