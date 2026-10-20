@@ -604,7 +604,15 @@ capture is qualified by that owner and source; raw bits do not independently
 grant a term view. No read loan or Rust reference survives the slice.
 
 The work budget comes from this invocation's actual `task.interp.fcalls`,
-after the original call debit, through the selected resume destination. OTP
+after the original call debit, through the selected resume destination.
+Capture it on the first encode resume, including before option parsing, and
+move the same receipt from initial setup into traversal and finalization.
+The readonly owner accessor reads only fcalls: it must not project or validate
+the source or arm a movement claim before option validation. Pinned OTP parses
+all options before entering term sizing, and that parser bills no per-option
+reductions. Completed option progress may coalesce within the bounded resume;
+actual refusal or a host boundary yields at zero debit without refilling the
+saved allowance. OTP
 uses `ERTS_BIF_REDS_LEFT(p) * TERM_TO_BINARY_LOOP_FACTOR`
 (`external.c:2441`). Add the missing purpose-bound accessor at that authority;
 do not seed a continuation with an arbitrary fixed quantum or use the

@@ -106,7 +106,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
             iovec_sources: Vec::new(),
             iovec_segments: Vec::new(),
             encode_finish_retirement: None,
-            runtime: SelectedEtfRuntime::New,
+            runtime: SelectedEtfRuntime::New { budget: None },
             billed_units: 0,
             unit_remainder: 0,
             base_reduction_pending: matches!(self.purpose, SelectedEtfPurpose::Decode),
@@ -265,7 +265,7 @@ impl SelectedEtfEncodeBudget {
     reason = "the move-only encoder continuation stays inline so state transitions do not add allocations"
 )]
 enum SelectedEtfRuntime {
-    New,
+    New { budget: Option<SelectedEtfEncodeBudget> },
     Encoding {
         stream: dreamvm_etf::SelectedEtfEncodeStream,
         frames: Vec<SelectedEtfEncodeFrame>,
@@ -348,7 +348,8 @@ enum SelectedEtfEncodeAdvance {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedEtfOptionStep {
-    Pending,
+    Advanced,
+    Retained,
     Ready,
     Badarg,
 }
@@ -394,7 +395,7 @@ impl SelectedEtfContinuation {
             match context.retain_tuple_element(option, 0) {
                 Ok(root) => self.option_key = Some(root),
                 Err(YieldingResumeFailure::Allocation) => {
-                    return Ok(SelectedEtfOptionStep::Pending);
+                    return Ok(SelectedEtfOptionStep::Retained);
                 }
                 Err(error) => return Err(error),
             }
@@ -403,7 +404,7 @@ impl SelectedEtfContinuation {
             match context.retain_tuple_element(option, 1) {
                 Ok(root) => self.option_value = Some(root),
                 Err(YieldingResumeFailure::Allocation) => {
-                    return Ok(SelectedEtfOptionStep::Pending);
+                    return Ok(SelectedEtfOptionStep::Retained);
                 }
                 Err(error) => return Err(error),
             }
@@ -444,8 +445,8 @@ impl SelectedEtfContinuation {
         if context.tuple_arity(option)? != Some(2) {
             return Ok(SelectedEtfOptionStep::Badarg);
         }
-        if self.retain_option_tuple_children(context, option)? == SelectedEtfOptionStep::Pending {
-            return Ok(SelectedEtfOptionStep::Pending);
+        if self.retain_option_tuple_children(context, option)? == SelectedEtfOptionStep::Retained {
+            return Ok(SelectedEtfOptionStep::Retained);
         }
         let key = self.option_key.ok_or(YieldingResumeFailure::InvalidRoot)?;
         let value = self
@@ -483,8 +484,8 @@ impl SelectedEtfContinuation {
         if !dream_extensions_enabled() || context.tuple_arity(option)? != Some(2) {
             return Ok(SelectedEtfOptionStep::Badarg);
         }
-        if self.retain_option_tuple_children(context, option)? == SelectedEtfOptionStep::Pending {
-            return Ok(SelectedEtfOptionStep::Pending);
+        if self.retain_option_tuple_children(context, option)? == SelectedEtfOptionStep::Retained {
+            return Ok(SelectedEtfOptionStep::Retained);
         }
         let key = self.option_key.ok_or(YieldingResumeFailure::InvalidRoot)?;
         let value = self
@@ -537,7 +538,7 @@ impl SelectedEtfContinuation {
         };
         if step == SelectedEtfOptionStep::Ready {
             self.clear_option_roots(context)?;
-            Ok(SelectedEtfOptionStep::Pending)
+            Ok(SelectedEtfOptionStep::Advanced)
         } else {
             Ok(step)
         }
@@ -649,17 +650,21 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
         flow: &mut SelectedEtfResumeFlow,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let runtime = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New);
+        let runtime = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None });
         match runtime {
-            SelectedEtfRuntime::New => match self.purpose {
+            SelectedEtfRuntime::New { budget } => match self.purpose {
                 SelectedEtfPurpose::Encode => match self.start_encode(context) {
-                    Ok(runtime) => {
+                    Ok(mut runtime) => {
+                        let SelectedEtfRuntime::Encoding { budget: output_budget, .. } = &mut runtime else {
+                            unreachable!("encode setup prepares its original encoding receipt")
+                        };
+                        *output_budget = budget;
                         self.runtime = runtime;
                         *flow = SelectedEtfResumeFlow::Continue;
                         Ok(YieldingBifStep::Yielded { reductions: 0 })
                     }
                     Err(SelectedEtfEncodeAdvance::Retry) => {
-                        self.runtime = SelectedEtfRuntime::New;
+                        self.runtime = SelectedEtfRuntime::New { budget };
                         Ok(YieldingBifStep::Yielded { reductions: 0 })
                     }
                     Err(SelectedEtfEncodeAdvance::Badarg) => {
@@ -688,7 +693,7 @@ impl SelectedEtfContinuation {
                     };
                     let mut bytes = Vec::new();
                     if bytes.try_reserve_exact(len).is_err() {
-                        self.runtime = SelectedEtfRuntime::New;
+                        self.runtime = SelectedEtfRuntime::New { budget: None };
                         return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     // Reserve once while empty, then populate only one charged
@@ -973,7 +978,7 @@ impl SelectedEtfContinuation {
                     mut session,
                     mut budget,
                     simple,
-                } = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New)
+                } = core::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None })
                 else {
                     unreachable!("the budget query preserves the original finalizer")
                 };
@@ -1556,7 +1561,7 @@ impl SelectedEtfContinuation {
                     Ok(true) => {
                         let SelectedEtfRuntime::EncodeMagicSave {
                             bytes, remaining, ..
-                        } = std::mem::replace(&mut self.runtime, SelectedEtfRuntime::New)
+                        } = std::mem::replace(&mut self.runtime, SelectedEtfRuntime::New { budget: None })
                         else {
                             unreachable!("publication preserves the original request")
                         };
@@ -1880,10 +1885,31 @@ impl SelectedEtfContinuation {
         base_reductions: u32,
         flow: &mut SelectedEtfResumeFlow,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if matches!(self.purpose, SelectedEtfPurpose::Encode) {
+            if let SelectedEtfRuntime::New { budget } = &mut self.runtime {
+                if budget.is_none() {
+                    // Reading fcalls does not inspect the source. OTP validates
+                    // all options before starting source sizing or disabling GC.
+                    *budget = Some(SelectedEtfEncodeBudget::new(
+                        context.etf_encode_reductions_remaining()?,
+                    ));
+                }
+            }
+        }
         if self.options.is_some() {
             match self.parse_one_option(context)? {
-                SelectedEtfOptionStep::Pending => {
+                SelectedEtfOptionStep::Advanced => {
                     *flow = SelectedEtfResumeFlow::Continue;
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: base_reductions,
+                    });
+                }
+                SelectedEtfOptionStep::Retained => {
+                    *flow = if matches!(self.purpose, SelectedEtfPurpose::Encode) {
+                        SelectedEtfResumeFlow::Return
+                    } else {
+                        SelectedEtfResumeFlow::Continue
+                    };
                     return Ok(YieldingBifStep::Yielded {
                         reductions: base_reductions,
                     });

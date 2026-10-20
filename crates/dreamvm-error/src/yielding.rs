@@ -871,6 +871,12 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Read actual current fcalls for ETF encoding without projecting a term.
+    /// Option validation must precede source traversal and movement exclusion.
+    fn etf_encode_reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Run one encode slice under its original heap's immutable reader.
     /// The callback returns whether raw traversal remains after this slice.
     /// The destination joins and updates the existing holder's movement claim
@@ -1695,6 +1701,15 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .advance_portable_hash(source, algorithm, work_budget)
+    }
+
+    /// Read the actual encode budget without qualifying or projecting a source.
+    ///
+    /// # Errors
+    /// Rejects a terminal context or a destination without this owner boundary.
+    pub fn etf_encode_reductions_remaining(&self) -> Result<u32, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_encode_reductions_remaining()
     }
 
     /// Walk encoding under one qualified immutable loan and the actual call
