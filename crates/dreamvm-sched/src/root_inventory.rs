@@ -2547,6 +2547,9 @@ fn drive_deferred_message_slice(
     index: usize,
     id: u64,
 ) -> DeferredMessageSliceOutcome {
+    if heap_scope.is_encode_fenced() {
+        return DeferredMessageSliceOutcome::Absent;
+    }
     let RootScope {
         process,
         execution,
@@ -2660,6 +2663,14 @@ fn drive_resident_signal_fold_slice<'roots>(
     let ProcessRootScope { process } = process;
     if process.resident_signal_fold_request() != Some(request) {
         return ResidentSignalFoldSliceOutcome::Absent;
+    }
+    if heap_scope.is_encode_fenced() {
+        return match process.defer_resident_signal_fold_message(request, priority, monitor_ref) {
+            Ok(()) => ResidentSignalFoldSliceOutcome::Installed {
+                retirement_incident: false,
+            },
+            Err(()) => ResidentSignalFoldSliceOutcome::Retry,
+        };
     }
     let mut publication =
         match process.reserve_resident_signal_fold_publication(request, priority, monitor_ref) {
@@ -6168,7 +6179,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::YStack => RootCategory::YStack,
                 InterpreterExecutionRootRole::NativeIntegerX => RootCategory::NativeIntegerX,
                 InterpreterExecutionRootRole::NativeIntegerY => RootCategory::NativeIntegerY,
-                InterpreterExecutionRootRole::NativeIntegerParent => RootCategory::NativeIntegerParent,
+                InterpreterExecutionRootRole::NativeIntegerParent => {
+                    RootCategory::NativeIntegerParent
+                }
                 InterpreterExecutionRootRole::ProcessDictionaryKey => {
                     RootCategory::ProcessDictionaryKey
                 }

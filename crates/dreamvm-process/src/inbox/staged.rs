@@ -909,7 +909,10 @@ impl StagedSignal {
                 ResidentStagedSignal::Identity(Signal::SetGroupLeader { new_leader })
             }
             StagedSignalKind::DeferredMessage { id } => {
-                ResidentStagedSignal::Identity(Signal::DeferredMessage { id })
+                ResidentStagedSignal::Identity(Signal::DeferredMessage {
+                    id,
+                    publication: None,
+                })
             }
         }
     }
@@ -1021,7 +1024,16 @@ impl StagedSignal {
             Signal::InetControlOwnerGrant { grant } => {
                 StagedSignalKind::InetControlOwnerGrant { grant }
             }
-            Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
+            Signal::DeferredMessage {
+                id,
+                publication: None,
+            } => StagedSignalKind::DeferredMessage { id },
+            Signal::DeferredMessage {
+                publication: Some(_),
+                ..
+            } => {
+                unreachable!("an accepted resident message is never restaged as a control signal")
+            }
             Signal::ResidentSignalFold { .. } => {
                 panic!("a process-owned signal-fold placeholder cannot cross owners")
             }

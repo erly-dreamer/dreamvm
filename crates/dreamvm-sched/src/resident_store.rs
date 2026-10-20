@@ -6380,6 +6380,18 @@ impl ResidentStore {
         Ok(value)
     }
 
+    /// Observe movement exclusion on the original seated heap. An absent or
+    /// withdrawn body is unavailable; active callers use their actual term scope.
+    pub(crate) fn process_heap_is_encode_fenced(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<bool>, ResidentSeatError> {
+        let Some(address) = self.live_observation_address(pid)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.resident_body(address).heap.is_encode_fenced()))
+    }
+
     /// Observe heap scalars for one parked resident without exposing its heap.
     pub(crate) fn process_heap_observation(
         &self,

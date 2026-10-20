@@ -3805,6 +3805,188 @@ pub enum ResidentSignalFoldSnapshot {
     },
 }
 
+impl ResidentSignalFoldSnapshot {
+    fn prepare_message_plan(self) -> Result<ResidentSignalFoldMessagePlan, ()> {
+        let snapshot = self;
+        let (root_count, plan) = match snapshot {
+            ResidentSignalFoldSnapshot::Down {
+                ref_id,
+                object,
+                tagged,
+            } => {
+                let root_count = 1 + usize::from(tagged);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = if tagged {
+                        builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("DOWN"))?
+                    };
+                    let reference = builder.reference(ref_id)?;
+                    let process = builder.atom(erly_symbols::Atom::known("process"))?;
+                    let object = match object {
+                        crate::MonitorObject::Pid(pid) => builder.pid(pid)?,
+                        crate::MonitorObject::Name { name, node } => {
+                            let name = builder.atom(name.atom().clone())?;
+                            let node = builder.atom(node.atom().clone())?;
+                            builder.tuple(&[name, node])?
+                        }
+                    };
+                    let reason = builder.existing(
+                        roots
+                            .get(usize::from(tagged))
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let message = builder.tuple(&[tag, reference, process, object, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, tagged } => {
+                let root_count = 1 + usize::from(tagged);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = if tagged {
+                        builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("CHANGE"))?
+                    };
+                    let reference = builder.reference(ref_id)?;
+                    let kind = builder.atom(erly_symbols::Atom::known("time_offset"))?;
+                    let object = builder.atom(erly_symbols::Atom::known("clock_service"))?;
+                    let offset = builder.existing(
+                        roots
+                            .get(usize::from(tagged))
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let message = builder.tuple(&[tag, reference, kind, object, offset])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::Exit {
+                from,
+                reason,
+                has_trace_token,
+                ..
+            } => {
+                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal)
+                    + usize::from(has_trace_token);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
+                    let from = builder.pid(from)?;
+                    let reason = match reason {
+                        ResidentSignalFoldReason::Normal => {
+                            builder.atom(erly_symbols::Atom::known("normal"))?
+                        }
+                        ResidentSignalFoldReason::SystemLimit => {
+                            builder.atom(erly_symbols::Atom::known("system_limit"))?
+                        }
+                        ResidentSignalFoldReason::Kill => {
+                            builder.atom(erly_symbols::Atom::known("kill"))?
+                        }
+                        ResidentSignalFoldReason::Killed => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
+                        ResidentSignalFoldReason::Abnormal => builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                    };
+                    let message = builder.tuple(&[tag, from, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::PortExit { from, reason } => {
+                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
+                    let from = builder.port(from)?;
+                    let reason = match reason {
+                        ResidentSignalFoldReason::Normal => {
+                            builder.atom(erly_symbols::Atom::known("normal"))?
+                        }
+                        ResidentSignalFoldReason::SystemLimit => {
+                            builder.atom(erly_symbols::Atom::known("system_limit"))?
+                        }
+                        ResidentSignalFoldReason::Kill => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
+                        ResidentSignalFoldReason::Killed => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
+                        ResidentSignalFoldReason::Abnormal => builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                    };
+                    let message = builder.tuple(&[tag, from, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            // Alias payloads already belong to this resident. Their ordered
+            // receiver terminal transfers the original roots without a build.
+            ResidentSignalFoldSnapshot::AliasMessage { .. } => return Err(()),
+        };
+        Ok(ResidentSignalFoldMessagePlan { plan, root_count })
+    }
+}
+
+struct DeferredSignalMessageBuilder {
+    snapshot: ResidentSignalFoldSnapshot,
+    roots: Vec<ExecutionWord>,
+}
+
+impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let prepared = self
+            .snapshot
+            .clone()
+            .prepare_message_plan()
+            .map_err(|()| RegionSetTermBuildRejection::Allocation)?;
+        let (plan, count) = prepared.into_parts();
+        let mut local = Vec::new();
+        local
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        local.extend(0..count);
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            local.into_boxed_slice(),
+            0,
+            dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count: 1 },
+        ))
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(self.roots.iter_mut())
+    }
+
+    fn term_root_count(&self) -> usize {
+        self.roots.len()
+    }
+}
+
 /// One timer in the original recipient's BIF timer cohort.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -7032,146 +7214,8 @@ impl Process {
         &self,
         request: ResidentSignalFoldRequest,
     ) -> Result<ResidentSignalFoldMessagePlan, ()> {
-        let snapshot = self.resident_signal_fold_snapshot(request)?;
-        let (root_count, plan) = match snapshot {
-            ResidentSignalFoldSnapshot::Down {
-                ref_id,
-                object,
-                tagged,
-            } => {
-                let root_count = 1 + usize::from(tagged);
-                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
-                    let tag = if tagged {
-                        builder.existing(
-                            roots
-                                .get(0)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?
-                    } else {
-                        builder.atom(erly_symbols::Atom::known("DOWN"))?
-                    };
-                    let reference = builder.reference(ref_id)?;
-                    let process = builder.atom(erly_symbols::Atom::known("process"))?;
-                    let object = match object {
-                        crate::MonitorObject::Pid(pid) => builder.pid(pid)?,
-                        crate::MonitorObject::Name { name, node } => {
-                            let name = builder.atom(name.atom().clone())?;
-                            let node = builder.atom(node.atom().clone())?;
-                            builder.tuple(&[name, node])?
-                        }
-                    };
-                    let reason = builder.existing(
-                        roots
-                            .get(usize::from(tagged))
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let message = builder.tuple(&[tag, reference, process, object, reason])?;
-                    let output = builder.tuple(&[message])?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| ())?;
-                (root_count, plan)
-            }
-            ResidentSignalFoldSnapshot::TimeOffsetChange { ref_id, tagged } => {
-                let root_count = 1 + usize::from(tagged);
-                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
-                    let tag = if tagged {
-                        builder.existing(
-                            roots
-                                .get(0)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?
-                    } else {
-                        builder.atom(erly_symbols::Atom::known("CHANGE"))?
-                    };
-                    let reference = builder.reference(ref_id)?;
-                    let kind = builder.atom(erly_symbols::Atom::known("time_offset"))?;
-                    let object = builder.atom(erly_symbols::Atom::known("clock_service"))?;
-                    let offset = builder.existing(
-                        roots
-                            .get(usize::from(tagged))
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let message = builder.tuple(&[tag, reference, kind, object, offset])?;
-                    let output = builder.tuple(&[message])?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| ())?;
-                (root_count, plan)
-            }
-            ResidentSignalFoldSnapshot::Exit {
-                from,
-                reason,
-                has_trace_token,
-                ..
-            } => {
-                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal)
-                    + usize::from(has_trace_token);
-                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
-                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
-                    let from = builder.pid(from)?;
-                    let reason = match reason {
-                        ResidentSignalFoldReason::Normal => {
-                            builder.atom(erly_symbols::Atom::known("normal"))?
-                        }
-                        ResidentSignalFoldReason::SystemLimit => {
-                            builder.atom(erly_symbols::Atom::known("system_limit"))?
-                        }
-                        ResidentSignalFoldReason::Kill => {
-                            builder.atom(erly_symbols::Atom::known("kill"))?
-                        }
-                        ResidentSignalFoldReason::Killed => {
-                            builder.atom(erly_symbols::Atom::known("killed"))?
-                        }
-                        ResidentSignalFoldReason::Abnormal => builder.existing(
-                            roots
-                                .get(0)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?,
-                    };
-                    let message = builder.tuple(&[tag, from, reason])?;
-                    let output = builder.tuple(&[message])?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| ())?;
-                (root_count, plan)
-            }
-            ResidentSignalFoldSnapshot::PortExit { from, reason } => {
-                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal);
-                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
-                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
-                    let from = builder.port(from)?;
-                    let reason = match reason {
-                        ResidentSignalFoldReason::Normal => {
-                            builder.atom(erly_symbols::Atom::known("normal"))?
-                        }
-                        ResidentSignalFoldReason::SystemLimit => {
-                            builder.atom(erly_symbols::Atom::known("system_limit"))?
-                        }
-                        ResidentSignalFoldReason::Kill => {
-                            builder.atom(erly_symbols::Atom::known("killed"))?
-                        }
-                        ResidentSignalFoldReason::Killed => {
-                            builder.atom(erly_symbols::Atom::known("killed"))?
-                        }
-                        ResidentSignalFoldReason::Abnormal => builder.existing(
-                            roots
-                                .get(0)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?,
-                    };
-                    let message = builder.tuple(&[tag, from, reason])?;
-                    let output = builder.tuple(&[message])?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| ())?;
-                (root_count, plan)
-            }
-            // Alias payloads already belong to this resident. Their ordered
-            // receiver terminal transfers the original roots without a build.
-            ResidentSignalFoldSnapshot::AliasMessage { .. } => return Err(()),
-        };
-        Ok(ResidentSignalFoldMessagePlan { plan, root_count })
+        self.resident_signal_fold_snapshot(request)?
+            .prepare_message_plan()
     }
 
     /// Cancel one exact signal fold and restore the original signal in place.
@@ -7292,21 +7336,87 @@ impl Process {
             .resident_signal_fold
             .take()
             .expect("one validated signal-fold terminal retains its source");
-        let token = match holder.signal {
+        let token = self.take_converted_signal_token(holder.signal);
+        self.inbox
+            .publish_resident_signal_fold(reservation, message, token);
+    }
+
+    fn take_converted_signal_token(&mut self, signal: Signal) -> ResidentInboxMsgToken {
+        match signal {
             Signal::Exit { trace_token, .. } => {
                 trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token)
             }
             Signal::PortExit { .. } => ResidentInboxMsgToken::Nil,
             Signal::Down { ref_id, .. } => {
-                rare.selected_monitor_tags.remove(&ref_id);
+                self.rare_mut().selected_monitor_tags.remove(&ref_id);
                 ResidentInboxMsgToken::Undefined
             }
             Signal::TimeOffsetChange { .. } => ResidentInboxMsgToken::Undefined,
             Signal::AliasMsg { token, .. } => token,
             _ => unreachable!("only a converting signal reserves message publication"),
-        };
+        }
+    }
+
+    /// Convert one message-producing signal without changing its heap. Every
+    /// allocation precedes taking the original signal and its publication credit.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "capacity refusal retains the original fold"
+    )]
+    pub fn defer_resident_signal_fold_message(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> Result<(), ()> {
+        let mut snapshot = self.resident_signal_fold_snapshot(request)?;
+        if let ResidentSignalFoldSnapshot::Exit {
+            has_trace_token, ..
+        } = &mut snapshot
+        {
+            *has_trace_token = false;
+        }
+        let mut roots = Vec::new();
+        let count = self.with_resident_signal_fold(request, |signal| {
+            let mut count = 0usize;
+            signal.execution_root_count(|kind| {
+                if kind != crate::signal_queue::SignalExecutionRootKind::SeqTraceLabel {
+                    count += 1;
+                }
+            });
+            count
+        })?;
+        roots.try_reserve_exact(count).map_err(|_| ())?;
+        self.with_resident_signal_fold(request, |signal| {
+            signal.visit_execution_roots(|kind, word| {
+                if kind != crate::signal_queue::SignalExecutionRootKind::SeqTraceLabel {
+                    roots.push(word);
+                }
+            });
+        })?;
+        let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
+            Box::new(DeferredSignalMessageBuilder { snapshot, roots });
+        let rare = self.rare_mut();
+        rare.deferred_message_builders
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        let id = rare.next_deferred_message_id;
+        let next = id.checked_add(1).ok_or(())?;
+        let publication =
+            self.reserve_resident_signal_fold_publication(request, priority, monitor_ref)?;
+        let holder = self
+            .rare_mut()
+            .resident_signal_fold
+            .take()
+            .expect("the reserved fold retains its source");
+        let token = self.take_converted_signal_token(holder.signal);
+        let rare = self.rare_mut();
+        rare.next_deferred_message_id = next;
+        assert!(rare.deferred_message_builders.insert(id, builder).is_none());
         self.inbox
-            .publish_resident_signal_fold(reservation, message, token);
+            .defer_resident_signal_fold(publication, id, token);
+        Ok(())
     }
 
     /// Remove one non-converting signal-fold marker and return its source.
@@ -8946,7 +9056,10 @@ impl Process {
         rare.next_deferred_message_id = next_id;
         let replaced = rare.deferred_message_builders.insert(id, builder);
         assert!(replaced.is_none(), "live deferred-message ids never repeat");
-        self.push_signal(Signal::DeferredMessage { id });
+        self.push_signal(Signal::DeferredMessage {
+            id,
+            publication: None,
+        });
         Ok(())
     }
 
@@ -10927,6 +11040,12 @@ impl Process {
     /// empty check.
     pub fn has_pending_signals(&self) -> bool {
         !self.inbox.signal_is_empty()
+    }
+
+    /// Whether arrival-ordered control work remains after accepted data builders.
+    #[doc(hidden)]
+    pub fn has_pending_control_signals(&self) -> bool {
+        self.inbox.has_pending_control_signals()
     }
 
     /// Whether selected scheduler service must accept queued system work.

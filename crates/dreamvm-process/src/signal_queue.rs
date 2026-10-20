@@ -634,7 +634,11 @@ pub enum Signal {
     /// partially-built heap term. Signal conversion replaces this exact inbox
     /// slot, preserving arrival order relative to later messages and signals.
     #[doc(hidden)]
-    DeferredMessage { id: u64 },
+    DeferredMessage {
+        id: u64,
+        /// Original token and lane for a signal already converted to a message.
+        publication: Option<crate::inbox::DeferredSignalMessage>,
+    },
 
     /// Rootless arrival-order placeholder for one process-owned signal fold.
     ///
@@ -857,8 +861,9 @@ impl Signal {
                 let _: &ResidentInboxMsgToken = token;
                 let _: &bool = priority;
             }
-            Self::DeferredMessage { id } => {
+            Self::DeferredMessage { id, publication } => {
                 let _: &u64 = id;
+                let _: &Option<crate::inbox::DeferredSignalMessage> = publication;
             }
             Self::ResidentSignalFold { generation } => {
                 let _: &core::num::NonZeroU64 = generation;
@@ -903,6 +908,14 @@ impl Signal {
                     count(SignalExecutionRootKind::AliasSeqTraceLabel);
                 }
             }
+            Self::DeferredMessage { publication, .. } => {
+                if publication
+                    .as_ref()
+                    .is_some_and(|message| message.token.live_label().is_some())
+                {
+                    count(SignalExecutionRootKind::SeqTraceLabel);
+                }
+            }
             Self::Monitor { .. }
             | Self::Demonitor { .. }
             | Self::Link { .. }
@@ -927,8 +940,46 @@ impl Signal {
             | Self::IntrospectReply { .. }
             | Self::PrimitivePortConnectGrant { .. }
             | Self::InetControlOwnerGrant { .. }
-            | Self::DeferredMessage { .. }
             | Self::ResidentSignalFold { .. } => {}
+        }
+    }
+
+    pub(crate) fn visit_execution_roots(
+        &self,
+        mut visit: impl FnMut(SignalExecutionRootKind, ExecutionWord),
+    ) {
+        match self {
+            Self::Exit {
+                reason,
+                trace_token,
+                ..
+            } => {
+                if let ExitReason::Abnormal(reason) = reason {
+                    visit(SignalExecutionRootKind::ExitReason, reason.word());
+                }
+                if let Some(token) = trace_token {
+                    visit(SignalExecutionRootKind::SeqTraceLabel, token.label);
+                }
+            }
+            Self::PortExit { reason, .. } => {
+                if let ExitReason::Abnormal(reason) = reason {
+                    visit(SignalExecutionRootKind::ExitReason, reason.word());
+                }
+            }
+            Self::Down { reason, tag, .. }
+            | Self::TimeOffsetChange {
+                offset: reason,
+                tag,
+                ..
+            } => {
+                if let Some(tag) = tag {
+                    visit(SignalExecutionRootKind::DownTag, tag.word());
+                }
+                visit(SignalExecutionRootKind::DownReason, reason.word());
+            }
+            _ => unreachable!(
+                "only a classified message-producing signal lends its deferred payload roots"
+            ),
         }
     }
 
@@ -983,6 +1034,14 @@ impl Signal {
                     );
                 }
             }
+            Self::DeferredMessage { publication, .. } => {
+                if let Some(label) = publication
+                    .as_mut()
+                    .and_then(|message| message.token.live_label_mut())
+                {
+                    visit(SignalExecutionRootKind::SeqTraceLabel, label);
+                }
+            }
             Self::Monitor { .. }
             | Self::Demonitor { .. }
             | Self::Link { .. }
@@ -1007,7 +1066,6 @@ impl Signal {
             | Self::IntrospectReply { .. }
             | Self::PrimitivePortConnectGrant { .. }
             | Self::InetControlOwnerGrant { .. }
-            | Self::DeferredMessage { .. }
             | Self::ResidentSignalFold { .. } => {}
         }
     }

@@ -1709,15 +1709,27 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     };
     let mut inbox = Inbox::new();
     publish_reserved_message(&mut inbox, 10, false);
-    inbox.push_signal(Signal::DeferredMessage { id: 1 });
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 1,
+        publication: None,
+    });
     publish_reserved_message(&mut inbox, 20, false);
-    inbox.push_signal(Signal::DeferredMessage { id: 2 });
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 2,
+        publication: None,
+    });
     publish_reserved_message(&mut inbox, 5, true);
     reconcile(&inbox);
 
     let (index, signal) = inbox.take_next_queued_signal().expect("first signal");
     assert_eq!(index, 1);
-    assert!(matches!(signal, Signal::DeferredMessage { id: 1 }));
+    assert!(matches!(
+        signal,
+        Signal::DeferredMessage {
+            id: 1,
+            publication: None
+        }
+    ));
     reconcile(&inbox);
     inbox.restore_signal_in_place(index, signal);
     reconcile(&inbox);
@@ -1727,7 +1739,10 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     reconcile(&inbox);
     assert!(matches!(
         inbox.next_signal(),
-        Some(Signal::DeferredMessage { id: 1 })
+        Some(Signal::DeferredMessage {
+            id: 1,
+            publication: None
+        })
     ));
     reconcile(&inbox);
 
@@ -1736,19 +1751,34 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
         .expect("second signal");
     assert_eq!((index, id), (1, 2));
     reconcile(&inbox);
-    inbox.restore_signal_in_place(index, Signal::DeferredMessage { id });
+    inbox.restore_signal_in_place(
+        index,
+        Signal::DeferredMessage {
+            id,
+            publication: None,
+        },
+    );
     reconcile(&inbox);
     assert!(matches!(
         inbox.next_signal(),
-        Some(Signal::DeferredMessage { id: 2 })
+        Some(Signal::DeferredMessage {
+            id: 2,
+            publication: None
+        })
     ));
     reconcile(&inbox);
     publish_reserved_message(&mut inbox, 30, false);
-    inbox.push_signal(Signal::DeferredMessage { id: 3 });
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 3,
+        publication: None,
+    });
     reconcile(&inbox);
     assert!(matches!(
         inbox.next_signal(),
-        Some(Signal::DeferredMessage { id: 3 })
+        Some(Signal::DeferredMessage {
+            id: 3,
+            publication: None
+        })
     ));
     reconcile(&inbox);
     assert!(inbox.next_signal().is_none());
@@ -1883,10 +1913,16 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
             }
             // Advance the existing floor through real signal removal,
             // rather than assigning a guessed floor in this fixture.
-            inbox.push_signal(Signal::DeferredMessage { id: 71 });
+            inbox.push_signal(Signal::DeferredMessage {
+                id: 71,
+                publication: None,
+            });
             assert!(matches!(
                 inbox.next_signal(),
-                Some(Signal::DeferredMessage { id: 71 })
+                Some(Signal::DeferredMessage {
+                    id: 71,
+                    publication: None
+                })
             ));
             assert_eq!(inbox.signal_floor, prefix);
             inbox.push_signal(exit());
@@ -2051,10 +2087,16 @@ fn signal_fold_reservation_discard_and_restore_preserve_nonzero_signal_floor() {
     for value in 0..5 {
         publish_reserved_message(&mut inbox, value, false);
     }
-    inbox.push_signal(Signal::DeferredMessage { id: 88 });
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 88,
+        publication: None,
+    });
     assert!(matches!(
         inbox.next_signal(),
-        Some(Signal::DeferredMessage { id: 88 })
+        Some(Signal::DeferredMessage {
+            id: 88,
+            publication: None
+        })
     ));
     assert_eq!(
         inbox.signal_floor, 5,
@@ -2716,4 +2758,98 @@ fn resident_claim_observes_remote_first_ingress_install_and_staging() {
         directory.re_resolve_route(&route),
         crate::PidRouteRelation::Current
     ));
+}
+
+#[test]
+fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
+    for priority in [false, true] {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let from = domain.mint_pid(303, 0).unwrap();
+        let reference = monitor_ref(&domain, 304);
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        if priority {
+            publish_reserved_message(&mut inbox, 5, true);
+        }
+        let generation = core::num::NonZeroU64::new(1).unwrap();
+        inbox.push_signal(Signal::ResidentSignalFold { generation });
+        let reservation = inbox
+            .reserve_resident_signal_fold_publication(
+                generation,
+                priority,
+                2,
+                Some(reference.clone()),
+            )
+            .unwrap();
+        inbox.defer_resident_signal_fold(
+            reservation,
+            7,
+            ResidentInboxMsgToken::Token(ResidentSeqTraceToken {
+                label: proof.small(77).unwrap(),
+                metadata: trace_metadata(),
+            }),
+        );
+        assert_eq!(inbox.message_len(), 2 + usize::from(priority));
+        assert_eq!(inbox.deferred_message_count, 1);
+        assert_eq!(inbox.resident_root_counts(), (1 + usize::from(priority), 0));
+        let mut roles = Vec::new();
+        inbox.resident_signal_root_counts(|role| roles.push(role));
+        assert_eq!(
+            roles.len(),
+            1,
+            "only the original token label is a signal root"
+        );
+        publish_reserved_message(&mut inbox, 20, priority);
+        inbox.push_signal(Signal::link(from));
+        let (index, signal) = inbox
+            .take_next_queued_signal()
+            .expect("later control passes converted data");
+        assert!(matches!(signal, Signal::Link { .. }));
+        inbox.discard_signal_slot(index);
+        assert!(!inbox.has_pending_control_signals());
+        let (index, id) = inbox.next_deferred_message_signal().unwrap();
+        let publication = inbox
+            .reserve_deferred_message_publication(index, id, 1)
+            .unwrap();
+        let before_cancel = inbox.publication_snapshot();
+        inbox
+            .cancel_deferred_message_publication(publication)
+            .unwrap();
+        assert_eq!(inbox.publication_snapshot(), before_cancel);
+        let publication = inbox
+            .reserve_deferred_message_publication(index, id, 1)
+            .unwrap();
+        inbox.publish_deferred_messages(publication, &[proof.small(99).unwrap()]);
+        assert_eq!(inbox.message_len(), 3 + usize::from(priority));
+        assert_eq!(inbox.deferred_message_count, 0);
+        assert_eq!(inbox.resident_root_counts(), (3 + usize::from(priority), 1));
+        assert!(inbox.has_delivered_monitor_down(&reference));
+        let mut payloads = Vec::new();
+        let mut labels = Vec::new();
+        inbox
+            .visit_roots_mut(|role, word| {
+                if role == InboxRootKind::Message {
+                    payloads.push(*word);
+                }
+                if role == InboxRootKind::SeqTraceLabel {
+                    labels.push(*word);
+                }
+            })
+            .retain();
+        let expected = if priority {
+            vec![5, 99, 20, 10]
+        } else {
+            vec![10, 99, 20]
+        };
+        assert_eq!(
+            payloads,
+            expected
+                .into_iter()
+                .map(|value| proof.small(value).unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(labels, vec![proof.small(77).unwrap()]);
+        assert_eq!(inbox.signal_len(), 0);
+    }
 }

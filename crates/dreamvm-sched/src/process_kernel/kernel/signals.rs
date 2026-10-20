@@ -15,6 +15,13 @@ enum LiteralReleaseTargetAttempt {
 }
 
 impl ProcessKernel {
+    pub(crate) fn resident_encode_fenced(&self, pid: &DreamPid) -> Option<bool> {
+        self.residents
+            .process_heap_is_encode_fenced(pid)
+            .ok()
+            .flatten()
+    }
+
     /// Finish the same Taskless release through its retained Major/Copy phase.
     #[cfg(feature = "beam")]
     pub(crate) fn complete_taskless_persistent_literal_release(
@@ -932,6 +939,11 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
     ) -> DeferredMessageSliceOutcome {
+        match self.resident_encode_fenced(pid) {
+            Some(false) => {}
+            Some(true) => return DeferredMessageSliceOutcome::Absent,
+            None => return DeferredMessageSliceOutcome::Retry,
+        }
         if self.gc_source_is_frozen(pid) {
             return DeferredMessageSliceOutcome::Retry;
         }

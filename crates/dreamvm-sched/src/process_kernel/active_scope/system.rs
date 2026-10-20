@@ -121,6 +121,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port_table: Option<&dreamvm_port::PortTable>,
         current_slot_spent: u64,
     ) -> Result<Option<SelectedIntrospectCompletion>, SelectedIntrospectTargetBuildFailure> {
+        if heap_scope.is_encode_fenced() {
+            return Err(SelectedIntrospectTargetBuildFailure::Retry);
+        }
         let Some((items, observed_status)) = self
             .process()
             .rare_opt()
@@ -3730,6 +3733,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<(), ()> {
+        if heap_scope.is_encode_fenced() {
+            return Err(());
+        }
         let pending = self
             .process()
             .prepare_selected_pending_system_gc()
@@ -3754,6 +3760,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     ) -> Result<SelectedSystemCodeCheckCompletion, ()> {
+        if heap_scope.is_encode_fenced() {
+            return Err(());
+        }
         let pending = self
             .process()
             .prepare_selected_pending_system_code_checks()

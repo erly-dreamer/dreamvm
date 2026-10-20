@@ -192,7 +192,10 @@ pub(super) enum PreparedTwoRootSignal {
 
 impl PreparedSignalTarget {
     pub(super) fn storage() -> Box<Signal> {
-        Box::new(Signal::DeferredMessage { id: 0 })
+        Box::new(Signal::DeferredMessage {
+            id: 0,
+            publication: None,
+        })
     }
 
     pub(super) fn root_count(&self) -> usize {

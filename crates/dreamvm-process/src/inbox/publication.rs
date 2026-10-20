@@ -16,6 +16,7 @@ pub struct DeferredMessagePublicationReservation {
     index: usize,
     id: u64,
     message_count: usize,
+    priority: bool,
 }
 
 /// Allocation-complete conversion of one selected signal-fold placeholder.
@@ -117,6 +118,7 @@ pub(super) struct InboxPublicationSnapshot {
     pub(super) save_ptr: usize,
     pub(super) priority_save_ptr: usize,
     pub(super) message_counts: u64,
+    pub(super) deferred_message_count: usize,
     pub(super) signal_count: usize,
     pub(super) signal_floor: usize,
     pub(super) removals: u64,
@@ -144,6 +146,7 @@ impl InboxPublicationSnapshot {
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts,
+            deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
             signal_floor: self.signal_floor,
             removals: self.removals,
@@ -159,6 +162,7 @@ impl InboxPublicationSnapshot {
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts: self.message_counts,
+            deferred_message_count: self.deferred_message_count,
             signal_count,
             signal_floor: self.signal_floor,
             removals: self.removals,
@@ -2505,12 +2509,12 @@ impl Inbox {
             return None;
         }
         self.debug_assert_signal_floor();
-        let index = (self.signal_floor..self.entries.len())
+        let index = (0..self.entries.len())
             .find(|&index| matches!(self.entries[index], InboxEntry::Signal(_)))?;
         let InboxEntry::Signal(signal) = &self.entries[index] else {
             unreachable!("the selected deferred scan found a signal")
         };
-        let Signal::DeferredMessage { id } = signal.as_ref() else {
+        let Signal::DeferredMessage { id, .. } = signal.as_ref() else {
             return None;
         };
         Some((index, *id))
@@ -2534,41 +2538,82 @@ impl Inbox {
         {
             return Err(());
         }
+        let publication = match &self.entries[index] {
+            InboxEntry::Signal(signal) => match signal.as_ref() {
+                Signal::DeferredMessage { publication, .. } => publication.as_ref(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        if publication.is_some() && message_count != 1 {
+            return Err(());
+        }
+        let converted = publication.is_some();
+        let priority = publication.is_some_and(|message| message.priority);
+        let root_count = publication.map_or(message_count, |message| {
+            message_gc_root_count(&message.token)
+        });
         let after_counts = self
             .message_counts
-            .checked_add(message_count, message_count)
+            .checked_add(if converted { 0 } else { message_count }, root_count)
             .ok_or(())?;
         let signal_count = self.signal_count.checked_sub(1).ok_or(())?;
         let removals = self
             .removals
-            .checked_add(u64::from(message_count > 1))
+            .checked_add(u64::from(message_count > 1 || priority))
             .ok_or(())?;
         let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        if priority {
+            self.priority_messages.try_reserve(1).map_err(|_| ())?;
+        }
         if self.entries.try_reserve(message_count - 1).is_err() {
             return Err(());
         }
         let snapshot = self.publication_snapshot();
         let final_state = InboxPublicationSnapshot {
-            entries_len: snapshot
-                .entries_len
-                .checked_add(message_count - 1)
-                .ok_or(())?,
+            entries_len: if priority {
+                snapshot.entries_len.checked_sub(1).ok_or(())?
+            } else {
+                snapshot
+                    .entries_len
+                    .checked_add(message_count - 1)
+                    .ok_or(())?
+            },
             entries_capacity: snapshot.entries_capacity,
-            priority_messages_len: snapshot.priority_messages_len,
+            priority_messages_len: snapshot.priority_messages_len + usize::from(priority),
             priority_messages_capacity: snapshot.priority_messages_capacity,
-            save_ptr: if index < snapshot.save_ptr {
+            save_ptr: if priority && index < snapshot.save_ptr {
+                snapshot.save_ptr - 1
+            } else if index < snapshot.save_ptr {
                 index
             } else {
                 snapshot.save_ptr
             },
-            priority_save_ptr: snapshot.priority_save_ptr,
+            priority_save_ptr: if priority {
+                0
+            } else {
+                snapshot.priority_save_ptr
+            },
             message_counts: after_counts.0,
-            signal_count,
-            signal_floor: snapshot
-                .signal_floor
-                .max(index)
-                .checked_add(message_count)
+            deferred_message_count: snapshot
+                .deferred_message_count
+                .checked_sub(usize::from(converted))
                 .ok_or(())?,
+            signal_count,
+            signal_floor: if priority {
+                snapshot
+                    .signal_floor
+                    .saturating_sub(usize::from(index < snapshot.signal_floor))
+            } else {
+                if index < snapshot.signal_floor {
+                    snapshot
+                        .signal_floor
+                        .checked_add(message_count - 1)
+                        .ok_or(())?
+                } else {
+                    index.checked_add(message_count).ok_or(())?
+                }
+            },
             removals,
         };
         Ok(DeferredMessagePublicationReservation {
@@ -2577,6 +2622,7 @@ impl Inbox {
             index,
             id,
             message_count,
+            priority,
         })
     }
 
@@ -2621,15 +2667,47 @@ impl Inbox {
             unreachable!("the deferred-message placeholder remains installed")
         };
         assert!(
-            matches!(signal.as_ref(), Signal::DeferredMessage { id } if *id == reservation.id),
+            matches!(signal.as_ref(), Signal::DeferredMessage { id, .. } if *id == reservation.id),
             "the deferred-message terminal retains its exact placeholder"
         );
-        self.entries[reservation.index] = InboxEntry::Message {
+        let InboxEntry::Signal(signal) = &mut self.entries[reservation.index] else {
+            unreachable!()
+        };
+        let Signal::DeferredMessage { publication, .. } = signal.as_mut() else {
+            unreachable!()
+        };
+        let publication = publication.take();
+        let (token, epoch) = publication
+            .map_or((ResidentInboxMsgToken::Undefined, None), |message| {
+                (message.token, Some(message.epoch))
+            });
+        let entry = InboxEntry::Message {
             term: messages[0],
-            token: ResidentInboxMsgToken::Undefined,
-            publication_epoch: None,
+            token,
+            publication_epoch: epoch,
             fragment_words: 0,
         };
+        if reservation.priority {
+            self.entries
+                .remove(reservation.index)
+                .expect("the original placeholder remains");
+            self.adjust_markers_for_ordinary_removal(reservation.index);
+            // Deferred data can finish after later priority publications. Its
+            // original epoch restores that accepted order; no new receive marker
+            // can be created while this owner's pending data blocks bytecode.
+            let epoch = epoch.expect("a converted priority signal retains its publication");
+            let index = self
+                .priority_messages
+                .iter()
+                .position(|entry| {
+                    matches!(entry,
+                InboxEntry::Message { publication_epoch: Some(later), .. } if *later > epoch)
+                })
+                .unwrap_or(self.priority_messages.len());
+            self.priority_messages.insert(index, entry);
+        } else {
+            self.entries[reservation.index] = entry;
+        }
         for (offset, message) in messages.iter().copied().enumerate().skip(1) {
             self.entries.insert(
                 reservation.index + offset,
@@ -2647,6 +2725,7 @@ impl Inbox {
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.message_counts.0 = final_state.message_counts;
+        self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
@@ -2715,6 +2794,7 @@ impl Inbox {
                 snapshot.priority_save_ptr
             },
             message_counts: after_counts.0,
+            deferred_message_count: snapshot.deferred_message_count,
             signal_count,
             signal_floor: if priority {
                 index.min(snapshot.entries_len.saturating_sub(1))
@@ -2753,6 +2833,54 @@ impl Inbox {
         )?;
         drop(reservation);
         Ok(())
+    }
+
+    /// Retire the short publication reservation while retaining the original
+    /// position, token and epoch in the existing deferred-message carrier.
+    pub(crate) fn defer_resident_signal_fold(
+        &mut self,
+        reservation: ResidentSignalFoldPublicationReservation,
+        id: u64,
+        token: ResidentInboxMsgToken,
+    ) {
+        reservation
+            .reservation
+            .validate(
+                self,
+                reservation.final_state,
+                reservation
+                    .reservation
+                    .rollback
+                    .map(|_| reservation.final_state),
+            )
+            .expect("a deferred signal retains its original publication reservation");
+        let token = match reservation.monitor_down {
+            Some(down) => ResidentInboxMsgToken::MonitorDown(down.install_token(token)),
+            None => token,
+        };
+        let Some(InboxEntry::Signal(signal)) = self.entries.get_mut(reservation.index) else {
+            unreachable!("the converted signal retains its original slot")
+        };
+        assert!(
+            matches!(signal.as_ref(), Signal::ResidentSignalFold { generation } if *generation == reservation.generation)
+        );
+        **signal = Signal::DeferredMessage {
+            id,
+            publication: Some(DeferredSignalMessage {
+                priority: reservation.priority,
+                token,
+                epoch: reservation.reservation.epoch,
+            }),
+        };
+        self.message_counts = self
+            .message_counts
+            .checked_add(1, 0)
+            .expect("the reservation already admitted the logical message credit");
+        self.deferred_message_count = self
+            .deferred_message_count
+            .checked_add(1)
+            .expect("a deferred payload count is bounded by its admitted message count");
+        reservation.reservation.finish();
     }
 
     /// Replace one exact signal-fold marker with its built resident message.
@@ -2814,6 +2942,7 @@ impl Inbox {
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.message_counts.0 = final_state.message_counts;
+        self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
@@ -2856,6 +2985,7 @@ impl Inbox {
             save_ptr: self.save_ptr,
             priority_save_ptr: self.priority_save_ptr,
             message_counts: self.message_counts.0,
+            deferred_message_count: self.deferred_message_count,
             signal_count: self.signal_count,
             signal_floor: self.signal_floor,
             removals: self.removals,
@@ -3157,6 +3287,7 @@ impl Inbox {
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.message_counts.0 = final_state.message_counts;
+        self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
@@ -4133,6 +4264,7 @@ impl Inbox {
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.message_counts.0 = final_state.message_counts;
+        self.deferred_message_count = final_state.deferred_message_count;
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;

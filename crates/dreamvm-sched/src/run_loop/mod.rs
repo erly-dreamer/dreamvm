@@ -6895,8 +6895,11 @@ impl Scheduler {
                             || !task.interp.has_active_resident_receive_candidate())
                         && (terminal_signal_pending
                             || !task.interp.has_unadmitted_native_external_call())
-                        && (active_kernel.process().has_pending_signals()
-                            || active_kernel.has_current_staged_arrival())
+                        && ((if heap_scope.is_encode_fenced() {
+                            active_kernel.process().has_pending_control_signals()
+                        } else {
+                            active_kernel.process().has_pending_signals()
+                        }) || active_kernel.has_current_staged_arrival())
                     {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
@@ -6916,7 +6919,8 @@ impl Scheduler {
                         let process = active_kernel.process();
                         process.has_pending_system_gc() && process.flags.gc_request.is_none()
                     };
-                    if completed_gc_waiting
+                    if !heap_scope.is_encode_fenced()
+                        && completed_gc_waiting
                         && !gc_purpose_live
                         && !terminal_signal_pending
                         && !service_retry_pending
@@ -6926,7 +6930,8 @@ impl Scheduler {
                     {
                         selected_system_task_retry.replace(Some(erl_pid.clone()));
                     }
-                    if !gc_purpose_live
+                    if !heap_scope.is_encode_fenced()
+                        && !gc_purpose_live
                         && !terminal_signal_pending
                         && !service_retry_pending
                         && !active_kernel.process().has_pending_system_gc()
@@ -6958,7 +6963,8 @@ impl Scheduler {
                             }
                         }
                     }
-                    if !gc_purpose_live
+                    if !heap_scope.is_encode_fenced()
+                        && !gc_purpose_live
                         && service_retry_pending
                         && !literal_dependency_can_run
                         && !terminal_signal_pending
@@ -6985,7 +6991,8 @@ impl Scheduler {
                         }
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    if !gc_purpose_live
+                    if !heap_scope.is_encode_fenced()
+                        && !gc_purpose_live
                         && !terminal_signal_pending
                         && !service_retry_pending
                         && !active_kernel.process().pending_introspect_is_empty()
@@ -7849,7 +7856,11 @@ impl Scheduler {
                         }
 
                         if task.interp.has_resident_yielding_bif()
-                            && active_kernel.process().has_pending_signals()
+                            && (if heap_scope.is_encode_fenced() {
+                                active_kernel.process().has_pending_control_signals()
+                            } else {
+                                active_kernel.process().has_pending_signals()
+                            })
                         {
                             // A yielding waiter may depend on an arrival-ordered
                             // reply fence. Its continuation cannot complete that cell
@@ -11149,13 +11160,14 @@ impl Scheduler {
 
                     // OTP fullsweep_after selects the kind of a requested GC;
                     // it does not request collection on an allocation-free slot.
-                    let will_gc = should_collect_at_boundary(
-                        predicted_heap_full,
-                        allocation_pressure || gc_snapshot.cold_allocation_pressure,
-                        gc_snapshot.gc_request.is_some(),
-                        heap_capacity_request.is_some(),
-                        gc_snapshot.binary_vheap_full,
-                    );
+                    let will_gc = !heap_scope.is_encode_fenced()
+                        && should_collect_at_boundary(
+                            predicted_heap_full,
+                            allocation_pressure || gc_snapshot.cold_allocation_pressure,
+                            gc_snapshot.gc_request.is_some(),
+                            heap_capacity_request.is_some(),
+                            gc_snapshot.binary_vheap_full,
+                        );
                     // Qualified cold occupancy and the original mature prefix
                     // are scanned only once collection is actually requested.
                     // Post-sweep survivor counts cannot decide old-block space.

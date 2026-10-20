@@ -175,6 +175,16 @@ pub enum InboxEntry {
     Signal(Box<Signal>),
 }
 
+/// Message metadata retained at an already converted signal's original slot.
+/// Its payload roots live in the process's existing deferred builder.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct DeferredSignalMessage {
+    pub(crate) priority: bool,
+    pub(crate) token: ResidentInboxMsgToken,
+    pub(crate) epoch: NonZeroU64,
+}
+
 /// Exact identity of one selected message after mailbox publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
@@ -1040,7 +1050,7 @@ impl ResidentInboxMsgToken {
         before - self.gc_root_count()
     }
 
-    fn live_label(&self) -> Option<ExecutionWord> {
+    pub(crate) fn live_label(&self) -> Option<ExecutionWord> {
         match self {
             Self::Undefined | Self::Nil => None,
             Self::Token(token) => Some(token.label),
@@ -1058,7 +1068,7 @@ impl ResidentInboxMsgToken {
         }
     }
 
-    fn live_label_mut(&mut self) -> Option<&mut ExecutionWord> {
+    pub(crate) fn live_label_mut(&mut self) -> Option<&mut ExecutionWord> {
         match self {
             Self::Undefined | Self::Nil => None,
             Self::Token(token) => {
@@ -1387,6 +1397,9 @@ pub struct Inbox {
     /// counted from accepted resident message words and labels in either
     /// mailbox mode.
     message_counts: InboxMessageCounts,
+    /// Already converted messages whose payload is still in an existing builder.
+    /// This physical-root deficit is independent of logical message visibility.
+    deferred_message_count: usize,
     /// Cached count of `InboxEntry::Signal` entries in `entries`. Mirrors the
     /// packed message count so `signal_len` and `signal_is_empty` stay O(1)
     /// instead of scanning the whole deque every scheduler slot. Every signal
@@ -1547,6 +1560,7 @@ impl Inbox {
             priority_save_ptr: 0,
 
             message_counts: InboxMessageCounts::default(),
+            deferred_message_count: 0,
             signal_count: 0,
             signal_floor: 0,
             removals: 0,
@@ -1934,6 +1948,12 @@ impl Inbox {
                     Signal::Exit { trace_token, .. } => {
                         *trace_token = None;
                     }
+                    Signal::DeferredMessage {
+                        publication: Some(message),
+                        ..
+                    } => {
+                        message.token.reset_seq_trace();
+                    }
                     _ => {}
                 },
             }
@@ -1962,6 +1982,12 @@ impl Inbox {
             Signal::AliasMsg { token, .. } => {
                 token.reset_stale_seq_trace();
             }
+            Signal::DeferredMessage {
+                publication: Some(message),
+                ..
+            } => {
+                message.token.reset_stale_seq_trace();
+            }
             Signal::Exit { trace_token, .. }
                 if trace_token
                     .as_ref()
@@ -1988,6 +2014,8 @@ impl Inbox {
         let payloads = self
             .message_counts
             .message_len()
+            .checked_sub(self.deferred_message_count)
+            .expect("every deferred payload retains one logical message")
             .checked_add(pending)
             .expect("resident inbox pending payload count overflowed");
         let roots = self
@@ -2711,6 +2739,7 @@ impl Inbox {
             save_ptr,
             priority_save_ptr,
             message_counts,
+            deferred_message_count,
             signal_count,
             signal_floor,
             removals,
@@ -2725,6 +2754,7 @@ impl Inbox {
         let _: &mut usize = save_ptr;
         let _: &mut usize = priority_save_ptr;
         let _: &mut InboxMessageCounts = message_counts;
+        let _: &mut usize = deferred_message_count;
         let _: &mut usize = signal_count;
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
@@ -3027,6 +3057,15 @@ impl Inbox {
                 .saturating_sub(*fragment_words);
             self.remove_message_counts(1, message_gc_root_count(token));
         }
+        if matches!(&entry, InboxEntry::Signal(signal) if matches!(signal.as_ref(),
+            Signal::DeferredMessage { publication: Some(_), .. }))
+        {
+            self.deferred_message_count = self
+                .deferred_message_count
+                .checked_sub(1)
+                .expect("a removed deferred message retains its payload deficit");
+            self.remove_message_counts(1, 0);
+        }
         // Bump the receive generation so a live mailbox-await watermark (a
         // physical index this shift-adjust does NOT reach) knows to re-scan.
         self.bump_receive_generation()
@@ -3067,11 +3106,11 @@ impl Inbox {
         }
         self.debug_assert_signal_floor();
         let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if !matches!(signal.as_ref(), Signal::DeferredMessage { publication: Some(_), .. })))?;
         // Everything before `i` is messages; the removal shifts nothing below
         // it, so `i` is the new floor (remove_entry's `i < floor` adjust does
         // not fire -- floor <= i).
-        self.signal_floor = i;
+        self.signal_floor = self.signal_floor.min(i);
         match self.remove_entry(i) {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -3141,12 +3180,13 @@ impl Inbox {
         }
         self.debug_assert_signal_floor();
         let i = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+            .find(|&i| matches!(&self.entries[i], InboxEntry::Signal(signal) if !matches!(signal.as_ref(), Signal::DeferredMessage { publication: Some(_), .. })))?;
         // `i` becomes the new floor: the prefix stays signal-free after the
         // plain remove (which shifts only entries AFTER `i`). The in-place
         // conversion that usually follows advances it one further past the
         // message it inserts.
-        self.signal_floor = i;
+        // An earlier accepted data builder retains its physical position.
+        self.signal_floor = self.signal_floor.min(i);
         match self.entries.remove(i).expect("index in-bounds") {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -3162,7 +3202,18 @@ impl Inbox {
             .iter()
             .skip(self.signal_floor)
             .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(&**signal),
+                InboxEntry::Signal(signal)
+                    if !matches!(
+                        signal.as_ref(),
+                        Signal::DeferredMessage {
+                            publication: Some(_),
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(&**signal)
+                }
+                InboxEntry::Signal(_) => None,
                 InboxEntry::Message { .. } => None,
             })
     }
@@ -3184,9 +3235,26 @@ impl Inbox {
             .iter_mut()
             .skip(self.signal_floor)
             .find_map(|entry| match entry {
-                InboxEntry::Signal(signal) => Some(signal.as_mut()),
+                InboxEntry::Signal(signal)
+                    if !matches!(
+                        signal.as_ref(),
+                        Signal::DeferredMessage {
+                            publication: Some(_),
+                            ..
+                        }
+                    ) =>
+                {
+                    Some(signal.as_mut())
+                }
+                InboxEntry::Signal(_) => None,
                 InboxEntry::Message { .. } => None,
             })
+    }
+
+    /// Accepted data builders do not block later control signals or codec work.
+    #[doc(hidden)]
+    pub fn has_pending_control_signals(&self) -> bool {
+        self.has_high_priority_signal() || self.first_signal_from_floor().is_some()
     }
 
     /// Whether the next drainable ordinary signal is an introspection request.
@@ -3544,12 +3612,16 @@ impl Inbox {
             return None;
         }
         self.debug_assert_signal_floor();
-        let index = (self.signal_floor..self.entries.len())
-            .find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+        let index =
+            (0..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
         let InboxEntry::Signal(signal) = &self.entries[index] else {
             unreachable!("position matched a Signal")
         };
-        let Signal::DeferredMessage { id } = signal.as_ref() else {
+        let Signal::DeferredMessage {
+            id,
+            publication: None,
+        } = signal.as_ref()
+        else {
             return None;
         };
         let id = *id;
@@ -3632,6 +3704,8 @@ impl Inbox {
         entries
             .skip(if self.signal_count == 0 {
                 self.entries.len()
+            } else if self.deferred_message_count != 0 {
+                0
             } else {
                 self.signal_floor
             })

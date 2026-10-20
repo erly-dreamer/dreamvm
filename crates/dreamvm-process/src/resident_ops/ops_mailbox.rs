@@ -547,9 +547,13 @@ impl<'a> ResidentOps<'a> {
     pub fn restore_deferred_message_signal(&mut self, pid: &Pid, index: usize, id: u64) {
         self.write_process(pid, |process| {
             if let Some(process) = process {
-                process
-                    .inbox
-                    .restore_signal_in_place(index, Signal::DeferredMessage { id });
+                process.inbox.restore_signal_in_place(
+                    index,
+                    Signal::DeferredMessage {
+                        id,
+                        publication: None,
+                    },
+                );
             }
         });
     }
