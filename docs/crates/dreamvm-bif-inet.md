@@ -407,8 +407,7 @@ pending-state, reconnect and option combination.
   abort-on-caller-drop behavior.
   The paired close and receive-slot controls cover TCP and UDP. SCTP uses the
   same backing slot and close signal; its paired control runs only when the
-  pinned OTP build includes the classic SCTP driver. No address layout or
-  libsctp capability is inferred from a DREAM-only result.
+  pinned OTP build includes the classic SCTP driver.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,
@@ -1597,20 +1596,13 @@ claims that the behavior is permanently out of scope.
   together with UNRECV, address aliases, legacy interface/service controls,
   UDP disconnect and remaining variable option records. These must close through the original
   descriptor protocol, rather than a Resource-returning replacement.
-- `gen_sctp` is hosted natively (see the supported surface above) with three
-  deliberate boundaries. The default selected composition has no direct
-  `gen_sctp:controlling_process/2` provider row; the interpreter admits the
-  current route through its shared UDP ownership transaction. The address-bearing options `sctp_primary_addr`,
-  `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
-  `sctp_get_peer_addr_info` answer `{error, einval}` where OTP answers the
-  value: their kernel structures embed a `sockaddr_storage` under a
-  `packed, aligned(4)` attribute whose field offsets DREAM does not reproduce,
-  and a mis-encoded value would be accepted by the kernel while meaning
-  something else. `connectx_init/3,4,5` answers `{error, enotsup}`: a
-  multi-homed INIT needs `sctp_connectx(3)`, a `libsctp` helper with no
-  `socket(2)`-level equivalent, and approximating it with a single-address
-  `connect(2)` would silently establish a different association than the caller
-  asked for. Both refuse loudly rather than returning a plausible wrong answer.
+- `gen_sctp` is hosted natively (see the supported surface above). The default
+  selected composition has no direct `gen_sctp:controlling_process/2` provider row;
+  the interpreter admits the current route through its shared UDP ownership transaction.
+  The address-bearing options `sctp_primary_addr`, `sctp_set_peer_primary_addr`,
+  `sctp_peer_addr_params`, `sctp_status`, and `sctp_get_peer_addr_info` match
+  kernel and OTP binary layouts, and `connectx_init/3,4,5` provides multi-homed
+  INIT via kernel `sctp_connectx`.
 - `sctp_delayed_ack_time` is a capability difference in the additive direction.
   OTP compiles the option in only when its configure run finds
   `SCTP_DELAYED_ACK_TIME` declared in `<netinet/sctp.h>`; on a host whose

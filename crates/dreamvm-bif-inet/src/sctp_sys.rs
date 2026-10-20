@@ -33,7 +33,7 @@
 
 use std::io;
 use std::mem::MaybeUninit;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, RawFd};
 use std::os::unix::io::AsRawFd;
 
@@ -54,10 +54,16 @@ pub const SCTP_INITMSG: i32 = 2;
 pub const SCTP_NODELAY: i32 = 3;
 /// `SCTP_AUTOCLOSE` -- idle seconds before an association closes itself.
 pub const SCTP_AUTOCLOSE: i32 = 4;
+/// `SCTP_SET_PEER_PRIMARY_ADDR` -- sets the peer's primary address.
+pub const SCTP_SET_PEER_PRIMARY_ADDR: i32 = 5;
+/// `SCTP_PRIMARY_ADDR` -- sets the local primary address for an association.
+pub const SCTP_PRIMARY_ADDR: i32 = 6;
 /// `SCTP_ADAPTATION_LAYER` -- adaptation-layer indication.
 pub const SCTP_ADAPTATION_LAYER: i32 = 7;
 /// `SCTP_DISABLE_FRAGMENTS` -- refuse to fragment a user message.
 pub const SCTP_DISABLE_FRAGMENTS: i32 = 8;
+/// `SCTP_PEER_ADDR_PARAMS` -- heartbeat, path MTU, and max retransmissions.
+pub const SCTP_PEER_ADDR_PARAMS: i32 = 9;
 /// `SCTP_DEFAULT_SEND_PARAM` -- default `sctp_sndrcvinfo` for sends.
 pub const SCTP_DEFAULT_SEND_PARAM: i32 = 10;
 /// `SCTP_EVENTS` -- notification subscription.
@@ -66,8 +72,34 @@ pub const SCTP_EVENTS: i32 = 11;
 pub const SCTP_I_WANT_MAPPED_V4_ADDR: i32 = 12;
 /// `SCTP_MAXSEG` -- maximum fragment size.
 pub const SCTP_MAXSEG: i32 = 13;
+/// `SCTP_STATUS` -- association state and window counters.
+pub const SCTP_STATUS: i32 = 14;
+/// `SCTP_GET_PEER_ADDR_INFO` -- peer address state and metrics.
+pub const SCTP_GET_PEER_ADDR_INFO: i32 = 15;
 /// `SCTP_DELAYED_ACK_TIME` -- delayed SACK interval.
 pub const SCTP_DELAYED_ACK_TIME: i32 = 16;
+
+/// `SCTP_SOCKOPT_CONNECTX` -- legacy connectx fallback.
+pub const SCTP_SOCKOPT_CONNECTX: i32 = 110;
+/// `SCTP_SOCKOPT_CONNECTX3` -- connectx returning assoc_id.
+pub const SCTP_SOCKOPT_CONNECTX3: i32 = 111;
+
+/// `SPP_HB_ENABLE` -- enable heartbeats.
+pub const SPP_HB_ENABLE: u32 = 1 << 0;
+/// `SPP_HB_DISABLE` -- disable heartbeats.
+pub const SPP_HB_DISABLE: u32 = 1 << 1;
+/// `SPP_HB_DEMAND` -- trigger an immediate heartbeat.
+pub const SPP_HB_DEMAND: u32 = 1 << 2;
+/// `SPP_PMTUD_ENABLE` -- enable path MTU discovery.
+pub const SPP_PMTUD_ENABLE: u32 = 1 << 3;
+/// `SPP_PMTUD_DISABLE` -- disable path MTU discovery.
+pub const SPP_PMTUD_DISABLE: u32 = 1 << 4;
+/// `SPP_SACKDELAY_ENABLE` -- enable delayed SACK.
+pub const SPP_SACKDELAY_ENABLE: u32 = 1 << 5;
+/// `SPP_SACKDELAY_DISABLE` -- disable delayed SACK.
+pub const SPP_SACKDELAY_DISABLE: u32 = 1 << 6;
+/// `SPP_HB_TIME_IS_ZERO` -- explicit zero heartbeat interval.
+pub const SPP_HB_TIME_IS_ZERO: u32 = 1 << 7;
 
 /// `SCTP_SNDRCV`, the `cmsg_type` of the per-message send/receive info.
 const SCTP_SNDRCV: i32 = 1;
@@ -306,6 +338,163 @@ pub struct AssocValue {
 // `struct sctp_assoc_value`.
 unsafe impl Pod for AssocValue {}
 const _: () = assert!(size_of::<AssocValue>() == 2 * 4);
+
+/// `struct sctp_setpeerprim` -- `SCTP_SET_PEER_PRIMARY_ADDR`.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpSetPeerPrim {
+    pub assoc_id: i32,
+    pub addr: [u8; 128],
+}
+unsafe impl Pod for SctpSetPeerPrim {}
+const _: () = assert!(size_of::<SctpSetPeerPrim>() == 132);
+
+impl Default for SctpSetPeerPrim {
+    fn default() -> Self {
+        Self {
+            assoc_id: 0,
+            addr: [0u8; 128],
+        }
+    }
+}
+
+/// `struct sctp_prim` -- `SCTP_PRIMARY_ADDR`.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpPrim {
+    pub assoc_id: i32,
+    pub addr: [u8; 128],
+}
+unsafe impl Pod for SctpPrim {}
+const _: () = assert!(size_of::<SctpPrim>() == 132);
+
+impl Default for SctpPrim {
+    fn default() -> Self {
+        Self {
+            assoc_id: 0,
+            addr: [0u8; 128],
+        }
+    }
+}
+
+/// `struct sctp_paddrparams` -- `SCTP_PEER_ADDR_PARAMS`.
+///
+/// In Linux `sctp.h`, this struct is `packed, aligned(4)`:
+/// - `spp_assoc_id`: offset 0..4 (4 bytes)
+/// - `spp_address`: offset 4..132 (128 bytes)
+/// - `spp_hbinterval`: offset 132..136 (4 bytes)
+/// - `spp_pathmaxrxt`: offset 136..138 (2 bytes)
+/// - `spp_pathmtu`: offset 138..142 (4 bytes)
+/// - `spp_sackdelay`: offset 142..146 (4 bytes)
+/// - `spp_flags`: offset 146..150 (4 bytes)
+/// - `spp_ipv6_flowlabel`: offset 150..154 (4 bytes)
+/// - `spp_dscp`: offset 154..155 (1 byte)
+///
+/// Total size is 156 bytes. Byte array with explicit offset getters and setters
+/// guarantees exact kernel ABI without compiler-dependent packing quirks.
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpPaddrParams(pub [u8; 156]);
+
+unsafe impl Pod for SctpPaddrParams {}
+const _: () = assert!(size_of::<SctpPaddrParams>() == 156);
+
+impl Default for SctpPaddrParams {
+    fn default() -> Self {
+        Self([0u8; 156])
+    }
+}
+
+impl SctpPaddrParams {
+    pub fn assoc_id(&self) -> i32 {
+        i32::from_ne_bytes(self.0[0..4].try_into().unwrap())
+    }
+    pub fn set_assoc_id(&mut self, val: i32) {
+        self.0[0..4].copy_from_slice(&val.to_ne_bytes());
+    }
+    pub fn address(&self) -> &[u8; 128] {
+        self.0[4..132].try_into().unwrap()
+    }
+    pub fn set_address(&mut self, val: &[u8; 128]) {
+        self.0[4..132].copy_from_slice(val);
+    }
+    pub fn hbinterval(&self) -> u32 {
+        u32::from_ne_bytes(self.0[132..136].try_into().unwrap())
+    }
+    pub fn set_hbinterval(&mut self, val: u32) {
+        self.0[132..136].copy_from_slice(&val.to_ne_bytes());
+    }
+    pub fn pathmaxrxt(&self) -> u16 {
+        u16::from_ne_bytes(self.0[136..138].try_into().unwrap())
+    }
+    pub fn set_pathmaxrxt(&mut self, val: u16) {
+        self.0[136..138].copy_from_slice(&val.to_ne_bytes());
+    }
+    pub fn pathmtu(&self) -> u32 {
+        u32::from_ne_bytes(self.0[138..142].try_into().unwrap())
+    }
+    pub fn set_pathmtu(&mut self, val: u32) {
+        self.0[138..142].copy_from_slice(&val.to_ne_bytes());
+    }
+    pub fn sackdelay(&self) -> u32 {
+        u32::from_ne_bytes(self.0[142..146].try_into().unwrap())
+    }
+    pub fn set_sackdelay(&mut self, val: u32) {
+        self.0[142..146].copy_from_slice(&val.to_ne_bytes());
+    }
+    pub fn flags(&self) -> u32 {
+        u32::from_ne_bytes(self.0[146..150].try_into().unwrap())
+    }
+    pub fn set_flags(&mut self, val: u32) {
+        self.0[146..150].copy_from_slice(&val.to_ne_bytes());
+    }
+}
+
+/// `struct sctp_paddrinfo` -- `SCTP_GET_PEER_ADDR_INFO`.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SctpPaddrInfo {
+    pub assoc_id: i32,
+    pub address: [u8; 128],
+    pub state: i32,
+    pub cwnd: u32,
+    pub srtt: u32,
+    pub rto: u32,
+    pub mtu: u32,
+}
+unsafe impl Pod for SctpPaddrInfo {}
+const _: () = assert!(size_of::<SctpPaddrInfo>() == 152);
+
+impl Default for SctpPaddrInfo {
+    fn default() -> Self {
+        Self {
+            assoc_id: 0,
+            address: [0u8; 128],
+            state: 0,
+            cwnd: 0,
+            srtt: 0,
+            rto: 0,
+            mtu: 0,
+        }
+    }
+}
+
+/// `struct sctp_status` -- `SCTP_STATUS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SctpStatus {
+    pub assoc_id: i32,
+    pub state: i32,
+    pub rwnd: u32,
+    pub unackdata: u16,
+    pub penddata: u16,
+    pub instrms: u16,
+    pub outstrms: u16,
+    pub fragmentation_point: u32,
+    pub primary: SctpPaddrInfo,
+}
+unsafe impl Pod for SctpStatus {}
+const _: () = assert!(size_of::<SctpStatus>() == 176);
 
 /// `struct sctp_assoc_change`, the association notification body.
 #[repr(C)]
@@ -550,7 +739,7 @@ pub fn sockaddr_from_bytes(bytes: &[u8]) -> Option<SocketAddr> {
 }
 
 /// Encode a [`SocketAddr`] as a `sockaddr` image plus its true length.
-fn sockaddr_to_bytes(addr: &SocketAddr) -> ([u8; 128], usize) {
+pub fn sockaddr_to_bytes(addr: &SocketAddr) -> ([u8; 128], usize) {
     let mut out = [0u8; 128];
     match addr {
         SocketAddr::V4(v4) => {
@@ -738,4 +927,144 @@ pub fn send_message(
 /// The raw descriptor behind any `AsFd`, for the `msghdr` calls above.
 pub fn raw_fd(fd: impl AsFd) -> RawFd {
     fd.as_fd().as_raw_fd()
+}
+
+// ---------------------------------------------------------------------------
+// sctp_connectx
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct SctpConnectx3Param {
+    assoc_id: i32,
+    addr_num: libc::c_int,
+    addrs: *mut libc::c_void,
+}
+
+/// Initiate an SCTP association to multiple addresses via `sctp_connectx(3)` ABI.
+///
+/// Tries `SCTP_SOCKOPT_CONNECTX3` first to obtain the kernel-assigned `assoc_id`,
+/// falling back to legacy `SCTP_SOCKOPT_CONNECTX` on `ENOPROTOOPT`.
+///
+/// # Errors
+///
+/// Returns `Err(errno)` if the underlying kernel syscall fails.
+pub fn sctp_connectx(fd: RawFd, _is_ipv6: bool, addrs: &[(IpAddr, u16)]) -> Result<i32, i32> {
+    if addrs.is_empty() {
+        return Err(libc::EINVAL);
+    }
+    let mut packed = Vec::new();
+    for (ip, port) in addrs {
+        let (bytes, len) = match ip {
+            IpAddr::V4(v4) => sockaddr_to_bytes(&SocketAddr::V4(SocketAddrV4::new(*v4, *port))),
+            IpAddr::V6(v6) => {
+                sockaddr_to_bytes(&SocketAddr::V6(SocketAddrV6::new(*v6, *port, 0, 0)))
+            }
+        };
+        packed.extend_from_slice(&bytes[..len]);
+    }
+
+    let mut param = SctpConnectx3Param {
+        assoc_id: 0,
+        addr_num: packed.len() as libc::c_int,
+        addrs: packed.as_mut_ptr().cast::<libc::c_void>(),
+    };
+    let mut optlen = size_of::<SctpConnectx3Param>() as libc::socklen_t;
+
+    // SAFETY: `param` points to valid heap buffer `packed` that outlives the call.
+    // Length matches `size_of::<SctpConnectx3Param>()`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            IPPROTO_SCTP,
+            SCTP_SOCKOPT_CONNECTX3,
+            (&mut param as *mut SctpConnectx3Param).cast::<libc::c_void>(),
+            &mut optlen,
+        )
+    };
+    if rc >= 0 {
+        return Ok(param.assoc_id);
+    }
+
+    let errno = io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EINVAL);
+    if errno == libc::EINPROGRESS {
+        return Ok(param.assoc_id);
+    }
+
+    if errno == libc::ENOPROTOOPT {
+        // Fall back to legacy SCTP_SOCKOPT_CONNECTX
+        // SAFETY: `packed` is a valid byte slice of packed sockaddr structures.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                IPPROTO_SCTP,
+                SCTP_SOCKOPT_CONNECTX,
+                packed.as_ptr().cast::<libc::c_void>(),
+                packed.len() as libc::socklen_t,
+            )
+        };
+        if rc >= 0 {
+            return Ok(0);
+        }
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL);
+        if errno == libc::EINPROGRESS {
+            return Ok(0);
+        }
+        return Err(errno);
+    }
+
+    Err(errno)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sctp_struct_sizes() {
+        assert_eq!(size_of::<SctpSetPeerPrim>(), 132);
+        assert_eq!(size_of::<SctpPrim>(), 132);
+        assert_eq!(size_of::<SctpPaddrParams>(), 156);
+        assert_eq!(size_of::<SctpPaddrInfo>(), 152);
+        assert_eq!(size_of::<SctpStatus>(), 176);
+    }
+
+    #[test]
+    fn sctp_paddr_params_offsets() {
+        let mut params = SctpPaddrParams::default();
+        params.set_assoc_id(0x12345678);
+        assert_eq!(params.assoc_id(), 0x12345678);
+        assert_eq!(&params.0[0..4], &0x12345678i32.to_ne_bytes());
+
+        let mut addr = [0u8; 128];
+        addr[0] = 2; // AF_INET
+        addr[2] = 0x1f; // port
+        addr[3] = 0x90;
+        params.set_address(&addr);
+        assert_eq!(params.address(), &addr);
+        assert_eq!(&params.0[4..132], &addr);
+
+        params.set_hbinterval(30000);
+        assert_eq!(params.hbinterval(), 30000);
+        assert_eq!(&params.0[132..136], &30000u32.to_ne_bytes());
+
+        params.set_pathmaxrxt(5);
+        assert_eq!(params.pathmaxrxt(), 5);
+        assert_eq!(&params.0[136..138], &5u16.to_ne_bytes());
+
+        params.set_pathmtu(1500);
+        assert_eq!(params.pathmtu(), 1500);
+        assert_eq!(&params.0[138..142], &1500u32.to_ne_bytes());
+
+        params.set_sackdelay(200);
+        assert_eq!(params.sackdelay(), 200);
+        assert_eq!(&params.0[142..146], &200u32.to_ne_bytes());
+
+        params.set_flags(0x55);
+        assert_eq!(params.flags(), 0x55);
+        assert_eq!(&params.0[146..150], &0x55u32.to_ne_bytes());
+    }
 }

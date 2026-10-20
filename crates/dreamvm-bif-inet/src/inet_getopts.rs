@@ -725,14 +725,19 @@ impl YieldingBifContinuation for Query {
                         }
                     }
                     Key::Name(name) => getopts_pair(name.as_str(), &state),
-                    Key::Sctp { name, assoc } => {
+                    Key::Sctp { name, assoc, addr } => {
                         let Some(resource) =
                             crate::classic_port::yielding_socket_resource(context, self.socket)?
                         else {
                             return self.error(context, work);
                         };
                         match crate::sctp::with_sctp_socket(&resource, |socket| {
-                            crate::sctp_opts::read_selected_getopt(socket, name.as_str(), *assoc)
+                            crate::sctp_opts::read_selected_getopt(
+                                socket,
+                                name.as_str(),
+                                *assoc,
+                                addr.as_ref(),
+                            )
                         }) {
                             Some(Ok(Some(value))) => GetoptOutcome::Value(value),
                             Some(Ok(None)) => GetoptOutcome::Omit,
@@ -831,6 +836,7 @@ enum Key {
     Sctp {
         name: Atom,
         assoc: i32,
+        addr: Option<crate::sctp_opts::SctpAddrSpec>,
     },
 }
 fn low_integer(
@@ -877,7 +883,14 @@ fn parse_key(
     if let Some(name) = context.atom_identity(root)? {
         // No reads occur before the complete request list is validated.
         if sctp_shape(name.as_str()).is_some() {
-            return Ok(Some(Key::Sctp { name, assoc: 0 }));
+            if !is_sctp_bare_allowed(name.as_str()) {
+                return Ok(None);
+            }
+            return Ok(Some(Key::Sctp {
+                name,
+                assoc: 0,
+                addr: None,
+            }));
         }
         return parse_named(name);
     }
@@ -1030,23 +1043,114 @@ fn read_classic_raw(
     }
 }
 
-fn sctp_shape(name: &str) -> Option<(usize, Option<usize>)> {
+fn is_sctp_bare_allowed(name: &str) -> bool {
+    !matches!(
+        name,
+        "sctp_status" | "sctp_primary_addr" | "sctp_set_peer_primary_addr"
+    )
+}
+
+fn sctp_shape(name: &str) -> Option<(usize, Option<usize>, Option<usize>)> {
     Some(match name {
         "sctp_nodelay"
         | "sctp_disable_fragments"
         | "sctp_i_want_mapped_v4_addr"
         | "sctp_autoclose"
-        | "sctp_maxseg" => (0, None),
-        "sctp_initmsg" => (5, None),
-        "sctp_events" => (10, None),
-        "sctp_rtoinfo" => (5, Some(1)),
-        "sctp_associnfo" => (7, Some(1)),
-        "sctp_adaptation_layer" => (2, None),
-        "sctp_default_send_param" => (10, Some(9)),
-        "sctp_delayed_ack_time" => (3, Some(1)),
+        | "sctp_maxseg" => (0, None, None),
+        "sctp_initmsg" => (5, None, None),
+        "sctp_events" => (10, None, None),
+        "sctp_rtoinfo" => (5, Some(1), None),
+        "sctp_associnfo" => (7, Some(1), None),
+        "sctp_adaptation_layer" => (2, None, None),
+        "sctp_default_send_param" => (10, Some(9), None),
+        "sctp_delayed_ack_time" => (3, Some(1), None),
+        "sctp_status" => (10, Some(1), None),
+        "sctp_primary_addr" => (3, Some(1), None),
+        "sctp_get_peer_addr_info" => (8, Some(1), Some(2)),
+        "sctp_peer_addr_params" => (8, Some(1), Some(2)),
         _ => return None,
     })
 }
+
+fn parse_ip_root(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<std::net::IpAddr>, YieldingResumeFailure> {
+    match context.tuple_arity(root)? {
+        Some(4) => {
+            let mut octets = [0u8; 4];
+            for (i, octet) in octets.iter_mut().enumerate() {
+                let elem = context.retain_tuple_element(root, i)?;
+                let val = low_integer(context, elem)?;
+                context.release_root(elem)?;
+                match val {
+                    Some((false, v)) if v <= 255 => *octet = v as u8,
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets))))
+        }
+        Some(8) => {
+            let mut octets = [0u16; 8];
+            for (i, octet) in octets.iter_mut().enumerate() {
+                let elem = context.retain_tuple_element(root, i)?;
+                let val = low_integer(context, elem)?;
+                context.release_root(elem)?;
+                match val {
+                    Some((false, v)) if v <= 65535 => *octet = v as u16,
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_sctp_address_root(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<Option<crate::sctp_opts::SctpAddrSpec>>, YieldingResumeFailure> {
+    if is_undefined(context, root)? {
+        return Ok(Some(None));
+    }
+    if let Some(atom) = context.atom_identity(root)? {
+        if atom.as_str() == "any" {
+            return Ok(Some(Some(crate::sctp_opts::SctpAddrSpec::Any(0))));
+        }
+        return Ok(None);
+    }
+    if context.tuple_arity(root)? == Some(2) {
+        let first = context.retain_tuple_element(root, 0)?;
+        let second = context.retain_tuple_element(root, 1)?;
+        let result = (|| -> Result<Option<Option<crate::sctp_opts::SctpAddrSpec>>, YieldingResumeFailure> {
+            if let Some(fam) = context.atom_identity(first)? {
+                if fam.as_str() == "any" {
+                    if let Some((false, port)) = low_integer(context, second)?
+                        && port <= 65535
+                    {
+                        return Ok(Some(Some(crate::sctp_opts::SctpAddrSpec::Any(port as u16))));
+                    }
+                    return Ok(None);
+                } else if fam.as_str() == "inet" || fam.as_str() == "inet6" {
+                    return parse_sctp_address_root(context, second);
+                }
+            }
+            if let Some(ip) = parse_ip_root(context, first)?
+                && let Some((false, port)) = low_integer(context, second)?
+                && port <= 65535
+            {
+                return Ok(Some(Some(crate::sctp_opts::SctpAddrSpec::Ip(ip, port as u16))));
+            }
+            Ok(None)
+        })();
+        context.release_root(second)?;
+        context.release_root(first)?;
+        return result;
+    }
+    Ok(None)
+}
+
 fn is_undefined(
     context: &mut YieldingResumeContext<'_>,
     root: YieldingRootId,
@@ -1061,7 +1165,7 @@ fn parse_supplied(
     root: YieldingRootId,
 ) -> Result<Option<Key>, YieldingResumeFailure> {
     let undefined = is_undefined(context, root)?;
-    let Some((arity, assoc_field)) = sctp_shape(name.as_str()) else {
+    let Some((arity, assoc_field, addr_field)) = sctp_shape(name.as_str()) else {
         return if undefined {
             parse_named(name.clone())
         } else {
@@ -1069,23 +1173,35 @@ fn parse_supplied(
         };
     };
     if undefined {
+        if !is_sctp_bare_allowed(name.as_str()) {
+            return Ok(None);
+        }
         return Ok(Some(Key::Sctp {
             name: name.clone(),
             assoc: 0,
+            addr: None,
         }));
     }
     if arity == 0 || context.tuple_arity(root)? != Some(arity) {
         return Ok(None);
     }
     let mut assoc = 0;
-    // prim_inet:type_value_record starts at element 2. Record tag is not
-    // encoded. Non-request fields must be undefined for a GET operation.
+    let mut addr = None;
+    // prim_inet:type_value_record starts at element 1 (after tag).
+    // Non-request fields must be undefined for a GET operation.
     for index in 1..arity {
         let field = context.retain_tuple_element(root, index)?;
         let result = (|| {
             if Some(index) == assoc_field {
                 if is_undefined(context, field)? {
-                    Ok(Some(0))
+                    if name.as_str() == "sctp_status"
+                        || name.as_str() == "sctp_primary_addr"
+                        || name.as_str() == "sctp_set_peer_primary_addr"
+                    {
+                        Ok(None)
+                    } else {
+                        Ok(Some(0))
+                    }
                 } else {
                     context
                         .integer_sign_magnitude(field)
@@ -1095,6 +1211,14 @@ fn parse_supplied(
                             }
                             _ => None,
                         })
+                }
+            } else if Some(index) == addr_field {
+                match parse_sctp_address_root(context, field)? {
+                    Some(parsed) => {
+                        addr = parsed;
+                        Ok(Some(0))
+                    }
+                    None => Ok(None),
                 }
             } else {
                 is_undefined(context, field).map(|valid| valid.then_some(0))
@@ -1111,6 +1235,7 @@ fn parse_supplied(
     Ok(Some(Key::Sctp {
         name: name.clone(),
         assoc,
+        addr,
     }))
 }
 fn parse_named(name: Atom) -> Result<Option<Key>, YieldingResumeFailure> {

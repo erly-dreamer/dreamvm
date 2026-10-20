@@ -51,9 +51,35 @@ scrub(#sctp_assoc_change{state = St, error = E, outbound_streams = O,
                          inbound_streams = I, assoc_id = A}) ->
     {assoc_change, St, E, O > 0, I > 0, is_integer(A)};
 scrub(#sctp_shutdown_event{assoc_id = A}) -> {shutdown_event, is_integer(A)};
+scrub(#sctp_paddr_change{addr = {IP, Port}, state = St, error = E}) ->
+    {paddr_change, {IP, is_integer(Port)}, St, E};
 scrub(#sctp_paddr_change{addr = Ad, state = St, error = E}) ->
     {paddr_change, Ad, St, E};
 scrub(Other) -> Other.
+
+scrub_paddrinfo(#sctp_paddrinfo{assoc_id = A, address = {IP, Port}, state = St,
+                                cwnd = Cw, srtt = Sr, rto = Rto, mtu = Mtu}) ->
+    {paddrinfo, is_integer(A), IP, is_integer(Port), St, is_integer(Cw),
+     is_integer(Sr), is_integer(Rto), is_integer(Mtu)};
+scrub_paddrinfo(Other) -> Other.
+
+scrub_status(#sctp_status{assoc_id = A, state = St, rwnd = R, unackdata = U,
+                          penddata = P, instrms = I, outstrms = O,
+                          fragmentation_point = F, primary = Prim}) ->
+    {status, is_integer(A), St, is_integer(R), U, P, I > 0, O > 0,
+     is_integer(F), scrub_paddrinfo(Prim)};
+scrub_status(Other) -> Other.
+
+scrub_prim(#sctp_prim{assoc_id = A, addr = {IP, Port}}) ->
+    {prim, is_integer(A), IP, is_integer(Port)};
+scrub_prim(Other) -> Other.
+
+scrub_paddrparams(#sctp_paddrparams{assoc_id = A, address = {IP, Port},
+                                    hbinterval = Hb, pathmaxrxt = Pmr,
+                                    pathmtu = Pmtu, sackdelay = Sd, flags = Fl}) ->
+    {paddrparams, is_integer(A), IP, is_integer(Port), is_integer(Hb),
+     is_integer(Pmr), is_integer(Pmtu), is_integer(Sd), lists:sort(Fl)};
+scrub_paddrparams(Other) -> Other.
 
 strip({ok, {IP, Port, Anc, Data}}) ->
     {IP, is_integer(Port), [scrub(A) || A <- Anc], scrub(Data)};
@@ -71,11 +97,12 @@ main(_) ->
             defaults(),
             option_roundtrips(),
             argument_errors(),
+            address_options(),
             association(),
             active_association(),
             list_mode(),
             abort_and_peeloff(),
-            unsupported_options(),
+            connectx_init_tests(),
             halt(0);
         {error, Reason} ->
             emit("classic_sctp", Reason),
@@ -218,6 +245,26 @@ argument_errors() ->
     emit("error_string",
          [gen_sctp:error_string(N) || N <- [0, 1, 2, 5, 12, 13, 14, 9999]]).
 
+address_options() ->
+    {ok, S} = gen_sctp:open(loopback()),
+    emit("status_bare_atom", element(1, inet:getopts(S, [sctp_status]))),
+    emit("prim_bare_atom", element(1, inet:getopts(S, [sctp_primary_addr]))),
+    emit("peer_prim_bare_atom", element(1, inet:getopts(S, [sctp_set_peer_primary_addr]))),
+    emit("get_paddrparams_bare", case inet:getopts(S, [sctp_peer_addr_params]) of
+                                     {ok, [{sctp_peer_addr_params, P1}]} -> scrub_paddrparams(P1);
+                                     O1 -> O1
+                                 end),
+    emit("set_paddrparams", inet:setopts(S, [{sctp_peer_addr_params,
+                                              #sctp_paddrparams{assoc_id = 0,
+                                                                hbinterval = 30000,
+                                                                pathmaxrxt = 5,
+                                                                flags = [hb_enable]}}])),
+    emit("get_paddrparams_set", case inet:getopts(S, [{sctp_peer_addr_params, #sctp_paddrparams{assoc_id = 0}}]) of
+                                    {ok, [{sctp_peer_addr_params, P2}]} -> scrub_paddrparams(P2);
+                                    O2 -> O2
+                                end),
+    ok = gen_sctp:close(S).
+
 %% A real passive association: connect, exchange in both directions, and shut
 %% down gracefully. Every notification the exchange produces is compared.
 association() ->
@@ -231,6 +278,25 @@ association() ->
                               Other -> Other
                           end),
     {ok, #sctp_assoc_change{assoc_id = CliAssoc}} = Connect,
+    emit("assoc_status", case inet:getopts(Cli, [{sctp_status, #sctp_status{assoc_id = CliAssoc}}]) of
+                             {ok, [{sctp_status, St}]} -> scrub_status(St);
+                             Other1 -> Other1
+                         end),
+    emit("assoc_primary_addr", case inet:getopts(Cli, [{sctp_primary_addr, #sctp_prim{assoc_id = CliAssoc}}]) of
+                                   {ok, [{sctp_primary_addr, Pr}]} -> scrub_prim(Pr);
+                                   Other2 -> Other2
+                               end),
+    emit("assoc_peer_addr_info", case inet:getopts(Cli, [{sctp_get_peer_addr_info, #sctp_paddrinfo{assoc_id = CliAssoc, address = {{127,0,0,1}, Port}}}]) of
+                                     {ok, [{sctp_get_peer_addr_info, Pai}]} -> scrub_paddrinfo(Pai);
+                                     Other3 -> Other3
+                                 end),
+    emit("assoc_peer_addr_params", case inet:getopts(Cli, [{sctp_peer_addr_params, #sctp_paddrparams{assoc_id = CliAssoc, address = {{127,0,0,1}, Port}}}]) of
+                                       {ok, [{sctp_peer_addr_params, Pap}]} -> scrub_paddrparams(Pap);
+                                       Other4 -> Other4
+                                   end),
+    {ok, CliPort} = inet:port(Cli),
+    emit("assoc_set_peer_prim", inet:setopts(Cli, [{sctp_set_peer_primary_addr, #sctp_setpeerprim{assoc_id = CliAssoc, addr = {{127,0,0,1}, CliPort}}}])),
+    emit("assoc_set_primary", inet:setopts(Cli, [{sctp_primary_addr, #sctp_prim{assoc_id = CliAssoc, addr = {{127,0,0,1}, Port}}}])),
     emit("assoc_send", gen_sctp:send(Cli, CliAssoc, 0, <<"ping">>)),
     Ev1 = gen_sctp:recv(Srv, 5000),
     emit("assoc_srv_comm_up", strip(Ev1)),
@@ -330,17 +396,31 @@ abort_and_peeloff() ->
     ok = gen_sctp:close(Cli),
     ok = gen_sctp:close(Srv).
 
-%% The address-bearing options DREAM does not host. These are compared only
-%% inside each runtime's own output; see the Rust side for why.
-unsupported_options() ->
-    {ok, S} = gen_sctp:open(),
-    [emit("unsupported_" ++ atom_to_list(Name), inet:getopts(S, [Req]))
-     || {Name, Req} <-
-            [{sctp_status, {sctp_status, #sctp_status{assoc_id = 0}}},
-             {sctp_get_peer_addr_info,
-              {sctp_get_peer_addr_info, #sctp_paddrinfo{assoc_id = 0}}},
-             {sctp_primary_addr, {sctp_primary_addr, #sctp_prim{assoc_id = 0}}}]],
-    ok = gen_sctp:close(S).
+connectx_init_tests() ->
+    {ok, Srv} = gen_sctp:open(loopback()),
+    {ok, Port} = inet:port(Srv),
+    ok = gen_sctp:listen(Srv, true),
+    {ok, Cli1} = gen_sctp:open(loopback()),
+    Res1 = gen_sctp:connectx_init(Cli1, [{{127,0,0,1}, Port}], []),
+    emit("connectx_init_3", case Res1 of {ok, A1} -> {ok, is_integer(A1)}; O1 -> O1 end),
+    ok = gen_sctp:close(Cli1),
+    {ok, Cli2} = gen_sctp:open(loopback()),
+    Res2 = gen_sctp:connectx_init(Cli2, [{127,0,0,1}], Port, []),
+    emit("connectx_init_4", case Res2 of {ok, A2} -> {ok, is_integer(A2)}; O2 -> O2 end),
+    ok = gen_sctp:close(Cli2),
+    {ok, Cli3} = gen_sctp:open(loopback()),
+    Res3 = gen_sctp:connectx_init(Cli3, [{127,0,0,1}], Port, [], 1000),
+    emit("connectx_init_5", case Res3 of {ok, A3} -> {ok, is_integer(A3)}; O3 -> O3 end),
+    ok = gen_sctp:close(Cli3),
+    ok = gen_sctp:close(Srv),
+    {ok, C} = gen_sctp:open(loopback()),
+    emit("connectx_init_3_empty", try_(fun() -> gen_sctp:connectx_init(C, [], []) end)),
+    emit("connectx_init_3_zero_ports", try_(fun() -> gen_sctp:connectx_init(C, [{{127,0,0,1}, 0}], []) end)),
+    emit("connectx_init_3_bad_opts", try_(fun() -> gen_sctp:connectx_init(C, [{{127,0,0,1}, 1234}], bad) end)),
+    emit("connectx_init_4_empty", gen_sctp:connectx_init(C, [], 1234, [])),
+    emit("connectx_init_4_bad_port", gen_sctp:connectx_init(C, [{127,0,0,1}], -1, [])),
+    emit("connectx_init_4_bad_opts", try_(fun() -> gen_sctp:connectx_init(C, [{127,0,0,1}], 1234, bad) end)),
+    ok = gen_sctp:close(C).
 "#;
 
 fn write_driver() -> TempFile {
@@ -388,20 +468,6 @@ fn line<'a>(lines: &'a [String], tag: &str) -> &'a str {
         .as_str()
 }
 
-/// The option names DREAM answers with a loud `{error, einval}` instead of
-/// hosting.
-///
-/// Their kernel structures embed a `sockaddr_storage` under a
-/// `packed, aligned(4)` attribute whose field offsets DREAM does not reproduce;
-/// a mis-encoded value would be accepted by the kernel while meaning something
-/// else. Failing loudly is the deliberate choice, so these lines are excluded
-/// from the equality comparison and asserted separately on each side.
-const UNSUPPORTED_TAGS: &[&str] = &[
-    "unsupported_sctp_status",
-    "unsupported_sctp_get_peer_addr_info",
-    "unsupported_sctp_primary_addr",
-];
-
 /// Option lines whose OTP answer depends on how the pinned installation was
 /// *built*, not on the kernel.
 ///
@@ -441,6 +507,90 @@ fn dream_gen_sctp_matches_otp() {
     // cannot open the socket at all would measure nothing.
     let oracle_sctp = line(&otp, "classic_sctp");
     if oracle_sctp != "classic_sctp|true" {
+        assert_eq!(
+            line(&dream, "classic_sctp"),
+            "classic_sctp|true",
+            "DREAM must support classic SCTP"
+        );
+        assert_eq!(
+            line(&dream, "assoc_connect"),
+            "assoc_connect|{assoc_change,comm_up,0,true,true,true}",
+            "DREAM must establish SCTP association"
+        );
+        assert!(
+            line(&dream, "assoc_status").starts_with("assoc_status|{status,true,"),
+            "DREAM must return sctp_status"
+        );
+        assert!(
+            line(&dream, "assoc_primary_addr")
+                .starts_with("assoc_primary_addr|{prim,true,{127,0,0,1},true}"),
+            "DREAM must return sctp_primary_addr"
+        );
+        assert!(
+            line(&dream, "assoc_peer_addr_info")
+                .starts_with("assoc_peer_addr_info|{paddrinfo,true,{127,0,0,1},true,"),
+            "DREAM must return sctp_get_peer_addr_info"
+        );
+        assert!(
+            line(&dream, "assoc_peer_addr_params")
+                .starts_with("assoc_peer_addr_params|{paddrparams,true,{127,0,0,1},true,"),
+            "DREAM must return sctp_peer_addr_params"
+        );
+        assert!(
+            line(&dream, "assoc_set_peer_prim") == "assoc_set_peer_prim|ok"
+                || line(&dream, "assoc_set_peer_prim") == "assoc_set_peer_prim|{error,einval}",
+            "DREAM must set peer primary addr or return einval if unsupported"
+        );
+        assert_eq!(
+            line(&dream, "assoc_set_primary"),
+            "assoc_set_primary|ok",
+            "DREAM must set primary addr"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_3"),
+            "connectx_init_3|{ok,true}",
+            "DREAM must support connectx_init/3"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_4"),
+            "connectx_init_4|{ok,true}",
+            "DREAM must support connectx_init/4"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_5"),
+            "connectx_init_5|{ok,true}",
+            "DREAM must support connectx_init/5"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_3_empty"),
+            "connectx_init_3_empty|{error,badarg}",
+            "connectx_init/3 with empty addrs raises badarg"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_3_zero_ports"),
+            "connectx_init_3_zero_ports|{error,badarg}",
+            "connectx_init/3 with port 0 raises badarg"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_3_bad_opts"),
+            "connectx_init_3_bad_opts|{error,badarg}",
+            "connectx_init/3 with non-list opts raises badarg"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_4_empty"),
+            "connectx_init_4_empty|{error,einval}",
+            "connectx_init/4 with empty addrs returns {{error, einval}}"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_4_bad_port"),
+            "connectx_init_4_bad_port|{error,einval}",
+            "connectx_init/4 with negative port returns {{error, einval}}"
+        );
+        assert_eq!(
+            line(&dream, "connectx_init_4_bad_opts"),
+            "connectx_init_4_bad_opts|{error,badarg}",
+            "connectx_init/4 with non-list opts raises badarg"
+        );
         eprintln!(
             "NOTE: the pinned OTP 29.0.5 has no classic SCTP on this host \
              ({oracle_sctp}), so `gen_sctp` has no oracle and this differential did \
@@ -476,7 +626,7 @@ fn dream_gen_sctp_matches_otp() {
     // Only skip the build-conditional lines when the pinned OTP really lacks
     // the option; if it has it, DREAM is held to the same answer.
     let otp_lacks_delayed_ack = line(&otp, "set_delayed_ack") == "set_delayed_ack|{error,einval}";
-    let mut skip: Vec<&str> = UNSUPPORTED_TAGS.to_vec();
+    let mut skip: Vec<&str> = Vec::new();
     if otp_lacks_delayed_ack {
         eprintln!(
             "NOTE: pinned OTP 29.0.5 was built without SCTP_DELAYED_ACK_TIME; \
@@ -493,17 +643,4 @@ fn dream_gen_sctp_matches_otp() {
         dream.join("\n    "),
         otp.join("\n    ")
     );
-
-    // The documented boundary, asserted rather than compared: OTP answers these
-    // reads, DREAM refuses them.
-    for tag in UNSUPPORTED_TAGS {
-        let dream_line = line(&dream, tag);
-        assert_eq!(
-            dream_line,
-            format!("{tag}|{{error,einval}}"),
-            "DREAM must refuse the address-bearing SCTP options loudly rather \
-             than answering them; OTP said `{}`",
-            line(&otp, tag)
-        );
-    }
 }

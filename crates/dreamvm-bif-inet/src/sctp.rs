@@ -52,15 +52,13 @@
 //!
 //! - `gen_sctp:open/0,1,2`, `close/1`, `listen/2`
 //! - `gen_sctp:connect/3,4,5`, `connect_init/3,4,5`
+//! - `gen_sctp:connectx_init/3,4,5`
 //! - `gen_sctp:send/3,4`, `recv/1,2`
 //! - `gen_sctp:eof/2`, `abort/2`
 //! - `gen_sctp:controlling_process/2` (default composition), `error_string/1`
 //!
-//! `gen_sctp:connectx_init/3,4,5` is deliberately *not* hosted: it needs
-//! `sctp_connectx(3)`'s multi-homed INIT, which has no `socket(2)`-level
-//! equivalent, and a single-address approximation would silently establish a
-//! different association than the caller asked for. It answers a loud
-//! `{error, enotsup}`; the crate scope document records the boundary.
+//! `gen_sctp:connectx_init/3,4,5` initiates a multi-homed association using
+//! `sctp_connectx(3)`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -106,6 +104,8 @@ fn io_reason_atom(error: &std::io::Error) -> erly_symbols::Atom {
 enum SctpTrapReply {
     Atom(erly_symbols::Atom),
     Error(erly_symbols::Atom),
+    AssocId(i32),
+    Badarg,
     Recv {
         message: DecodedMessage,
         list_mode: bool,
@@ -124,6 +124,13 @@ fn build_sctp_trap_reply(
     let result = match reply {
         SctpTrapReply::Atom(value) => builder.atom(value)?,
         SctpTrapReply::Error(reason) => crate::selected_build::error(builder, reason)?,
+        SctpTrapReply::AssocId(assoc_id) => {
+            let id = builder.small(i64::from(assoc_id as u32))?;
+            crate::selected_build::ok_value(builder, id)?
+        }
+        SctpTrapReply::Badarg => {
+            crate::selected_build::error(builder, erly_symbols::Atom::known("badarg"))?
+        }
         SctpTrapReply::Recv { message, list_mode } => {
             let is_error =
                 matches!(&message.payload, DecodedPayload::Event(event) if event.is_error());
@@ -262,9 +269,19 @@ fn build_sctp_native_connect(
 ) -> Result<(), RegionSetTermBuildRejection> {
     let result = match reply {
         SctpTrapReply::Atom(atom) => builder.atom(atom)?,
+        SctpTrapReply::AssocId(assoc_id) => {
+            let ok = native_sctp_atom(builder, "ok")?;
+            let id = builder.small(i64::from(assoc_id as u32))?;
+            builder.tuple(&[ok, id])?
+        }
         SctpTrapReply::Error(reason) => {
             let error = native_sctp_atom(builder, "error")?;
             let reason = builder.atom(reason)?;
+            builder.tuple(&[error, reason])?
+        }
+        SctpTrapReply::Badarg => {
+            let error = native_sctp_atom(builder, "error")?;
+            let reason = native_sctp_atom(builder, "badarg")?;
             builder.tuple(&[error, reason])?
         }
         SctpTrapReply::Assoc(event) => {
@@ -2316,15 +2333,79 @@ fn selected_sctp_connect_options(
     }
 }
 
+pub(crate) fn apply_selected_sctp_setopt_active(
+    socket: &Resource<UdpSocketState>,
+    resource: &dreamvm_term::ResourceRef,
+    update: crate::tcp::ParsedActiveOpt,
+    deliveries: &Arc<SocketDeliveryRegistry>,
+    mut passive: Option<&mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>>,
+) -> Result<(), erly_symbols::Atom> {
+    let inner = socket
+        .with_value(|state| state.clone_inner())
+        .map_err(|_| erly_symbols::Atom::known("einval"))?;
+    let serial = Arc::clone(&inner.active_transition);
+    let _serial = serial
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (owner, delivery_id) = socket
+        .with_value(|state| (state.owner(), state.delivery_id()))
+        .map_err(|_| erly_symbols::Atom::known("einval"))?;
+    let owner = owner.ok_or(erly_symbols::Atom::known("einval"))?;
+    let current = delivery_id
+        .and_then(|id| deliveries.active_mode(id))
+        .unwrap_or(ActiveMode::Passive);
+    let (mode, notify_passive) = crate::tcp::transition_active_mode(current, update)
+        .map_err(|()| erly_symbols::Atom::known("einval"))?;
+    if let Some(id) = delivery_id {
+        if !deliveries.arm(id, mode, owner.clone(), None) {
+            return Err(erly_symbols::Atom::known("closed"));
+        }
+        inner.arm_budget(mode);
+    } else if mode.is_active() {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| erly_symbols::Atom::known("einval"))?;
+        let identity = crate::classic_port::socket_identity(resource);
+        let id = deliveries
+            .register(owner.clone(), identity, SocketKind::Sctp)
+            .ok_or(erly_symbols::Atom::known("einval"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        if !deliveries.arm(id, mode, owner.clone(), Some(rx)) {
+            deliveries.deregister(id);
+            return Err(erly_symbols::Atom::known("closed"));
+        }
+        inner.arm_budget(mode);
+        socket
+            .with_value(|state| state.set_delivery_id(id))
+            .map_err(|_| {
+                deliveries.deregister(id);
+                erly_symbols::Atom::known("closed")
+            })?;
+        spawn_sctp_reader(inner.clone(), tx, Arc::clone(deliveries), id, &handle);
+    }
+    if notify_passive {
+        if let Some(slot) = passive.as_mut() {
+            if let Some(notice) = slot.take() {
+                notice.commit();
+            }
+        } else {
+            deliveries.notify_passive(
+                owner,
+                crate::classic_port::socket_identity(resource),
+                SocketKind::Sctp,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn apply_selected_sctp_connect_option(
     socket: &Resource<UdpSocketState>,
     resource: &dreamvm_term::ResourceRef,
     option: SelectedSctpConnectOption,
-    handle: &tokio::runtime::Handle,
     registry: &Arc<SocketDeliveryRegistry>,
 ) -> Result<(), erly_symbols::Atom> {
-    let (inner, delivery_id, owner) = socket
-        .with_value(|state| (state.clone_inner(), state.delivery_id(), state.owner()))
+    let inner = socket
+        .with_value(|state| state.clone_inner())
         .map_err(|_| erly_symbols::Atom::known("closed"))?;
     if inner.is_closed() {
         return Err(erly_symbols::Atom::known("closed"));
@@ -2350,41 +2431,7 @@ fn apply_selected_sctp_connect_option(
             }
         }
         SelectedSctpConnectOption::Active(update) => {
-            let owner = owner.ok_or(erly_symbols::Atom::known("einval"))?;
-            let current = delivery_id
-                .and_then(|id| registry.active_mode(id))
-                .unwrap_or(ActiveMode::Passive);
-            let (mode, notify_passive) = crate::tcp::transition_active_mode(current, update)
-                .map_err(|()| erly_symbols::Atom::known("einval"))?;
-            if let Some(id) = delivery_id {
-                if !registry.arm(id, mode, owner.clone(), None) {
-                    return Err(erly_symbols::Atom::known("closed"));
-                }
-                inner.arm_budget(mode);
-            } else if mode.is_active() {
-                let id = registry
-                    .register(owner.clone(), resource.clone(), SocketKind::Sctp)
-                    .ok_or(erly_symbols::Atom::known("einval"))?;
-                // Stamp the live resource before arming or spawning. Close then
-                // always knows the registration to retract.
-                if socket
-                    .with_value(|state| state.set_delivery_id(id))
-                    .is_err()
-                {
-                    registry.deregister(id);
-                    return Err(erly_symbols::Atom::known("closed"));
-                }
-                let (tx, rx) = std::sync::mpsc::channel();
-                if !registry.arm(id, mode, owner.clone(), Some(rx)) {
-                    registry.deregister(id);
-                    return Err(erly_symbols::Atom::known("closed"));
-                }
-                inner.arm_budget(mode);
-                spawn_sctp_reader(inner.clone(), tx, Arc::clone(registry), id, handle);
-            }
-            if notify_passive {
-                registry.notify_passive(owner, resource.clone(), SocketKind::Sctp);
-            }
+            apply_selected_sctp_setopt_active(socket, resource, update, registry, None)?;
         }
         SelectedSctpConnectOption::Binary(binary) => {
             socket
@@ -2406,6 +2453,9 @@ fn selected_sctp_connect_terminal<'call>(
     args: BifArgs<'call>,
     reply: SctpTrapReply,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if matches!(reply, SctpTrapReply::Badarg) {
+        return selected_open_raise(call, ExceptionSpec::Badarg);
+    }
     call.return_built(args, &[], move |builder| {
         build_sctp_native_connect(reply, builder)
     })
@@ -2463,7 +2513,7 @@ async fn selected_sctp_connect_host(
     resource: dreamvm_term::ResourceRef,
     inner: crate::udp::UdpInner,
     registry: Arc<SocketDeliveryRegistry>,
-    handle: tokio::runtime::Handle,
+    _handle: tokio::runtime::Handle,
     target: SelectedSctpConnectTarget,
     options: Result<Vec<SelectedSctpConnectOption>, erly_symbols::Atom>,
     timeout_ms: Option<u64>,
@@ -2486,7 +2536,7 @@ async fn selected_sctp_connect_host(
     };
     for option in options {
         if let Err(reason) =
-            apply_selected_sctp_connect_option(&socket, &resource, option, &handle, &registry)
+            apply_selected_sctp_connect_option(&socket, &resource, option, &registry)
         {
             return SctpTrapReply::Error(reason);
         }
@@ -2791,6 +2841,398 @@ pub fn bif_sctp_connect_init_5_selected<'call>(
     selected_sctp_connect_entry(call, args, false, 3, Some(4), false)
 }
 
+fn selected_sockaddr_item(term: TermRef<'_>) -> Result<(IpAddr, u16), ExceptionSpec> {
+    if let Ok(LexicalTermClass::Map { .. }) = selected_projection(term.class()) {
+        let target = selected_sctp_sockaddr_target(term)?;
+        return match target {
+            SelectedSctpConnectTarget::Direct(addr, _) => Ok((addr.ip(), addr.port())),
+            _ => Err(ExceptionSpec::Badarg),
+        };
+    }
+    if let Some(2) = selected_projection(term.tuple_arity())? {
+        if let Ok(fam) = selected_field(term, 0, selected_atom)
+            && (fam.as_str() == "inet" || fam.as_str() == "inet6")
+        {
+            return selected_field(term, 1, selected_sockaddr_item);
+        }
+        let ip = selected_field(term, 0, selected_ip)?;
+        let port = selected_field(term, 1, |second| {
+            u16::try_from(selected_small(second)?).map_err(|_| ExceptionSpec::Badarg)
+        })?;
+        return Ok((ip, port));
+    }
+    Err(ExceptionSpec::Badarg)
+}
+
+fn selected_sockaddrs_3(term: TermRef<'_>) -> Result<Vec<(IpAddr, u16)>, ExceptionSpec> {
+    let mut raw_addrs = Vec::new();
+    let mut failure = None;
+    let visit = selected_projection(term.visit_list(65_536, |item| {
+        let parsed = match item {
+            TermRefListItem::Element(elem) => selected_sockaddr_item(elem),
+            TermRefListItem::ImproperTail(_) => Err(ExceptionSpec::Badarg),
+        };
+        match parsed {
+            Ok(addr) if raw_addrs.try_reserve(1).is_ok() => raw_addrs.push(addr),
+            Ok(_) => failure = Some(ExceptionSpec::SystemLimit),
+            Err(error) => failure = Some(error),
+        }
+        failure.is_none()
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if !matches!(visit, RegionSetListVisit::Proper { .. }) || raw_addrs.is_empty() {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let mut common_port = None;
+    for &(_ip, port) in &raw_addrs {
+        if port > 0 {
+            if let Some(cp) = common_port {
+                if cp != port {
+                    return Err(ExceptionSpec::Badarg);
+                }
+            } else {
+                common_port = Some(port);
+            }
+        }
+    }
+    let port = common_port.ok_or(ExceptionSpec::Badarg)?;
+    let result = raw_addrs.into_iter().map(|(ip, _)| (ip, port)).collect();
+    Ok(result)
+}
+
+fn selected_sctp_connectx_entry_3<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let options_class =
+        match selected_sctp_connect_arg(args, 2, |opts| selected_projection(opts.class())) {
+            Ok(class) => class,
+            Err(exception) => return selected_open_raise(call, exception),
+        };
+    if !matches!(
+        options_class,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return selected_open_raise(call, ExceptionSpec::Badarg);
+    }
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let addrs = match selected_sctp_connect_arg(args, 1, selected_sockaddrs_3) {
+        Ok(addrs) => addrs,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let options = match selected_sctp_connect_arg(args, 2, selected_sctp_connect_options) {
+        Ok(options) => options,
+        Err(ExceptionSpec::Badarg) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+        }
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let registry = socket_delivery::current_or_fallback();
+    for option in options {
+        if let Err(reason) =
+            apply_selected_sctp_connect_option(&socket, &resource, option, &registry)
+        {
+            return selected_sctp_connect_terminal(call, args, SctpTrapReply::Error(reason));
+        }
+    }
+    let (inner, _) = match socket.with_value(|state| (state.clone_inner(), ())) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    if inner.is_closed() {
+        return selected_sctp_connect_terminal(
+            call,
+            args,
+            SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+        );
+    }
+    let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+        return selected_sctp_connect_terminal(
+            call,
+            args,
+            SctpTrapReply::Error(erly_symbols::Atom::known("einval")),
+        );
+    };
+    let is_ipv6 = descriptor
+        .socket()
+        .local_addr()
+        .ok()
+        .is_some_and(|address| address.as_socket_ipv6().is_some());
+    use std::os::fd::AsRawFd;
+    let res = sys::sctp_connectx(descriptor.socket().as_raw_fd(), is_ipv6, &addrs);
+    let reply = match res {
+        Ok(assoc_id) => SctpTrapReply::AssocId(assoc_id),
+        Err(errno) => {
+            SctpTrapReply::Error(io_reason_atom(&std::io::Error::from_raw_os_error(errno)))
+        }
+    };
+    selected_sctp_connect_terminal(call, args, reply)
+}
+
+fn selected_sctp_connectx_entry_4_5<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    timeout_ordinal: Option<usize>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let addrs_class =
+        match selected_sctp_connect_arg(args, 1, |addrs| selected_projection(addrs.class())) {
+            Ok(class) => class,
+            Err(exception) => return selected_open_raise(call, exception),
+        };
+    if !matches!(
+        addrs_class,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return selected_open_raise(call, ExceptionSpec::Badarg);
+    }
+    if matches!(addrs_class, LexicalTermClass::Nil) {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    }
+    let port = match selected_sctp_connect_arg(args, 2, selected_sctp_service) {
+        Ok(port) => port,
+        Err(ExceptionSpec::Badarg) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+        }
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let options_class =
+        match selected_sctp_connect_arg(args, 3, |opts| selected_projection(opts.class())) {
+            Ok(class) => class,
+            Err(exception) => return selected_open_raise(call, exception),
+        };
+    if !matches!(
+        options_class,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return selected_open_raise(call, ExceptionSpec::Badarg);
+    }
+    let options = match selected_sctp_connect_arg(args, 3, selected_sctp_connect_options) {
+        Ok(options) => options,
+        Err(ExceptionSpec::Badarg) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+        }
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let timeout_ms = match timeout_ordinal {
+        Some(ordinal) => match selected_sctp_connect_arg(args, ordinal, selected_sctp_recv_timeout)
+        {
+            Ok(timeout) => timeout,
+            Err(exception) => return selected_open_raise(call, exception),
+        },
+        None => None,
+    };
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let hosts = match selected_sctp_connect_arg(args, 1, |addrs| {
+        let mut list = Vec::new();
+        let mut failure = None;
+        let visit = selected_projection(addrs.visit_list(65_536, |item| {
+            let parsed = match item {
+                TermRefListItem::Element(elem) => selected_sctp_host(elem),
+                TermRefListItem::ImproperTail(_) => Err(ExceptionSpec::Badarg),
+            };
+            match parsed {
+                Ok(host) if list.try_reserve(1).is_ok() => list.push(host),
+                Ok(_) => failure = Some(ExceptionSpec::SystemLimit),
+                Err(error) => failure = Some(error),
+            }
+            failure.is_none()
+        }))?;
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        if !matches!(visit, RegionSetListVisit::Proper { .. }) || list.is_empty() {
+            return Err(ExceptionSpec::Badarg);
+        }
+        Ok(list)
+    }) {
+        Ok(hosts) => hosts,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let (inner, _) = match socket.with_value(|state| (state.clone_inner(), ())) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    if inner.is_closed() {
+        return selected_sctp_connect_terminal(
+            call,
+            args,
+            SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+        );
+    }
+    let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+        return selected_sctp_connect_terminal(
+            call,
+            args,
+            SctpTrapReply::Error(erly_symbols::Atom::known("einval")),
+        );
+    };
+    let is_ipv6 = descriptor
+        .socket()
+        .local_addr()
+        .ok()
+        .is_some_and(|address| address.as_socket_ipv6().is_some());
+
+    let registry = socket_delivery::current_or_fallback();
+
+    let has_names = hosts
+        .iter()
+        .any(|h| matches!(h, SelectedSctpConnectTargetHost::Name(_)));
+    if !has_names {
+        for option in options {
+            if let Err(reason) =
+                apply_selected_sctp_connect_option(&socket, &resource, option, &registry)
+            {
+                return selected_sctp_connect_terminal(call, args, SctpTrapReply::Error(reason));
+            }
+        }
+        let mut addrs = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            match host {
+                SelectedSctpConnectTargetHost::Ip(ip) => addrs.push((ip, port)),
+                SelectedSctpConnectTargetHost::Name(_) => unreachable!(),
+            }
+        }
+        use std::os::fd::AsRawFd;
+        let res = sys::sctp_connectx(descriptor.socket().as_raw_fd(), is_ipv6, &addrs);
+        let reply = match res {
+            Ok(assoc_id) => SctpTrapReply::AssocId(assoc_id),
+            Err(errno) => {
+                SctpTrapReply::Error(io_reason_atom(&std::io::Error::from_raw_os_error(errno)))
+            }
+        };
+        return selected_sctp_connect_terminal(call, args, reply);
+    }
+
+    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
+    let future = async move {
+        let shutdown = Arc::clone(&inner.shutdown);
+        let closed = shutdown.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if inner.is_closed() {
+            return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel_receiver => SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+            () = &mut closed => SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+            result = async {
+                let mut addrs = Vec::with_capacity(hosts.len());
+                for host in hosts {
+                    match host {
+                        SelectedSctpConnectTargetHost::Ip(ip) => addrs.push((ip, port)),
+                        SelectedSctpConnectTargetHost::Name(name) => {
+                            let lookup = async {
+                                let iter = tokio::net::lookup_host((name.as_str(), port))
+                                    .await
+                                    .map_err(|_| ())?;
+                                iter.into_iter()
+                                    .find(|a| a.is_ipv6() == is_ipv6)
+                                    .map(|a| a.ip())
+                                    .ok_or(())
+                            };
+                            let resolved = match timeout_ms {
+                                None => lookup.await,
+                                Some(milliseconds) => {
+                                    tokio::time::timeout(Duration::from_millis(milliseconds), lookup)
+                                        .await
+                                        .unwrap_or(Err(()))
+                                }
+                            };
+                            match resolved {
+                                Ok(ip) => addrs.push((ip, port)),
+                                Err(()) => return SctpTrapReply::Badarg,
+                            }
+                        }
+                    }
+                }
+                for option in options {
+                    if let Err(reason) = apply_selected_sctp_connect_option(
+                        &socket, &resource, option, &registry,
+                    ) {
+                        return SctpTrapReply::Error(reason);
+                    }
+                }
+                let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+                    return SctpTrapReply::Error(erly_symbols::Atom::known("einval"));
+                };
+                use std::os::fd::AsRawFd;
+                let res = sys::sctp_connectx(descriptor.socket().as_raw_fd(), is_ipv6, &addrs);
+                match res {
+                    Ok(assoc_id) => SctpTrapReply::AssocId(assoc_id),
+                    Err(errno) => {
+                        SctpTrapReply::Error(io_reason_atom(&std::io::Error::from_raw_os_error(errno)))
+                    }
+                }
+            } => result,
+        }
+    };
+    match trap_io_build(
+        future,
+        || SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+        selected_sctp_send_resume,
+        || selected_sctp_send_resume(SctpTrapReply::Error(erly_symbols::Atom::known("closed"))),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => {
+            selected_sctp_connect_terminal(call, args, reply)
+        }
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let _cancel_on_drop = cancel_sender;
+                future.await
+            }))
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_open_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_open_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "connectx_init", arity = 3, cost = 30)]
+pub fn bif_sctp_connectx_init_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_sctp_connectx_entry_3(call, args)
+}
+
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "connectx_init", arity = 4, cost = 30)]
+pub fn bif_sctp_connectx_init_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_sctp_connectx_entry_4_5(call, args, None)
+}
+
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "connectx_init", arity = 5, cost = 30)]
+pub fn bif_sctp_connectx_init_5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_sctp_connectx_entry_4_5(call, args, Some(4))
+}
+
 // ---------------------------------------------------------------------------
 // gen_sctp:send/3,4, eof/2, abort/2
 // ---------------------------------------------------------------------------
@@ -2802,6 +3244,13 @@ impl ResumeRecipe for SelectedSctpSendResume {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
+        if matches!(self.0, SctpTrapReply::Badarg) {
+            return context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+                builder.select_result(reason)
+            });
+        }
         context.return_term(|builder, roots| {
             debug_assert!(roots.is_empty());
             build_sctp_trap_reply(self.0, builder)
@@ -3114,6 +3563,142 @@ pub fn bif_sctp_abort_2_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_sctp_eof_or_abort(call, args, sys::SCTP_ABORT)
+}
+
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "peeloff", arity = 2, cost = 30)]
+pub fn bif_sctp_peeloff_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(_) => return selected_open_raise(call, ExceptionSpec::NoRuntime),
+    };
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let assoc_id = match args.with_term_ref(1, |assoc| selected_sctp_assoc_id(assoc, false)) {
+        Ok(Ok(assoc_id)) => assoc_id,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(res) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let (inner, binary_mode, soft_opts, parent_delivery) = match res.with_value(|state| {
+        (
+            state.clone_inner(),
+            state.binary_mode(),
+            state.soft_opts(),
+            state.delivery_id(),
+        )
+    }) {
+        Ok(state) => state,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    if inner.is_closed() {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    }
+    let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    };
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&assoc_id.to_ne_bytes());
+    buf[4..8].copy_from_slice(&(-1_i32).to_ne_bytes());
+    let read = match crate::raw_sockopt::raw_getsockopt_into(
+        descriptor.socket(),
+        sys::IPPROTO_SCTP,
+        102,
+        &mut buf,
+    ) {
+        Ok(read) => read,
+        Err(error) => return selected_sctp_listen_error(call, args, io_reason_atom(&error)),
+    };
+    if read < 8 {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    }
+    let new_fd = i32::from_ne_bytes(buf[4..8].try_into().expect("4-byte descriptor"));
+    if new_fd < 0 {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    }
+    let peeled = crate::raw_sockopt::adopt_raw_socket(new_fd);
+    if let Err(error) = peeled.set_nonblocking(true) {
+        return selected_sctp_listen_error(call, args, io_reason_atom(&error));
+    }
+    if let Ok(nodelay) = sys::get_opt::<i32>(descriptor.socket(), sys::SCTP_NODELAY, &0) {
+        let _ = sys::set_opt(&peeled, sys::SCTP_NODELAY, &nodelay);
+    }
+    if soft_opts.priority_explicit {
+        let _ = crate::resource::socket_set_priority(&peeled, soft_opts.priority);
+    }
+    if let Ok(linger) = descriptor.socket().linger() {
+        let _ = peeled.set_linger(linger);
+    }
+    if let Ok(reuse) = descriptor.socket().reuse_address() {
+        let _ = peeled.set_reuse_address(reuse);
+    }
+    if let Ok(ttl) = descriptor.socket().ttl() {
+        let _ = peeled.set_ttl(ttl);
+    }
+    let new_descriptor = match tokio::io::unix::AsyncFd::new(peeled) {
+        Ok(io) => SctpDescriptor::new(io),
+        Err(error) => return selected_sctp_listen_error(call, args, io_reason_atom(&error)),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let state = UdpSocketState::with_mode(
+        DatagramSocket::Sctp(new_descriptor),
+        owner.clone(),
+        binary_mode,
+        dreamvm_resources::io_accounting::current_or_standalone(),
+    );
+    state.update_soft_opts(|soft| *soft = soft_opts);
+    let new_resource = Resource::new_unregistered(state);
+    let new_socket = new_resource.as_resource_ref();
+    let registry = socket_delivery::current_or_fallback();
+    let active = parent_delivery
+        .and_then(|id| registry.active_mode(id))
+        .unwrap_or(ActiveMode::Passive);
+    let delivery = if active.is_active()
+        && let Some(owner) = owner.clone()
+    {
+        match registry.register(owner, new_socket.clone(), SocketKind::Sctp) {
+            Some(delivery) => Some(delivery),
+            None => return selected_open_raise(call, ExceptionSpec::Badarg),
+        }
+    } else {
+        None
+    };
+    let prepared = PreparedSelectedSctpOpen {
+        resource: Some(new_resource),
+        socket: new_socket.clone(),
+        delivery,
+        owner,
+        active,
+        notify_passive: false,
+        registry,
+        handle,
+    };
+    let outcome = match call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+        let socket = builder.resource(new_socket)?;
+        let result = builder.tuple(&[ok, socket])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_open_raise(call, selected_sctp_error_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        prepared.commit();
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------

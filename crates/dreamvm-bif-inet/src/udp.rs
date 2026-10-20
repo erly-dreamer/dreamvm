@@ -4586,12 +4586,16 @@ pub(crate) fn apply_selected_udp_setopt_with_passive(
         .ok_or(atom_einval())?
         .map_err(|_| atom_einval());
     }
-    if matches!(
-        option,
-        crate::tcp::SelectedInetSetOpt::Action(crate::tcp::SetoptsEntry::Active(_))
-    ) && crate::sctp::is_live_sctp_socket(resource)
+    if let crate::tcp::SelectedInetSetOpt::Action(crate::tcp::SetoptsEntry::Active(update)) = option
+        && crate::sctp::is_live_sctp_socket(resource)
     {
-        return Err(atom_einval());
+        return crate::sctp::apply_selected_sctp_setopt_active(
+            &socket,
+            resource,
+            *update,
+            &socket_delivery::current_or_fallback(),
+            passive,
+        );
     }
     apply_original_udp_setopt_with_passive(
         &socket,
