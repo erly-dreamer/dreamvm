@@ -8,6 +8,10 @@ start() -> run([0], []).
 
 run(Left, Right) ->
     case Left ++ Right of
-        [0] -> fib:fib(8);
+        [0] ->
+            case fib:fib(8) of
+                21 -> 21;
+                _ -> unexpected_fib
+            end;
         _ -> unexpected_append
     end.
