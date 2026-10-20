@@ -235,12 +235,11 @@ impl<'a> ResidentOps<'a> {
     pub fn is_gc_desired(
         &self,
         pid: &Pid,
-        observation: &dreamvm_gc::ProcessHeapObservation,
+        observation: &crate::ProcessHeapObservation,
         stack_words: usize,
     ) -> bool {
         self.read_process(pid, |process| {
-            process.map_or(false, |p| p.is_gc_desired(observation, stack_words))
+            process.is_some_and(|p| p.is_gc_desired_from_gc_info(&observation.gc_info, stack_words))
         })
-        .unwrap_or(false)
     }
 }

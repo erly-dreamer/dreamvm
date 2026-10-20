@@ -9564,6 +9564,8 @@ impl Scheduler {
                                     operand_materialization_elapsed += elapsed;
                                 }
                                 let (call, invocation, effect) = completion.into_parts();
+                                let is_non_tail_call_ext =
+                                    call.site() == dreamvm_interp::ResidentStatelessBifSite::CallExt;
                                 match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,
@@ -9576,10 +9578,14 @@ impl Scheduler {
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => {
                                 let observation = heap_scope.observation();
-                                if active_kernel.process().is_gc_desired(
-                                    &observation,
-                                    task.interp.stack_words,
-                                ) {
+                                if is_non_tail_call_ext
+                                    && !task.interp.has_resident_exception()
+                                    && !task.interp.is_direct_tail_return_pending()
+                                    && active_kernel.process().is_gc_desired(
+                                        &observation,
+                                        task.interp.stack_words,
+                                    )
+                                {
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,

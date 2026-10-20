@@ -5564,10 +5564,40 @@ impl Process {
         observation: &dreamvm_gc::ProcessHeapObservation,
         stack_words: usize,
     ) -> bool {
-        let young_occupancy = observation.young_contiguous_len.saturating_add(stack_words);
-        let free_young = observation.young_limit.saturating_sub(young_occupancy);
-        let received_fragment_words = self.inbox.received_fragment_words() as usize;
-        let binary_vheap_full = observation.bin_vheap > observation.bin_vheap_size;
+        self.is_gc_desired_words(
+            observation.young_contiguous_len,
+            observation.young_limit,
+            observation.bin_vheap,
+            observation.bin_vheap_size,
+            stack_words,
+        )
+    }
+
+    /// Whether garbage collection is desired from a `GcInfoSnapshot` (OTP `ERTS_IS_GC_DESIRED_INTERNAL`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_gc_desired_from_gc_info(&self, gc_info: &GcInfoSnapshot, stack_words: usize) -> bool {
+        self.is_gc_desired_words(
+            gc_info.heap_size,
+            gc_info.heap_block_size,
+            gc_info.bin_vheap_size,
+            gc_info.bin_vheap_block_size,
+            stack_words,
+        )
+    }
+
+    fn is_gc_desired_words(
+        &self,
+        young_contiguous_len: usize,
+        young_limit: usize,
+        bin_vheap: usize,
+        bin_vheap_size: usize,
+        stack_words: usize,
+    ) -> bool {
+        let young_occupancy = young_contiguous_len.saturating_add(stack_words);
+        let free_young = young_limit.saturating_sub(young_occupancy);
+        let received_fragment_words = self.inbox.received_fragment_words();
+        let binary_vheap_full = bin_vheap > bin_vheap_size;
         let force_gc = self.flags.gc_request.is_some();
         received_fragment_words > free_young || binary_vheap_full || force_gc
     }

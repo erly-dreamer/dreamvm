@@ -3038,3 +3038,12 @@ system table binary dumps (`procs`, `loaded`, `dist`); CPU topology queries
 preserve the selected coordinate domain. This query vocabulary remains pure and
 sans-I/O.
 
+## Off-heap message fragment accounting and collection schedule
+
+`Inbox::collection_completed(off_heap)` preserves queued off-heap message fragments
+across collections when the process message queue data is off-heap, rather than
+resetting fragment words to zero. `Process::is_gc_desired` mirrors OTP's
+`ERTS_IS_GC_DESIRED_INTERNAL`, triggering collection evaluation when received fragment
+words exceed available young heap words, when virtual binary heap is full, or when
+an explicit collection request is pending.
+

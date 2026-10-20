@@ -3282,6 +3282,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn take_process_bif_completion(&mut self) -> Option<ResidentProcessBifCompletion> {
         self.pending_process_bif_completion.take()
     }
+
+    /// Whether a selected direct tail process BIF return is pending.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_direct_tail_return_pending(&self) -> bool {
+        self.direct_tail_return_pending
+    }
 }
 
 /// Destroy one unpublished inline-continuation payload without allowing a
@@ -9747,7 +9754,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             self.process.direct_tail_return_pending = false;
             match step {
-                DispatchStep::Continue => {}
+                DispatchStep::Continue => {
+                    if self.check_post_bif_gc_yield() {
+                        return self.finalize_step(DispatchStep::Yield {
+                            resume_ip: self.process.ip,
+                        });
+                    }
+                }
                 other => return self.finalize_step(other),
             }
         }
@@ -18815,7 +18828,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         | ResidentStatelessBifSite::NifStartBifIntercept => {
                             debug_assert!(holder.tail);
                             let step = self.tail_return_step()?;
-                            if self.check_post_bif_gc_yield() {
+                            if matches!(step, DispatchStep::Continue)
+                                && self.check_post_bif_gc_yield()
+                            {
                                 return Ok(DispatchStep::Yield {
                                     resume_ip: self.process.ip,
                                 });
@@ -19198,7 +19213,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip += 1;
             DispatchStep::Continue
         };
-        if self.check_post_bif_gc_yield() {
+        if matches!(step, DispatchStep::Continue) && self.check_post_bif_gc_yield() {
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
             });

@@ -4166,3 +4166,10 @@ tail calls push the synthetic return trace sentinel when terminal marks are acti
 Synchronous native and intercepted tail returns resume via the canonical return
 continuation without re-dispatching their already-completed body.
 
+## Post-BIF and message removal garbage collection schedule
+
+When `is_gc_desired` holds, `remove_message` bumps leave reductions to 5 mirroring
+OTP's `ERTS_VBUMP_LEAVE_REDS_INTERNAL(c_p, 5, FCALLS)`. Non-guard BIF returns (both
+non-tail external calls and frame-popped tail returns) yield for garbage collection
+when `is_gc_desired` holds, while top-level tail calls halt cleanly without yielding.
+

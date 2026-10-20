@@ -7560,3 +7560,11 @@ Selected process-info snapshots request boxed-numeric age and placement words
 only for GC-info. Collection traces use the same quantities, including original
 message buffers when calculating reclaimed words. Other cold and literal
 message shapes retain their explicit parity obligations.
+
+## Off-heap collection completion and post-BIF garbage collection yield
+
+Process collection passes `message_queue_data_off_heap` to `collection_completed`
+so off-heap fragment accounting is preserved across collection sweeps. After settling
+a running non-tail external process BIF, the run loop yields for garbage collection
+when `is_gc_desired` holds, there is no resident exception, and no direct tail return
+is pending.
