@@ -1857,6 +1857,20 @@ impl SelectedEtfEncodeStream {
     /// Returns a malformed-stream or capacity failure when the supplied
     /// events did not close exactly one semantic root.
     pub fn finish(mut self) -> Result<SelectedEtfEncodeFinishSession, SelectedEtfEncodeFailure> {
+        self.finish_in_place()
+    }
+
+    /// Close the same semantic writer without consuming it on refusal or panic.
+    ///
+    /// All fallible terminal admission precedes the move into one finalizer.
+    /// The completed stream cannot encode or finish another root.
+    ///
+    /// # Errors
+    /// Returns malformed-stream, wire or allocation failure while preserving
+    /// original source chunks and deferred publications in this stream.
+    pub fn finish_in_place(
+        &mut self,
+    ) -> Result<SelectedEtfEncodeFinishSession, SelectedEtfEncodeFailure> {
         if self.visitor.size_only {
             return Err(SelectedEtfEncodeFailure::BadOption(
                 "counting stream has no encoded body",
@@ -1885,6 +1899,7 @@ impl SelectedEtfEncodeStream {
             }
             None => None,
         };
+        let mut tail = None;
         if !self.iovec_segments.is_empty() {
             let prefix_len = 1 + usize::from(self.options.local_domain.is_some()) * 5;
             let complete_len = prefix_len
@@ -1893,13 +1908,16 @@ impl SelectedEtfEncodeStream {
             if complete_len > self.next_iovec_copied_start {
                 // Each scattered event reserves its own pair plus this final
                 // copied run before publishing any segment metadata.
-                self.iovec_segments.push(SelectedEtfIovecSegment::Copied {
+                self.iovec_segments
+                    .try_reserve(1)
+                    .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+                tail = Some(SelectedEtfIovecSegment::Copied {
                     start: self.next_iovec_copied_start,
                     len: complete_len - self.next_iovec_copied_start,
                 });
             }
         }
-        let chunks = self.visitor.finish()?;
+        self.visitor.validate_complete()?;
         let mut body = Vec::new();
         if self.options.local_domain.is_some() {
             body.try_reserve_exact(5)
@@ -1910,6 +1928,13 @@ impl SelectedEtfEncodeStream {
                 .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
             body.push(VERSION_BYTE);
         }
+        self.visitor.flush_scalar_bytes()?;
+        if let Some(tail) = tail {
+            self.iovec_segments.push(tail);
+        }
+        // Admission is complete. The remaining owner moves are infallible.
+        let chunks = std::mem::take(&mut self.visitor.chunks);
+        self.root_values = 2;
         Ok(SelectedEtfEncodeFinishSession {
             state: SelectedEtfEncodeFinishState::Flatten {
                 chunks,
@@ -1918,9 +1943,11 @@ impl SelectedEtfEncodeStream {
                 body,
             },
             last_iov_segment_len,
-            iovec_segments: self.iovec_segments,
-            options: self.options,
-            deferred_magic: self.deferred_magic,
+            iovec_segments: std::mem::take(&mut self.iovec_segments),
+            options: std::mem::replace(&mut self.options, SelectedEtfEncodeOptions::otp_default()),
+            deferred_magic: std::mem::take(&mut self.deferred_magic),
+            retained_chunks: Vec::new(),
+            retired_compressor: None,
             wire_limit: self.wire_limit,
         })
     }
@@ -1941,6 +1968,8 @@ enum SelectedEtfEncodeFinishState {
     Finalize {
         body: Vec<u8>,
     },
+    Ready(SelectedEtfEncodedBytes),
+    Complete,
     Compress {
         body: Vec<u8>,
         input_offset: usize,
@@ -1958,6 +1987,26 @@ pub struct SelectedEtfEncodeFinishSession {
     options: SelectedEtfEncodeOptions,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
+    // Original generic retained byte owners have arbitrary Drop. Copied byte
+    // boxes are cleared as their host copy finishes, keeping only those owners
+    // and the original table capacity until the enclosing post-lease retirement.
+    retained_chunks: Vec<EncodedEtfChunk>,
+    retired_compressor: Option<Compress>,
+}
+
+/// Unit consumed by the next selected finalization slice.
+///
+/// Copies are host-only bookkeeping. Local hashes consume input bytes;
+/// compression consumes produced output bytes, following OTP's output limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedEtfEncodeFinishWork {
+    /// Copy existing owned chunks or finish zero-work framing.
+    Copy,
+    /// Hash original body bytes for the local wrapper.
+    LocalHash,
+    /// Produce bounded compressed output from the original body.
+    Compression,
 }
 
 /// One bounded selected encode-finalization outcome.
@@ -1967,21 +2016,21 @@ pub enum SelectedEtfEncodeFinishProgress {
     Pending {
         /// Exact continuation.
         session: SelectedEtfEncodeFinishSession,
-        /// Input bytes charged during this slice.
+        /// Bytes processed in the phase observed before this slice.
         work_charged: usize,
     },
     /// Complete versioned bytes and deferred publications.
     Ready {
         /// Complete terminal.
         encoded: SelectedEtfEncodedTerm,
-        /// Input bytes charged during this slice.
+        /// Bytes processed in the phase observed before this slice.
         work_charged: usize,
     },
     /// Terminal failure before any recovery publication.
     Failed {
         /// Typed failure.
         error: SelectedEtfEncodeFailure,
-        /// Input bytes charged during this slice.
+        /// Bytes processed in the phase observed before this slice.
         work_charged: usize,
     },
 }
@@ -2041,253 +2090,276 @@ impl SelectedEtfEncodedTerm {
 }
 
 impl SelectedEtfEncodeFinishSession {
-    fn ready_chunks(
-        self,
-        chunks: Vec<EncodedEtfChunk>,
-        work_charged: usize,
-    ) -> SelectedEtfEncodeFinishProgress {
-        self.ready_bytes(SelectedEtfEncodedBytes::Chunks(chunks), work_charged)
+    /// Observe the next work unit without advancing the owned session.
+    #[must_use]
+    pub const fn work_kind(&self) -> SelectedEtfEncodeFinishWork {
+        match self.state {
+            SelectedEtfEncodeFinishState::LocalHash { .. } => {
+                SelectedEtfEncodeFinishWork::LocalHash
+            }
+            SelectedEtfEncodeFinishState::Compress { .. } => {
+                SelectedEtfEncodeFinishWork::Compression
+            }
+            _ => SelectedEtfEncodeFinishWork::Copy,
+        }
+    }
+
+    /// Remaining output before compression must fall back to its original body.
+    #[must_use]
+    pub fn compression_output_remaining(&self) -> usize {
+        match &self.state {
+            SelectedEtfEncodeFinishState::Compress {
+                body, compressed, ..
+            } => body
+                .len()
+                .saturating_sub(5)
+                .saturating_sub(compressed.len()),
+            _ => 0,
+        }
     }
 
     fn ready_bytes(
-        self,
+        &mut self,
         bytes: SelectedEtfEncodedBytes,
-        work_charged: usize,
-    ) -> SelectedEtfEncodeFinishProgress {
-        let wire_len = match &bytes {
+        work: usize,
+    ) -> Result<(Option<SelectedEtfEncodedTerm>, usize), (SelectedEtfEncodeFailure, usize)> {
+        // Retain output before checking its terminal limit. Failure and unwind
+        // leave the original owning session available for post-lease retirement.
+        let previous =
+            std::mem::replace(&mut self.state, SelectedEtfEncodeFinishState::Ready(bytes));
+        if let SelectedEtfEncodeFinishState::Compress { compressor, .. } = previous {
+            self.retired_compressor = Some(compressor);
+        }
+        self.admit_ready(work)
+    }
+
+    fn admit_ready(
+        &mut self,
+        work: usize,
+    ) -> Result<(Option<SelectedEtfEncodedTerm>, usize), (SelectedEtfEncodeFailure, usize)> {
+        let SelectedEtfEncodeFinishState::Ready(bytes) = &self.state else {
+            unreachable!()
+        };
+        let wire_len = match bytes {
             SelectedEtfEncodedBytes::Buffer(bytes) => Some(bytes.len()),
             SelectedEtfEncodedBytes::Chunks(chunks) => chunks
                 .iter()
                 .try_fold(0usize, |total, chunk| total.checked_add(chunk.len())),
         };
-        if wire_len.is_none_or(|wire_len| wire_len > self.wire_limit) {
-            return SelectedEtfEncodeFinishProgress::Failed {
-                error: SelectedEtfEncodeFailure::WireLimit,
-                work_charged,
-            };
+        if wire_len.is_none_or(|len| len > self.wire_limit) {
+            return Err((SelectedEtfEncodeFailure::WireLimit, work));
         }
-        SelectedEtfEncodeFinishProgress::Ready {
-            encoded: SelectedEtfEncodedTerm {
+        let SelectedEtfEncodeFinishState::Ready(bytes) =
+            std::mem::replace(&mut self.state, SelectedEtfEncodeFinishState::Complete)
+        else {
+            unreachable!()
+        };
+        Ok((
+            Some(SelectedEtfEncodedTerm {
                 bytes,
                 deferred_magic: SelectedEtfMagicSaveCursor {
-                    pending: self.deferred_magic.into(),
+                    pending: std::mem::take(&mut self.deferred_magic).into(),
                 },
-                iovec_segments: self.iovec_segments,
+                iovec_segments: std::mem::take(&mut self.iovec_segments),
+            }),
+            work,
+        ))
+    }
+
+    /// Advance one phase, consuming at most `byte_budget` units of its work.
+    ///
+    /// This ownership wrapper delegates to the same borrowed engine used by
+    /// resident callers. A pending slice retains its exact original session.
+    #[must_use]
+    pub fn resume(mut self, byte_budget: usize) -> SelectedEtfEncodeFinishProgress {
+        match self.resume_in_place(byte_budget) {
+            Ok((None, work_charged)) => SelectedEtfEncodeFinishProgress::Pending {
+                session: self,
+                work_charged,
             },
-            work_charged,
+            Ok((Some(encoded), work_charged)) => SelectedEtfEncodeFinishProgress::Ready {
+                encoded,
+                work_charged,
+            },
+            Err((error, work_charged)) => SelectedEtfEncodeFinishProgress::Failed {
+                error,
+                work_charged,
+            },
         }
     }
 
-    /// Advance at most `byte_budget` source bytes.
-    #[must_use]
-    pub fn resume(mut self, byte_budget: usize) -> SelectedEtfEncodeFinishProgress {
-        let mut work_charged = 0;
-        loop {
-            match &mut self.state {
-                SelectedEtfEncodeFinishState::Flatten {
-                    chunks,
-                    chunk_index,
-                    chunk_offset,
-                    body,
-                } => {
-                    while work_charged < byte_budget && *chunk_index < chunks.len() {
-                        let chunk = chunks[*chunk_index].as_ref();
-                        let available = chunk.len() - *chunk_offset;
-                        let take = available.min(byte_budget - work_charged);
-                        if body.try_reserve(take).is_err() {
-                            return SelectedEtfEncodeFinishProgress::Failed {
-                                error: SelectedEtfEncodeFailure::Capacity,
-                                work_charged,
-                            };
+    /// Advance one phase while keeping this original owner on failure or panic.
+    ///
+    /// `None` retains progress; `Some` transfers completed output exactly once.
+    /// Work is copied input bytes, hashed input bytes, or produced compressed
+    /// output bytes according to `work_kind` before the call. A phase boundary
+    /// returns before consuming any work from the next phase. Copying and zero
+    /// work framing imply no semantic reduction debit.
+    ///
+    /// # Errors
+    /// Returns the typed failure and completed phase work. The same session
+    /// retains its original body, compressor and any pending output.
+    pub fn resume_in_place(
+        &mut self,
+        byte_budget: usize,
+    ) -> Result<(Option<SelectedEtfEncodedTerm>, usize), (SelectedEtfEncodeFailure, usize)> {
+        let mut work = 0;
+        match &mut self.state {
+            SelectedEtfEncodeFinishState::Flatten {
+                chunks,
+                chunk_index,
+                chunk_offset,
+                body,
+            } => {
+                while work < byte_budget && *chunk_index < chunks.len() {
+                    let chunk = chunks[*chunk_index].as_ref();
+                    let take = (chunk.len() - *chunk_offset).min(byte_budget - work);
+                    body.try_reserve(take)
+                        .map_err(|_| (SelectedEtfEncodeFailure::Capacity, work))?;
+                    body.extend_from_slice(&chunk[*chunk_offset..*chunk_offset + take]);
+                    *chunk_offset += take;
+                    work += take;
+                    if *chunk_offset == chunk.len() {
+                        // Copied storage has only a plain byte-buffer Drop.
+                        // Generic retained owners stay in this original table.
+                        if chunks[*chunk_index].owned_bytes_mut().is_some() {
+                            chunks[*chunk_index] = EncodedEtfChunk::from(Box::<[u8]>::default());
                         }
-                        body.extend_from_slice(&chunk[*chunk_offset..*chunk_offset + take]);
-                        *chunk_offset += take;
-                        work_charged += take;
-                        if *chunk_offset == chunk.len() {
-                            *chunk_index += 1;
-                            *chunk_offset = 0;
-                        }
+                        *chunk_index += 1;
+                        *chunk_offset = 0;
                     }
-                    if *chunk_index < chunks.len() {
-                        return SelectedEtfEncodeFinishProgress::Pending {
-                            session: self,
-                            work_charged,
-                        };
-                    }
-                    let complete_body = std::mem::take(body);
+                }
+                if *chunk_index == chunks.len() {
+                    self.retained_chunks = std::mem::take(chunks);
                     self.state = if let Some(domain) = self.options.local_domain.as_ref() {
                         SelectedEtfEncodeFinishState::LocalHash {
                             hash: crate::SelectedBlockHash::new(
                                 domain.local_ext_seed(),
-                                complete_body.len().saturating_sub(5),
+                                body.len().saturating_sub(5),
                             ),
-                            body: complete_body,
+                            body: std::mem::take(body),
                             offset: 5,
                         }
                     } else {
                         SelectedEtfEncodeFinishState::Finalize {
-                            body: complete_body,
+                            body: std::mem::take(body),
                         }
                     };
-                    if work_charged == byte_budget {
-                        return SelectedEtfEncodeFinishProgress::Pending {
-                            session: self,
-                            work_charged,
-                        };
-                    }
                 }
-                SelectedEtfEncodeFinishState::LocalHash { body, offset, hash } => {
-                    let take = (body.len() - *offset).min(byte_budget - work_charged);
-                    hash.push(&body[*offset..*offset + take]);
-                    *offset += take;
-                    work_charged += take;
-                    if *offset < body.len() {
-                        return SelectedEtfEncodeFinishProgress::Pending {
-                            session: self,
-                            work_charged,
-                        };
-                    }
-                    let hash = match std::mem::replace(hash, crate::SelectedBlockHash::new(0, 0))
+                Ok((None, work))
+            }
+            SelectedEtfEncodeFinishState::LocalHash { body, offset, hash } => {
+                let take = (body.len() - *offset).min(byte_budget);
+                hash.push(&body[*offset..*offset + take]);
+                *offset += take;
+                work = take;
+                if *offset == body.len() {
+                    let result = std::mem::replace(hash, crate::SelectedBlockHash::new(0, 0))
                         .finish_with_last_iov_segment_len(self.last_iov_segment_len)
-                    {
-                        Some(hash) => hash,
-                        None => {
-                            return SelectedEtfEncodeFinishProgress::Failed {
-                                error: SelectedEtfEncodeFailure::Compression,
-                                work_charged,
-                            };
-                        }
-                    };
-                    body[1..5].copy_from_slice(&hash.to_be_bytes());
+                        .ok_or((SelectedEtfEncodeFailure::Compression, work))?;
+                    body[1..5].copy_from_slice(&result.to_be_bytes());
                     self.state = SelectedEtfEncodeFinishState::Finalize {
                         body: std::mem::take(body),
                     };
                 }
-                SelectedEtfEncodeFinishState::Finalize { body } => {
-                    let complete_body = std::mem::take(body);
-                    match self.options.compression {
-                        SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
-                            if self.options.has_contiguous_output() {
-                                return self.ready_bytes(
-                                    SelectedEtfEncodedBytes::Buffer(complete_body),
-                                    work_charged,
-                                );
-                            }
-                            return self.ready_chunks(
-                                vec![
-                                    EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
-                                    EncodedEtfChunk::from(complete_body.into_boxed_slice()),
-                                ],
-                                work_charged,
-                            );
-                        }
-                        SelectedEtfCompression::Level(level) => {
-                            self.state = SelectedEtfEncodeFinishState::Compress {
-                                body: complete_body,
-                                input_offset: 0,
-                                compressor: Compress::new(Compression::new(u32::from(level)), true),
-                                compressed: Vec::new(),
-                            };
-                            if work_charged == byte_budget {
-                                return SelectedEtfEncodeFinishProgress::Pending {
-                                    session: self,
-                                    work_charged,
-                                };
-                            }
-                        }
-                    }
-                }
-                SelectedEtfEncodeFinishState::Compress {
-                    body,
-                    input_offset,
-                    compressor,
-                    compressed,
-                } => {
-                    let remaining_budget = byte_budget - work_charged;
-                    let available = body.len() - *input_offset;
-                    let take = available.min(remaining_budget);
-                    if compressed.try_reserve(take.saturating_add(64)).is_err() {
-                        return SelectedEtfEncodeFinishProgress::Failed {
-                            error: SelectedEtfEncodeFailure::Capacity,
-                            work_charged,
-                        };
-                    }
-                    let before = compressor.total_in();
-                    let flush = if *input_offset + take == body.len() {
-                        FlushCompress::Finish
-                    } else {
-                        FlushCompress::None
-                    };
-                    let status = match compressor.compress_vec(
-                        &body[*input_offset..*input_offset + take],
-                        compressed,
-                        flush,
-                    ) {
-                        Ok(status) => status,
-                        Err(_) => {
-                            return SelectedEtfEncodeFinishProgress::Failed {
-                                error: SelectedEtfEncodeFailure::Compression,
-                                work_charged,
-                            };
-                        }
-                    };
-                    let consumed = match compressor
-                        .total_in()
-                        .checked_sub(before)
-                        .and_then(|consumed| usize::try_from(consumed).ok())
-                    {
-                        Some(consumed) => consumed,
-                        None => {
-                            return SelectedEtfEncodeFinishProgress::Failed {
-                                error: SelectedEtfEncodeFailure::Compression,
-                                work_charged,
-                            };
-                        }
-                    };
-                    *input_offset += consumed;
-                    work_charged += consumed;
-                    if status != Status::StreamEnd {
-                        return SelectedEtfEncodeFinishProgress::Pending {
-                            session: self,
-                            work_charged,
-                        };
-                    }
-                    let uncompressed_len = match u32::try_from(body.len()) {
-                        Ok(len) => len,
-                        Err(_) => {
-                            return SelectedEtfEncodeFinishProgress::Failed {
-                                error: SelectedEtfEncodeFailure::WireLimit,
-                                work_charged,
-                            };
-                        }
-                    };
-                    let compressed_len = 1_usize
-                        .saturating_add(1)
-                        .saturating_add(4)
-                        .saturating_add(compressed.len());
-                    if compressed_len > body.len() {
-                        let body = std::mem::take(body).into_boxed_slice();
-                        return self.ready_chunks(
-                            vec![
+                Ok((None, work))
+            }
+            SelectedEtfEncodeFinishState::Finalize { body } => {
+                match self.options.compression {
+                    SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
+                        let bytes = if self.options.has_contiguous_output() {
+                            SelectedEtfEncodedBytes::Buffer(std::mem::take(body))
+                        } else {
+                            SelectedEtfEncodedBytes::Chunks(vec![
                                 EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
-                                EncodedEtfChunk::from(body),
-                            ],
-                            work_charged,
-                        );
+                                EncodedEtfChunk::from(std::mem::take(body).into_boxed_slice()),
+                            ])
+                        };
+                        self.ready_bytes(bytes, 0)
                     }
-                    let mut header = Vec::with_capacity(6);
-                    header.extend_from_slice(&[VERSION_BYTE, TAG_COMPRESSED]);
-                    header.extend_from_slice(&uncompressed_len.to_be_bytes());
-                    let compressed = std::mem::take(compressed).into_boxed_slice();
-                    return self.ready_chunks(
-                        vec![
-                            EncodedEtfChunk::from(header.into_boxed_slice()),
-                            EncodedEtfChunk::from(compressed),
-                        ],
-                        work_charged,
-                    );
+                    SelectedEtfCompression::Level(_) if body.len() < 5 => {
+                        let bytes = SelectedEtfEncodedBytes::Chunks(vec![
+                            EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
+                            EncodedEtfChunk::from(std::mem::take(body).into_boxed_slice()),
+                        ]);
+                        self.ready_bytes(bytes, 0)
+                    }
+                    SelectedEtfCompression::Level(level) => {
+                        // Construct fallible host authority while the original
+                        // body is still in its existing state.
+                        let compressor = Compress::new(Compression::new(u32::from(level)), true);
+                        self.state = SelectedEtfEncodeFinishState::Compress {
+                            body: std::mem::take(body),
+                            input_offset: 0,
+                            compressor,
+                            compressed: Vec::new(),
+                        };
+                        Ok((None, 0))
+                    }
                 }
             }
+            SelectedEtfEncodeFinishState::Compress {
+                body,
+                input_offset,
+                compressor,
+                compressed,
+            } => {
+                // OTP reserves real_size bytes, with a six-byte compressed
+                // header. Never spend another slice after that output fills.
+                let left = body
+                    .len()
+                    .saturating_sub(5)
+                    .saturating_sub(compressed.len());
+                let output_len = left.min(byte_budget);
+                let start = compressed.len();
+                compressed
+                    .try_reserve(output_len)
+                    .map_err(|_| (SelectedEtfEncodeFailure::Capacity, 0))?;
+                compressed.resize(start + output_len, 0);
+                let before_in = compressor.total_in();
+                let before_out = compressor.total_out();
+                let result = compressor.compress(
+                    &body[*input_offset..],
+                    &mut compressed[start..],
+                    FlushCompress::Finish,
+                );
+                let consumed = usize::try_from(compressor.total_in() - before_in)
+                    .map_err(|_| (SelectedEtfEncodeFailure::Compression, 0))?;
+                work = usize::try_from(compressor.total_out() - before_out)
+                    .map_err(|_| (SelectedEtfEncodeFailure::Compression, 0))?;
+                compressed.truncate(start + work);
+                *input_offset += consumed;
+                let complete = matches!(result, Ok(Status::StreamEnd));
+                if !complete && result.is_ok() && compressed.len() < body.len().saturating_sub(5) {
+                    return Ok((None, work));
+                }
+                let bytes = if complete {
+                    let uncompressed_len = u32::try_from(body.len())
+                        .map_err(|_| (SelectedEtfEncodeFailure::WireLimit, work))?;
+                    let mut header = Vec::new();
+                    header
+                        .try_reserve_exact(6)
+                        .map_err(|_| (SelectedEtfEncodeFailure::Capacity, work))?;
+                    header.extend_from_slice(&[VERSION_BYTE, TAG_COMPRESSED]);
+                    header.extend_from_slice(&uncompressed_len.to_be_bytes());
+                    SelectedEtfEncodedBytes::Chunks(vec![
+                        EncodedEtfChunk::from(header.into_boxed_slice()),
+                        EncodedEtfChunk::from(std::mem::take(compressed).into_boxed_slice()),
+                    ])
+                } else {
+                    // zlib errors and output growth keep the original body.
+                    SelectedEtfEncodedBytes::Chunks(vec![
+                        EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),
+                        EncodedEtfChunk::from(std::mem::take(body).into_boxed_slice()),
+                    ])
+                };
+                self.ready_bytes(bytes, work)
+            }
+            SelectedEtfEncodeFinishState::Ready(_) => self.admit_ready(0),
+            SelectedEtfEncodeFinishState::Complete => Err((
+                SelectedEtfEncodeFailure::BadOption("encoded output already transferred"),
+                0,
+            )),
         }
     }
 }
@@ -2504,6 +2576,193 @@ mod tests {
         TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LARGE_BIG_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_NIL_EXT,
         TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
+
+    struct RetainedDropProbe {
+        bytes: Vec<u8>,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        panic_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for RetainedDropProbe {
+        fn as_ref(&self) -> &[u8] {
+            assert!(
+                !self.panic_read.load(std::sync::atomic::Ordering::SeqCst),
+                "retained source read incident"
+            );
+            &self.bytes
+        }
+    }
+
+    impl Drop for RetainedDropProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn borrowed_finish_refusal_preserves_original_retained_source() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut stream =
+            SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginTuple { arity: 2 })
+            .unwrap();
+        let source = RetainedDropProbe {
+            bytes: vec![TAG_SMALL_INTEGER_EXT, 7],
+            drops: drops.clone(),
+            panic_read: Arc::new(AtomicBool::new(false)),
+        };
+        let chunk = EncodedEtfChunk::try_from_owner(source)
+            .ok()
+            .expect("retained source seat");
+        stream.push_preencoded_owned_body(vec![chunk]).unwrap();
+        assert!(stream.finish_in_place().is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(stream);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn borrowed_finalizer_keeps_retained_source_through_panic_and_output() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let panic_read = Arc::new(AtomicBool::new(false));
+        let source = RetainedDropProbe {
+            bytes: vec![TAG_SMALL_INTEGER_EXT, 7],
+            drops: drops.clone(),
+            panic_read: panic_read.clone(),
+        };
+        let chunk = EncodedEtfChunk::try_from_owner(source)
+            .ok()
+            .expect("retained source seat");
+        let mut stream =
+            SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        stream.push_preencoded_owned_body(vec![chunk]).unwrap();
+        let mut finish = stream.finish_in_place().unwrap();
+        panic_read.store(true, Ordering::SeqCst);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish.resume_in_place(1)))
+                .is_err()
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        panic_read.store(false, Ordering::SeqCst);
+        let output = loop {
+            let (output, work) = finish.resume_in_place(1).unwrap();
+            assert!(work <= 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            if let Some(output) = output {
+                break output;
+            }
+        };
+        assert_eq!(
+            finish
+                .retained_chunks
+                .iter()
+                .map(EncodedEtfChunk::len)
+                .sum::<usize>(),
+            2
+        );
+        let (chunks, _) = output.into_parts();
+        let bytes: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_ref().iter().copied())
+            .collect();
+        assert_eq!(bytes, [VERSION_BYTE, TAG_SMALL_INTEGER_EXT, 7]);
+        drop(chunks);
+        drop(stream);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        // The runtime moves this same session into its original body, whose
+        // existing post-lease receipt owns this final destruction boundary.
+        drop(finish);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn borrowed_finalizer_phase_work_is_unmixed_and_copied_sources_release_early() {
+        use super::SelectedEtfEncodeFinishWork as Work;
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            Some(domain),
+            SelectedEtfCompression::Level(6),
+        )
+        .unwrap();
+        let mut stream = SelectedEtfEncodeStream::new(options, usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginString { byte_len: 4096 })
+            .unwrap();
+        stream
+            .push(SelectedEtfEncodeEvent::StringChunk(
+                vec![0x5a; 4096].into_boxed_slice(),
+            ))
+            .unwrap();
+        stream.push(SelectedEtfEncodeEvent::EndString).unwrap();
+        let mut finish = stream.finish_in_place().unwrap();
+        let mut copied = 0;
+        let mut hashed = 0;
+        let mut compressed = 0;
+        let output = loop {
+            let phase = finish.work_kind();
+            let (output, work) = finish.resume_in_place(13).unwrap();
+            assert!(work <= 13);
+            match phase {
+                Work::Copy => copied += work,
+                Work::LocalHash => hashed += work,
+                Work::Compression => compressed += work,
+            }
+            if let Some(output) = output {
+                break output;
+            }
+        };
+        assert_eq!(copied, 3 + 4096);
+        assert_eq!(hashed, copied);
+        assert_eq!(
+            finish
+                .retained_chunks
+                .iter()
+                .map(EncodedEtfChunk::len)
+                .sum::<usize>(),
+            0
+        );
+        assert!(finish.retired_compressor.is_some());
+        let (chunks, _) = output.into_parts();
+        assert_eq!(
+            compressed,
+            chunks.iter().map(EncodedEtfChunk::len).sum::<usize>() - 6
+        );
+    }
+
+    #[test]
+    fn borrowed_finalizer_terminal_refusal_retains_ready_bytes_for_retirement() {
+        let mut stream =
+            SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        stream.push(SelectedEtfEncodeEvent::Small(7)).unwrap();
+        let mut finish = stream.finish_in_place().unwrap();
+        finish.wire_limit = 0;
+        loop {
+            match finish.resume_in_place(1) {
+                Ok((None, _)) => {}
+                Ok((Some(_), _)) => panic!("terminal limit must refuse"),
+                Err((super::SelectedEtfEncodeFailure::WireLimit, _)) => break,
+                Err((error, _)) => panic!("unexpected refusal: {error:?}"),
+            }
+        }
+        assert!(matches!(
+            finish.state,
+            super::SelectedEtfEncodeFinishState::Ready(_)
+        ));
+        finish.wire_limit = usize::MAX;
+        assert!(matches!(finish.resume_in_place(1), Ok((Some(_), 0))));
+        assert!(finish.resume_in_place(1).is_err());
+    }
 
     fn decode_chunks(chunks: Vec<EncodedEtfChunk>) -> Term {
         let len = 1 + chunks.iter().map(|chunk| chunk.len()).sum::<usize>();

@@ -5103,3 +5103,45 @@ fn copied_route_union_matches_single_canonical_hamt_geometry() {
     }
     assert_eq!(flat_copy_container_words(std::iter::empty()).unwrap(), 0);
 }
+
+#[test]
+fn encode_checkpoint_work_counts_each_actual_internal_bitmap_once() {
+    fn internal(children: &[Child<u64, u64>]) -> usize {
+        children
+            .iter()
+            .map(|child| match child {
+                Child::Node(node) => 1 + internal(&node.children),
+                Child::Entry(_) | Child::Collision(_) => 0,
+            })
+            .sum()
+    }
+    let map = representative_cursor_map(10_000);
+    let expected = match map.root.as_deref().expect("representative map head") {
+        HeadNode::Bitmap(head) => internal(&head.children),
+        HeadNode::Array16(children) => internal(children),
+    };
+    assert!(
+        expected > 0,
+        "fixture includes real internal bitmap containers"
+    );
+    let mut checkpoint = map.cursor().unwrap().checkpoint();
+    let mut previous = None;
+    let mut charged = 0;
+    let mut visited = 0;
+    while let Some(current) = checkpoint {
+        charged += current.new_internal_bitmap_containers(previous).unwrap();
+        // Rejoin the actual original provider after every entry, as the
+        // yielding encoder does. The restored route itself is not more work.
+        let mut resumed = map.cursor_from_checkpoint(current).unwrap();
+        assert!(resumed.current().is_some());
+        visited += 1;
+        checkpoint = if resumed.advance().unwrap() {
+            resumed.checkpoint()
+        } else {
+            None
+        };
+        previous = Some(current);
+    }
+    assert_eq!(visited, map.len());
+    assert_eq!(charged, expected);
+}

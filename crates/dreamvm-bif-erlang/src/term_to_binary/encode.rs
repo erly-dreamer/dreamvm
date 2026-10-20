@@ -50,6 +50,7 @@ pub(super) enum Frame {
         cursor: RegionSetEtfEncodeMapCursor,
         pairs: Vec<(Value, Value)>,
         count: usize,
+        pending: Option<((Value, Value), usize)>,
     },
     MapSort {
         sort: sort::MapSort,
@@ -234,6 +235,7 @@ pub(super) fn advance(
                             cursor: RegionSetEtfEncodeMapCursor::default(),
                             pairs: Vec::new(),
                             count,
+                            pending: None,
                         });
                     }
                     return Ok(result);
@@ -520,17 +522,43 @@ pub(super) fn advance(
             mut cursor,
             mut pairs,
             count,
+            pending,
         } => {
             pairs
                 .try_reserve(1)
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
-            if let Some(pair) = project(reader.etf_encode_map_next(&source, &mut cursor))? {
+            let selected = match pending {
+                Some(selected) => Some(selected),
+                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
+                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+            };
+            if let Some((pair, mut internal)) = selected {
+                while internal > 0 {
+                    *units -= 1;
+                    if !size_only {
+                        internal -= 1;
+                    }
+                    if *units <= 0 {
+                        frames.push(Frame::MapCollect {
+                            source,
+                            cursor,
+                            pairs,
+                            count,
+                            pending: Some((pair, internal)),
+                        });
+                        return Ok(SelectedEtfEncodeAdvance::Trapped);
+                    }
+                    if size_only {
+                        internal -= 1;
+                    }
+                }
                 pairs.push(pair);
                 frames.push(Frame::MapCollect {
                     source,
                     cursor,
                     pairs,
                     count,
+                    pending: None,
                 });
             } else {
                 if pairs.len() != count {
@@ -551,6 +579,7 @@ pub(super) fn advance(
             }
             Ok(SelectedEtfEncodeAdvance::Advanced)
         }
+
         Frame::MapSort {
             sort: mut sorting,
             charged,

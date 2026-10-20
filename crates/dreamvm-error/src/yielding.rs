@@ -2942,7 +2942,9 @@ pub trait YieldingBifContinuation: Send + 'static {
     ///
     /// Its bounded host retention and owned-output retries carry zero debit.
     /// The scheduler must not add its generic unchanged-budget anti-spin cost.
-    fn uses_otp_encode_accounting(&self) -> bool { false }
+    fn uses_otp_encode_accounting(&self) -> bool {
+        false
+    }
 
     /// Retire inert encode coordinates before the joined heap fence releases.
     ///

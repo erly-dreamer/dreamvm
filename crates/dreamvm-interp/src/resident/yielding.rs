@@ -5570,7 +5570,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     #[must_use]
     pub fn resident_yielding_uses_otp_encode_accounting(&self) -> bool {
-        self.yielding_bif.as_ref().and_then(|holder| holder.continuation.as_ref())
+        self.yielding_bif
+            .as_ref()
+            .and_then(|holder| holder.continuation.as_ref())
             .is_some_and(|body| body.uses_otp_encode_accounting())
     }
 

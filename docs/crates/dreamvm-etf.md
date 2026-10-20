@@ -29,9 +29,20 @@ passes between decode, callback completion, and mailbox publication.
   traversal does; individual ETF fields keep their wire limits.
   Ordinary nonlocal, uncompressed output completes in one version-prefixed
   buffer that the runtime consumes directly. Lower finalization retains its
-  body-byte work charges; the runtime preserves logical version/body admission
-  and consumer byte slices without copying that completed buffer again.
-  Local hashing and compression retain their framed chunk terminal.
+  owned body progress; the runtime copies and installs completed output
+  without adding semantic charges for host buffer slices. Finalization stops
+  at phase boundaries: copying counts input bytes, local hashing counts hashed
+  input bytes, and compression budgets produced output bytes. The borrowed
+  finalizer keeps its original session on typed failure or unwind; its consuming
+  wrapper uses that same engine. Local hashing and compression retain their
+  framed chunk terminal. Compression falls back to the original body when
+  output fills its admitted ceiling or zlib cannot complete. Copied source
+  byte boxes release as their flattening slice finishes. Generic retained byte
+  owners and the completed compressor remain in the original finalizer until
+  its resident continuation body retires outside scheduler guards. This keeps
+  source-table capacity and retained backing lifetimes, not a duplicate full
+  copied body, through output installation or cancellation. Retained source
+  byte geometry does not measure an erased owner's complete allocation.
 - `SelectedOwnedEtfEncodeSession` encodes detached immutable ownership.
   Fully byte-aligned binary occurrences retain their qualified immutable
   range as one shared `EncodedEtfChunk` payload after the ETF header. The

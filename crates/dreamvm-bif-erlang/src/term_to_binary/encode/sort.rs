@@ -206,3 +206,97 @@ impl MapSort {
         self.pairs
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_reader(run: impl FnOnce(&Reader<'_>)) {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_term_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        owner.with_owner_term_read_loan(run);
+    }
+
+    fn pairs(reader: &Reader<'_>, count: usize) -> Vec<Pair> {
+        let proof = dreamvm_term::execution_word_proof();
+        (0..count)
+            .rev()
+            .map(|key| {
+                let value = reader
+                    .etf_encode_source(proof.small(key as i64).unwrap())
+                    .unwrap();
+                (value.try_clone().unwrap(), value)
+            })
+            .collect()
+    }
+
+    fn fixed_sort(reader: &Reader<'_>, count: usize) -> MapSort {
+        let pairs = pairs(reader, count);
+        // Cancel only the actual allocation contribution for this pure test.
+        // Production always uses its actual comparator identity and selected seed.
+        let comparator = 0_u64.wrapping_sub(pairs.as_ptr() as usize as u64);
+        MapSort::with_seed(pairs, comparator, 17).unwrap()
+    }
+
+    #[test]
+    fn otp_small_sort_debit_includes_empty_and_singleton_partitions() {
+        with_reader(|reader| {
+            for (count, expected) in [(0, 0), (1, 2), (2, 8), (16, 160)] {
+                let mut sorting = fixed_sort(reader, count);
+                let mut units = 1000;
+                assert!(sorting.advance(reader, &mut units).unwrap());
+                assert_eq!(1000 - units, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn otp_paid_sort_trap_does_not_repay_finished_small_sort() {
+        with_reader(|reader| {
+            let mut sorting = fixed_sort(reader, 16);
+            let mut units = 1;
+            assert!(!sorting.advance(reader, &mut units).unwrap());
+            assert_eq!(units, 1 - 160);
+            let mut resumed = 7;
+            assert!(sorting.advance(reader, &mut resumed).unwrap());
+            assert_eq!(resumed, 7);
+            let keys: Vec<_> = sorting
+                .into_pairs()
+                .iter()
+                .map(|(key, _)| reader.etf_encode_small(key).unwrap().unwrap())
+                .collect();
+            assert_eq!(keys, (0..16).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn otp_partition_and_copy_progress_matches_uninterrupted_selected_work() {
+        with_reader(|reader| {
+            for count in [17, 33, 129, 1024] {
+                let mut whole = fixed_sort(reader, count);
+                let mut unlimited = 1_000_000;
+                assert!(whole.advance(reader, &mut unlimited).unwrap());
+                let expected = 1_000_000 - unlimited;
+                let mut sliced = fixed_sort(reader, count);
+                let mut actual = 0;
+                loop {
+                    let mut units = 7;
+                    let complete = sliced.advance(reader, &mut units).unwrap();
+                    actual += 7 - units;
+                    if complete {
+                        break;
+                    }
+                }
+                assert_eq!(actual, expected);
+                let keys: Vec<_> = sliced
+                    .into_pairs()
+                    .iter()
+                    .map(|(key, _)| reader.etf_encode_small(key).unwrap().unwrap())
+                    .collect();
+                assert_eq!(keys, (0..count as i64).collect::<Vec<_>>());
+            }
+        });
+    }
+}

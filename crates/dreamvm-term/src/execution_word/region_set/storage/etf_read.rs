@@ -174,6 +174,8 @@ fn capture_store_entry(
 #[doc(hidden)]
 pub struct RegionSetEtfEncodeMapCursor {
     phase: MapPhase,
+    previous: Option<crate::otp_hamt::OtpHamtCursorCheckpoint>,
+    entered_internal_bitmaps: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -188,7 +190,18 @@ impl Default for RegionSetEtfEncodeMapCursor {
     fn default() -> Self {
         Self {
             phase: MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial),
+            previous: None,
+            entered_internal_bitmaps: 0,
         }
+    }
+}
+
+impl RegionSetEtfEncodeMapCursor {
+    /// Consume actual internal bitmap descents selected by the preceding step.
+    /// Provider heads, overlay bookkeeping and collisions are never debits.
+    #[doc(hidden)]
+    pub fn take_internal_bitmap_work(&mut self) -> usize {
+        std::mem::take(&mut self.entered_internal_bitmaps)
     }
 }
 
@@ -218,6 +231,12 @@ fn store_next(
                 capture_store_entry(parent, map, checkpoint, false)?,
                 capture_store_entry(parent, map, checkpoint, true)?,
             );
+            if let PersistentMapSnapshotCheckpoint::Hamt(current) = checkpoint {
+                cursor.entered_internal_bitmaps = current
+                    .new_internal_bitmap_containers(cursor.previous)
+                    .map_err(|_| invalid())?;
+                cursor.previous = Some(current);
+            }
             cursor.phase = MapPhase::Store(next_checkpoint);
             Ok(Some(pair))
         }

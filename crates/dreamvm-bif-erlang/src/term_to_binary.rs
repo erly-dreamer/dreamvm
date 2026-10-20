@@ -105,6 +105,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
             decode: YieldingEtfDecodeOptions::default(),
             iovec_sources: Vec::new(),
             iovec_segments: Vec::new(),
+            encode_finish_retirement: None,
             runtime: SelectedEtfRuntime::New,
             billed_units: 0,
             unit_remainder: 0,
@@ -125,12 +126,86 @@ struct SelectedEtfContinuation {
     decode: YieldingEtfDecodeOptions,
     iovec_sources: Vec<dreamvm_term::RetainedBinaryRange>,
     iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
+    // One completed original finalizer keeps only retirement-sensitive owners
+    // until this same body reaches scheduler post-lease destruction.
+    encode_finish_retirement: Option<dreamvm_etf::SelectedEtfEncodeFinishSession>,
     runtime: SelectedEtfRuntime,
     /// Work units the codec has walked and not yet converted to reductions.
     billed_units: usize,
     /// Units left over from the last whole reduction.
     unit_remainder: usize,
     base_reduction_pending: bool,
+}
+
+/// Unsettled work in one actual OTP encoding invocation. Host-only retention
+/// carries this receipt unchanged instead of opening another reduction budget.
+enum SelectedEtfEncodeBudget {
+    Active {
+        initial: i64,
+        remaining: i64,
+        trap_reductions: u32,
+    },
+    Remainder(u8),
+}
+
+impl SelectedEtfEncodeBudget {
+    fn new(remaining: u32) -> Self {
+        let units = i64::from(remaining) * 32;
+        Self::Active {
+            initial: units,
+            remaining: units,
+            trap_reductions: remaining,
+        }
+    }
+
+    /// Rejoin actual current fcalls without replenishing a host-retained
+    /// allowance after the scheduler physically hands out a fresh quantum.
+    fn rejoin(self, current: u32) -> Result<Self, (u32, Self)> {
+        let capacity = i64::from(current) * 32;
+        let (worked, allowed, trap_reductions) = match self {
+            Self::Remainder(units) => (i64::from(units), capacity, current),
+            Self::Active {
+                initial,
+                remaining,
+                trap_reductions,
+            } => (
+                (initial - remaining).max(0),
+                remaining,
+                trap_reductions.min(current),
+            ),
+        };
+        if current == 0 || (worked >= capacity && worked >= 32) {
+            // Control work can exhaust the real invocation after these units
+            // executed. Settle actual work, including signed-fcalls overshoot,
+            // then keep only its fraction for the next real invocation.
+            return Err((
+                u32::try_from(worked / 32).unwrap_or(u32::MAX),
+                Self::Remainder((worked % 32) as u8),
+            ));
+        }
+        let remaining = allowed.min(capacity - worked);
+        Ok(Self::Active {
+            initial: worked + remaining,
+            remaining,
+            trap_reductions,
+        })
+    }
+
+    fn parts(&self) -> (i64, i64, u32) {
+        match *self {
+            Self::Active {
+                initial,
+                remaining,
+                trap_reductions,
+            } => (initial, remaining, trap_reductions),
+            Self::Remainder(units) => (i64::from(units), 0, 0),
+        }
+    }
+
+    fn completed_reductions(&self) -> u32 {
+        let (initial, remaining, _) = self.parts();
+        u32::try_from((initial - remaining).max(0) / 32).unwrap_or(u32::MAX)
+    }
 }
 
 #[allow(
@@ -145,8 +220,13 @@ enum SelectedEtfRuntime {
         output: Option<dreamvm_etf::SelectedEtfEncodeStream>,
         entry_paid: bool,
         simple: bool,
+        budget: Option<SelectedEtfEncodeBudget>,
     },
-    EncodeFinish(dreamvm_etf::SelectedEtfEncodeFinishSession),
+    EncodeFinish {
+        session: dreamvm_etf::SelectedEtfEncodeFinishSession,
+        budget: Option<SelectedEtfEncodeBudget>,
+        simple: bool,
+    },
     EncodeBufferReady {
         bytes: Vec<u8>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
@@ -500,6 +580,7 @@ impl SelectedEtfContinuation {
             output: Some(output),
             entry_paid: false,
             simple: false,
+            budget: None,
         })
     }
 
@@ -564,6 +645,7 @@ impl SelectedEtfContinuation {
                 mut output,
                 mut entry_paid,
                 mut simple,
+                mut budget,
             } => {
                 let mut stream = Some(stream);
                 let mut completed = None;
@@ -572,12 +654,28 @@ impl SelectedEtfContinuation {
                 let source = self.source;
                 let read_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     context.with_etf_encode_reader(source, &mut |reader, word, remaining| {
-                        let initial = i64::from(remaining) * 32;
                         if remaining == 0 {
+                            if let Some(receipt) = budget.take() {
+                                let (initial, units, _) = receipt.parts();
+                                let worked = (initial - units).max(0);
+                                reductions = u32::try_from(worked / 32).unwrap_or(u32::MAX);
+                                budget =
+                                    Some(SelectedEtfEncodeBudget::Remainder((worked % 32) as u8));
+                            }
                             return Ok(!frames.is_empty());
                         }
-                        let mut units = initial - self.unit_remainder as i64;
-                        self.unit_remainder = 0;
+                        let receipt = budget
+                            .take()
+                            .unwrap_or_else(|| SelectedEtfEncodeBudget::new(remaining));
+                        let receipt = match receipt.rejoin(remaining) {
+                            Ok(receipt) => receipt,
+                            Err((settled, receipt)) => {
+                                reductions = settled;
+                                budget = Some(receipt);
+                                return Ok(!frames.is_empty());
+                            }
+                        };
+                        let (initial, mut units, trap_reductions) = receipt.parts();
                         if frames.is_empty() {
                             if frames.try_reserve(1).is_err() {
                                 failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
@@ -592,9 +690,11 @@ impl SelectedEtfContinuation {
                         let mut host_steps = 0;
                         loop {
                             if host_steps == 256 {
-                                let worked = (initial - units).max(0) as usize;
-                                reductions = u32::try_from(worked / 32).unwrap_or(u32::MAX);
-                                self.unit_remainder = worked % 32;
+                                budget = Some(SelectedEtfEncodeBudget::Active {
+                                    initial,
+                                    remaining: units,
+                                    trap_reductions,
+                                });
                                 return Ok(true);
                             }
                             host_steps += 1;
@@ -606,7 +706,7 @@ impl SelectedEtfContinuation {
                                         // Size resumes retry its entry check. Encoding resumes
                                         // after the entry debit saved by enc_term_int.
                                         entry_paid = !sizing;
-                                        reductions = remaining;
+                                        reductions = trap_reductions;
                                         return Ok(true);
                                     }
                                 }
@@ -625,13 +725,15 @@ impl SelectedEtfContinuation {
                             ) {
                                 Ok(SelectedEtfEncodeAdvance::Advanced) => {}
                                 Ok(SelectedEtfEncodeAdvance::Retained) => {
-                                    let worked = (initial - units).max(0) as usize;
-                                    reductions = u32::try_from(worked / 32).unwrap_or(u32::MAX);
-                                    self.unit_remainder = worked % 32;
+                                    budget = Some(SelectedEtfEncodeBudget::Active {
+                                        initial,
+                                        remaining: units,
+                                        trap_reductions,
+                                    });
                                     return Ok(true);
                                 }
                                 Ok(SelectedEtfEncodeAdvance::Trapped) => {
-                                    reductions = remaining;
+                                    reductions = trap_reductions;
                                     return Ok(true);
                                 }
                                 Ok(SelectedEtfEncodeAdvance::Complete) if sizing => {
@@ -666,17 +768,19 @@ impl SelectedEtfContinuation {
                                 Ok(SelectedEtfEncodeAdvance::Complete) => {
                                     completed = Some(
                                         stream
-                                            .take()
+                                            .as_mut()
                                             .ok_or(YieldingResumeFailure::BackendInvariant)?
-                                            .finish()
-                                            .map(SelectedEtfRuntime::EncodeFinish),
+                                            .finish_in_place()
+                                            .map(|session| SelectedEtfRuntime::EncodeFinish {
+                                                session,
+                                                budget: Some(SelectedEtfEncodeBudget::Active {
+                                                    initial,
+                                                    remaining: units,
+                                                    trap_reductions,
+                                                }),
+                                                simple,
+                                            }),
                                     );
-                                    reductions = if simple {
-                                        1
-                                    } else {
-                                        u32::try_from((initial - units).max(0) / 32)
-                                            .unwrap_or(u32::MAX)
-                                    };
                                     return Ok(false);
                                 }
                                 Ok(error) => {
@@ -711,6 +815,7 @@ impl SelectedEtfContinuation {
                             output,
                             entry_paid,
                             simple,
+                            budget,
                         };
                         match result {
                             Ok(Err(error)) => return Err(error),
@@ -725,16 +830,40 @@ impl SelectedEtfContinuation {
                             self.runtime = runtime;
                             return Ok(YieldingBifStep::Yielded { reductions });
                         }
-                        Err(
-                            dreamvm_etf::SelectedEtfEncodeFailure::Capacity
-                            | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
-                            | dreamvm_etf::SelectedEtfEncodeFailure::Compression,
-                        ) => Self::raise_system_limit(context)?,
-                        Err(_) => context.raise_badarg()?,
+                        Err(error) => {
+                            self.runtime = SelectedEtfRuntime::Encoding {
+                                stream: stream
+                                    .take()
+                                    .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                                frames,
+                                output,
+                                entry_paid,
+                                simple,
+                                budget,
+                            };
+                            match error {
+                                dreamvm_etf::SelectedEtfEncodeFailure::Capacity
+                                | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
+                                | dreamvm_etf::SelectedEtfEncodeFailure::Compression => {
+                                    Self::raise_system_limit(context)?
+                                }
+                                _ => context.raise_badarg()?,
+                            }
+                        }
                     }
                     return Ok(YieldingBifStep::Complete { reductions });
                 }
                 if let Some(error) = failure {
+                    self.runtime = SelectedEtfRuntime::Encoding {
+                        stream: stream
+                            .take()
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                        frames,
+                        output,
+                        entry_paid,
+                        simple,
+                        budget,
+                    };
                     match error {
                         SelectedEtfEncodeAdvance::Badarg => context.raise_badarg()?,
                         SelectedEtfEncodeAdvance::Badopt => self.raise_bad_option(context)?,
@@ -751,22 +880,157 @@ impl SelectedEtfContinuation {
                     output,
                     entry_paid,
                     simple,
+                    budget,
                 };
                 Ok(YieldingBifStep::Yielded { reductions })
             }
-            SelectedEtfRuntime::EncodeFinish(session) => {
-                match session.resume(SELECTED_ETF_WORK_PER_SLICE as usize * 8) {
-                    dreamvm_etf::SelectedEtfEncodeFinishProgress::Pending {
+            SelectedEtfRuntime::EncodeFinish {
+                mut session,
+                mut budget,
+                simple,
+            } => {
+                use dreamvm_etf::SelectedEtfEncodeFinishWork as Work;
+                let kind = session.work_kind();
+                let mut remaining = 0;
+                if let Err(error) =
+                    context.with_etf_encode_reader(self.source, &mut |_reader, _word, current| {
+                        remaining = current;
+                        Ok(false)
+                    })
+                {
+                    self.runtime = SelectedEtfRuntime::EncodeFinish {
                         session,
-                        work_charged: _,
-                    } => {
-                        self.runtime = SelectedEtfRuntime::EncodeFinish(session);
-                        Ok(YieldingBifStep::Yielded { reductions: 0 })
+                        budget,
+                        simple,
+                    };
+                    return Err(error);
+                }
+                {
+                    if let Some(receipt) = budget.take() {
+                        match receipt.rejoin(remaining) {
+                            Ok(receipt) => budget = Some(receipt),
+                            Err((reductions, receipt)) => {
+                                self.runtime = SelectedEtfRuntime::EncodeFinish {
+                                    session,
+                                    budget: Some(receipt),
+                                    simple,
+                                };
+                                return Ok(YieldingBifStep::Yielded { reductions });
+                            }
+                        }
                     }
-                    dreamvm_etf::SelectedEtfEncodeFinishProgress::Ready {
-                        encoded,
-                        work_charged: _,
-                    } => {
+                }
+                if remaining == 0 && kind == Work::LocalHash && !simple {
+                    self.runtime = SelectedEtfRuntime::EncodeFinish {
+                        session,
+                        budget,
+                        simple,
+                    };
+                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                }
+                // OTP settles the term/hash loop before starting compression.
+                if kind == Work::Compression && budget.is_some() {
+                    let reductions = if simple {
+                        1
+                    } else {
+                        budget
+                            .as_ref()
+                            .map_or(0, SelectedEtfEncodeBudget::completed_reductions)
+                    };
+                    self.runtime = SelectedEtfRuntime::EncodeFinish {
+                        session,
+                        budget: None,
+                        simple,
+                    };
+                    return Ok(YieldingBifStep::Yielded { reductions });
+                }
+                let byte_budget = match kind {
+                    Work::Copy => SELECTED_ETF_WORK_PER_SLICE as usize * 8,
+                    Work::LocalHash if simple => usize::MAX,
+                    Work::LocalHash => {
+                        let receipt =
+                            budget.get_or_insert_with(|| SelectedEtfEncodeBudget::new(remaining));
+                        usize::try_from(receipt.parts().1.max(0))
+                            .unwrap_or(usize::MAX)
+                            .saturating_mul(128)
+                    }
+                    Work::Compression if simple => usize::MAX,
+                    Work::Compression => {
+                        const CHUNK: usize = 1 << 18;
+                        const CONTEXT_REDS: usize = 4000;
+                        let chunk = session.compression_output_remaining().min(CHUNK);
+                        let maximum = (remaining as usize).saturating_mul(CHUNK) / CONTEXT_REDS;
+                        if maximum < chunk { maximum + 1 } else { chunk }
+                    }
+                };
+                let advanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    session.resume_in_place(byte_budget)
+                }));
+                let result = match advanced {
+                    Ok(result) => result,
+                    Err(incident) => {
+                        self.runtime = SelectedEtfRuntime::EncodeFinish {
+                            session,
+                            budget,
+                            simple,
+                        };
+                        std::panic::resume_unwind(incident);
+                    }
+                };
+                let work = match &result {
+                    Ok((_, work)) | Err((_, work)) => *work,
+                };
+                if kind == Work::LocalHash && !simple {
+                    let receipt = budget
+                        .as_mut()
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    let (initial, remaining, trap_reductions) = receipt.parts();
+                    *receipt = SelectedEtfEncodeBudget::Active {
+                        initial,
+                        remaining: remaining - i64::try_from(work / 128).unwrap_or(i64::MAX),
+                        trap_reductions,
+                    };
+                }
+                match result {
+                    Ok((None, _)) => {
+                        let reductions = match kind {
+                            Work::Copy => 0,
+                            Work::LocalHash if session.work_kind() != Work::LocalHash => 0,
+                            Work::LocalHash | Work::Compression if !simple => {
+                                if kind == Work::LocalHash {
+                                    let reductions = budget
+                                        .as_ref()
+                                        .map_or(remaining, |receipt| receipt.parts().2);
+                                    budget = None;
+                                    reductions
+                                } else {
+                                    remaining
+                                }
+                            }
+                            _ => 0,
+                        };
+                        self.runtime = SelectedEtfRuntime::EncodeFinish {
+                            session,
+                            budget,
+                            simple,
+                        };
+                        Ok(YieldingBifStep::Yielded { reductions })
+                    }
+                    Ok((Some(encoded), _)) => {
+                        assert!(
+                            self.encode_finish_retirement.is_none(),
+                            "one original finalizer retires with its body"
+                        );
+                        self.encode_finish_retirement = Some(session);
+                        let reductions = if kind == Work::Compression && !simple {
+                            u32::try_from(work.saturating_mul(4000) / (1 << 18)).unwrap_or(u32::MAX)
+                        } else if simple && budget.is_some() {
+                            1
+                        } else {
+                            budget
+                                .as_ref()
+                                .map_or(0, SelectedEtfEncodeBudget::completed_reductions)
+                        };
                         let (bytes, magic, segments) = encoded.into_buffered_iovec_parts();
                         self.iovec_segments = segments;
                         self.runtime = match bytes {
@@ -785,12 +1049,19 @@ impl SelectedEtfContinuation {
                                 }
                             }
                         };
-                        Ok(YieldingBifStep::Yielded { reductions: 0 })
+                        Ok(YieldingBifStep::Yielded { reductions })
                     }
-                    dreamvm_etf::SelectedEtfEncodeFinishProgress::Failed {
-                        error,
-                        work_charged: _,
-                    } => {
+                    Err((error, _)) => {
+                        let reductions = budget
+                            .as_ref()
+                            .map_or(0, SelectedEtfEncodeBudget::completed_reductions);
+                        // Keep failed owned output in the same body until its
+                        // scheduler retires it outside all resident guards.
+                        self.runtime = SelectedEtfRuntime::EncodeFinish {
+                            session,
+                            budget,
+                            simple,
+                        };
                         match error {
                             dreamvm_etf::SelectedEtfEncodeFailure::Capacity
                             | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
@@ -799,7 +1070,7 @@ impl SelectedEtfContinuation {
                             }
                             _ => context.raise_badarg()?,
                         }
-                        Ok(YieldingBifStep::Complete { reductions: 0 })
+                        Ok(YieldingBifStep::Complete { reductions })
                     }
                 }
             }
@@ -849,12 +1120,12 @@ impl SelectedEtfContinuation {
                             total,
                         };
                         return match Self::raise_system_limit(context) {
-                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                             Err(
                                 YieldingResumeFailure::Allocation
                                 | YieldingResumeFailure::Build
                                 | YieldingResumeFailure::RootInventory,
-                            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
                             Err(error) => Err(error),
                         };
                     };
@@ -938,7 +1209,7 @@ impl SelectedEtfContinuation {
                                 payload,
                                 remaining,
                             };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
                         }
                     }
                 }
@@ -949,7 +1220,7 @@ impl SelectedEtfContinuation {
                         next_segment: 0,
                         segment_offset: 0,
                     };
-                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
                 }
                 let mut copy = Vec::new();
                 if with_current_category(AllocationCategory::Binary, || {
@@ -958,14 +1229,14 @@ impl SelectedEtfContinuation {
                 .is_err()
                 {
                     self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
-                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
                 }
                 self.runtime = SelectedEtfRuntime::EncodeTerminalCopy {
                     bytes,
                     copy,
                     copied: 0,
                 };
-                Ok(YieldingBifStep::Yielded { reductions: 1 })
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
             SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                 bytes,
@@ -977,7 +1248,7 @@ impl SelectedEtfContinuation {
                     return match dreamvm_term::PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes(copied) {
                         Ok(copied_source) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecBuild { copied_source };
-                            Ok(YieldingBifStep::Yielded { reductions: 1 })
+                            Ok(YieldingBifStep::Yielded { reductions: 0 })
                         }
                         Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
@@ -986,7 +1257,7 @@ impl SelectedEtfContinuation {
                                 next_segment: 0,
                                 segment_offset: 0,
                             };
-                            Ok(YieldingBifStep::Yielded { reductions: 1 })
+                            Ok(YieldingBifStep::Yielded { reductions: 0 })
                         }
                         Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
@@ -996,12 +1267,12 @@ impl SelectedEtfContinuation {
                                 segment_offset: 0,
                             };
                             match Self::raise_system_limit(context) {
-                                Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                                Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                                 Err(
                                     YieldingResumeFailure::Allocation
                                     | YieldingResumeFailure::Build
                                     | YieldingResumeFailure::RootInventory,
-                                ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                                ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
                                 Err(error) => Err(error),
                             }
                         }
@@ -1036,7 +1307,7 @@ impl SelectedEtfContinuation {
                                 next_segment,
                                 segment_offset,
                             };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
                         }
                         copied.extend_from_slice(&source[segment_offset..segment_offset + take]);
                         segment_offset += take;
@@ -1153,17 +1424,17 @@ impl SelectedEtfContinuation {
                     Ok(plan) => plan,
                     Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                         self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
-                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
                     }
                     Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
                         self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
                         return match Self::raise_system_limit(context) {
-                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                             Err(
                                 YieldingResumeFailure::Allocation
                                 | YieldingResumeFailure::Build
                                 | YieldingResumeFailure::RootInventory,
-                            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
                             Err(error) => Err(error),
                         };
                     }
@@ -1177,11 +1448,11 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::RootInventory
                     ) {
                         self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
-                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
                     }
                     return Err(error);
                 }
-                Ok(YieldingBifStep::Complete { reductions: 1 })
+                Ok(YieldingBifStep::Complete { reductions: 0 })
             }
             SelectedEtfRuntime::EncodeMagicSave {
                 bytes,
@@ -1194,7 +1465,7 @@ impl SelectedEtfContinuation {
                         bytes,
                         magic: Some(remaining),
                     };
-                    Ok(YieldingBifStep::Yielded { reductions: 1 })
+                    Ok(YieldingBifStep::Yielded { reductions: 0 })
                 }
                 Ok(false) => {
                     self.runtime = SelectedEtfRuntime::EncodeMagicSave {
@@ -1204,12 +1475,12 @@ impl SelectedEtfContinuation {
                         remaining,
                     };
                     match context.raise_badarg() {
-                        Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                        Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
                         Err(
                             YieldingResumeFailure::Allocation
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory,
-                        ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                        ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
                         Err(error) => Err(error),
                     }
                 }
@@ -1226,7 +1497,7 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory
                     ) {
-                        Ok(YieldingBifStep::Yielded { reductions: 1 })
+                        Ok(YieldingBifStep::Yielded { reductions: 0 })
                     } else {
                         Err(error)
                     }
@@ -1475,6 +1746,10 @@ impl SelectedEtfContinuation {
 }
 
 impl YieldingBifContinuation for SelectedEtfContinuation {
+    fn uses_otp_encode_accounting(&self) -> bool {
+        matches!(self.purpose, SelectedEtfPurpose::Encode)
+    }
+
     fn clear_etf_encode_traversal(&mut self) {
         if let SelectedEtfRuntime::Encoding { frames, .. } = &mut self.runtime {
             frames.clear();
@@ -2215,6 +2490,68 @@ mod nif_export_tests;
 
 #[cfg(test)]
 mod selected_tests {
+    #[test]
+    fn encode_host_retention_keeps_original_allowance_after_slot_refill() {
+        let receipt = SelectedEtfEncodeBudget::Active {
+            initial: 100 * 32,
+            remaining: 7 * 32,
+            trap_reductions: 100,
+        };
+        let receipt = receipt.rejoin(4000).ok().expect("host retention rejoins");
+        assert_eq!(receipt.parts(), (100 * 32, 7 * 32, 100));
+        assert_eq!(receipt.completed_reductions(), 93);
+    }
+
+    #[test]
+    fn encode_control_exhaustion_settles_work_and_keeps_only_fraction() {
+        let receipt = SelectedEtfEncodeBudget::Active {
+            initial: 100 * 32,
+            remaining: 7 * 32 - 17,
+            trap_reductions: 100,
+        };
+        let (settled, remainder) = receipt.rejoin(80).err().expect("control spent allowance");
+        assert_eq!(settled, 93);
+        assert_eq!(remainder.parts(), (17, 0, 0));
+        let fresh = remainder.rejoin(4000).ok().expect("next actual invocation");
+        assert_eq!(fresh.parts(), (4000 * 32, 4000 * 32 - 17, 4000));
+        assert_eq!(fresh.completed_reductions(), 0);
+    }
+
+    #[test]
+    fn encode_control_caps_future_work_without_rebilling_previous_work() {
+        let receipt = SelectedEtfEncodeBudget::Active {
+            initial: 100 * 32,
+            remaining: 50 * 32,
+            trap_reductions: 100,
+        };
+        let receipt = receipt
+            .rejoin(80)
+            .ok()
+            .expect("control leaves useful budget");
+        assert_eq!(receipt.parts(), (80 * 32, 30 * 32, 80));
+        assert_eq!(receipt.completed_reductions(), 50);
+        let receipt = receipt
+            .rejoin(4000)
+            .ok()
+            .expect("physical handoff does not refill");
+        assert_eq!(receipt.parts(), (80 * 32, 30 * 32, 80));
+    }
+
+    #[test]
+    fn encode_zero_actual_budget_keeps_fraction_without_raw_work() {
+        let receipt = SelectedEtfEncodeBudget::Active {
+            initial: 100 * 32,
+            remaining: 100 * 32 - 13,
+            trap_reductions: 100,
+        };
+        let (settled, remainder) = receipt
+            .rejoin(0)
+            .err()
+            .expect("actual invocation exhausted");
+        assert_eq!(settled, 0);
+        assert_eq!(remainder.parts(), (13, 0, 0));
+    }
+
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use erly_symbols::{Atom, Pid as ErlPid};

@@ -162,6 +162,26 @@ progress across yields. Exact stable-case assertions remain; randomized
 sort evidence checks semantic bytes and actual selected work/trap rules,
 without asserting a fixed cross-VM reduction total.
 
+Internal map work counts newly entered actual bitmap containers, excluding
+the logical head already charged by its term visit. Provider heads, resident
+origin-overlay bookkeeping, collisions, checkpoint rejoin lookups and ordinary
+canonical normalization add no OTP debit. DREAM's routing hash explicitly
+has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
+total is not established. This is a qualified current-physical-work rule,
+not a fabricated OTP topology or a global exact-reduction claim. Stable
+oracle cases remain exact, and resumed physical-provider tests count each
+internal bitmap once without charging checkpoint replay.
+
+Host-only retention and owned-output retries surrender physical scheduler
+custody with zero debit. The original encode receipt keeps executed unbilled
+work and its remaining allowance across that handoff, even if the scheduler
+refills its slot quantum. A reduced current budget caps further work. If
+control work exhausts the invocation below already executed debt, settle
+actual whole reductions with ordinary signed-budget overshoot and retain
+only the fractional remainder and traversal progress for the next actual
+invocation. Neither that handoff nor setup is an encoding-work trap. Only a
+real work trap exhausts its original invocation allowance, exactly once.
+
 The heap policy owns exclusion. The existing resident yielding holder keeps
 its claim, including while its body is taken out. Reuse the holder's
 nonwrapping generation and qualify the exact weak heap publication; serial

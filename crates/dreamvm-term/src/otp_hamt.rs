@@ -6514,6 +6514,44 @@ impl fmt::Display for OtpHamtResumeError {
 impl std::error::Error for OtpHamtResumeError {}
 
 impl OtpHamtCursorCheckpoint {
+    /// Newly entered internal bitmap containers in forward physical DFS.
+    /// The logical head, collisions and replay needed to rejoin a checkpoint
+    /// are excluded. This reports this provider's actual topology only.
+    pub(crate) fn new_internal_bitmap_containers(
+        self,
+        previous: Option<Self>,
+    ) -> Result<usize, OtpHamtResumeError> {
+        let current = self.decode()?;
+        if current.direction != IterDirection::Forward {
+            return Err(OtpHamtResumeError::InvalidCheckpoint(
+                "encode walk must be forward",
+            ));
+        }
+        let internal = current.route_depth - 1;
+        let Some(previous) = previous else {
+            return Ok(internal);
+        };
+        let previous = previous.decode()?;
+        if previous.direction != current.direction
+            || previous.expected_len != current.expected_len
+            || previous.visited.checked_add(1) != Some(current.visited)
+        {
+            return Err(OtpHamtResumeError::InvalidCheckpoint(
+                "encode checkpoints are not adjacent",
+            ));
+        }
+        let mut shared = 0;
+        while shared < internal.min(previous.route_depth - 1) {
+            let shift = shared * BITS_PER_LEVEL as usize;
+            let mask = FANOUT as u64 - 1;
+            if ((current.packed_path >> shift) & mask) != ((previous.packed_path >> shift) & mask) {
+                break;
+            }
+            shared += 1;
+        }
+        Ok(internal - shared)
+    }
+
     /// Conservative route probes for one borrowed representation selection.
     pub(crate) const fn snapshot_route_work_bound() -> usize {
         4 * ITER_STACK_CAPACITY * FANOUT

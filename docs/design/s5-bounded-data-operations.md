@@ -696,6 +696,26 @@ seed, partition cursor and paid trap debit survive yields unchanged. Stable
 cases retain exact reduction assertions; randomized cases require equivalent
 bytes and source-correct selected work and trap rules.
 
+Internal map work counts newly entered actual bitmap containers, excluding
+the logical head already charged by its term visit. Provider heads, resident
+origin-overlay bookkeeping, collisions, checkpoint rejoin lookups and ordinary
+canonical normalization add no OTP debit. DREAM's routing hash explicitly
+has no cross-VM OTP bit contract, so a fixed same-input HAMT-node reduction
+total is not established. This is a qualified current-physical-work rule,
+not a fabricated OTP topology or a global exact-reduction claim. Stable
+oracle cases remain exact, and resumed physical-provider tests count each
+internal bitmap once without charging checkpoint replay.
+
+Host-only retention and owned-output retries surrender physical scheduler
+custody with zero debit. The original encode receipt keeps executed unbilled
+work and its remaining allowance across that handoff, even if the scheduler
+refills its slot quantum. A reduced current budget caps further work. If
+control work exhausts the invocation below already executed debt, settle
+actual whole reductions with ordinary signed-budget overshoot and retain
+only the fractional remainder and traversal progress for the next actual
+invocation. Neither that handoff nor setup is an encoding-work trap. Only a
+real work trap exhausts its original invocation allowance, exactly once.
+
 The writer is unchanged: `dreamvm_etf::SelectedEtfEncodeStream` writes off
 heap, so encoding never grows the heap. Large bignum limbs are copied into the
 stream directly from the descriptor. HAMT iteration holds an immutable store
