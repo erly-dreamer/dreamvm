@@ -10384,13 +10384,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && resume_ip == ip
                     && module_arc.same_owner(self.cur_module.owner())
                     && self.process.has_retained_native_callers()
-                    && self.process.selected_call_trace.is_none()
+                    && self
+                        .process
+                        .selected_call_trace
+                        .as_ref()
+                        .is_none_or(|holder| {
+                            holder.resume_ip == ip
+                                && matches!(holder.purpose, SelectedCallTracePurpose::Entry)
+                        })
                     && self.process.gates.admitted_beam_call_entry().is_none() =>
                 {
-                    // Caller-frame capture precedes both the Entry holder and
-                    // the local call effect. Materialization adds an internal
-                    // retry; preserve only that retry's original native debit.
-                    // Ordinary source settlement and emission keep their costs.
+                    // The scheduler materializes retained callers before
+                    // settling this entry trace source. That internal retry
+                    // precedes the local call effect and preserves its native
+                    // debit. Later source settlement keeps its ordinary costs.
                     assert!(
                         consumed_native_debit.is_none_or(|consumed| {
                             consumed.restore(self.process, ip, self.cur_module.owner())
