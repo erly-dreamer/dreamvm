@@ -203,9 +203,13 @@ ok
 dream_reason = """
 failed:{{exception,badarg,[{erlang,error,[oops|invalid],[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{erpc_SUITE,call_test,5,[{file,"erpc_SUITE.erl"},{line,233}]},{erpc_SUITE,call_test,4,[{file,"erpc_SUITE.erl"},{line,148}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -218,9 +222,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -233,9 +241,13 @@ ok: Timeout = 500 Actual = 500
 dream_reason = """
 failed:{test_case_failed,unexpected},[{erpc_SUITE,'-call_reqtmo/1-fun-0-',427},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -248,9 +260,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{badarg,[{erlang,spawn_request,[badnodename,erpc,execute_cast,[erlang,send,[hej]],[{reply,no}]],[{file,"erlang.erl"},{line,13498},{error_info,#{module => erl_erts_errors}}]},{erpc,cast,4,[{file,"erpc.erl"},{line,1247}]},{erpc_SUITE,cast,1,[{file,"erpc_SUITE.erl"},{line,491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server. ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -263,9 +279,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -278,9 +298,13 @@ ok: Ratio: 1.46332399800506474108e+00
 dream_reason = """
 failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt,1667},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -293,9 +317,13 @@ ok: Ratio: 9.65667725231170059885e-01
 dream_reason = """
 failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1751},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt2,1700},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -308,9 +336,13 @@ ok: Ratio: 4.31617817635737005544e-02
 dream_reason = """
 failed: timeout,[{erpc,mcall_receive_replies,1573},{erpc,mcall_receive_replies,1563},{erpc,multicall,1138},{erpc_SUITE,do_time_multicall,1748},{erpc_SUITE,time_multicall,1742},{erpc_SUITE,multicall_recv_opt3,1727},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -323,9 +355,13 @@ ok: Timeout = 500 Actual = 500
 dream_reason = """
 failed:{{badmatch,[{ok,done},{ok,done},{ok,done}]},[{erpc_SUITE,'-multicall_reqtmo/1-fun-1-',5,[{file,"erpc_SUITE.erl"},{line,1647}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{erpc_SUITE,multicall_reqtmo,1,[{file,"erpc_SUITE.erl"},{line,1652}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -338,9 +374,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{{erpc,badarg},[{erpc,multicast,4,[{file,"erpc.erl"},{line,1196}]},{erpc_SUITE,multicast,1,[{file,"erpc_SUITE.erl"},{line,1814}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erpc,multicast,1196},{erpc_SUITE,multicast,1814}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -353,9 +393,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -368,9 +412,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -383,9 +431,13 @@ ok
 dream_reason = """
 failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,check_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_check_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1226}]},{erpc_SUITE,send_request_check_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1202}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -398,9 +450,13 @@ ok: Timeout = 500 Actual = 501
 dream_reason = """
 failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_check_reqtmo/1-fun-0-',893},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -413,9 +469,13 @@ failed:{'EXIT',{enoent,{erlang,open_port,[{spawn_executable,<path>},[use_stdio,{
 dream_reason = """
 failed:{'EXIT',badarg},unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -428,9 +488,13 @@ ok
 dream_reason = """
 failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,receive_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_receive_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,988}]},{erpc_SUITE,send_request_receive_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,967}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_se ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -443,9 +507,13 @@ ok: Timeout = 500 Actual = 501
 dream_reason = """
 failed:{test_case_failed,unexpected},[{erpc_SUITE,'-send_request_receive_reqtmo/1-fun-0-',860},{erpc_SUITE,reqtmo_test,456},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -458,9 +526,13 @@ ok
 dream_reason = """
 failed:{{{erpc,noconnection},req1,#{#Ref<> =>[#Ref<>|req2],#Ref<> =>[#Ref<>|req3]}},[{erpc,wait_response,3,[{file,"erpc.erl"},{line,1454}]},{erpc_SUITE,send_request_wait_reqid_collection_success,1,[{file,"erpc_SUITE.erl"},{line,1106}]},{erpc_SUITE,send_request_wait_reqid_collection,1,[{file,"erpc_SUITE.erl"},{line,1085}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,ru ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -473,7 +545,11 @@ ok: Timeout = 500 Actual = 501
 dream_reason = """
 failed:{{badmatch,{response,#Ref<>}},[{erpc_SUITE,'-send_request_wait_reqtmo/1-fun-0-',3,[{file,"erpc_SUITE.erl"},{line,872}]},{erpc_SUITE,reqtmo_test,1,[{file,"erpc_SUITE.erl"},{line,456}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erpc_SUITE` divergences split into two categories across its nineteen rows:
+1. Symmetric failures against absent external/ei nodes (`call_against_ei_node`, `cast`, `multicall`, `multicast`, `send_request`, `send_request_against_ei_node`, `send_request_fun`): OTP fails with `enoent` trying to spawn external C executables, while DREAM raises `badarg` from `erlang:spawn_request` on bad or unresolvable node names.
+2. DREAM-only failures in `erpc` request handling (`call`, `call_reqtmo`, `multicall_recv_opt*`, `multicall_reqtmo`, `send_request_*`): request-id collection error shapes (`{erpc, noconnection}` vs expected response formats), deadline precision and timeout callbacks in `reqtmo`, and exception wrapping differences.
 
+ADDRESS. `erpc` client request lifecycles, collection matching, and spawn_request error handling on invalid node targets are active parity gaps.
 """

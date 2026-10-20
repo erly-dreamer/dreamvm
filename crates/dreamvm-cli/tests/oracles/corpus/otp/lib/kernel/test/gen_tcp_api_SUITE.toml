@@ -240,9 +240,11 @@ ok
 dream_reason = """
 skipped: "Not tested -- got error econnrefused"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The case expects a connection attempt to time out, but under DREAM `gen_tcp:connect` receives an immediate `econnrefused` instead, causing the test suite helper to skip the case with `"Not tested -- got error econnrefused"`.
 
+ADDRESS. Like the other `gen_tcp_api_SUITE` rows, TCP socket option handling and connection state transitions differ from C BEAM.
 """
 
 [[suite.divergence]]

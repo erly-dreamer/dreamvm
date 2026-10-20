@@ -113,9 +113,11 @@ ok
 dream_reason = """
 skipped: This runtime system does not support coverage
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
 
+ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 """
 
 [[suite.divergence]]
@@ -128,9 +130,11 @@ ok
 dream_reason = """
 skipped: This runtime system does not support coverage
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
 
+ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 """
 
 [[suite.divergence]]
@@ -143,9 +147,11 @@ ok
 dream_reason = """
 skipped: This runtime system does not support coverage
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
 
+ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 """
 
 [[suite.divergence]]
@@ -158,9 +164,11 @@ ok
 dream_reason = """
 skipped: "This runtime system does not support coverage"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
 
+ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 """
 
 [[suite.divergence]]
@@ -173,7 +181,9 @@ ok
 dream_reason = """
 skipped: This runtime system does not support coverage
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_coverage_SUITE` tests OTP 27+ runtime line coverage and coverage modes (`code:get_coverage`, `code:set_coverage_mode`). DREAM does not yet implement runtime code coverage counters or instrumentation, so `init_per_suite` skips the suite with `"This runtime system does not support coverage"`.
 
+ADDRESS. Runtime coverage support is an unimplemented capability in the code server and interpreter.
 """

@@ -346,9 +346,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -361,9 +374,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -376,9 +402,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -391,9 +430,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -406,9 +458,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -447,9 +512,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -459,9 +537,22 @@ dream = "ok"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -474,9 +565,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -512,9 +616,22 @@ dream = "ok"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -527,9 +644,22 @@ skipped: "SCTP not supported on this machine"
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -750,9 +880,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -895,9 +1038,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -936,9 +1092,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 skipped: "No link local address"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]
@@ -1029,9 +1198,22 @@ skipped: SCTP not supported on this machine
 dream_reason = """
 ok
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+SCTP is largely unimplemented rather than subtly wrong, and the suite says so
+in four ways. Four cases raise `badarg` inside the suite's own helpers
+(`active_n`, `api_connect_init`, `api_listen`); four report
+`{unexpected_error, {sctp_...}}` from the multihoming families; four match a
+returned option list `[{priority,0},{sctp_nodelay,true}...]` the case does not
+expect, in the `peeloff` families; three fail to open at all with
+`{unexpected_server_failure, {open_failure, ...}}` on `sockaddr_in`/`in6`.
+Additionally, OTP skips several cases reporting `SCTP not supported on this machine`
+while DREAM attempts execution or lifecycle hooks.
 
+ADDRESS. The `peeloff` rows are the informative ones: a socket that answers an
+option list is a socket that exists, so association peel-off is further along
+than open, and the divergence there is which options come back rather than
+whether SCTP works.
 """
 
 [[suite.divergence]]

@@ -285,9 +285,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,all_available_1,1,[{file,"code_SUITE.erl"},{line,661}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,all_available_1,661},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,13 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -300,9 +306,15 @@ failed:{{badmatch,[{run_escript__escript__1787__131558__213685__4641,<path>}]},[
 dream_reason = """
 failed:{function_clause,[{code_SUITE,match_and_remove,[[{erlang,preloaded},{erts_code_purger,preloaded},{erts_dirty_process_signal_handler,preloaded},{erts_internal,preloaded},{erts_literal_area_collector,preloaded},{erts_trace_cleaner,preloaded},{init,preloaded},{persistent_term,preloaded},{prim_buffer,preloaded},{prim_eval,preloaded},{prim_file,preloaded},{prim_inet,preloaded},{prim_net,preloade ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -315,9 +327,15 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{code_SUITE,big_boot_embedded,1363},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -330,9 +348,15 @@ ok
 dream_reason = """
 failed:{{badmatch,nomatch},[{code_SUITE,clash,1,[{file,"code_SUITE.erl"},{line,898}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,clash,898},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,r ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -345,9 +369,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,do_code_archive,3,[{file,"code_SUITE.erl"},{line,1297}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,do_code_archive,1297},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -360,9 +390,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,do_code_archive,3,[{file,"code_SUITE.erl"},{line,1297}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,do_code_archive,1297},{test_server,ts_tc,1799},{test_server,run_test_case_eval1, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -375,9 +411,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{test_dummy,<<70,79,82,49,0,0,1,200,66,69,65,77,65,116,85,56,0,0,0,55,255,255,255,250,160,116,101,115,116,95,100,117,109,109,121,16,102,32,111,107,176,109,111,100,117,108,101,95,105,110,102,111,96,101,114,108,97,110,103,240,103,101,116,95,109,111,100,117,108,101,95,105,110,102,111,0,67,111,100,101,0,0,0,70,0,0,0,16,0,0,0,0,0,0,0,181,0,0,0,7,0,0,0,3,1,16,153,16,2,18,34,0,1,32,64,5 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -390,9 +432,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,del_path_1,1,[{file,"code_SUITE.erl"},{line,286}]},{code_SUITE,del_path,1,[{file,"code_SUITE.erl"},{line,264}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,del_path_1,286},{code_SUI ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -405,9 +453,15 @@ ok
 dream_reason = """
 failed: timeout,[{erpc,call,305},{rpc,call,493},{code_SUITE,with_large_loadpath_peer,486},{code_SUITE,ensure_loaded_many,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -420,9 +474,15 @@ ok
 dream_reason = """
 failed: timeout,[{erpc,call,305},{rpc,call,493},{code_SUITE,with_large_loadpath_peer,486},{code_SUITE,ensure_loaded_many_kill,last_expr},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -435,9 +495,15 @@ ok
 dream_reason = """
 failed: timeout,[{gen,do_call,243},{gen_server,call,1297},{code_SUITE,ext_mod_dep,933},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -450,9 +516,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{file,<path>}},[{code_SUITE,is_loaded,1,[{file,"code_SUITE.erl"},{line,609}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,is_loaded,609},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -465,9 +537,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{file,<path>}},[{code_SUITE,module_status,0,[{file,"code_SUITE.erl"},{line,2168}]},{code_SUITE,module_status,1,[{file,"code_SUITE.erl"},{line,2159}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,module_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -480,9 +558,15 @@ ok
 dream_reason = """
 failed: timeout,[{peer,start_it,941},{code_SUITE,<path>,2137},{code_SUITE,mult_embedded_flags,2140},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -495,9 +579,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,mult_lib_verify_lib,2,[{file,"code_SUITE.erl"},{line,1212}]},{code_SUITE,mult_lib_roots,1,[{file,"code_SUITE.erl"},{line,1156}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,mult_lib ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -510,9 +600,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,delete_before_reload,2,[{file,"code_SUITE.erl"},{line,2105}]},{code_SUITE,on_load_deleted,1,[{file,"code_SUITE.erl"},{line,1943}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,delete ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -525,9 +621,15 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enoent}},[{code_SUITE,on_load_embedded_1,1,[{file,"code_SUITE.erl"},{line,1529}]},{code_SUITE,on_load_embedded,1,[{file,"code_SUITE.erl"},{line,1515}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_S ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -540,9 +642,15 @@ ok
 dream_reason = """
 failed: timeout,[{code_SUITE,on_load_errors,1681},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -555,9 +663,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,no_down_message},[{code_SUITE,on_load_purge_test,1842},{code_SUITE,run_purge_test,2316},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -570,9 +684,15 @@ ok
 dream_reason = """
 failed:{{badmatch,[{trace,<pid>,call,{on_load_update_code,a,[]}},{trace,<pid>,call,{on_load_update_code,b,"M"}}]},[{code_SUITE,on_load_trace_on_load,1,[{file,"code_SUITE.erl"},{line,1800}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}] ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -585,9 +705,15 @@ ok
 dream_reason = """
 failed:{{badmatch,[<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,<path>,".",<path>]},[{code_SUITE,pa_pz_option,1,[{file,"code_SUITE.erl"},{line,8 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -600,9 +726,15 @@ ok
 dream_reason = """
 failed:{{badmatch,false},[{code_SUITE,purge_test,1,[{file,"code_SUITE.erl"},{line,525}]},{code_SUITE,run_purge_test,2,[{file,"code_SUITE.erl"},{line,2316}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,purge_test,525},{c ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -615,9 +747,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,bad_name}},[{code_SUITE,replace_path,1,[{file,"code_SUITE.erl"},{line,314}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,replace_path,314},{test_server,ts_tc,1799},{test_server,run_test_case_eva ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -630,9 +768,15 @@ ok
 dream_reason = """
 failed:{{badmatch,true},[{code_SUITE,soft_purge_test,1,[{file,"code_SUITE.erl"},{line,596}]},{code_SUITE,run_purge_test,2,[{file,"code_SUITE.erl"},{line,2316}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{code_SUITE,soft_purge_tes ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """
 
 [[suite.divergence]]
@@ -645,7 +789,13 @@ ok
 dream_reason = """
 failed:{{badmatch,"Trace msg mismatch"},[{upgrade_client,run,5,[{file,<path>},{line,68}]},{code_SUITE,<path>,9,[{file,"code_SUITE.erl"},{line,713}]},{code_SUITE,upgrade_do,3,[{file,"code_SUITE.erl"},{line,714}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_serve ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`code_SUITE` divergences fall into four clear families across its twenty-five rows:
+1. Code path and archive queries (`all_available`, `clash`, `code_archive`, `code_archive2`, `code_path_cache`, `del_path`, `mult_lib_roots`, `pa_pz_option`, `replace_path`) fail on archive loading or path order expectations.
+2. Loaded module introspection (`all_loaded`, `is_loaded`, `module_status`) differs on preloaded module accounting and loaded file paths.
+3. Subnode peer execution (`big_boot_embedded`, `ensure_loaded_many`, `ensure_loaded_many_kill`, `ext_mod_dep`, `mult_embedded_flags`) times out during peer node launch or cross-node `erpc`.
+4. Code purging, upgrade and `on_load` hooks (`on_load_deleted`, `on_load_embedded`, `on_load_errors`, `on_load_purge`, `on_load_trace_on_load`, `purge`, `soft_purge`, `upgrade`) differ on purge notifications, trace messages, or embedded on-load execution.
 
+ADDRESS. The code server and loader path resolution, preloaded module tracking, and purge/on_load lifecycle are active runtime parity obligations.
 """

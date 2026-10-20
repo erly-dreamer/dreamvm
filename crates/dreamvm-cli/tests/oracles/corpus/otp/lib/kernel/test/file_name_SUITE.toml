@@ -105,7 +105,9 @@ ok
 dream_reason = """
 failed:{undefined,[{erlang,nif_error,[undefined],[{error_info,#{module => erl_erts_errors}}]},{prim_file,internal_normalize_utf8,1,[{file,"prim_file.erl"},{line,98}]},{file_name_SUITE,<path>,1,[{file,"file_name_SUITE.erl"},{line,181}]},{file_name_SUITE,normalize,1,[{file,"file_name_SUITE.erl"},{line,182}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_name_SUITE:normalize` fails because `prim_file:internal_normalize_utf8/1` is missing or raises `nif_error(undefined)` under DREAM.
 
+ADDRESS. Missing UTF-8 pathname normalization primitive `prim_file:internal_normalize_utf8/1`.
 """

@@ -121,7 +121,9 @@ ok
 dream_reason = """
 failed:{test_case_failed,{no_report_received,[]}},[{error_logger_SUITE,via_logger_process,251},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`via_logger_process` fails with `{test_case_failed, {no_report_received, []}}` because a log report submitted through `logger` is not received by the legacy `error_logger` handler.
 
+ADDRESS. The bi-directional forwarding bridge between `logger` and the legacy `error_logger` event manager has missing event delivery.
 """

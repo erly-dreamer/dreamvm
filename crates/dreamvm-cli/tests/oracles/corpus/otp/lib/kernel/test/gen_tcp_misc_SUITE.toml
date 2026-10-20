@@ -51,9 +51,11 @@ budget_secs = 8113
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_tcp_misc_SUITE` is an incomplete partial record: the C BEAM reference run hit a timeout after recovering 93 cases, while DREAM executed five cases before early termination, leaving eighty-eight cases absent.
 
+ADDRESS. Early termination and incomplete execution in `gen_tcp_misc_SUITE` are active runtime parity gaps.
 """
 
 [[incomplete.abort]]
@@ -231,790 +233,966 @@ name = "gen_tcp_misc_SUITE.erl"
 case = "accept_closed_by_other_process"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_system_limit"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeout"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order3"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order4"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order5"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order6"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_in_order7"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "accept_timeouts_mixed"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "active_n"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "active_n_closed"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "active_once_closed"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "bidirectional_traffic"
 otp = "failed"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "busy_disconnect_active"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "busy_disconnect_passive"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "busy_send"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "close_with_pending_output"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "closed_socket"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "data_before_close"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "default_options"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "delay_send_error"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "econnreset_after_async_send_active"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "econnreset_after_async_send_active_once"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "econnreset_after_async_send_passive"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "econnreset_after_sync_send"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "end_per_suite"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "fill_sendq"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "http_bad_packet"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "iter_max_socks"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "killing_acceptor"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "killing_multi_acceptors"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "killing_multi_acceptors2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "linger_zero"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "linger_zero_sndbuf"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "multi_accept_close_listen"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "no_accept"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_12242"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_17492"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_18357"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_18707"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_18883"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_19560_inet"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_19560_inet6"
 otp = "skipped"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_20104_ipv4"
 otp = "skipped"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_20104_ipv6"
 otp = "skipped"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_20257"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_3924"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_7731"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_7816"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_8102"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "otp_9389"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "partial_recv_and_close"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "partial_recv_and_close_2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "partial_recv_and_close_3"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "passive_sockets"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "primitive_accept"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "recvtclass"
 otp = "skipped"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "recvtos"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "recvtosttl"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "recvttl"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_block_unblock"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_active"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_basic_w_autoclose"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_basic_wo_autoclose"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_check_length"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_para_w_autoclose"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_para_wo_autoclose"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "send_timeout_resume"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "several_accepts_in_one_go"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "show_econnreset_active"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "show_econnreset_active_once"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "show_econnreset_passive"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "shutdown_active"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "shutdown_passive"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "shutdown_pending"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "so_priority"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor1"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor1_demon_after"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor1_manyc"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor1_manys"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor2"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor2_manyc"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "socket_monitor2_manys"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "t_kernel_options"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "wrapping_oct"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """
 
 [[suite.divergence]]
 case = "zombie_sockets"
 otp = "ok"
 dream = "absent"
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+DREAM did not execute this case (`dream = "absent"`) because the suite run stopped after five cases during partial test execution.
 
+ADDRESS. Tracked under the suite's incomplete run abort.
 """

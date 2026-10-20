@@ -278,9 +278,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -293,9 +304,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -308,9 +330,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -349,9 +382,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -364,9 +408,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -379,9 +434,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -420,9 +486,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -435,9 +512,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -450,9 +538,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -491,9 +590,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -506,9 +616,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -521,9 +642,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_message,{tcp_closed,#Ref<>},{tcp,#Ref<>,[]}}},[{gen_tcp_echo_SUITE,echo_packet1,379},{gen_tcp_echo_SUITE,echo_packet0,326},{gen_tcp_echo_SUITE,echo_test,248},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -562,9 +694,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -577,9 +720,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -592,9 +746,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -633,9 +798,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -648,9 +824,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -663,9 +850,20 @@ ok
 dream_reason = """
 failed:{{case_clause,{error,enotconn}},[{gen_tcp_echo_SUITE,echo_packet0,5,[{file,"gen_tcp_echo_SUITE.erl"},{line,363}]},{gen_tcp_echo_SUITE,echo_test,4,[{file,"gen_tcp_echo_SUITE.erl"},{line,247}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -704,9 +902,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -719,9 +928,20 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """
 
 [[suite.divergence]]
@@ -734,7 +954,18 @@ ok
 dream_reason = """
 failed:{test_case_failed,{wrong_data,{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,"},{http_header,0,"Multi-Line","Multi-Line","Once upon a time in a land far far away,\\r\\n there lived a princess imprisoned in the highest tower\\r\\n of the most haunted castle."}}},[{lists,foreach_1,2641},{gen_tcp_echo_SUITE,echo_packet_http,310},{gen_tcp_echo_SUITE,echo_test,261} ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+An echo round trip disagrees in three ways, and the split is the finding.
+Twelve entries hit `{case_clause, {error, enotconn}}`, so the connection is
+gone when the case still expects it; eight report
+`{test_case_failed, {unexpected_message, {tcp...}}}`, so a message arrives that
+should not; and eight report `{test_case_failed, {wrong_data, ...}}`, so the
+bytes themselves come back wrong.
 
+ADDRESS, and `wrong_data` outranks the other two: a closed connection or a
+surplus message is loud, while wrong bytes on an echo are the kind of result a
+program acts on. All three run on top of ordinary `gen_tcp`, which most of the
+corpus exercises successfully, so the trigger is likely the size or timing this
+suite uses rather than the API.
 """

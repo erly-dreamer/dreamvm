@@ -314,9 +314,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{ok,<<"Hello,all good men going to search parties. ">>}},[{file_SUITE,catenated_gzips,1,[{file,"file_SUITE.erl"},{line,2945}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,catenated_gzips,2945},{test_se ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -329,9 +335,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,{parse_error,"parse error at 2:10: unexpected token: expected term,found("}}},[{file_SUITE,consult1,1,[{file,"file_SUITE.erl"},{line,1908}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,consult1, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -344,9 +356,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,badarg}},[{file_SUITE,test_directory_handle,2,[{file,"file_SUITE.erl"},{line,1673}]},{file_SUITE,file_handle_info_basic_directory,1,[{file,"file_SUITE.erl"},{line,1653}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,12 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -359,9 +377,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,badarg}},[{file_SUITE,file_handle_info_basic_file,1,[{file,"file_SUITE.erl"},{line,1625}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,file_handle_info_basic_file,1625},{test_server,ts_tc,1799}, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -374,9 +398,15 @@ ok
 dream_reason = """
 failed:{m_out_of_n_failed,{1,left_to_do}},[{test_server,m_out_of_n,2547},{file_SUITE,file_handle_info_times,1697},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -389,9 +419,15 @@ ok
 dream_reason = """
 failed:{{exception,{badmatch,2147479552},[{file_SUITE,do_large_file,1,[{file,"file_SUITE.erl"},{line,4151}]},{erlang,apply,2,[]}]},[{erpc,call,5,[{file,"erpc.erl"},{line,1380}]},{file_SUITE,do_run_large_file_test,3,[{file,"file_SUITE.erl"},{line,4898}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_serv ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -404,9 +440,15 @@ ok
 dream_reason = """
 failed:{{badmatch,ok},[{file_SUITE,otp_10852_1,1,[{file,"file_SUITE.erl"},{line,4048}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,otp_10852_1,4048},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -419,9 +461,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,{parse_error,"parse error at 6:3: unexpected token: expected term,found RBrace"}}},[{file_SUITE,otp_5814,1,[{file,"file_SUITE.erl"},{line,4011}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,otp_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """
 
 [[suite.divergence]]
@@ -434,7 +482,13 @@ ok
 dream_reason = """
 failed:{{badmatch,{ok,"qwertyuio"}},[{file_SUITE,read_ahead,1,[{file,"file_SUITE.erl"},{line,3527}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{file_SUITE,read_ahead,3527},{test_server,ts_tc,1799},{test_server,run_test_case_eval1 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`file_SUITE` divergences span nine cases across distinct filesystem and I/O features:
+1. `file:consult` parsing (`consult1`, `otp_5814`): the scanner/parser fails on Erlang terms containing opening parentheses or closing braces in specific syntactic positions.
+2. File handle queries (`file_handle_info_basic_directory`, `file_handle_info_basic_file`, `file_handle_info_times`): `file:file_handle_info/1,2` returns `{error, badarg}` on valid file handles or fails timestamp reconciliation.
+3. Compressed and buffered streams (`catenated_gzips`, `read_ahead`): multi-member gzip stream decompression truncates or read-ahead buffer position differs.
+4. Large file operations and edge cases (`large_file`, `otp_10852`): 32-bit boundary position matching (>2 GB) and raw error status differ from C BEAM.
 
+ADDRESS. File driver handle queries, term consulting, large-file offsets, and compressed stream handling are active parity gaps in `prim_file` and `file`.
 """

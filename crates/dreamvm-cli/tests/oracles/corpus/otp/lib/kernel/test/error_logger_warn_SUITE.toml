@@ -137,9 +137,11 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,basic,0,[{file,"e
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,basic,0,[{file,"error_logger_warn_SUITE.erl"},{line,179}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{erro ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -152,9 +154,11 @@ failed:{badarg,[{erlang,binary_to_list,[enoent],[{error_info,#{module => erl_ert
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,file_utc,0,[{file,"error_logger_warn_SUITE.erl"},{line,517}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{e ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -167,9 +171,11 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,rb_basic,0,[{file
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,rb_basic,0,[{file,"error_logger_warn_SUITE.erl"},{line,354}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{e ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -182,9 +188,11 @@ failed:{{badmatch,{error,enoent}},[{error_logger_warn_SUITE,rb_trunc,0,[{file,"e
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,rb_trunc,0,[{file,"error_logger_warn_SUITE.erl"},{line,445}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{e ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -197,9 +205,11 @@ failed:{noproc,{gen_server,call,[rb_server,{list,all},infinity]}},[{gen_server,c
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,rb_utc,0,[{file,"error_logger_warn_SUITE.erl"},{line,478}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,563},{err ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -212,9 +222,11 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,rb_warnings_error
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,rb_warnings_errors,0,[{file,"error_logger_warn_SUITE.erl"},{line,414}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_excepti ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -227,9 +239,11 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,rb_warnings_info,
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,rb_warnings_info,0,[{file,"error_logger_warn_SUITE.erl"},{line,384}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -242,9 +256,11 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,warnings_errors,0
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,warnings_errors,0,[{file,"error_logger_warn_SUITE.erl"},{line,217}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """
 
 [[suite.divergence]]
@@ -257,7 +273,9 @@ failed:{{badmatch,{badrpc,nodedown}},[{error_logger_warn_SUITE,warnings_info,0,[
 dream_reason = """
 failed:{badarg,[{rpc,rpcify_exception,2,[{file,"rpc.erl"},{line,563}]},{error_logger_warn_SUITE,warnings_info,0,[{file,"error_logger_warn_SUITE.erl"},{line,203}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{rpc,rpcify_exception,56 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All nine divergent cases fail symmetrically across both engines around slave node RPCs. OTP fails with `{badmatch, {badrpc, nodedown}}` or file access errors because the slave node is down, whereas DREAM fails with `{badarg, [{rpc, rpcify_exception, 2, ...}]}` when handling the RPC disconnect exception.
 
+ADDRESS. The crash in `rpc:rpcify_exception` when translating an RPC failure and the underlying slave node lifecycle under `test_server:start_node` are active parity gaps.
 """

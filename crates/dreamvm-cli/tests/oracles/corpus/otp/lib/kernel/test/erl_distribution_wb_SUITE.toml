@@ -109,9 +109,11 @@ ok
 dream_reason = """
 failed:{{badmatch,noport},[{erl_distribution_wb_SUITE,dflag_mandatory_25,1,[{file,"erl_distribution_wb_SUITE.erl"},{line,460}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_wb_SUITE,dflag_mandatory_25,460},{test_se ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All three cases (`dflag_mandatory_25`, `missing_compulsory_dflags`, `whitebox`) fail with `{badmatch, noport}` when the whitebox test helper attempts to interact with the distribution controller port driver.
 
+ADDRESS. DREAM implements distribution natively rather than through C BEAM port drivers, but whitebox distribution control and dflag negotiation interfaces differ from C BEAM expectations.
 """
 
 [[suite.divergence]]
@@ -124,9 +126,11 @@ ok
 dream_reason = """
 failed:{{badmatch,noport},[{erl_distribution_wb_SUITE,missing_compulsory_dflags,1,[{file,"erl_distribution_wb_SUITE.erl"},{line,416}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{erl_distribution_wb_SUITE,missing_compulsory_dflags ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All three cases (`dflag_mandatory_25`, `missing_compulsory_dflags`, `whitebox`) fail with `{badmatch, noport}` when the whitebox test helper attempts to interact with the distribution controller port driver.
 
+ADDRESS. DREAM implements distribution natively rather than through C BEAM port drivers, but whitebox distribution control and dflag negotiation interfaces differ from C BEAM expectations.
 """
 
 [[suite.divergence]]
@@ -139,7 +143,9 @@ ok
 dream_reason = """
 failed:{{badmatch,noport},[{erl_distribution_wb_SUITE,pending_up_md5,4,[{file,"erl_distribution_wb_SUITE.erl"},{line,237}]},{erl_distribution_wb_SUITE,<path>,4,[{file,"erl_distribution_wb_SUITE.erl"},{line,162}]},{erl_distribution_wb_SUITE,whitebox,1,[{file,"erl_distribution_wb_SUITE.erl"},{line,166}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6, ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+All three cases (`dflag_mandatory_25`, `missing_compulsory_dflags`, `whitebox`) fail with `{badmatch, noport}` when the whitebox test helper attempts to interact with the distribution controller port driver.
 
+ADDRESS. DREAM implements distribution natively rather than through C BEAM port drivers, but whitebox distribution control and dflag negotiation interfaces differ from C BEAM expectations.
 """

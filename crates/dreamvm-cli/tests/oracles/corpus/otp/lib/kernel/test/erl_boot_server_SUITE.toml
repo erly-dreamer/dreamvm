@@ -119,7 +119,9 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,eafnosupport}},[{erl_boot_server_SUITE,open_udp,1,[{file,"erl_boot_server_SUITE.erl"},{line,404}]},{erl_boot_server_SUITE,responses,1,[{file,"erl_boot_server_SUITE.erl"},{line,312}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.er ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_boot_server:responses` opens a UDP socket for boot server network requests, but fails under DREAM with `{badmatch, {error, eafnosupport}}` during `open_udp`.
 
+ADDRESS. UDP address-family or broadcast/multicast socket options in `gen_udp` / `prim_inet` differ from C BEAM.
 """

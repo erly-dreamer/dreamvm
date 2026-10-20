@@ -277,9 +277,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{reply_mismatch,3,correct,[truncated,emsgsize,timeout],9472,{ok,[{sndbuf,19456},{recbuf,18432}]}}},[{gen_udp_SUITE,buffer_size_client,670},{gen_udp_SUITE,do_buffer_size,606},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -292,9 +298,15 @@ skipped: "Got link local IPv6 address: fe80::2065:2aff:fe06:fb78"
 dream_reason = """
 skipped: "Can not look up IPv6 address: nxdomain"
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -307,9 +319,15 @@ ok
 dream_reason = """
 failed:{{badmatch,{error,einval}},[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2134}]},{gen_udp_SUITE,do_local_abstract,1,[{file,"gen_udp_SUITE.erl"},{line,2119}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_s ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -322,9 +340,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -337,9 +361,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,do_local_basic,2,[{file,"gen_udp_SUITE.erl"},{line,1991}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_ev ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -352,9 +382,15 @@ ok
 dream_reason = """
 failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen,1,[{file,"gen_udp_SUITE.erl"},{line,2040}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,r ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -367,9 +403,15 @@ ok
 dream_reason = """
 failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_local_fdopen_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2085}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_ ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -382,9 +424,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,local_handshake,4,[{file,"gen_udp_SUITE.erl"},{line,2137}]},{gen_udp_SUITE,local_unbound,1,[{file,"gen_udp_SUITE.erl"},{line,2010}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,local_ha ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -397,9 +445,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_buffer_size,1048576}},[{gen_udp_SUITE,do_max_buffer_size,854},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -412,9 +466,15 @@ ok
 dream_reason = """
 failed:{function_clause,[{gen_udp_socket,getopts,[#Ref<>,[fd]],[{file,"gen_udp_socket.erl"},{line,644}]},{gen_udp_SUITE,do_open_fd,1,[{file,"gen_udp_SUITE.erl"},{line,1253}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_te ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -427,9 +487,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{invalid_closed_info,#{states =>[closed]}}},[{gen_udp_SUITE,do_otp_17492,3024},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -442,9 +508,15 @@ ok
 dream_reason = """
 failed: testcase_aborted_or_killed,unknown_location
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -457,9 +529,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{extern_reconnect,einval}},[{gen_udp_SUITE,do_reconnect,2325},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -472,9 +550,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -487,9 +571,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -502,9 +592,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -517,9 +613,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1873}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_opts,1873},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,130 ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -532,9 +634,15 @@ ok
 dream_reason = """
 failed:{test_case_failed,{unexpected_opts,{[{recvtclass,true},{tclass,0}],[{recvtclass,true},{tclass,224}]}}},[{gen_udp_SUITE,test_recv_opts,1765},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -547,9 +655,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -562,9 +676,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -577,9 +697,15 @@ ok
 dream_reason = """
 failed:{badarg,[{gen_udp_SUITE,test_recv_opts,6,[{file,"gen_udp_SUITE.erl"},{line,1817}]},{kernel_test_lib,tc_try,5,[{file,"kernel_test_lib.erl"},{line,2491}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{gen_udp_SUITE,test_recv_op ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -592,9 +718,15 @@ ok
 dream_reason = """
 failed:{unexpected_success,[{buffer,12345},{recbuf,54321}],[{buffer,9216},{recbuf,212992}]},[{gen_udp_SUITE,do_kernel_options,3495},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -607,9 +739,15 @@ ok
 dream_reason = """
 failed:{notification_timeout,{open,2}},[{gen_udp_SUITE,do_t_module_await_notification,3867},{gen_udp_SUITE,do_t_module_open2,3843},{gen_udp_SUITE,do_t_module_open,3807},{gen_udp_SUITE,do_t_module_open,3783},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """
 
 [[suite.divergence]]
@@ -622,7 +760,13 @@ ok
 dream_reason = """
 failed:{unexpected_server_failure,{open_failure,{error,badarg,[{gen_udp_SUITE,'-do_simple_sockaddr_send_recv/2-fun-0-',2,[{file,"gen_udp_SUITE.erl"},{line,3160}]}]}}},[{gen_udp_SUITE,do_simple_sockaddr_send_recv,3291},{kernel_test_lib,tc_try,2491},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`gen_udp_SUITE` divergences fall into four families across its twenty-four rows:
+1. Unix-domain and adopted-fd sockets (`local_abstract`, `local_basic*`, `local_fdopen*`, `local_unbound`, `open_fd`): fails with `einval` on abstract addresses, `badarg` on local handshake, or `function_clause` in `gen_udp_socket:getopts`.
+2. IP options and packet metadata (`recvtclass`, `recvtos`, `recvtosttl`, `recvttl`, `sendtclass`, `sendtos`, `sendtosttl`, `sendttl`): `test_recv_opts` raises `badarg` on TOS/TTL option configurations, or returns mismatched option sets.
+3. Buffer and socket option limits (`buffer_size`, `max_buffer_size`, `t_kernel_options`): buffer size reporting and truncated reply detection differ from OS socket defaults.
+4. Lifecycle, reconnect and address resolution (`implicit_inet6`, `otp_17492`, `read_packets`, `reconnect`, `t_module_open`, `t_simple_local_sockaddr_in_send_recv`): reconnect returns `einval`, closed socket state mapping differs, or sockaddr_in server open fails with `badarg`.
 
+ADDRESS. UDP socket option handling, Unix-domain datagrams, and TOS/TTL ancillary message options are active gaps in `gen_udp` and `prim_inet`.
 """

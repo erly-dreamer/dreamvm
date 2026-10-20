@@ -51,9 +51,11 @@ budget_secs = 8112
 # DREAM cannot finish is data about the suite, so it is recorded with a
 # classification rather than left out of the corpus.
 [incomplete]
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`global_SUITE` timed out after reaching 15 of 44 cases because subnodes failed to start when the suite invoked `erl` with the unsupported `+SDio` flag (`error: dream: erl: flag '+SDio' not yet supported`), causing the suite to stall waiting for cluster node discovery.
 
+ADDRESS. Unsupported CLI flags passed by OTP test suites during subnode startup and global partition controller timeouts are active parity gaps.
 """
 
 [[incomplete.abort]]
@@ -261,9 +263,11 @@ failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,advanced_partition,1449},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -276,9 +280,11 @@ failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_name_partition,1346},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -291,9 +297,11 @@ failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{g
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,basic_partition,1280},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -1106,9 +1114,11 @@ failed: timeout,[{test_server,start_node,2635},{global_SUITE,start_node,3943},{g
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,name_die,1219},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -1571,9 +1581,11 @@ failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_line,1911},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -1736,9 +1748,11 @@ failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,simple_ring,1771},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]
@@ -1751,9 +1765,11 @@ failed:{{badmatch,{error,timeout}},[{global_SUITE,start_partition_controller,1,[
 dream_reason = """
 failed: timeout,[{global_SUITE,collect_nodes,4237},{global_SUITE,start_nodes,4176},{global_SUITE,stress_partition,1562},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+The partition test times out on both engines during node setup / partition controller start. Under DREAM, starting subnodes fails because child node startup passes unsupported CLI flags (`+SDio`), stalling node connection and cluster partition convergence.
 
+ADDRESS. Subnode startup compatibility under `test_server:start_node` and global network partition recovery.
 """
 
 [[suite.divergence]]

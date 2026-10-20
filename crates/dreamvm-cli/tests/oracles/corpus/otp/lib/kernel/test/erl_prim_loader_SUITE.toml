@@ -303,9 +303,19 @@ ok
 dream_reason = """
 failed:{{badmatch,{badrpc,nodedown}},[{erl_prim_loader_SUITE,<path>,1,[{file,"erl_prim_loader_SUITE.erl"},{line,312}]},{erl_prim_loader_SUITE,multiple_slaves,1,[{file,"erl_prim_loader_SUITE.erl"},{line,314}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.e ...
 """
-classification = "UNCLASSIFIED"
+classification = "ADDRESS"
 note = """
+`erl_prim_loader` disagrees in four unrelated ways across its ten rows.
+`file_requests` and `virtual_dir_in_archive` match `error`; `get_modules` and
+`set_path` raise `badarg` in `erlang`; `local_archive` and `remote_archive` get
+`{error, {'EXIT', {badarg, ...}}}` from a `erlang:concat`-shaped call;
+`get_file` fails its own `get_valid_file` check. `inet_coming_up` and
+`multiple_slaves` are different again: `{badmatch, {badrpc, nodedown}}`, the
+node-start shape recorded across this batch.
 
+ADDRESS. The archive rows are the ones with a user-visible consequence:
+`erl_prim_loader` is how a boot script reads code out of an archive, so a
+`badarg` there is a packaging path rather than a test detail.
 """
 
 [[suite.divergence]]
