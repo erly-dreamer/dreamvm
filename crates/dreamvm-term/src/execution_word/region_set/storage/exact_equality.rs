@@ -591,11 +591,15 @@ fn exact_equal<'a>(
     left: &'a ExactSource<'a>,
     right: &'a ExactSource<'a>,
 ) -> Result<bool, PersistentMapRejection> {
+    #[cfg(feature = "test-observability")]
+    crate::storage_access_observation::note_exact_comparison();
     let mut stack: Vec<EqualityFrame<'a>> = Vec::new();
     let mut next = Some((ExactNode::Root, ExactNode::Root));
     let mut equal = true;
     loop {
         if let Some((left_node, right_node)) = next.take() {
+            #[cfg(feature = "test-observability")]
+            crate::storage_access_observation::note_exact_pair();
             equal = match (left.value(left_node)?, right.value(right_node)?) {
                 (SemanticValue::Scalar(a), SemanticValue::Scalar(b)) => {
                     scalar_equal_with(&a, &b, SemanticEquality::Exact)

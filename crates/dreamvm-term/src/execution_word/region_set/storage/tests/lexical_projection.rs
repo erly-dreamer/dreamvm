@@ -730,7 +730,11 @@ fn live_semantic_operation_preserves_binary_dag_and_cycle_laws() {
                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
             );
             assert_eq!(
-                cycle.exact_equal(&cycle),
+                cycle.semantic_equal_with_limit(
+                    &cycle,
+                    SemanticEquality::Exact,
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                ),
                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
             );
         })

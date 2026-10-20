@@ -370,6 +370,8 @@ where
                     None => {
                         scratch.reserve_seen(1)?;
                         scratch.seen.insert(pair, EqualityVisit::Visiting);
+                        #[cfg(feature = "test-observability")]
+                        crate::storage_access_observation::note_semantic_seen_insertion();
                     }
                 }
                 let arity = left_header.value_count();

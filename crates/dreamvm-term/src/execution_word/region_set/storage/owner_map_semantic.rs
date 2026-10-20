@@ -4588,6 +4588,8 @@ impl RegionSetOwner {
             }
         };
         *placeholder = word;
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_semantic_child_root_admission();
         Ok(())
     }
 

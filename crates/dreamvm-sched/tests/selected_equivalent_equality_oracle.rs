@@ -707,53 +707,105 @@ fn compare_cases_match_pinned_otp() {
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn selected_exact_guard_completes_without_yielding_or_traversal_charge() {
-    const WIDTH: usize = 8_192;
-    let module = lower_fixture(SITE_FIXTURE);
-    assert!(
-        function_body(&module, "exact_guard", 2)
-            .iter()
-            .any(|instruction| { matches!(instruction, Instruction::IsEqExact { .. }) })
-    );
-    let mut scheduler =
-        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
-    let owner = scheduler
-        .activate_portable_module(Arc::new(module))
-        .unwrap();
-    let function = scheduler.atom_table().intern("exact_guard").unwrap();
-    let operand = EtfTerm::Tuple(vec![EtfTerm::Integer(1); WIDTH]);
-    let prepared = scheduler
-        .prepare_selected_direct_entry(function, &[operand.clone(), operand])
-        .expect("prepare two independent compound operands");
-    let entry =
-        scheduler.spawn_activated_module(Arc::clone(&owner), prepared, SpawnOpts::default());
-    let mut reductions = 0;
-    let mut yielded = 0;
-    let mut observed = None;
-    for _ in 0..DRIVE_BUDGET {
-        reductions = scheduler
-            .test_with_resident(&entry, |process| process.reductions)
-            .unwrap_or(reductions);
-        match scheduler.run_one() {
-            RunResult::Yielded(pid) if pid == entry => yielded += 1,
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                observed = Some(decode_bool(value));
-                break;
+fn selected_exact_sites_use_no_rooted_engine_or_traversal_reductions() {
+    fn measure(
+        scheduler: &mut Scheduler,
+        owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        function: &str,
+        width: usize,
+        expected: bool,
+    ) -> (
+        u64,
+        usize,
+        dreamvm_term::storage_access_observation::StorageAccessCounts,
+    ) {
+        let function_atom = scheduler.atom_table().intern(function).unwrap();
+        let operand = EtfTerm::Tuple(vec![EtfTerm::Integer(1); width]);
+        let prepared = scheduler
+            .prepare_selected_direct_entry(function_atom, &[operand.clone(), operand])
+            .unwrap();
+        let entry =
+            scheduler.spawn_activated_module(Arc::clone(owner), prepared, SpawnOpts::default());
+        // Admission, import and spawning precede the measured runtime work.
+        let metrics = scheduler.vm_registries().runtime_metrics.clone();
+        let reductions_before = metrics.reductions_total();
+        let before = dreamvm_term::storage_access_observation::snapshot();
+        let mut yielded = 0;
+        let mut observed = None;
+        for _ in 0..DRIVE_BUDGET {
+            match scheduler.run_one() {
+                RunResult::Yielded(pid) if pid == entry => yielded += 1,
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                    observed = Some(decode_bool(value));
+                    break;
+                }
+                RunResult::Exception(pid, error) if pid == entry => {
+                    panic!("{function} raised: {error:?}")
+                }
+                _ => {}
             }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("selected exact guard raised: {error:?}")
-            }
-            _ => {}
         }
+        assert_eq!(observed, Some(expected), "{function} at width {width}");
+        let mut counts = dreamvm_term::storage_access_observation::snapshot();
+        counts.exact_comparisons -= before.exact_comparisons;
+        counts.exact_pairs -= before.exact_pairs;
+        counts.semantic_child_root_admissions -= before.semantic_child_root_admissions;
+        counts.semantic_seen_insertions -= before.semantic_seen_insertions;
+        (
+            metrics.reductions_total() - reductions_before,
+            yielded,
+            counts,
+        )
     }
-    assert_eq!(observed, Some(true));
-    assert_eq!(
-        yielded, 0,
-        "exact guards complete inside their immutable loan"
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+    let owner = scheduler
+        .activate_portable_module(Arc::new(lower_fixture(SITE_FIXTURE)))
+        .unwrap();
+    for (function, expected) in [
+        ("bif_exact_eq", true),
+        ("gc_bif_exact_eq", true),
+        ("call_ext_exact_eq", true),
+        ("bif_exact_ne", false),
+        ("gc_bif_exact_ne", false),
+        ("call_ext_exact_ne", false),
+        ("exact_guard", true),
+        ("exact_ne_guard", false),
+    ] {
+        let (tiny_reductions, _, _) = measure(&mut scheduler, &owner, function, 1, expected);
+        let (large_reductions, yielded, counts) =
+            measure(&mut scheduler, &owner, function, 8_192, expected);
+        assert_eq!(
+            large_reductions, tiny_reductions,
+            "{function}: completed traversal adds no reductions"
+        );
+        assert_eq!(yielded, 0, "{function}: no comparison suspension");
+        assert!(
+            counts.exact_comparisons > 0,
+            "{function}: selected exact kernel runs"
+        );
+        assert!(
+            counts.exact_pairs > 4_096,
+            "{function}: useful work crosses the former bound"
+        );
+        assert_eq!(
+            counts.semantic_child_root_admissions, 0,
+            "{function}: no child root admission"
+        );
+        assert_eq!(
+            counts.semantic_seen_insertions, 0,
+            "{function}: no legacy pair memoization"
+        );
+    }
+    // A real equivalent comparison proves the legacy hooks observe work.
+    let (_, _, control) = measure(&mut scheduler, &owner, "bif_eq", 8_192, true);
+    assert_eq!(control.exact_comparisons, 0);
+    assert!(
+        control.semantic_child_root_admissions > 0,
+        "equivalent equality admits children"
     );
     assert!(
-        reductions < WIDTH as u64,
-        "exact guards charge no per-pair work: {reductions}"
+        control.semantic_seen_insertions > 0,
+        "equivalent equality inserts pair visits"
     );
     for (left, right, expected) in [
         (EtfTerm::Nil, EtfTerm::Nil, true),

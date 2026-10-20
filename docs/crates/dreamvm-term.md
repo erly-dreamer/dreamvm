@@ -43,8 +43,8 @@ Equivalent equality carries its relation with each graph task and memo pair.
 Map keys compare exactly through all descendants; map values inherit the
 outer relation. An equivalent completion cannot certify a later exact key.
 This follows OTP's `erts_cmp_compound` map-key exact mode and value-mode
-restoration in `erts/emulator/beam/utils.c`. The lexical root equality reader
-still traverses same-owner compound descendants and rejects cycles.
+restoration in `erts/emulator/beam/utils.c`. The budgeted diagnostic equality
+reader still traverses same-owner compound descendants and rejects cycles.
 Integer/float equality uses
 the canonical significand/exponent comparison rather than a rounded cast.
 Scalar-headed cons tails retain constant scratch with independent doubling
@@ -1019,6 +1019,13 @@ loses nested Fragment-map qualification.
   enclosing publication plan, whose canonical pair schedule certifies order.
   No child root or Store edge is cloned. Scalar identities still use the
   existing canonical semantic projection, including its atom metadata.
+  Selected exact equality relies on admission acyclicity, as OTP's `eq()`
+  does. Safe builders accept only prior opaque handles, segment append writes
+  qualified existing children, record updates copy, and Fragment sealing
+  rejects a gray-node revisit. These ADR 0041 source and publication rules
+  prevent cycles in admitted terms. Test-only published-word mutation does
+  not extend that contract; diagnostic hash and budgeted equality retain
+  explicit cycle-rejection coverage.
 - `RegionSetTermRef::exact_map_query_bounded` decides one map query under the
   same read loan: `Present` with the owner-qualified resident value word (or
   no word when the value lives in an immutable Store base and would need
@@ -1383,8 +1390,9 @@ may skip recursive comparison of an identical rooted resident object. Both
 qualified sources must name the same owner, and their current root roles must
 resolve to the same live word; role numbers alone do not prove identity. The
 visit charges its ordinary transition under the valid runtime-root contract.
-This shortcut belongs to that resumable consumer. The lexical root equality
-reader and shared diagnostic kernel still traverse compounds to reject cycles.
+This shortcut belongs to that resumable consumer. The budgeted lexical
+equality reader and shared diagnostic kernel still traverse compounds to
+reject cycles.
 
 A fitting HAMT point append may carry the process holder's exact physical
 binary-vheap baseline when new origin children alias already qualified

@@ -2201,6 +2201,8 @@ fn install_no_growth_lexical_pair_object(
                 (left, right, relation),
                 PreparedLexicalSemanticPairVisit::Active,
             );
+            #[cfg(feature = "test-observability")]
+            crate::storage_access_observation::note_semantic_seen_insertion();
             workspace.pair_tasks.pop();
             workspace
                 .pair_tasks
