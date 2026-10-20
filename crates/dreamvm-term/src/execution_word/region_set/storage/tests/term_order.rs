@@ -254,6 +254,37 @@ fn borrowed_order_reuses_record_definition_order_and_fun_environment_mode() {
             assert_eq!(left.arithmetic_cmp(&right), Ok(Greater));
         },
     );
+    // RECORD_EXT permits duplicate field names. Their admitted definition
+    // grouping still controls order, rather than a fresh lexical regrouping.
+    with_pair(
+        |builder| {
+            let module = builder.atom(Atom::known("order_record_module"))?;
+            let name = builder.atom(Atom::known("order_record"))?;
+            let a = builder.atom(Atom::known("a"))?;
+            let z = builder.atom(Atom::known("z"))?;
+            let one = builder.small(1)?;
+            let two = builder.small(2)?;
+            let high = builder.small(99)?;
+            let low = builder.small(-99)?;
+            let left = builder.native_record(
+                module,
+                name,
+                false,
+                &[(z, one), (a, high), (z, one), (a, high)],
+            )?;
+            let right = builder.native_record(
+                module,
+                name,
+                false,
+                &[(z, two), (a, low), (z, two), (a, low)],
+            )?;
+            builder.tuple(&[left, right])
+        },
+        |left, right| {
+            assert_eq!(left.total_cmp(&right), Ok(Less));
+            assert_eq!(left.arithmetic_cmp(&right), Ok(Less));
+        },
+    );
     with_pair_in(
         &domain,
         |builder| {

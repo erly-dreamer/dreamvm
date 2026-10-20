@@ -992,7 +992,17 @@ fn selected_relation_sites_use_no_rooted_engine_or_traversal_reductions() {
 }
 
 fn order_pairs() -> Vec<(EtfTerm, EtfTerm, i32, i32)> {
-    let int = EtfTerm::Integer;
+    let int = |value: i64| match i32::try_from(value) {
+        Ok(value) => EtfTerm::Integer(value),
+        Err(_) => EtfTerm::BigInt(erly_etf::BigInt {
+            sign: if value < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: value.unsigned_abs().to_le_bytes().to_vec(),
+        }),
+    };
     let tuple = |value| EtfTerm::Tuple(vec![value]);
     let map = |key, value| EtfTerm::Map(vec![(key, value)]);
     let many = |last_key, first_value| {

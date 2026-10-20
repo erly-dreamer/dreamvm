@@ -1028,6 +1028,7 @@ impl<'view> TermRef<'view> {
     /// Compare values with BEAM arithmetic numeric ties.
     ///
     /// # Errors
+    ///
     /// Returns a projection rejection for malformed storage or stack refusal.
     pub fn arithmetic_cmp(self, other: Self) -> Result<Ordering, RegionSetTermProjectionRejection> {
         self.joined.arithmetic_cmp(other.joined)

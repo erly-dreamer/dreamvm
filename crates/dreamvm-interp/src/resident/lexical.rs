@@ -1914,19 +1914,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    fn selected_semantic_pair(
-        &mut self,
-        left: &Operand,
-        right: &Operand,
-        ip: usize,
-        fcalls: &mut i32,
-        purpose: PreparedLexicalSemanticPurpose,
-    ) -> Result<PreparedLexicalSemanticResult, InterpError> {
-        self.selected_semantic_pair_with_resident_operands(
-            left, None, right, None, ip, fcalls, purpose,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn selected_semantic_pair_with_resident_operands(
         &mut self,
