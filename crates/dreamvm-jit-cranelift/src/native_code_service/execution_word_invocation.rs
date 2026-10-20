@@ -966,82 +966,80 @@ impl SelectedNativeContinuation for Continuation {
                         .source_identity,
                 );
             }
-            if matches!(result, Ok(Ok(NativeExit::External))) && self.external.is_some() {
-                if let Some((request, mut permit)) =
+            if matches!(result, Ok(Ok(NativeExit::External)))
+                && self.external.is_some()
+                && let Some((request, mut permit)) =
                     scope.prepare_ready_native_external_call(&self.request, retirement_pending)
-                {
-                    if let Some(service) = self.service.upgrade() {
-                        let binding = scope.with_native_binding(|server, _| {
+                && let Some(service) = self.service.upgrade()
+            {
+                let binding = scope.with_native_binding(|server, _| {
                         service.bind_callable_product_head(server, request.callable(),
                             Some((request.entry_ip(), request.arity())),
                             Some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20))
                             .ok()
                     }).flatten();
-                        drop(service);
-                        if let Some(binding) = binding {
-                            // This real candidate is prepared before the original
-                            // call effect. If anything later refuses, its Box owns
-                            // the sole post-lease retirement seat and we stop.
-                            let scratch = Scratch::new(&binding);
-                            let mut candidate = Box::new(Continuation {
-                                service: self.service.clone(),
-                                request,
-                                binding,
-                                #[cfg(test)]
-                                deep_entered: false,
-                                scratch,
-                                external: None,
-                                scalar_calls: None,
-                            });
-                            let prepared = candidate.scratch.as_ref().and_then(|scratch| {
-                                let packet = candidate
-                                    .binding
-                                    .binding
-                                    .artifact
-                                    .as_ref()?
-                                    .integer_packet()?;
-                                scope
-                                    .admit_ready_native_external_call(
-                                        &mut permit,
-                                        scratch.capacity,
-                                        packet.has_external_calls(),
-                                    )
-                                    .ok()
-                            });
-                            if let Some(external) = prepared {
-                                candidate.external = external;
-                                candidate.scalar_calls =
-                                    prepare_scalar_calls_in_scope(&mut scope, &candidate.binding);
-                                #[cfg(test)]
-                                if deep_external_observation::record_ready_candidate(
-                                    &self.request,
-                                    &candidate.request,
-                                ) {
-                                    scope.test_advance_native_code_epoch();
-                                }
-                                if scope.commit_ready_native_external_call(
-                                    &self.request,
-                                    &candidate.request,
-                                    permit,
-                                ) {
-                                    #[cfg(test)]
-                                    deep_external_observation::record_ready_transfer(&self.request);
-                                    let prepared =
-                                        self.external.take().expect("ready caller attachment");
-                                    scope.park_ready_native_caller(prepared.park(self));
-                                    // No retirement seat is occupied on this sole
-                                    // continuation edge. Reopen a fresh loan only
-                                    // after the old machine loan has ended.
-                                    self = candidate;
-                                    continue;
-                                }
-                            }
+                drop(service);
+                if let Some(binding) = binding {
+                    // This real candidate is prepared before the original
+                    // call effect. If anything later refuses, its Box owns
+                    // the sole post-lease retirement seat and we stop.
+                    let scratch = Scratch::new(&binding);
+                    let mut candidate = Box::new(Continuation {
+                        service: self.service.clone(),
+                        request,
+                        binding,
+                        #[cfg(test)]
+                        deep_entered: false,
+                        scratch,
+                        external: None,
+                        scalar_calls: None,
+                    });
+                    let prepared = candidate.scratch.as_ref().and_then(|scratch| {
+                        let packet = candidate
+                            .binding
+                            .binding
+                            .artifact
+                            .as_ref()?
+                            .integer_packet()?;
+                        scope
+                            .admit_ready_native_external_call(
+                                &mut permit,
+                                scratch.capacity,
+                                packet.has_external_calls(),
+                            )
+                            .ok()
+                    });
+                    if let Some(external) = prepared {
+                        candidate.external = external;
+                        candidate.scalar_calls =
+                            prepare_scalar_calls_in_scope(&mut scope, &candidate.binding);
+                        #[cfg(test)]
+                        if deep_external_observation::record_ready_candidate(
+                            &self.request,
+                            &candidate.request,
+                        ) {
+                            scope.test_advance_native_code_epoch();
+                        }
+                        if scope.commit_ready_native_external_call(
+                            &self.request,
+                            &candidate.request,
+                            permit,
+                        ) {
                             #[cfg(test)]
-                            deep_external_observation::record_ready_refusal(&self.request);
-                            let outcome = finish_invocation(self, result);
-                            return SelectedNativeScopedRunResult::new(outcome, Some(candidate));
+                            deep_external_observation::record_ready_transfer(&self.request);
+                            let prepared = self.external.take().expect("ready caller attachment");
+                            scope.park_ready_native_caller(prepared.park(self));
+                            // No retirement seat is occupied on this sole
+                            // continuation edge. Reopen a fresh loan only
+                            // after the old machine loan has ended.
+                            self = candidate;
+                            continue;
                         }
                     }
+                    #[cfg(test)]
+                    deep_external_observation::record_ready_refusal(&self.request);
+                    let outcome = finish_invocation(self, result);
+                    return SelectedNativeScopedRunResult::new(outcome, Some(candidate));
                 }
             }
             return if matches!(result, Ok(Ok(NativeExit::Yield | NativeExit::External))) {
