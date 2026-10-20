@@ -1604,6 +1604,8 @@ mod tests {
                     .map(|index| (index as u8).wrapping_mul(29).wrapping_add(7))
                     .collect::<Vec<_>>();
                 let prefix_bits = (byte_count as u64) * 8 + 1;
+                let tail_bits = (byte_count as u64) * 8;
+                let total_bits = prefix_bits + tail_bits;
                 let tail = vec![0x93; byte_count];
                 let capacity = if workload == "growth" {
                     byte_count + 1
@@ -1626,49 +1628,34 @@ mod tests {
                 let started = Instant::now();
                 for (owner, _) in &mut cases {
                     let replacement = owner
-                        .prepare_active_writable_growth(&tail, (byte_count as u64) * 8)
+                        .prepare_active_writable_growth(&tail, tail_bits)
                         .unwrap()
                         .expect("growth and shared ownership both require a replacement");
                     assert_eq!(
-                        owner.append_active_writable(
-                            &tail,
-                            (byte_count as u64) * 8,
-                            Some(replacement)
-                        ),
+                        owner.append_active_writable(&tail, tail_bits, Some(replacement)),
                         Ok(prefix_bits)
                     );
                     std::hint::black_box(owner);
                 }
                 let elapsed = started.elapsed();
 
-                let mut expected_prefix = vec![0; capacity];
+                let expected_prefix_bytes =
+                    usize::try_from(prefix_bits.div_ceil(8)).expect("prefix fits usize");
+                let expected_bytes =
+                    usize::try_from(total_bits.div_ceil(8)).expect("append result fits usize");
+                let mut expected_prefix = vec![0; expected_prefix_bytes];
                 copy_bits_reference(&mut expected_prefix, 0, &prefix, 0, prefix_bits);
-                let mut expected = vec![0; capacity];
+                let mut expected = vec![0; expected_bytes];
                 copy_bits_reference(&mut expected, 0, &prefix, 0, prefix_bits);
-                copy_bits_reference(
-                    &mut expected,
-                    prefix_bits,
-                    &tail,
-                    0,
-                    (byte_count as u64) * 8,
-                );
+                copy_bits_reference(&mut expected, prefix_bits, &tail, 0, tail_bits);
                 let mut digest = 0xcbf2_9ce4_8422_2325u64;
                 for (index, (owner, snapshot)) in cases.iter().enumerate() {
-                    assert_eq!(
-                        owner.accessible_bit_len(),
-                        Some(prefix_bits + (byte_count as u64) * 8)
-                    );
+                    assert_eq!(owner.accessible_bit_len(), Some(total_bits));
                     owner.validate_active_writable().unwrap();
-                    assert_eq!(
-                        owner.accessible_bytes(),
-                        &expected[..(prefix_bits + (byte_count as u64) * 8).div_ceil(8) as usize]
-                    );
+                    assert_eq!(owner.accessible_bytes(), expected.as_slice());
                     if let Some(snapshot) = snapshot {
                         assert_eq!(snapshot.accessible_bit_len(), Some(prefix_bits));
-                        assert_eq!(
-                            snapshot.accessible_bytes(),
-                            &expected_prefix[..prefix_bits.div_ceil(8) as usize]
-                        );
+                        assert_eq!(snapshot.accessible_bytes(), expected_prefix.as_slice());
                     }
                     if index == 0 || index == cases.len() / 2 || index + 1 == cases.len() {
                         digest = fold_digest(digest, sampled_byte_digest(owner.accessible_bytes()));
