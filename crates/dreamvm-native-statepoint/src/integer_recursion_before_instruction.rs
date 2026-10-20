@@ -16,6 +16,23 @@ pub const INTEGER_RUNNING_X_WORDS: usize = 4;
 /// Bounded current Y bank; recursive parent records retain one saved word.
 pub const INTEGER_CURRENT_Y_WORDS: usize = 2;
 
+/// One physical parent row in the current execution-word integer ABI.
+/// Only `y0` is a term; the return coordinate is scalar control data.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeIntegerParentWord {
+    pub y0: dreamvm_term::ExecutionWord,
+    pub return_coordinate: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NativeIntegerParentWord>() == 16);
+    assert!(core::mem::align_of::<NativeIntegerParentWord>() == 8);
+    assert!(core::mem::offset_of!(NativeIntegerParentWord, y0) == 0);
+    assert!(core::mem::offset_of!(NativeIntegerParentWord, return_coordinate) == 8);
+};
+
 /// Actual compiler publication and reload inventory of an unexecuted instruction.
 ///
 /// The owning emitter validates stores, reload branches and any paid subtraction
@@ -530,7 +547,7 @@ impl OwnedIntegerRecursionStatepoints {
     /// Rejects capacity, full allocated extent or an unknown active coordinate.
     pub fn verify_parent_records<'packet, 'words>(
         &'packet self,
-        words: &'words [u64],
+        words: &'words [NativeIntegerParentWord],
         active: u32,
         capacity: u32,
     ) -> Result<
@@ -538,16 +555,14 @@ impl OwnedIntegerRecursionStatepoints {
         IntegerRecursionBeforeInstructionRejection,
     > {
         let extent = usize::try_from(capacity)
-            .ok()
-            .and_then(|n| n.checked_mul(2))
-            .ok_or(IntegerRecursionBeforeInstructionRejection::Extent)?;
+            .map_err(|_| IntegerRecursionBeforeInstructionRejection::Extent)?;
         if active > capacity || capacity > self.maximum_records || words.len() != extent {
             return Err(IntegerRecursionBeforeInstructionRejection::Extent);
         }
-        for record in words.chunks_exact(2).take(active as usize) {
+        for record in words.iter().take(active as usize) {
             if self
                 .parent_directory
-                .binary_search_by_key(&record[1], |(coordinate, _)| *coordinate)
+                .binary_search_by_key(&record.return_coordinate, |(coordinate, _)| *coordinate)
                 .is_err()
             {
                 return Err(IntegerRecursionBeforeInstructionRejection::Binding);
@@ -739,7 +754,7 @@ fn checked_external_call(
 /// Term-owner qualification remains necessary before visiting their raw words.
 pub struct OwnedIntegerRecursionParentRecords<'packet, 'words> {
     packet: &'packet OwnedIntegerRecursionStatepoints,
-    words: &'words [u64],
+    words: &'words [NativeIntegerParentWord],
     active: u32,
 }
 impl OwnedIntegerRecursionParentRecords<'_, '_> {
@@ -756,13 +771,13 @@ impl OwnedIntegerRecursionParentRecords<'_, '_> {
     /// The packet and borrowed record bank remain immutable while this view lives.
     pub fn actions(&self) -> impl ExactSizeIterator<Item = &dreamvm_ir::ExecutionAction> {
         self.words
-            .chunks_exact(2)
+            .iter()
             .take(self.active as usize)
             .map(|record| {
                 let index = self
                     .packet
                     .parent_directory
-                    .binary_search_by_key(&record[1], |(coordinate, _)| *coordinate)
+                    .binary_search_by_key(&record.return_coordinate, |(coordinate, _)| *coordinate)
                     .expect("verified parent coordinate");
                 let ordinal = self.packet.parent_directory[index].1;
                 self.packet

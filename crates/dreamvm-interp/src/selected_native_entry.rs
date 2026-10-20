@@ -97,6 +97,37 @@ pub struct NativeIntegerParent {
     /// Source offset plus one, kept outside the term bank.
     pub return_coordinate: u64,
 }
+/// Sole process-owned execution-word bank for one current integer invocation.
+/// A sealed native exit qualifies its live masks before GC may visit the bank.
+#[doc(hidden)]
+pub struct NativeIntegerBank {
+    pub x: [ExecutionWord; INTEGER_RUNNING_X_WORDS],
+    pub y: [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
+    pub parents: Vec<dreamvm_native_statepoint::NativeIntegerParentWord>,
+    live_x: u8,
+    live_y: u8,
+}
+
+impl NativeIntegerBank {
+    fn try_new(capacity: usize, nil: ExecutionWord, non_value: ExecutionWord) -> Option<Self> {
+        let mut parents = Vec::new();
+        parents.try_reserve_exact(capacity).ok()?;
+        parents.resize(
+            capacity,
+            dreamvm_native_statepoint::NativeIntegerParentWord {
+                y0: nil,
+                return_coordinate: 0,
+            },
+        );
+        Some(Self {
+            x: [nil; INTEGER_RUNNING_X_WORDS],
+            y: [non_value; INTEGER_CURRENT_Y_WORDS],
+            parents,
+            live_x: 0,
+            live_y: 0,
+        })
+    }
+}
 /// Typed current frame with inert values and no heap ownership capability.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -231,6 +262,7 @@ impl NativeLocalCallEntryRequest {
 pub(super) struct NativeLocalCallControl {
     next: Option<core::num::NonZeroU64>,
     active: Option<NativeLocalCallState>,
+    bank: Option<NativeIntegerBank>,
     pending_external: Option<NativeExternalCallerAttachmentBox>,
     external_spare: Option<NativeExternalCallerAttachmentBox>,
 }
@@ -2819,22 +2851,34 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             NativeIntegerSlot::NonValue => Ok(self.heap.non_value()),
         }
     }
-    /// Lend one shared term reader until this synchronous callback completes.
-    /// It is dropped before caller publication, collection or suspension.
+    /// Lend the process-owned bank beside only the disjoint projection inputs.
+    /// The reader and machine pointers end before publication or collection.
     #[doc(hidden)]
-    pub fn with_read_scope<R>(
+    pub fn with_integer_bank_read_scope<R>(
         &mut self,
         callback: impl for<'reader, 'owner, 'effect> FnOnce(
+            &'reader mut NativeIntegerBank,
             NativeLocalCallReader<'reader, 'owner, 'effect, P>,
         ) -> R,
-    ) -> R {
-        let process = &*self.process;
-        dreamvm_bif_erlang::with_prepared_counters_add_scope(|brand| {
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let process = &mut *self.process;
+        let bank = process
+            .native_local_call
+            .bank
+            .as_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        Ok(dreamvm_bif_erlang::with_prepared_counters_add_scope(|brand| {
             self.heap.with_term_read_loan(|terms| {
-                callback(NativeLocalCallReader {
-                    process,
+                callback(bank, NativeLocalCallReader {
+                    bif_table: &process.bif_table,
+                    save_calls_depth: &process.save_calls_depth,
+                    code_load_epoch: &process.code_load_epoch,
+                    gates: &process.gates,
+                    selected_call_trace: &process.selected_call_trace,
+                    resident_lexical_semantic: &process.resident_lexical_semantic,
                     terms,
                     request: self.request,
+                    policy: core::marker::PhantomData,
                     binary: std::cell::RefCell::new(None),
                     forwarding_shape: std::cell::Cell::new(None),
                     fixed_counter_result: std::cell::Cell::new(None),
@@ -2850,7 +2894,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     )),
                 })
             })
-        })
+        }))
     }
 
     /// Qualify current native slots against the original process heap.
@@ -3300,9 +3344,15 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
 /// retires within this reader, before the immutable heap loan ends.
 #[doc(hidden)]
 pub struct NativeLocalCallReader<'reader, 'owner, 'effect, P: SchedulingPolicy> {
-    process: &'reader ProcessImpl<P>,
+    bif_table: &'reader Option<Arc<dreamvm_bif_erlang::BifTable>>,
+    save_calls_depth: &'reader Option<usize>,
+    code_load_epoch: &'reader Option<Arc<CodeLoadEpoch>>,
+    gates: &'reader DispatchGates,
+    selected_call_trace: &'reader Option<SelectedCallTraceEvaluationOwner>,
+    resident_lexical_semantic: &'reader ResidentLexicalSemanticHolder,
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
+    policy: core::marker::PhantomData<P>,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
     fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
@@ -3512,7 +3562,6 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
         let table = self
-            .process
             .bif_table
             .as_deref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
@@ -3550,7 +3599,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         Ok(select_original_entry_debit(
             P::CostModel::cost(instruction),
             true,
-            self.process.save_calls_depth.is_some(),
+            self.save_calls_depth.is_some(),
             target,
         )
         .min(i32::MAX as u32) as i32)
@@ -3562,7 +3611,10 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
     ///
     /// Panics if the dispatcher has not installed this process's code epoch.
     pub fn code_epoch(&self) -> &AtomicU64 {
-        self.process.code_load_epoch().as_atomic()
+        self.code_load_epoch
+            .as_ref()
+            .expect("dispatcher installs a code-load epoch before execution")
+            .as_atomic()
     }
     fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
         let proof = dreamvm_term::execution_word_proof();
@@ -3596,7 +3648,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
                 _ => self.word(argument)?,
             };
         }
-        let Some(table) = self.process.bif_table.as_deref() else {
+        let Some(table) = self.bif_table.as_deref() else {
             return Ok(None);
         };
         {
@@ -3651,14 +3703,10 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
     ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
         if !matches!(arguments[1], NativeIntegerSlot::Small(_))
             || !matches!(arguments[2], NativeIntegerSlot::Small(_))
-            || self.process.gates.resident_stateless_bif().is_some()
-            || self.process.selected_call_trace.is_some()
-            || self
-                .process
-                .gates
-                .selected_completed_call_trace_entry()
-                .is_some()
-            || self.process.resident_lexical_semantic.identity.is_some()
+            || self.gates.resident_stateless_bif().is_some()
+            || self.selected_call_trace.is_some()
+            || self.gates.selected_completed_call_trace_entry().is_some()
+            || self.resident_lexical_semantic.identity.is_some()
         {
             return Ok(None);
         }
@@ -3676,7 +3724,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
                 _ => self.word(argument)?,
             };
         }
-        let Some(table) = self.process.bif_table.as_deref() else {
+        let Some(table) = self.bif_table.as_deref() else {
             return Ok(None);
         };
         if !table.is_selected_counters_add(bif) {

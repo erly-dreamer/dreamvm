@@ -5,7 +5,10 @@
 
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicU64;
-use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
+use dreamvm_native_statepoint::{
+    INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, NativeIntegerParentWord,
+};
+use dreamvm_term::ExecutionWord;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -281,9 +284,9 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     runtime: RuntimePrefix,
     code: CodePrefix,
     frame: FramePrefix,
-    x: &'borrow mut [u64; INTEGER_RUNNING_X_WORDS],
-    y: &'borrow mut [u64; INTEGER_CURRENT_Y_WORDS],
-    parents: &'borrow mut [u64],
+    x: &'borrow mut [ExecutionWord; INTEGER_RUNNING_X_WORDS],
+    y: &'borrow mut [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
+    parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
 }
 #[cfg(feature = "execution-word-jit")]
@@ -294,19 +297,16 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
     )]
     pub(crate) fn new(
         epoch: &'borrow AtomicU64,
-        x: &'borrow mut [u64; INTEGER_RUNNING_X_WORDS],
-        y: &'borrow mut [u64; INTEGER_CURRENT_Y_WORDS],
-        parents: &'borrow mut [u64],
+        x: &'borrow mut [ExecutionWord; INTEGER_RUNNING_X_WORDS],
+        y: &'borrow mut [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
+        parents: &'borrow mut [NativeIntegerParentWord],
         metadata: &'borrow mut [u64; 4],
         reductions: i32,
         observed: u64,
         resume: u64,
         parent_count: usize,
     ) -> Option<Self> {
-        if !parents.len().is_multiple_of(2)
-            || parents.len() / 2 > (1 << 20)
-            || parent_count > parents.len() / 2
-        {
+        if parents.len() > (1 << 20) || parent_count > parents.len() {
             return None;
         }
         fn header<T>(kind: AbiKind) -> AbiHeader {
@@ -326,10 +326,10 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             },
             frame: FramePrefix {
                 header: header::<FramePrefix>(AbiKind::NATIVE_FRAME),
-                x: x.as_mut_ptr(),
-                y: y.as_mut_ptr(),
-                parents: parents.as_mut_ptr(),
-                parent_capacity: (parents.len() / 2) as u64,
+                x: x.as_mut_ptr().cast(),
+                y: y.as_mut_ptr().cast(),
+                parents: parents.as_mut_ptr().cast(),
+                parent_capacity: parents.len() as u64,
                 metadata,
                 reductions: i64::from(reductions) as u64,
                 observed_interrupt: observed,
@@ -345,9 +345,9 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
     pub(crate) fn banks_mut(
         &mut self,
     ) -> (
-        &mut [u64; INTEGER_RUNNING_X_WORDS],
-        &mut [u64; INTEGER_CURRENT_Y_WORDS],
-        &mut [u64],
+        &mut [ExecutionWord; INTEGER_RUNNING_X_WORDS],
+        &mut [ExecutionWord; INTEGER_CURRENT_Y_WORDS],
+        &mut [NativeIntegerParentWord],
         &mut [u64; 4],
     ) {
         (
@@ -372,9 +372,9 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         self.frame.reductions = i64::from(reductions) as u64;
         self.frame.resume = self.metadata[2];
         self.frame.parent_count = self.metadata[3];
-        self.frame.x = self.x.as_mut_ptr();
-        self.frame.y = self.y.as_mut_ptr();
-        self.frame.parents = self.parents.as_mut_ptr();
+        self.frame.x = self.x.as_mut_ptr().cast();
+        self.frame.y = self.y.as_mut_ptr().cast();
+        self.frame.parents = self.parents.as_mut_ptr().cast();
         self.frame.metadata = core::ptr::from_mut(&mut *self.metadata);
         true
     }
@@ -394,9 +394,10 @@ mod tests {
     #[test]
     fn refresh_rederives_every_bank_pointer_after_a_safe_reborrow() {
         let epoch = AtomicU64::new(0);
-        let mut x = [0; INTEGER_RUNNING_X_WORDS];
-        let mut y = [0; INTEGER_CURRENT_Y_WORDS];
-        let mut parents = [0; 4];
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let mut x = [nil; INTEGER_RUNNING_X_WORDS];
+        let mut y = [nil; INTEGER_CURRENT_Y_WORDS];
+        let mut parents = [NativeIntegerParentWord { y0: nil, return_coordinate: 0 }; 2];
         let mut metadata = [0; 4];
         let mut inputs = IntegerEntryInputs::new(
             &epoch,
@@ -419,9 +420,9 @@ mod tests {
         inputs.frame.metadata = core::ptr::null_mut();
         assert!(inputs.refresh());
 
-        assert_eq!(inputs.frame.x, inputs.x.as_mut_ptr());
-        assert_eq!(inputs.frame.y, inputs.y.as_mut_ptr());
-        assert_eq!(inputs.frame.parents, inputs.parents.as_mut_ptr());
+        assert_eq!(inputs.frame.x, inputs.x.as_mut_ptr().cast());
+        assert_eq!(inputs.frame.y, inputs.y.as_mut_ptr().cast());
+        assert_eq!(inputs.frame.parents, inputs.parents.as_mut_ptr().cast());
         assert_eq!(
             inputs.frame.metadata,
             core::ptr::from_mut(&mut *inputs.metadata)

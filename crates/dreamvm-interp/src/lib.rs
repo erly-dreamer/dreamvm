@@ -376,7 +376,7 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 #[doc(hidden)]
 pub use selected_native_entry::with_native_scoped_caller_admission_refusal;
 pub use selected_native_entry::{
-    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent,
+    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerFrame, NativeIntegerParent,
     NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
     NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
