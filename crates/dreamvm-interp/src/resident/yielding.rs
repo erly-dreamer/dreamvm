@@ -2665,8 +2665,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     None => Ok(None),
                 }
             }
-            dreamvm_error::YieldingSemanticPurpose::ExactEquality
-            | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
                 let equal = scope
                     .with_term_ref_pair(left_word, right_word, |left_ref, right_ref| {
                         let left_small = left_ref.as_small();
@@ -2833,9 +2832,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let purpose = match purpose {
             dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
                 PreparedLexicalSemanticPurpose::ExactEquality
-            }
-            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
-                PreparedLexicalSemanticPurpose::EquivalentEquality
             }
             dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticPurpose::ArithmeticOrder

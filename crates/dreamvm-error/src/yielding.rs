@@ -343,8 +343,6 @@ pub enum YieldingEquality {
 pub enum YieldingSemanticPurpose {
     /// Exact equality (`=:=`).
     ExactEquality,
-    /// Arithmetic-equivalent equality (`==`).
-    EquivalentEquality,
     /// Arithmetic term order used by `<`, `>`, `=<`, and `>=`.
     ArithmeticOrder,
     /// Exact total term order used by `erts_internal:cmp_term/2`.

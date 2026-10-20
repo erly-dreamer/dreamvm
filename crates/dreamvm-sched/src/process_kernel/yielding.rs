@@ -1190,7 +1190,6 @@ pub(crate) fn drive_running_yielding_semantic_pair(
                 if !matches!(
                     purpose,
                     dreamvm_error::YieldingSemanticPurpose::ExactEquality
-                        | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality
                 ) {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }

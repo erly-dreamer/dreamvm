@@ -232,11 +232,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
                 return pending();
             }
             Progress::Ready { equal, .. }
-                if matches!(
-                    purpose,
-                    YieldingSemanticPurpose::ExactEquality
-                        | YieldingSemanticPurpose::EquivalentEquality
-                ) =>
+                if matches!(purpose, YieldingSemanticPurpose::ExactEquality) =>
             {
                 pair.clear();
                 return Ok(YieldingSemanticStep::Ready {

@@ -732,9 +732,6 @@ impl ResidentYieldingSemanticPair {
             dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
                 PreparedLexicalSemanticPurpose::ExactEquality
             }
-            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
-                PreparedLexicalSemanticPurpose::EquivalentEquality
-            }
             dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticPurpose::ArithmeticOrder
             }
