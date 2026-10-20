@@ -6735,6 +6735,7 @@ mod tests {
     enum RetainedCallerAction {
         Return,
         QuietReturn,
+        PendingEpoch,
         MajorGc,
         MinorGc,
         Observe,
@@ -6759,6 +6760,9 @@ mod tests {
         published_external_parents: usize,
         recollected_parents: usize,
         parent_capacity_refusals: usize,
+        epoch_changes: usize,
+        epoch_banks: usize,
+        epoch_parents: usize,
         max_owned_controls: usize,
         collections: u64,
         collection_ends: Vec<dreamvm_gc::GcObservationSnapshot>,
@@ -6858,11 +6862,18 @@ mod tests {
         let target = lowered_fixture_module("jit_retained_external_target", &bifs);
         let observer = lowered_fixture_module("jit_retained_external_observer", &bifs);
         let nested = lowered_fixture_module("rec_hold", &bifs);
+        let chained = (head == "hold_chain")
+            .then(|| lowered_fixture_module("jit_retained_recursive_callee", &bifs));
+        let chained_entry = chained.as_ref().map(|module| {
+            module
+                .resolve_exported_function(&erly_symbols::Atom::known("hold"), 2)
+                .unwrap()
+        });
         let source = |module: &dreamvm_ir::DreamModule| match module.metadata.source_identity {
             BeamSourceIdentity::RawBeam(source) => source,
             _ => panic!("committed source-backed fixture"),
         };
-        let sources = [source(&caller), source(&nested)];
+        let sources = [source(&caller), source(chained.as_ref().unwrap_or(&nested))];
         let put_selector = (head == "hold_retire").then(|| {
             let entry = target
                 .resolve_exported_function(&erly_symbols::Atom::known("retire_nested"), 1)
@@ -6926,6 +6937,16 @@ mod tests {
                 ));
                 assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
             }
+            if let Some(chained) = &chained {
+                let waiter = pending(owner.request_integer_head(
+                    chained,
+                    chained_entry.unwrap(),
+                    2,
+                    &bifs,
+                    declaration(plan.limits()),
+                ));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            }
             drop(owner);
             provider = Some(service);
             Scheduler::with_environment_and_native_code_service(
@@ -6942,6 +6963,9 @@ mod tests {
         let _caller = scheduler.activate_portable_module(caller).unwrap();
         scheduler.activate_portable_module(target).unwrap();
         scheduler.activate_portable_module(nested).unwrap();
+        if let Some(chained) = chained {
+            scheduler.activate_portable_module(chained).unwrap();
+        }
         let observer = scheduler.activate_portable_module(observer).unwrap();
         if let Some(service) = provider.as_ref().and_then(|provider| provider.upgrade()) {
             let callable = scheduler
@@ -6986,6 +7010,9 @@ mod tests {
             published_external_parents: 0,
             recollected_parents: 0,
             parent_capacity_refusals: 0,
+            epoch_changes: 0,
+            epoch_banks: 0,
+            epoch_parents: 0,
             max_owned_controls: 0,
             collections: 0,
             collection_ends: Vec::new(),
@@ -7056,6 +7083,12 @@ mod tests {
             let mut outcome = None;
             if measured_run {
                 execution_word_invocation::deep_external_observation::begin(sources);
+                if native && action == RetainedCallerAction::PendingEpoch {
+                    execution_word_invocation::deep_external_observation::arm_epoch_after_retention(
+                        sources[1],
+                        chained_entry.unwrap(),
+                    );
+                }
             }
             dreamvm_gc::reset_gc_observation();
             for _ in 0..20000 {
@@ -7068,28 +7101,36 @@ mod tests {
                     // scalar counters neither publish nor inspect native banks.
                     result.collection_ends.push(collections);
                 }
-                if matches!(head, "hold_pause" | "hold_zero_pause")
+                if matches!(head, "hold_pause" | "hold_zero_pause" | "hold_chain")
                     && inspected.is_none()
                     && scheduler.test_at_receive_boundary(
                         &pid,
                         "jit_retained_external_target",
-                        if head == "hold_zero_pause" {
+                        if head != "hold_pause" {
                             "paused_zero"
                         } else {
                             "grow_pause"
                         },
-                        if head == "hold_zero_pause" { 0 } else { 2 },
+                        if head != "hold_pause" { 0 } else { 2 },
                     )
                 {
                     if native && measured_run {
                         let (banks, parents, reserved, _) =
                             scheduler.test_retained_native_integer_banks(&pid).unwrap();
-                        assert!(
-                            banks > 0
-                                && (if recursive { parents > 0 } else { parents == 0 })
-                                && reserved > 0,
-                            "actual opaque current Y remains attached below interpreted pressure"
-                        );
+                        if action == RetainedCallerAction::PendingEpoch {
+                            assert_eq!(
+                                (banks, parents, reserved),
+                                (0, 0, 0),
+                                "epoch materialization consumes A and pending B before C's effect"
+                            );
+                        } else {
+                            assert!(
+                                banks > 0
+                                    && (if recursive { parents > 0 } else { parents == 0 })
+                                    && reserved > 0,
+                                "actual opaque current Y remains attached below interpreted pressure"
+                            );
+                        }
                     }
                     if measured_run && action == RetainedCallerAction::Cancel {
                         scheduler.terminate_process(&pid, dreamvm_process::ExitReason::Kill);
@@ -7250,6 +7291,9 @@ mod tests {
                 result.published_external_parents = counts.published_external_parents;
                 result.recollected_parents = counts.recollected_parents;
                 result.parent_capacity_refusals = counts.parent_capacity_refusals;
+                result.epoch_changes = counts.epoch_changes;
+                result.epoch_banks = counts.epoch_banks;
+                result.epoch_parents = counts.epoch_parents;
                 result.max_owned_controls = counts.max_owned_controls;
                 result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
                 result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
@@ -7555,6 +7599,40 @@ mod tests {
             native.max_owned_controls > 0 && native.max_owned_controls <= 4,
             "{native:?}"
         );
+        native.assert_same_semantic_reductions(&control);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_recursive_pending_epoch_preserves_older_frames() {
+        let native = real_scheduler_retained_external_from(
+            true,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::PendingEpoch,
+        );
+        let control = real_scheduler_retained_external_from(
+            false,
+            "jit_retained_recursive",
+            "hold_chain",
+            RetainedCallerAction::PendingEpoch,
+        );
+        assert_eq!(
+            (
+                native.epoch_changes,
+                native.epoch_banks,
+                native.epoch_parents
+            ),
+            (1, 2, 24),
+            "{native:?}"
+        );
+        assert_eq!(native.outcome, control.outcome);
+        assert_eq!(native.observation, control.observation);
         native.assert_same_semantic_reductions(&control);
     }
 

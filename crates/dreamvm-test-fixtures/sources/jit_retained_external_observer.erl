@@ -6,7 +6,7 @@
          hold_pause/2,
          recursive_hold/2, recursive_hold_native/2, recursive_hold_raise/2,
          recursive_hold_badmatch/2, recursive_hold_pause/2,
-         recursive_hold_zero/2, recursive_hold_zero_pause/2]).
+         recursive_hold_zero/2, recursive_hold_zero_pause/2, recursive_hold_chain/2]).
 
 inspect(Pid) ->
     {stack_size, Size} = process_info(Pid, stack_size),
@@ -46,3 +46,5 @@ recursive_hold_pause(N, T) -> jit_retained_recursive:hold_pause(N, T).
 recursive_hold_zero(N, T) -> jit_retained_recursive:hold_zero(N, T).
 
 recursive_hold_zero_pause(N, T) -> jit_retained_recursive:hold_zero_pause(N, T).
+
+recursive_hold_chain(N, T) -> jit_retained_recursive:hold_chain(N, T).

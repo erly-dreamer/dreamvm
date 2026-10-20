@@ -13,12 +13,16 @@ pub(in crate::native_code_service) struct Counts {
     pub recollected_parents: usize,
     pub parent_capacity_refusals: usize,
     pub duplicate_resumes: usize,
+    pub epoch_changes: usize,
+    pub epoch_banks: usize,
+    pub epoch_parents: usize,
 }
 
 struct Watch {
     sources: [RawBeamSha256; 2],
     counts: Counts,
     resumed_controls: std::collections::BTreeSet<usize>,
+    epoch_after_retention: Option<(RawBeamSha256, usize)>,
 }
 
 std::thread_local! {
@@ -37,6 +41,7 @@ pub(in crate::native_code_service) fn begin(sources: [RawBeamSha256; 2]) {
             sources,
             counts: Counts::default(),
             resumed_controls: std::collections::BTreeSet::new(),
+            epoch_after_retention: None,
         });
     });
 }
@@ -78,14 +83,54 @@ pub(super) fn record(
     });
 }
 
-pub(super) fn record_retention(request: &NativeLocalCallEntryRequest, parents: usize) {
-    if watches(request) {
-        WATCH.with_borrow_mut(|watch| {
-            let watch = watch.as_mut().expect("watched original caller");
-            watch.counts.retained_calls += 1;
-            watch.counts.retained_parents += parents;
-        });
+pub(in crate::native_code_service) fn arm_epoch_after_retention(
+    source: RawBeamSha256,
+    entry: usize,
+) {
+    WATCH.with_borrow_mut(|watch| {
+        watch
+            .as_mut()
+            .expect("original caller observation")
+            .epoch_after_retention = Some((source, entry));
+    });
+}
+
+pub(super) fn record_retention(request: &NativeLocalCallEntryRequest, parents: usize) -> bool {
+    if !watches(request) {
+        return false;
     }
+    WATCH.with_borrow_mut(|watch| {
+        let watch = watch.as_mut().expect("watched original caller");
+        watch.counts.retained_calls += 1;
+        watch.counts.retained_parents += parents;
+        if watch.epoch_after_retention.is_some_and(|(source, entry)| {
+            request.entry_ip() == entry
+                && request
+                    .callable()
+                    .module()
+                    .module()
+                    .metadata
+                    .source_identity
+                    == BeamSourceIdentity::RawBeam(source)
+        }) {
+            assert_eq!(parents, 8, "B retains its actual recursive parents");
+            watch.epoch_after_retention = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(super) fn record_epoch_census(banks: usize, parents: usize) {
+    assert_eq!(banks, 2, "actual A attached and B pending banks coexist");
+    assert_eq!(parents, 24, "actual A16 and B8 parent prefixes coexist");
+    WATCH.with_borrow_mut(|watch| {
+        let counts = &mut watch.as_mut().expect("original caller observation").counts;
+        counts.epoch_changes += 1;
+        counts.epoch_banks = banks;
+        counts.epoch_parents = parents;
+    });
 }
 
 pub(in crate::native_code_service) fn finish() -> Counts {

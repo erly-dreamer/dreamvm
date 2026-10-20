@@ -3200,6 +3200,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.process.code_load_epoch().as_atomic()
     }
+    /// Observe only scalar retained-bank composition under the original loan.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_retained_native_integer_banks(
+        &self,
+    ) -> (usize, usize, usize, Option<ExecutionWord>) {
+        self.process.test_retained_native_integer_banks()
+    }
     /// Current original slot budget, including the accepted call debit.
     pub fn reductions(&self) -> i32 {
         self.process.fcalls

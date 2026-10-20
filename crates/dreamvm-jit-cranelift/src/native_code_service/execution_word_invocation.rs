@@ -1447,7 +1447,12 @@ fn execute(
             .map_err(|_| ())?
     {
         #[cfg(test)]
-        deep_external_observation::record_retention(request, frame.parent_count);
+        if deep_external_observation::record_retention(request, frame.parent_count) {
+            let (banks, parents, _, _) = loan.test_retained_native_integer_banks();
+            deep_external_observation::record_epoch_census(banks, parents);
+            loan.code_epoch()
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         return Ok(NativeExit::External);
     }
     #[cfg(test)]
