@@ -1384,7 +1384,7 @@ mod tests {
         let first = [0b1010_0000];
         let chunks: [(&[u8], u64); 3] = [
             (&[0b1101_0101], 7),
-            (&[0b0011_0110, 0b1000_0000], 11),
+            (&[0b0011_0110, 0b1000_0000], 15),
             (&[0b1110_0000], 3),
         ];
         let mut fitting = BinaryOwnerLease::try_active_writable(8).unwrap();
@@ -1429,7 +1429,7 @@ mod tests {
         growing.validate_active_writable().unwrap();
 
         let cow_tail = [0b0110_1010, 0b1100_0000];
-        let cow_bits = 10;
+        let cow_bits = 14;
         let mut cow = BinaryOwnerLease::try_active_writable(8).unwrap();
         assert_eq!(cow.append_active_writable(&first, 3, None), Ok(0));
         let snapshot = cow.clone_exact();
