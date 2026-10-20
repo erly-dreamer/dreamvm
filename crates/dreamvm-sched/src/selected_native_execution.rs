@@ -525,17 +525,17 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
-        let (process, heap) = match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { process, heap, .. } => (process, heap),
-            SelectedNativeRunScopeSource::Dispatcher { .. } => {
-                return Err(SelectedNativeLoanRefusal::Entry(
-                    dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-                ));
-            }
-        };
-        process
-            .with_native_local_call_entry(request, heap, callback)
-            .map_err(SelectedNativeLoanRefusal::Entry)
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Direct { process, heap, .. } => process
+                .with_native_local_call_entry(request, heap, callback)
+                .map_err(SelectedNativeLoanRefusal::Entry),
+            SelectedNativeRunScopeSource::Dispatcher {
+                dispatcher,
+                identity_runtime_owner,
+            } => dispatcher
+                .with_native_local_call_entry(request, *identity_runtime_owner, callback)
+                .map_err(SelectedNativeLoanRefusal::Entry),
+        }
     }
 }
 

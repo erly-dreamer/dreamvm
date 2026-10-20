@@ -3,6 +3,23 @@
 use super::*;
 
 impl<'scope> ProcessTermContext<'scope> {
+    /// Lend the one current heap scope to a synchronous native operation.
+    ///
+    /// The dynamic borrow closes before the operation can return a term view
+    /// or let its owner perform slot accounting, collection, or settlement.
+    #[doc(hidden)]
+    pub fn with_current_scope<R>(
+        &self,
+        run: impl for<'loan> FnOnce(&'loan mut dreamvm_gc::ProcessTermScope<'_>) -> R,
+    ) -> R {
+        let mut run = Some(run);
+        let mut result = None;
+        self.heap.borrow_mut().with_current_scope(&mut |scope| {
+            result = Some(run.take().expect("one current heap loan")(scope));
+        });
+        result.expect("one current heap loan invokes its callback")
+    }
+
     /// Attempt the original binary-match transaction inside this heap loan.
     /// Capacity misses retain their plan and require the ordinary stopped path.
     /// # Errors

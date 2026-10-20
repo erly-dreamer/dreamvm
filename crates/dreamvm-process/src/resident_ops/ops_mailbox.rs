@@ -19,7 +19,7 @@ impl<'a> ResidentOps<'a> {
             return FittingOwnerLocalEffectResult::Miss;
         };
         let mut result = FittingOwnerLocalEffectResult::Miss;
-        source.with_fitting_send_source(&mut |scope| {
+        source.with_current_scope(&mut |scope| {
             result = self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,
@@ -45,7 +45,7 @@ impl<'a> ResidentOps<'a> {
             return FittingOwnerLocalEffectResult::Miss;
         };
         let mut result = FittingOwnerLocalEffectResult::Miss;
-        source.with_fitting_send_source(&mut |scope| {
+        source.with_current_scope(&mut |scope| {
             result = self.backend.try_fitting_owner_local_effect(
                 scope,
                 current.pid,

@@ -4426,6 +4426,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
+    /// Lend the current resident heap and the accepted integer call while
+    /// this dispatcher's original code owner and BIF context remain live.
+    /// The heap loan ends before the scheduler resumes slot accounting.
+    #[doc(hidden)]
+    pub fn with_native_local_call_entry<R>(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+        callback: impl for<'loan, 'heap> FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.process
+            .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
+        let process_bif_ctx = self
+            .proc_ctx
+            .as_deref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        ProcessImpl::<P>::validate_native_local_call_context(
+            request,
+            &self.process.pid,
+            process_bif_ctx,
+            None,
+        )?;
+        if identity_runtime_owner
+            .is_some_and(|owner| !owner.belongs_to_vm(process_bif_ctx.services.identity_domain()))
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let term_context = process_bif_ctx
+            .term_context
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        self.process.gates.expire_debugger_x_context();
+        let process = &mut *self.process;
+        Ok(term_context.with_current_scope(|heap| {
+            callback(NativeLocalCallLoan {
+                process,
+                heap,
+                request,
+                published: false,
+            })
+        }))
+    }
+
     fn with_native_local_call_parts<R>(
         &mut self,
         request: &NativeLocalCallEntryRequest,
