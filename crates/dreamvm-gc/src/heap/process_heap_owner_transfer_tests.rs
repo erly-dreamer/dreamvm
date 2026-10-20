@@ -132,6 +132,17 @@ fn encode_fence_refuses_direct_and_scoped_collection_before_inventory() {
             ));
         });
     }
+    let tail = dreamvm_term::OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap();
+    heap.with_term_scope(|mut scope| {
+        let invalid_writer = scope.nil();
+        assert_eq!(
+            scope.finish_active_writable_tail(invalid_writer, 0, &tail),
+            Err(dreamvm_term::RegionSetWritableTailFinishRejection::EncodeFenced),
+            "fence admission precedes writer lookup and suffix mutation"
+        );
+    });
+    assert_eq!(tail.bit_len(), 8);
+    assert_eq!(tail.bytes(), &[0x5a]);
     assert_eq!(heap.observation(), before);
     assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
     heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());

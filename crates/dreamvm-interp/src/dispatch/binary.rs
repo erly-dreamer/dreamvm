@@ -707,6 +707,12 @@ pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>
     {
         return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
     }
+    if terms.is_encode_fenced() {
+        // Keep the original stage and its segment owners installed. No local
+        // tail exists yet; the selected producer never lends writer permission
+        // merely because its current body still holds a read claim.
+        return Err(crate::WritableConstructionSettlementFailure::EncodeFenced);
+    }
     if matches!(
         holder.stage,
         crate::ResidentWritableConstructionStage::FreshInline
@@ -1524,6 +1530,11 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
     if observed_tail_bits != tail_bits {
         return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
     }
+    // This owner contains only the VM-created byte vector from the builder.
+    // The original segment owners remain in the construction holder. The
+    // borrowed finish cannot retire either source on refusal or unwind, and
+    // the exclusive current scope cannot arm a fence between admission above
+    // and this allocation-free writer operation.
     let tail = OwnedBitstringBytes::try_from_vec(bytes, observed_tail_bits)
         .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
     let writer = process
@@ -1538,7 +1549,7 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
             }
         }
         crate::WritableConstructionFinishDisposition::ActiveWriter => terms
-            .finish_active_writable_tail(writer, source_bits, tail)
+            .finish_active_writable_tail(writer, source_bits, &tail)
             .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?,
         crate::WritableConstructionFinishDisposition::FreshOrdinary => {
             let inline = tail.uses_inline_storage();
@@ -1546,7 +1557,7 @@ pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
                 return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
             }
             terms
-                .finish_active_writable_tail(writer, 0, tail)
+                .finish_active_writable_tail(writer, 0, &tail)
                 .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
             terms
                 .finalize_fresh_writable_binary(writer)

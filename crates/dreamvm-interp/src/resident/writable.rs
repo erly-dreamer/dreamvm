@@ -312,6 +312,8 @@ impl WritableConstructionSettlementRequest {
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum WritableConstructionSettlementFailure {
+    #[error("writable construction waits for the original encode read claim")]
+    EncodeFenced,
     #[error("stale writable construction request")]
     StaleRequest,
     #[error("writable construction admission allocation failed")]

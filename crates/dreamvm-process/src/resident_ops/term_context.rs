@@ -3,6 +3,13 @@
 use super::*;
 
 impl<'scope> ProcessTermContext<'scope> {
+    /// Observe the actual current heap's encode read claim before a producer
+    /// withdraws any original construction owner.
+    #[doc(hidden)]
+    pub fn is_encode_fenced(&self) -> bool {
+        self.heap.borrow().is_encode_fenced()
+    }
+
     /// Lend the one current heap scope to a synchronous native operation.
     ///
     /// The dynamic borrow closes before the operation can return a term view
@@ -1195,7 +1202,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         writer: ExecutionWord,
         tail_start: u64,
-        tail: OwnedBitstringBytes,
+        tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
         self.heap
             .borrow_mut()

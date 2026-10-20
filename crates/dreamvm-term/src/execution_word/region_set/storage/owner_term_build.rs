@@ -235,7 +235,7 @@ impl RegionSetOwner {
         &mut self,
         writer: ExecutionWord,
         tail_start: u64,
-        tail: OwnedBitstringBytes,
+        tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
         let (bit_len, descriptor) = self.active_writable_descriptor(writer)?;
         if tail_start.checked_add(tail.bit_len) != Some(bit_len) {

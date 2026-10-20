@@ -3,6 +3,10 @@
 use super::*;
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
+    fn is_encode_fenced(&self) -> bool {
+        dreamvm_gc::ProcessTermScope::is_encode_fenced(self)
+    }
+
     fn try_binary_match_source_tail_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -749,7 +753,7 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         &mut self,
         writer: ExecutionWord,
         tail_start: u64,
-        tail: OwnedBitstringBytes,
+        tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
         self.finish_active_writable_tail(writer, tail_start, tail)
     }

@@ -3986,6 +3986,8 @@ pub enum RegionSetWritableAppendRejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetWritableTailFinishRejection {
+    /// The original process heap retains an active encode read claim.
+    EncodeFenced,
     /// The supplied word is not the exact current active-writer window.
     InvalidWriter,
     /// The suffix does not end at the writer's committed logical extent.

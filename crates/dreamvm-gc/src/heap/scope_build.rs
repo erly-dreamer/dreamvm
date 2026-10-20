@@ -465,8 +465,11 @@ impl ProcessTermScope<'_> {
         &mut self,
         writer: ExecutionWord,
         tail_start: u64,
-        tail: OwnedBitstringBytes,
+        tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetWritableTailFinishRejection::EncodeFenced);
+        }
         self.region
             .owner_mut()
             .finish_active_writable_tail(writer, tail_start, tail)

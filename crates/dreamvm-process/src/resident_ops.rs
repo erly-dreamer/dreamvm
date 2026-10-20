@@ -362,6 +362,7 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
+    fn is_encode_fenced(&self) -> bool;
     #[allow(clippy::type_complexity)]
     fn try_binary_match_source_tail_build(
         &mut self,
@@ -820,7 +821,7 @@ trait CurrentProcessHeapBackend {
         &mut self,
         writer: ExecutionWord,
         tail_start: u64,
-        tail: OwnedBitstringBytes,
+        tail: &OwnedBitstringBytes,
     ) -> Result<(), RegionSetWritableTailFinishRejection>;
     fn finalize_fresh_writable_binary(
         &mut self,
