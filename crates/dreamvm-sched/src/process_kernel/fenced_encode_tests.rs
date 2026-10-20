@@ -745,6 +745,23 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
             .unwrap();
         assert!(scheduler.test_deliver_owned_message(&pid, payload));
         scheduler.terminate_process_immediately(&peer, dreamvm_process::ExitReason::Normal);
+        // The peer's close publishes its actual exit asynchronously. Establish
+        // that arrival before injecting the later data from this test driver.
+        while scheduler.test_with_resident(&pid, |process| {
+            process
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&peer))
+        }) == Some(true)
+        {
+            assert!(Instant::now() < deadline, "linked exit arrival deadline");
+            let result = scheduler.run_one();
+            assert!(
+                !matches!(&result,
+                    crate::RunResult::Exited(exited, _, _)
+                    | crate::RunResult::Exception(exited, _) if *exited == pid),
+                "linked exit folds while the original encoder remains active: {result:?}"
+            );
+        }
         assert!(scheduler.test_deliver_owned_message(
             &pid,
             dreamvm_term::OwnedTerm::portable_small(88).unwrap()
@@ -816,7 +833,10 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
                 crate::RunResult::Exited(exited, crate::SchedulerExitReason::Normal, value)
                     if exited == pid =>
                 {
-                    assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), expected);
+                    assert!(
+                        dreamvm_etf::owned_to_etf(value).unwrap() == expected,
+                        "original receiver identity, exact encoded bytes and mailbox FIFO must agree"
+                    );
                     break;
                 }
                 crate::RunResult::Exception(exited, error) if exited == pid => {

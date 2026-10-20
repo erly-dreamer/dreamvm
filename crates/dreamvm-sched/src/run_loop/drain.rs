@@ -1188,6 +1188,12 @@ impl Scheduler {
                 });
         }
 
+        let encode_fenced = self.kernel.resident_encode_fenced(pid) == Some(true);
+        // Deferred GC and CPC retain their original seats while the encoder
+        // runs. Their moving service cannot delay a later control or the
+        // original body that must release this claim.
+        let may_service_selected_tasks = may_service_selected_tasks && !encode_fenced;
+
         if self.kernel.native_crash_report_pending(pid) {
             // The original uncaught settlement is still alive for its target
             // replies. Fold controls before advancing it, so kill/VM close
