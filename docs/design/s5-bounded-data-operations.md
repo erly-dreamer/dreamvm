@@ -671,6 +671,14 @@ enum EncodeFrame {
 This is a state-shape sketch, not a selected enum size or a new cursor
 registry. A HAMT cursor must own inert traversal progress and rejoin its
 original immutable store on resume; it cannot retain a borrowed iterator.
+The current HAMT provider can also own detached base entries whose children
+have no process execution word. Those values retain the original resident
+map word and the provider's physical entry checkpoints. A Fragment child
+keeps its resolved physical coordinate under that same entry and publication
+plan; ordinary tuple and list depth does not extend the Store route. Only
+entering a nested Store adds another checkpoint. No Fragment word is cast to
+an execution word, and these coordinates retain neither a backing owner nor
+a borrowed source. Each slice reconstructs its reader from the fenced map.
 Canonical and deterministic map order use the actual synchronous relation
 consumer. Where key sorting needs scratch, retain raw pairs off heap under
 the same fence, not a resident map snapshot or heap cons accumulator. Preserve

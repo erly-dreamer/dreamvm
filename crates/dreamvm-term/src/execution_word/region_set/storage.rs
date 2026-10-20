@@ -44,7 +44,9 @@ pub use term_build::{
 };
 mod collection;
 mod detach;
+mod etf_read;
 mod exact_equality;
+pub use etf_read::{RegionSetEtfEncodeIdentity, RegionSetEtfEncodeValue};
 mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};

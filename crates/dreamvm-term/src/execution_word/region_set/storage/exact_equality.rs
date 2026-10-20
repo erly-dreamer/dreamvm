@@ -15,7 +15,7 @@ mod term_order;
 /// A persistent child retains its publication plan as well as its actual
 /// borrowed root. Raw Fragment pair order alone carries no semantic proof.
 #[derive(Clone, Copy)]
-enum ExactObject<'a> {
+pub(super) enum ExactObject<'a> {
     Live(SocketMessageObject<'a>),
     Persistent(SocketPersistentObject<'a>, &'a PersistentSemanticPlan),
     Activated(PreparedSemanticObject),
@@ -60,9 +60,10 @@ enum ExactNode<'a> {
     ),
 }
 
-enum ExactSource<'a> {
+pub(super) enum ExactSource<'a> {
     Resident(&'a SocketMessageSource<'a>),
     Activated(&'a ActivatedModuleLiteralTermRef<'a>),
+    EncodePersistent(etf_read::PersistentRead<'a>),
 }
 
 impl<'a> ExactSource<'a> {
@@ -183,6 +184,9 @@ impl<'a> ExactSource<'a> {
         match (self, other) {
             (Self::Resident(a), Self::Resident(b)) => core::ptr::eq(a.live.owner, b.live.owner),
             (Self::Activated(a), Self::Activated(b)) => core::ptr::eq(*a, *b),
+            (Self::EncodePersistent(a), Self::EncodePersistent(b)) => {
+                core::ptr::eq(a.root, b.root) && a.object == b.object
+            }
             _ => false,
         }
     }
@@ -201,6 +205,12 @@ impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
                 SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
                 SemanticValue::Object(object) => {
                     SemanticValue::Object(ExactObject::Activated(object))
+                }
+            },
+            Self::EncodePersistent(source) => match source.root_value()? {
+                SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
+                SemanticValue::Object(object) => {
+                    SemanticValue::Object(ExactObject::Persistent(object, source.plan))
                 }
             },
         })
@@ -287,6 +297,13 @@ impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
             }
         })
     }
+}
+
+pub(super) fn encode_order(
+    left: &ExactSource<'_>,
+    right: &ExactSource<'_>,
+) -> Result<Ordering, PersistentMapRejection> {
+    term_order::order(left, right, term_order::OrderMode::Total)
 }
 
 #[derive(Clone, Copy)]

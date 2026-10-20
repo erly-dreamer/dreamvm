@@ -519,7 +519,7 @@ impl PersistentRoot {
         Ok(super::OwnedTerm { storage })
     }
 
-    fn fragment_root(&self) -> Option<&SharedFragmentRoot> {
+    pub(in crate::execution_word) fn fragment_root(&self) -> Option<&SharedFragmentRoot> {
         match &self.repr {
             PersistentRootRepr::Fragment(root) => Some(root),
             PersistentRootRepr::PersistentTermValue(source) => Some(&source.root),

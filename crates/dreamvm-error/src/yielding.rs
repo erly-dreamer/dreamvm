@@ -451,17 +451,9 @@ pub enum YieldingCanonicalMapOrder {
     ExactUniqueAscending,
 }
 
-/// One rootless ETF identity projection from a retained resident root.
+/// Canonical identity projection shared by rooted and fenced ETF readers.
 #[doc(hidden)]
-pub enum YieldingEtfIdentity {
-    Reference(dreamvm_term::Ref),
-    MagicReference {
-        reference: dreamvm_term::Ref,
-        payload: dreamvm_term::MagicPayload,
-    },
-    Port(dreamvm_term::Port),
-    Pid(dreamvm_term::Pid),
-}
+pub use dreamvm_term::RegionSetEtfEncodeIdentity as YieldingEtfIdentity;
 
 /// Admission policy for one selected ETF atom or export effect.
 #[doc(hidden)]

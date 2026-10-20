@@ -9,7 +9,7 @@ use super::super::lexical_semantic::compare_arithmetic_scalars;
 use super::*;
 
 #[derive(Clone, Copy)]
-enum OrderMode {
+pub(super) enum OrderMode {
     Total,
     Arithmetic,
 }
@@ -382,7 +382,7 @@ enum Frame<'a> {
     Map(MapFrame<'a>),
 }
 
-fn order<'a>(
+pub(super) fn order<'a>(
     left: &'a ExactSource<'a>,
     right: &'a ExactSource<'a>,
     mode: OrderMode,

@@ -5,6 +5,102 @@
 use super::*;
 
 impl<'owner> RegionSetTermReadLoan<'owner> {
+    /// Capture one tuple child for the fenced ETF encoder.
+    ///
+    /// The returned word grants no projection or ownership. The caller keeps
+    /// its exact heap and yielding-holder claim while retaining it, and rejoins
+    /// this same heap's immutable reader before inspecting it again.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage or a missing tuple ordinal.
+    #[doc(hidden)]
+    pub fn etf_encode_tuple_child(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
+        self.with_term_ref(word, |term| {
+            term.with_tuple_element(index, |child| child.word)
+        })
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
+    /// Capture one cons's raw children under the fenced encoder's reader.
+    ///
+    /// No source owner, root admission or Rust borrow escapes this operation.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage. Other term families return `None`.
+    #[doc(hidden)]
+    pub fn etf_encode_cons(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+        self.with_term_ref(word, |term| {
+            term.with_cons(|head, tail| (head.word, tail.word))
+        })
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
+    /// Capture a definition-order record value for retained ETF traversal.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage; non-records and absent fields return
+    /// `None`. Retention requires the original heap's movement claim.
+    #[doc(hidden)]
+    pub fn etf_encode_record_child(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
+        self.with_term_ref(word, |term| {
+            term.with_native_record_field_at(index, |child| child.word)
+        })
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
+    /// Capture one fun environment child without opening another owner reader.
+    ///
+    /// # Errors
+    /// Rejects malformed fun storage or a missing environment ordinal.
+    #[doc(hidden)]
+    pub fn etf_encode_fun_child(
+        &self,
+        word: ExecutionWord,
+        index: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermProjectionRejection> {
+        self.with_term_ref(word, |term| {
+            let DecodedExecutionWord::External(reference) = word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, term.source)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind != DescriptorRecordKind::ResidentFun {
+                return Ok(None);
+            }
+            let descriptor = self
+                .owner
+                .project_fun_descriptor_in_source(qualified, term.source)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let child = descriptor
+                .environment
+                .get(index)
+                .copied()
+                .ok_or(RegionSetTermProjectionRejection::TraversalControlMismatch)?;
+            self.with_term_ref(child, |_| ())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(Some(child))
+        })
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
     /// Borrow one original match context and its checked window until this
     /// immutable reader ends. No heap or root ownership is retained.
     ///

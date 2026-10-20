@@ -1065,7 +1065,7 @@ pub(in crate::execution_word) fn socket_persistent_root_value(
     }
 }
 
-fn socket_persistent_fragment_value(
+pub(in crate::execution_word) fn socket_persistent_fragment_value(
     root: &PersistentRoot,
     resolved: ResolvedFragmentRoot,
 ) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
