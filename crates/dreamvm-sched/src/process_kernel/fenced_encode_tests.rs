@@ -749,11 +749,28 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
             &pid,
             dreamvm_term::OwnedTerm::portable_small(88).unwrap()
         ));
-        let result = scheduler.run_one();
-        assert!(
-            matches!(&result, crate::RunResult::Yielded(yielded) if *yielded == pid),
-            "deferred signal fold returns the original encoder: {result:?}"
-        );
+        let original_slices = PROBE.with(|probe| probe.borrow().fenced_slices);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "deferred signal fold progress deadline"
+            );
+            match scheduler.run_one() {
+                crate::RunResult::Yielded(ref yielded)
+                    if *yielded == pid
+                        && PROBE.with(|probe| probe.borrow().fenced_slices) > original_slices =>
+                {
+                    break;
+                }
+                crate::RunResult::Exception(ref exited, ref error) if *exited == pid => {
+                    panic!("deferred signal fold: {error:?}");
+                }
+                crate::RunResult::Exited(ref exited, _, _) if *exited == pid => {
+                    panic!("the fenced encoder must resume before completing");
+                }
+                _ => {}
+            }
+        }
         let after = scheduler
             .test_selected_process_heap_observation(&pid)
             .unwrap();

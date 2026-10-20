@@ -2565,9 +2565,18 @@ impl Scheduler {
             {
                 return ParkedFoldOutcome::Terminated;
             }
+            let Some(encode_fenced) = self.kernel.resident_encode_fenced(pid) else {
+                return ParkedFoldOutcome::Yielded;
+            };
             if self
                 .kernel
-                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
+                .with_resident(pid, |process| {
+                    if encode_fenced {
+                        process.has_pending_control_signals()
+                    } else {
+                        process.has_pending_signals()
+                    }
+                })
                 .unwrap_or(false)
             {
                 return ParkedFoldOutcome::Yielded;

@@ -5540,7 +5540,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             system_tasks.try_reserve_exact(queued_system_tasks.len())?;
             system_tasks.extend(queued_system_tasks.iter().map(|task| {
                 SelectedOwnerExitSystemTask {
-                    request_id: crate::inbox::SelectedSystemTaskRequestId::Resident(task.request_id),
+                    request_id: crate::inbox::SelectedSystemTaskRequestId::Resident(
+                        task.request_id,
+                    ),
                     requester: task.requester.clone(),
                     kind: task.kind.clone(),
                 }
