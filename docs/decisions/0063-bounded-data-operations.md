@@ -378,7 +378,10 @@ parent of a promoted old interior. Dropping that head must not free or walk
 the old child. Actual owner custody through Full is necessary. Reusing private
 typed cold records and their existing age/retirement authority is a concrete
 option, subject to the full producer cut, slot bounds and density evidence;
-this audit does not select it or a new per-node registry. Young dead-slot
+today's single cold-directory cap includes private records, so a record per
+node would lower the admitted map limit. A compatible ownership shape has not
+yet been proved; this audit selects neither that capacity loss nor a separate
+node arena or per-node registry. Young dead-slot
 reclamation work must remain explicit, never conceal an Old census.
 
 One routing producer starts from the existing `otp_internal_hash` projection,

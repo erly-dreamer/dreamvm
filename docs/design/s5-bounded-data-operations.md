@@ -1284,6 +1284,19 @@ without a new address registry or an old-vector growth during promotion.
 This option still needs its complete constructor/reader/copy cut, slot-bound
 and density evidence; it is not selected by this source audit. A node-birth
 alternative must provide equally bounded custody, not just a stop predicate.
+The straightforward per-node cold option has a concrete blocking bound:
+`B5LayoutPlan::for_input` and published-geometry validation cap the entire cold
+directory at `MAX_EXECUTION_EXTERNAL_OWNER_SLOT`. Private origin records
+already share that budget. Root-ineligible node records would consume more
+slots and reduce the current admitted map limit; excluding them from root
+admission does not avoid this capacity loss. No existing non-packed private
+record namespace supplies the missing ownership. Embedding a node-owner
+vector in an existing map record is not yet a solution: individual nodes can
+have different reachability or ordinary/unread placement, so a single record
+age cannot classify them, and copying old members during Minor is forbidden.
+A compatible reuse must prove unchanged public capacity and young-only
+reclamation without a new node arena or address registry. That representation
+decision remains unresolved.
 Young-directory reclamation also visits dead young slot metadata; that work
 must be stated and counted separately from root/live-young graph traversal,
 with no Old payload or directory census hidden in retirement.
