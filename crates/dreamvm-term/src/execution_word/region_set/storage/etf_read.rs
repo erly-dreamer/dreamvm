@@ -1348,7 +1348,8 @@ impl RegionSetTermReadLoan<'_> {
                         // pair array after a prepared HAMT retires. That array
                         // is the physical provider; a canonical semantic
                         // schedule must not manufacture a different walk.
-                        let physical = root.fragment_root()
+                        let physical = root
+                            .fragment_root()
                             .and_then(|root| root.module_literal_map_lineage())
                             .and_then(|lineage| lineage.flat_order(resolved))
                             .map_or(Some(index), |order| order.get(index).copied())
