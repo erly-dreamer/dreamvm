@@ -650,13 +650,7 @@ impl RegionSetOwner {
                 });
             }
         }
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         match owner.install_fragment_copy_inner(
             lease,
             existing_roots,
@@ -667,9 +661,8 @@ impl RegionSetOwner {
             incoming_message_allocation,
             copy_faults,
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
-                Ok(RegionSetFragmentInstallCommit {
+            Ok(success) => {
+                let result = Ok(RegionSetFragmentInstallCommit {
                     rewritten_existing_roots: success.existing_roots,
                     report: RegionSetFragmentInstallReport {
                         imported_allocation_words: success.imported_allocation_words,
@@ -682,16 +675,18 @@ impl RegionSetOwner {
                     },
                     exported_roots: success.exported_roots,
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetFragmentInstallFailure {
+            Err(failure) => {
+                let result = Err(RegionSetFragmentInstallFailure {
                     rejection: map_fragment_install_rejection(failure.rejection),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     pub(super) fn begin_fragment_heap_copy(

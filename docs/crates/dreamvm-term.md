@@ -1,5 +1,14 @@
 # `dreamvm-term`
 
+Temporary RegionSet transactions move the complete existing owner through a
+private allocation-free `with_owned` boundary. Success, refusal and failure
+restore the whole returned owner before the caller resumes. The borrowed
+holder stays in a private withdrawn terminal state while the operation owns
+its allocation. Unwinding retires that moved owner through the existing
+contained Drop path and leaves the holder terminal; it does not reconstruct
+ownership from a handle or resume a partial owner. Pre-withdrawal validation
+and scratch reservation remain at each current consumer.
+
 Under `test-observability`, the existing per-thread storage-access snapshot
 counts entries to DREAM's full-lifecycle `Pid::local_parts` wrapper, including
 foreign-domain refusals. The separately owner-held `local_parts_in_runtime`

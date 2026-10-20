@@ -699,13 +699,7 @@ impl RegionSetOwner {
             transits.push(source.into_import_heap_copy_transit(binding));
         }
 
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         let (constructed_objects, constructed_words) = match &build_role {
             PersistentMapSnapshotBuildRole::Association { .. } => (2, 5),
             PersistentMapSnapshotBuildRole::Root(_) => (1, 2),
@@ -723,13 +717,12 @@ impl RegionSetOwner {
             binary_vheap_base,
             &import_faults,
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
+            Ok(success) => {
                 let exported_root = *success
                     .exported_roots
                     .first()
                     .expect("one snapshot step publishes one result");
-                Ok(RegionSetPersistentMapSnapshotStep::Advanced {
+                let result = Ok(RegionSetPersistentMapSnapshotStep::Advanced {
                     commit: RegionSetTermBuildCommit {
                         cohort_outputs: None,
                         rewritten_existing_roots: Some(success.existing_roots),
@@ -746,18 +739,20 @@ impl RegionSetOwner {
                         inner: next_checkpoint,
                     },
                     has_more,
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetPersistentMapPairFailure {
+            Err(failure) => {
+                let result = Err(RegionSetPersistentMapPairFailure {
                     rejection: map_fragment_rejection(map_fragment_install_rejection(
                         failure.rejection,
                     )),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Append one validated scalar overlay prefix under a single complete
@@ -859,10 +854,8 @@ impl RegionSetOwner {
             if capacity <= descriptor.young_capacity {
                 return Err(RegionSetTermBuildRejection::Capacity);
             }
-            let owner = Self {
-                handle: self.handle.take(),
-            };
-            let mut grown = match owner.grow_stopped_inner(
+            let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| {
+                match owner.grow_stopped_inner(
                 Some(lease),
                 existing_roots,
                 B5Growth {
@@ -872,15 +865,12 @@ impl RegionSetOwner {
                 },
                 RelocationFaultSelector::default(),
             ) {
-                Ok(grown) => grown,
-                Err(mut failure) => {
-                    self.handle = failure.owner.handle.take();
-                    return Err(map_term_build_relocation_rejection(failure.rejection));
+                    Ok(grown) => (grown.owner, Ok((grown.roots, grown.retirement_incident.is_some()))),
+                    Err(failure) => (failure.owner, Err(map_term_build_relocation_rejection(failure.rejection))),
                 }
-            };
-            self.handle = grown.owner.handle.take();
-            retirement_incident = grown.retirement_incident.is_some();
-            existing_roots = grown.roots;
+            })?;
+            retirement_incident = growth_retirement_incident;
+            existing_roots = grown_roots;
             grew = true;
         }
         // The growth has already committed, so all remaining checks are
@@ -2603,10 +2593,8 @@ impl RegionSetOwner {
             .saturating_add(descriptor.young_len)
             .saturating_add(descriptor.old_len)
             .saturating_add(descriptor.cold_len);
-        let owner = Self {
-            handle: self.handle.take(),
-        };
-        let mut grown = match owner.grow_stopped_inner(
+        let (grown_roots, growth_retirement_incident) = self.with_owned(|owner| {
+            match owner.grow_stopped_inner(
             Some(lease),
             existing_roots,
             B5Growth {
@@ -2616,19 +2604,16 @@ impl RegionSetOwner {
             },
             RelocationFaultSelector::default(),
         ) {
-            Ok(grown) => grown,
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                return Err(map_term_build_relocation_rejection(failure.rejection));
+                Ok(grown) => (grown.owner, Ok((grown.roots, grown.retirement_incident.is_some()))),
+                Err(failure) => (failure.owner, Err(map_term_build_relocation_rejection(failure.rejection))),
             }
-        };
-        self.handle = grown.owner.handle.take();
+        })?;
         let result = self
-            .resolve_cons_append_pairs(&grown.roots, plan, &mut pairs)
+            .resolve_cons_append_pairs(&grown_roots, plan, &mut pairs)
             .expect("validated geometric growth reserves every bounded cons dependency");
         let mut commit = self.commit_cons_append_pairs(pairs, result, binary_vheap_base);
-        commit.rewritten_existing_roots = Some(grown.roots);
-        commit.retirement_incident = grown.retirement_incident.is_some();
+        commit.rewritten_existing_roots = Some(grown_roots);
+        commit.retirement_incident = growth_retirement_incident;
         Ok((commit, work))
     }
 

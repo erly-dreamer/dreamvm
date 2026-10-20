@@ -10237,6 +10237,21 @@ impl Drop for B5Draft {
 }
 
 impl RegionSetOwner {
+    /// Terminal placeholder while a transaction owns the complete owner.
+    fn withdrawn() -> Self {
+        Self { handle: None }
+    }
+
+    /// Move the complete owner through one allocation-free transaction.
+    /// Unwinding drops the moved owner through its contained terminal path and
+    /// leaves this holder withdrawn instead of restoring a partial owner.
+    fn with_owned<R>(&mut self, operation: impl FnOnce(Self) -> (Self, R)) -> R {
+        let owner = std::mem::replace(self, Self::withdrawn());
+        let (owner, result) = operation(owner);
+        *self = owner;
+        result
+    }
+
     /// Construct the sole empty RegionSet for one production process heap.
     ///
     /// The scheduler lease supplies the VM-wide term-domain clock. The
@@ -10639,18 +10654,13 @@ impl RegionSetOwner {
                 faults,
             )
             .map_err(map_production_collection_rejection)?;
-        let handle = self
-            .handle
-            .take()
-            .expect("a prepared literal copy retains its source owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
-        let mut success = owner.commit_prepared_collection(prepared);
-        self.handle = success.owner.handle.take();
-        roots.copy_from_slice(&success.roots);
-        Ok(RegionSetLiteralReleaseCommit {
-            retirement_incident: success.retirement_incident.is_some(),
+        self.with_owned(|owner| {
+            let success = owner.commit_prepared_collection(prepared);
+            roots.copy_from_slice(&success.roots);
+            let result = Ok(RegionSetLiteralReleaseCommit {
+                retirement_incident: success.retirement_incident.is_some(),
+            });
+            (success.owner, result)
         })
     }
 
@@ -10769,13 +10779,7 @@ impl RegionSetOwner {
         let input = finish_exact_box(input, roots.len())
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
 
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         match owner.collect_stopped_inner_with_admission(
             Some(lease),
             input,
@@ -10785,8 +10789,7 @@ impl RegionSetOwner {
             admit,
             select_layout,
         ) {
-            Ok(B5CollectionOutcome::Collected(mut success)) => {
-                self.handle = success.owner.handle.take();
+            Ok(B5CollectionOutcome::Collected(success)) => {
                 roots.copy_from_slice(&success.roots);
                 let report = RegionSetCollectionReport {
                     reachable_young_objects: success.report.reachable_young_objects,
@@ -10802,30 +10805,32 @@ impl RegionSetOwner {
                     old_binary_leases: success.report.binary_vheap.old_leases,
                     excluded: success.report.excluded,
                 };
-                Ok(Ok(RegionSetCollectionCommit {
+                let result = Ok(Ok(RegionSetCollectionCommit {
                     report,
                     retirement_incident: success.retirement_incident.is_some(),
-                }))
+                }));
+                (success.owner, result)
             }
             Ok(B5CollectionOutcome::Refused {
-                mut owner,
+                owner,
                 roots: original_roots,
                 trace,
             }) => {
-                self.handle = owner.handle.take();
                 debug_assert_eq!(roots, original_roots.as_ref());
-                Ok(Err(RegionSetDeferredCollection {
+                let result = Ok(Err(RegionSetDeferredCollection {
                     identity,
                     kind,
                     roots: original_roots,
                     trace,
-                }))
+                }));
+                (owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(map_production_collection_rejection(failure.rejection))
+            Err(failure) => {
+                let result = Err(map_production_collection_rejection(failure.rejection));
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Consume the same original mark state after collection admission.
@@ -10948,14 +10953,8 @@ impl RegionSetOwner {
                 None
             }
         };
-        let handle = self
-            .handle
-            .take()
-            .expect("the deferred source retains its original owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
-        let mut success = if let Some(prepared) = prepared {
+        self.with_owned(|owner| {
+        let success = if let Some(prepared) = prepared {
             owner.commit_prepared_collection(prepared)
         } else {
             // Header-only owners have no reachability walk or destination.
@@ -10977,9 +10976,8 @@ impl RegionSetOwner {
                 })
                 .unwrap_or_else(|_| unreachable!("the exact header-only source remains valid"))
         };
-        self.handle = success.owner.handle.take();
         roots.copy_from_slice(&success.roots);
-        Ok(RegionSetCollectionCommit {
+        let result = Ok(RegionSetCollectionCommit {
             report: RegionSetCollectionReport {
                 reachable_young_objects: success.report.reachable_young_objects,
                 reachable_young_words: success.report.reachable_young_words,
@@ -10995,6 +10993,8 @@ impl RegionSetOwner {
                 excluded: success.report.excluded,
             },
             retirement_incident: success.retirement_incident.is_some(),
+        });
+        (success.owner, result)
         })
     }
 

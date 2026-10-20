@@ -373,13 +373,7 @@ impl RegionSetOwner {
             transits.push(source.into_import_heap_copy_transit(binding));
         }
 
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         let output_plan = MultiFragmentOutputPlan::GetMapElements(GetMapElementsBuildPlan {
             roots: roles.into_boxed_slice(),
         });
@@ -391,9 +385,8 @@ impl RegionSetOwner {
             binary_vheap_base,
             &OwnedTermImportBatchFaultSelector::default(),
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
-                Ok(RegionSetOwnedTermCohortInstallCommit {
+            Ok(success) => {
+                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: success.exported_roots,
                     report: RegionSetFragmentInstallReport {
@@ -406,18 +399,20 @@ impl RegionSetOwner {
                         placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetPersistentMapPairFailure {
+            Err(failure) => {
+                let result = Err(RegionSetPersistentMapPairFailure {
                     rejection: map_fragment_rejection(map_fragment_install_rejection(
                         failure.rejection,
                     )),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Import one complete unique Fragment root cohort into this stopped owner.
@@ -2122,13 +2117,7 @@ impl RegionSetOwner {
                 });
             }
         }
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         match owner.install_multi_fragment_copy_with_output(
             lease,
             existing_roots,
@@ -2140,8 +2129,7 @@ impl RegionSetOwner {
             binary_vheap_base,
             &faults,
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
+            Ok(success) => {
                 for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                     if let PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } = role {
                         let mut preceding = 0usize;
@@ -2161,7 +2149,7 @@ impl RegionSetOwner {
                         *output = success.exported_roots[preceding];
                     }
                 }
-                Ok(RegionSetOwnedTermCohortInstallCommit {
+                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
@@ -2174,16 +2162,18 @@ impl RegionSetOwner {
                         placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetFragmentInstallFailure {
+            Err(failure) => {
+                let result = Err(RegionSetFragmentInstallFailure {
                     rejection: map_fragment_install_rejection(failure.rejection),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Import activated literal roles and construct their enclosing result in
@@ -2451,13 +2441,7 @@ impl RegionSetOwner {
                 }
             }
         }
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         match owner.install_multi_fragment_copy_with_output(
             lease,
             existing_roots,
@@ -2466,12 +2450,11 @@ impl RegionSetOwner {
             binary_vheap_base,
             &faults,
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
+            Ok(success) => {
                 let [exported_root] = success.exported_roots.as_ref() else {
                     unreachable!("one fused imported build publishes one enclosing root")
                 };
-                Ok(RegionSetImportedTermBuildCommit {
+                let result = Ok(RegionSetImportedTermBuildCommit {
                     rewritten_existing_roots: success.existing_roots,
                     exported_root: *exported_root,
                     report: RegionSetFragmentInstallReport {
@@ -2487,16 +2470,18 @@ impl RegionSetOwner {
                     constructed_words,
                     allocation_words,
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetFragmentInstallFailure {
+            Err(failure) => {
+                let result = Err(RegionSetFragmentInstallFailure {
                     rejection: map_fragment_install_rejection(failure.rejection),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Try the existing shallow tuple writer with qualified local record inputs.
@@ -3759,13 +3744,7 @@ impl RegionSetOwner {
                 });
             }
         }
-        let handle = self
-            .handle
-            .take()
-            .expect("a stopped ProcessHeap retains its sole RegionSet owner");
-        let owner = Self {
-            handle: Some(handle),
-        };
+        self.with_owned(|owner| {
         let compound_count = roles
             .iter()
             .filter(|role| matches!(role, PreparedOwnedTermImportRole::SharedRoot { .. }))
@@ -3781,8 +3760,7 @@ impl RegionSetOwner {
             binary_vheap_base,
             &faults,
         ) {
-            Ok(mut success) => {
-                self.handle = success.owner.handle.take();
+            Ok(success) => {
                 for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                     if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
                         let mut preceding = 0usize;
@@ -3802,7 +3780,7 @@ impl RegionSetOwner {
                         *output = success.exported_roots[preceding];
                     }
                 }
-                Ok(RegionSetOwnedTermCohortInstallCommit {
+                let result = Ok(RegionSetOwnedTermCohortInstallCommit {
                     rewritten_existing_roots: Some(success.existing_roots),
                     exported_roots: outputs,
                     report: RegionSetFragmentInstallReport {
@@ -3815,16 +3793,18 @@ impl RegionSetOwner {
                         placed_in_fragment: success.placed_in_fragment,
                     },
                     retirement_incident: success.retirement_incident.is_some(),
-                })
+                });
+                (success.owner, result)
             }
-            Err(mut failure) => {
-                self.handle = failure.owner.handle.take();
-                Err(RegionSetFragmentInstallFailure {
+            Err(failure) => {
+                let result = Err(RegionSetFragmentInstallFailure {
                     rejection: map_fragment_install_rejection(failure.rejection),
                     retirement_incident: failure.retirement_incident.is_some(),
-                })
+                });
+                (failure.owner, result)
             }
         }
+        })
     }
 
     /// Install one whole typed mailbox cohort under this exact owner.

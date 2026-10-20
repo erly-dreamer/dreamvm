@@ -1502,3 +1502,34 @@ fn retained_binary_range_keeps_small_native_source_until_plan_retirement() {
     drop(large);
     assert_eq!(repacked_drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[test]
+fn collection_admission_unwind_retires_whole_owner_and_leaves_terminal_holder() {
+    let domain = Domain::new();
+    let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+    let (resource, _, resource_drops) = resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+    let mut owner = RegionSetOwner::build(&domain.lease, resource_only_input(resource, 1)).unwrap();
+    let mut roots = [external_word(1)];
+    let original_roots = roots;
+    reset_test_lifecycle();
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        owner.compact_stopped_roots_with_collection_admission(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            None,
+            |_| panic!("collection admission unwinds while the operation owns the heap"),
+        )
+    }));
+    assert!(attempt.is_err());
+    assert_eq!(roots, original_roots);
+    assert!(matches!(owner.requested_bytes(), Err(B5ProjectionRejection::Closed)));
+    assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+    let retired = test_lifecycle();
+    assert_eq!(retired.deallocations, 1);
+    assert_eq!(retired.drop_terminalizations, 1);
+    assert_eq!(retired.contained_resource_retirement_incidents, 1);
+    drop(owner);
+    assert_eq!(test_lifecycle(), retired);
+}
