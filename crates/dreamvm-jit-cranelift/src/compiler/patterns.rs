@@ -467,6 +467,15 @@ pub(super) fn fused_non_tail_typed_hot_admitted(
     members: &[SccMember],
     bif_table: &BifTable,
 ) -> bool {
+    fused_non_tail_typed_hot_admitted_for(module, members, bif_table, RecursionAdmission::Legacy)
+}
+
+pub(super) fn fused_non_tail_typed_hot_admitted_for(
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+    admission: RecursionAdmission,
+) -> bool {
     if members.iter().any(|m| !(1..=2).contains(&m.func_ir.arity)) {
         return false;
     }
@@ -542,6 +551,7 @@ pub(super) fn fused_non_tail_typed_hot_admitted(
                     }
                     saw_member_call = true;
                 }
+                Instruction::CallExt { .. } if admission == RecursionAdmission::IntegerBody => {}
                 Instruction::FuncInfo { .. } => return false,
                 _ => return false,
             }

@@ -19,6 +19,15 @@ pub(super) struct SccMember {
 /// interpreted.
 pub(super) const RECURSION_SCC_MAX: usize = 8;
 
+/// Select the emitter that consumes the shared SCC and frame-depth facts.
+/// The historical object emitter has no external-call context for a member.
+/// The integer body instead seals each member's actual call handoff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecursionAdmission {
+    Legacy,
+    IntegerBody,
+}
+
 /// Recursion-mode admission, unified across increment 1 (self-recursion),
 /// increment 2 (mutual recursion), and tail-call cycles (mutual/cyclic TAIL
 /// recursion). If the head participates in a closed local recursion SCC -- a
@@ -106,7 +115,8 @@ pub(crate) fn lower_execution_word_integer_body(
     if !(1..=2).contains(&head.arity) {
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
     }
-    let Some(members) = recursion_scc(module, head, bif_table) else {
+    let Some(members) = recursion_scc_for(module, head, bif_table, RecursionAdmission::IntegerBody)
+    else {
         // A scalar leaf, self-tail loop or external caller uses the same
         // qualified body. Self-tail calls retain charged member boundaries;
         // external calls publish before ordinary interpreter dispatch.
@@ -165,8 +175,12 @@ pub(crate) fn lower_execution_word_integer_body(
         .position(|member| member.func_ir.entry == head.entry)
         .ok_or(RecursiveCallPublicationError::NotRecursion)?;
     let (instructions, sources, _) = if fused_non_tail_scc_admitted(module, &members)
-        && fused_non_tail_typed_hot_admitted(module, &members, bif_table)
-    {
+        && fused_non_tail_typed_hot_admitted_for(
+            module,
+            &members,
+            bif_table,
+            RecursionAdmission::IntegerBody,
+        ) {
         fused_non_tail_entry_body_inputs(module, &members, selected)
     } else if fused_tail_cycle_admitted(module, &members) {
         fused_tail_body_inputs(module, &members, selected)
@@ -189,6 +203,15 @@ pub(super) fn recursion_scc(
     module: &DreamModule,
     head: &FunctionIr,
     bif_table: &BifTable,
+) -> Option<Vec<SccMember>> {
+    recursion_scc_for(module, head, bif_table, RecursionAdmission::Legacy)
+}
+
+fn recursion_scc_for(
+    module: &DreamModule,
+    head: &FunctionIr,
+    bif_table: &BifTable,
+    admission: RecursionAdmission,
 ) -> Option<Vec<SccMember>> {
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
@@ -276,8 +299,14 @@ pub(super) fn recursion_scc(
     let mut result = Vec::with_capacity(order.len());
     for f in order {
         let (s, e) = function_instruction_range(module, f);
-        let y_depth =
-            recursion_admit(module, &module.instructions[s..e], &members, bif_table).ok()?;
+        let y_depth = recursion_admit_for(
+            module,
+            &module.instructions[s..e],
+            &members,
+            bif_table,
+            admission,
+        )
+        .ok()?;
         result.push(SccMember {
             func_ir: (*f).clone(),
             y_depth,
@@ -463,6 +492,22 @@ pub(super) fn recursion_admit(
     members: &HashSet<(u32, u32)>,
     bif_table: &BifTable,
 ) -> Result<Vec<usize>, &'static str> {
+    recursion_admit_for(
+        module,
+        instrs,
+        members,
+        bif_table,
+        RecursionAdmission::Legacy,
+    )
+}
+
+fn recursion_admit_for(
+    module: &DreamModule,
+    instrs: &[Instruction],
+    members: &HashSet<(u32, u32)>,
+    bif_table: &BifTable,
+    admission: RecursionAdmission,
+) -> Result<Vec<usize>, &'static str> {
     let n = instrs.len();
     let mut depth = vec![0usize; n];
     let mut label_depth: HashMap<u32, usize> = HashMap::new();
@@ -521,6 +566,11 @@ pub(super) fn recursion_admit(
                 if y_open != 0 {
                     return Err("recursion-call-only-y-open");
                 }
+            }
+            Instruction::CallExt { .. } if admission == RecursionAdmission::IntegerBody => {
+                // This leaves frame depth unchanged. The integer lowerer and
+                // sealed statepoints validate the actual arguments, frame,
+                // handler state and successor before publishing the product.
             }
             Instruction::Trim { .. } => return Err("recursion-trim"),
             Instruction::Allocate { stack_need, .. }

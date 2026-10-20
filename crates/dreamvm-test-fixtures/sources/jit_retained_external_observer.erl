@@ -3,7 +3,10 @@
 -module(jit_retained_external_observer).
 -export([inspect/1, repeat/2, repeat_retire/2,
          hold/2, hold_native/2, hold_raise/2, hold_badmatch/2, hold_retire/2,
-         hold_pause/2]).
+         hold_pause/2,
+         recursive_hold/2, recursive_hold_native/2, recursive_hold_raise/2,
+         recursive_hold_badmatch/2, recursive_hold_pause/2,
+         recursive_hold_zero/2, recursive_hold_zero_pause/2]).
 
 inspect(Pid) ->
     {stack_size, Size} = process_info(Pid, stack_size),
@@ -29,3 +32,17 @@ hold_raise(N, T) -> jit_retained_external:hold_raise(N, T).
 hold_badmatch(N, T) -> jit_retained_external:hold_badmatch(N, T).
 hold_retire(N, T) -> jit_retained_external:hold_retire(N, T).
 hold_pause(N, T) -> jit_retained_external:hold_pause(N, T).
+
+recursive_hold(N, T) -> jit_retained_recursive:hold(N, T).
+
+recursive_hold_native(N, T) -> jit_retained_recursive:hold_native(N, T).
+
+recursive_hold_raise(N, T) -> jit_retained_recursive:hold_raise(N, T).
+
+recursive_hold_badmatch(N, T) -> jit_retained_recursive:hold_badmatch(N, T).
+
+recursive_hold_pause(N, T) -> jit_retained_recursive:hold_pause(N, T).
+
+recursive_hold_zero(N, T) -> jit_retained_recursive:hold_zero(N, T).
+
+recursive_hold_zero_pause(N, T) -> jit_retained_recursive:hold_zero_pause(N, T).

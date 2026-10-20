@@ -6755,6 +6755,8 @@ mod tests {
         reductions: u64,
         retained_calls: usize,
         retained_parents: usize,
+        published_external_parents: usize,
+        recollected_parents: usize,
         max_owned_controls: usize,
         collections: u64,
         collection_ends: Vec<dreamvm_gc::GcObservationSnapshot>,
@@ -6815,10 +6817,26 @@ mod tests {
         head: &str,
         action: RetainedCallerAction,
     ) -> RetainedCallerRun {
+        real_scheduler_retained_external_from(native, "jit_retained_external", head, action)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    fn real_scheduler_retained_external_from(
+        native: bool,
+        caller_name: &str,
+        head: &str,
+        action: RetainedCallerAction,
+    ) -> RetainedCallerRun {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
-        let caller = lowered_fixture_module("jit_retained_external", &bifs);
+        let recursive = caller_name == "jit_retained_recursive";
+        let caller = lowered_fixture_module(caller_name, &bifs);
         let target = lowered_fixture_module("jit_retained_external_target", &bifs);
         let observer = lowered_fixture_module("jit_retained_external_observer", &bifs);
         let nested = lowered_fixture_module("rec_hold", &bifs);
@@ -6910,7 +6928,7 @@ mod tests {
         if let Some(service) = provider.as_ref().and_then(|provider| provider.upgrade()) {
             let callable = scheduler
                 .code_server()
-                .admit_current_module(&erly_symbols::Atom::known("jit_retained_external"))
+                .admit_current_module(&erly_symbols::Atom::known(caller_name))
                 .expect("actual published callable generation");
             let module = callable.module().module();
             let entry = module
@@ -6947,6 +6965,8 @@ mod tests {
             reductions: 0,
             retained_calls: 0,
             retained_parents: 0,
+            published_external_parents: 0,
+            recollected_parents: 0,
             max_owned_controls: 0,
             collections: 0,
             collection_ends: Vec::new(),
@@ -6957,10 +6977,11 @@ mod tests {
         // activated owner. The second invocation is the retained consumer.
         let measured = match action {
             RetainedCallerAction::Repeat(count) => i32::from(count),
+            _ if recursive => 16,
             _ => 64,
         };
-        for depth in [0, measured] {
-            let repeated = depth != 0 && matches!(action, RetainedCallerAction::Repeat(_));
+        for (measured_run, depth) in [(false, if recursive { 1 } else { 0 }), (true, measured)] {
+            let repeated = measured_run && matches!(action, RetainedCallerAction::Repeat(_));
             let function = scheduler
                 .atom_table()
                 .intern(if repeated {
@@ -6973,6 +6994,14 @@ mod tests {
                     head
                 })
                 .unwrap();
+            let function = if recursive {
+                scheduler
+                    .atom_table()
+                    .intern(&format!("recursive_{head}"))
+                    .unwrap()
+            } else {
+                function
+            };
             let entry = scheduler
                 .prepare_selected_direct_entry(
                     function,
@@ -6998,44 +7027,51 @@ mod tests {
                 execution_word_invocation::observation::begin(sources[1], 256);
             }
             let mut inspected = None;
-            let mut acted = depth == 0;
+            let mut acted = !measured_run;
             let mut finished = false;
             let mut outcome = None;
-            if depth != 0 {
+            if measured_run {
                 execution_word_invocation::deep_external_observation::begin(sources);
             }
             dreamvm_gc::reset_gc_observation();
             for _ in 0..20000 {
                 let step = scheduler.run_one();
                 let collections = dreamvm_gc::take_gc_observation();
-                if depth != 0 && collections.minor_passes + collections.major_full_sweep_passes != 0
+                if measured_run
+                    && collections.minor_passes + collections.major_full_sweep_passes != 0
                 {
                     // The collector records actual committed stats. These
                     // scalar counters neither publish nor inspect native banks.
                     result.collection_ends.push(collections);
                 }
-                if head == "hold_pause"
+                if matches!(head, "hold_pause" | "hold_zero_pause")
                     && inspected.is_none()
                     && scheduler.test_at_receive_boundary(
                         &pid,
                         "jit_retained_external_target",
-                        "grow_pause",
-                        2,
+                        if head == "hold_zero_pause" {
+                            "paused_zero"
+                        } else {
+                            "grow_pause"
+                        },
+                        if head == "hold_zero_pause" { 0 } else { 2 },
                     )
                 {
-                    if native && depth != 0 {
+                    if native && measured_run {
                         let (banks, parents, reserved, _) =
                             scheduler.test_retained_native_integer_banks(&pid).unwrap();
                         assert!(
-                            banks > 0 && parents == 0 && reserved > 0,
+                            banks > 0
+                                && (if recursive { parents > 0 } else { parents == 0 })
+                                && reserved > 0,
                             "actual opaque current Y remains attached below interpreted pressure"
                         );
                     }
-                    if depth != 0 && action == RetainedCallerAction::Cancel {
+                    if measured_run && action == RetainedCallerAction::Cancel {
                         scheduler.terminate_process(&pid, dreamvm_process::ExitReason::Kill);
                         acted = true;
                     } else {
-                        if depth != 0
+                        if measured_run
                             && matches!(
                                 action,
                                 RetainedCallerAction::MajorGc | RetainedCallerAction::MinorGc
@@ -7087,7 +7123,7 @@ mod tests {
                         acted = true;
                     }
                 }
-                if depth != 0
+                if measured_run
                     && action == RetainedCallerAction::CodeBarrier
                     && !acted
                     && (!native
@@ -7098,7 +7134,7 @@ mod tests {
                     scheduler.test_trace_code_barrier();
                     acted = true;
                 }
-                if depth != 0
+                if measured_run
                     && action == RetainedCallerAction::MajorGc
                     && head == "hold_native"
                     && !acted
@@ -7136,7 +7172,7 @@ mod tests {
                         if inspected.as_ref() == Some(&owner) =>
                     {
                         assert!(matches!(reason, SchedulerExitReason::Normal));
-                        if depth != 0 {
+                        if measured_run {
                             result.observation = Some(dreamvm_etf::owned_to_etf(value).unwrap());
                             if native {
                                 assert_eq!(
@@ -7156,7 +7192,7 @@ mod tests {
                     _ => {}
                 }
                 if action == RetainedCallerAction::Cancel
-                    && depth != 0
+                    && measured_run
                     && acted
                     && scheduler.process_count() == 0
                 {
@@ -7168,11 +7204,16 @@ mod tests {
                 finished,
                 "retained caller exceeded its scheduler turn bound"
             );
-            if depth != 0 {
+            if measured_run {
                 let counts = execution_word_invocation::deep_external_observation::finish();
                 if native {
                     assert!(
-                        counts.retained_calls > 0 && counts.retained_parents == 0,
+                        counts.retained_calls > 0
+                            && (if recursive {
+                                counts.retained_parents > 0
+                            } else {
+                                counts.retained_parents == 0
+                            }),
                         "{head}/2 depth={depth}: {counts:?}"
                     );
                 }
@@ -7181,6 +7222,8 @@ mod tests {
                     scheduler.vm_registries().runtime_metrics.reductions_total() - before;
                 result.retained_calls = counts.retained_calls;
                 result.retained_parents = counts.retained_parents;
+                result.published_external_parents = counts.published_external_parents;
+                result.recollected_parents = counts.recollected_parents;
                 result.max_owned_controls = counts.max_owned_controls;
                 result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
                 result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
@@ -7333,6 +7376,73 @@ mod tests {
             );
             assert_eq!(native.outcome, control.outcome, "prefix={count}");
             native.assert_same_semantic_reductions(&control);
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_recursive_external_matches_interpreter() {
+        for (head, action) in [
+            ("hold", RetainedCallerAction::Return),
+            ("hold_native", RetainedCallerAction::Return),
+            ("hold_raise", RetainedCallerAction::Return),
+            ("hold_badmatch", RetainedCallerAction::Return),
+            ("hold_zero", RetainedCallerAction::Return),
+            ("hold_pause", RetainedCallerAction::Observe),
+            ("hold_zero_pause", RetainedCallerAction::Observe),
+            ("hold_pause", RetainedCallerAction::Cancel),
+            ("hold_native", RetainedCallerAction::CodeBarrier),
+        ] {
+            let native =
+                real_scheduler_retained_external_from(true, "jit_retained_recursive", head, action);
+            let control = real_scheduler_retained_external_from(
+                false,
+                "jit_retained_recursive",
+                head,
+                action,
+            );
+            assert_eq!(native.outcome, control.outcome, "{head}");
+            assert_eq!(native.observation, control.observation, "{head}");
+            if action == RetainedCallerAction::Return && matches!(head, "hold" | "hold_zero") {
+                assert_eq!(native.published_external_parents, 0, "{native:?}");
+                assert_eq!(native.recollected_parents, 0, "{native:?}");
+            }
+            if action != RetainedCallerAction::Cancel {
+                native.assert_same_semantic_reductions(&control);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_recursive_external_banks_survive_moving_gc() {
+        for head in ["hold_pause", "hold_zero_pause", "hold_native"] {
+            for action in [RetainedCallerAction::MinorGc, RetainedCallerAction::MajorGc] {
+                let native = real_scheduler_retained_external_from(
+                    true,
+                    "jit_retained_recursive",
+                    head,
+                    action,
+                );
+                let control = real_scheduler_retained_external_from(
+                    false,
+                    "jit_retained_recursive",
+                    head,
+                    action,
+                );
+                assert_eq!(native.outcome, control.outcome, "{head}");
+                assert_eq!(native.observation, control.observation, "{head}");
+            }
         }
     }
 

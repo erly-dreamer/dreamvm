@@ -1624,7 +1624,7 @@ pub(crate) fn validate_integer_instruction(
             (1..=2).contains(arity)
         }
         Instruction::CallExt { arity, .. } | Instruction::CallExtOnly { arity, .. } => {
-            (1..=3).contains(arity)
+            (0..=3).contains(arity)
         }
         Instruction::IsInteger { src, .. } => valid_operand(src),
         Instruction::IsEqExact { a, b, .. }
@@ -2270,6 +2270,8 @@ mod tests {
             ("jit_callext_a", "run"),
             ("jit_callext_native_a", "hot"),
             ("dream_reduction_model_probe", "pdkeys1"),
+            ("jit_retained_recursive", "hold"),
+            ("jit_retained_recursive", "hold_zero"),
         ] {
             let body = draft(fixture, head);
             let bifs = BifTable::new();

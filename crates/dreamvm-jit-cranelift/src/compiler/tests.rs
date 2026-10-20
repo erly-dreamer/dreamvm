@@ -4301,3 +4301,24 @@ fn region_gate_rejects_a_trimming_region() {
         "a trimming region must stay interpreter-only (Y renumbering unmodelled)"
     );
 }
+
+#[test]
+fn recursive_external_integer_admission_preserves_legacy_refusal() {
+    let bifs = BifTable::new();
+    let module = lowered_fixture_module("jit_retained_recursive", &bifs);
+    for head in ["hold", "hold_pause", "hold_zero", "hold_zero_pause"] {
+        let function = portable_function_named(&module, head, 2);
+        assert!(recursion_scc(&module, function, &bifs).is_none(), "{head}");
+        let (start, end) = function_instruction_range(&module, function);
+        let members = HashSet::from([(function.entry.0, function.arity)]);
+        assert_eq!(
+            recursion_admit(&module, &module.instructions[start..end], &members, &bifs),
+            Err("CallExt"),
+            "the legacy emitter has no recursive external context: {head}"
+        );
+        let body = lower_execution_word_integer_body(&module, function, &bifs, CallConv::SystemV)
+            .expect("actual integer emitter owns the external handoff");
+        body.into_context_and_statepoints()
+            .expect("actual recursive external statepoints seal");
+    }
+}

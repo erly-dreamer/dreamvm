@@ -9,6 +9,8 @@ pub(in crate::native_code_service) struct Counts {
     pub max_owned_controls: usize,
     pub retained_calls: usize,
     pub retained_parents: usize,
+    pub published_external_parents: usize,
+    pub recollected_parents: usize,
     pub duplicate_resumes: usize,
 }
 
@@ -87,4 +89,30 @@ pub(super) fn record_retention(request: &NativeLocalCallEntryRequest, parents: u
 
 pub(in crate::native_code_service) fn finish() -> Counts {
     WATCH.with_borrow_mut(|watch| watch.take().expect("started observation").counts)
+}
+
+// Count only actual publisher and canonical-bank initialization consumers.
+// These scalar test records carry no alternate native state or authority.
+pub(super) fn record_external_publication(request: &NativeLocalCallEntryRequest, parents: usize) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| {
+            watch
+                .as_mut()
+                .expect("watched caller")
+                .counts
+                .published_external_parents += parents;
+        });
+    }
+}
+
+pub(super) fn record_parent_recollection(request: &NativeLocalCallEntryRequest, parents: usize) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| {
+            watch
+                .as_mut()
+                .expect("watched caller")
+                .counts
+                .recollected_parents += parents;
+        });
+    }
 }

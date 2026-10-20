@@ -1142,7 +1142,14 @@ fn execute(
             }
         } else {
             match loan.initialize_integer_bank(packet, capacity) {
-                Ok(frame) => frame,
+                Ok(frame) => {
+                    #[cfg(test)]
+                    deep_external_observation::record_parent_recollection(
+                        request,
+                        frame.parent_count,
+                    );
+                    frame
+                }
                 Err(_) => return Ok(NativeExit::Declined),
             }
         };
@@ -1442,6 +1449,10 @@ fn execute(
         #[cfg(test)]
         deep_external_observation::record_retention(request, frame.parent_count);
         return Ok(NativeExit::External);
+    }
+    #[cfg(test)]
+    if status == 3 && packet.external_call(site.source()).is_some() {
+        deep_external_observation::record_external_publication(request, frame.parent_count);
     }
     loan.publish_integer_bank_before_instruction(packet, frame, site)
         .map_err(|_| ())?;
