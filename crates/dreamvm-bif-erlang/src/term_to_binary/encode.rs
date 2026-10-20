@@ -201,6 +201,18 @@ pub(super) fn advance(
                     } else {
                         None
                     };
+                    if scatter && bit_len.is_multiple_of(8) && stream.retains_iovec_binary_payload() {
+                        let range = range.ok_or(YieldingResumeFailure::Projection)?;
+                        let result = SelectedEtfContinuation::encode_event_result(
+                            stream.push_iovec_binary_range(&range),
+                        );
+                        if retry(&result) {
+                            frames.push(Frame::Value(source));
+                        } else if matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                            scattered.push(range);
+                        }
+                        return Ok(result);
+                    }
                     let result = push(
                         stream,
                         Event::BeginBinary {

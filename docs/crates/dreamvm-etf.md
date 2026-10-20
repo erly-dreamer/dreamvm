@@ -31,8 +31,14 @@ passes between decode, callback completion, and mailbox publication.
   count and actual high limb, without reading the remaining payload. String
   completion requires the producer to validate every byte and the proper list
   tail first. These methods share the ordinary header and end validation.
-  Ordinary nonlocal, uncompressed output completes in one version-prefixed
-  buffer that the runtime consumes directly. Lower finalization retains its
+  Ordinary nonlocal, uncompressed contiguous output completes in one
+  version-prefixed buffer that the runtime consumes directly. True scatter
+  output retains admitted byte-aligned source ranges as original encoded
+  chunks and finishes without flattening their payloads. Its runtime cursor
+  copies only framed copied runs into the common iovec arena, advances linearly
+  past scattered ranges, and preserves the arena allocation and cursor on
+  owner-admission refusal. Local hashing, compression, and unaligned or
+  partial-byte fallbacks retain their required payload traversal. Lower finalization retains its
   owned body progress; the runtime copies and installs completed output
   without adding semantic charges for host buffer slices. Finalization stops
   at phase boundaries: copying counts input bytes, local hashing counts hashed

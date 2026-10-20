@@ -150,24 +150,33 @@ impl ResidentBinaryMatchSource<'_> {
     ///
     /// Every copied result element is a leased window over this one owner,
     /// including elements small enough to be inline in an ordinary binary.
-    /// The caller keeps its encoded byte stream if allocation rejects this
-    /// move and can reconstruct the copied buffer in bounded steps.
+    /// The borrowed variant leaves the original byte allocation unchanged
+    /// on refusal, so an encoder can retry without replaying its host copies.
     ///
     /// # Errors
     ///
     /// Returns a capacity rejection if the byte length exceeds the binary limit,
     /// or an allocation rejection if the retained owner cannot be prepared.
     pub fn try_from_iovec_copied_bytes(
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        let bit_len = u64::try_from(bytes.len())
-            .ok()
-            .and_then(|len| len.checked_mul(8))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        Self::try_from_iovec_copied_bytes_in_place(&mut bytes)
+    }
+
+    /// Retain the copied iovec arena without consuming it on refusal.
+    ///
+    /// # Errors
+    /// Leaves the original vector unchanged on extent or allocation refusal.
+    pub fn try_from_iovec_copied_bytes_in_place(
+        bytes: &mut Vec<u8>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let Some(bit_len) = u64::try_from(bytes.len()).ok().and_then(|len| len.checked_mul(8)) else {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        };
         if bit_len > BINARY_SYSTEM_LIMIT_BITS {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        let owner = BinaryOwnerLease::try_from_iovec_copied_bytes(bytes)
+        let owner = BinaryOwnerLease::try_from_iovec_copied_bytes_in_place(bytes)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(Self {
             root_alias_eligible: false,

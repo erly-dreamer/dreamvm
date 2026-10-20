@@ -849,16 +849,33 @@ impl BinaryOwnerLease {
     }
 
     /// Move the common copied iovec buffer into one shared retained owner.
+    #[cfg(test)]
     pub(crate) fn try_from_iovec_copied_bytes(
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
     ) -> Result<Self, triomphe::AllocError> {
-        let owner = Self::try_from_prepared_bytes(bytes)?;
-        let BinaryOwnerLeaseStorage::Prepared(root) = owner.storage else {
-            unreachable!("a prepared byte owner has the prepared storage kind")
-        };
+        Self::try_from_iovec_copied_bytes_in_place(&mut bytes)
+    }
+
+    /// Admit the shared seat before withdrawing the original copied buffer.
+    pub(crate) fn try_from_iovec_copied_bytes_in_place(
+        bytes: &mut Vec<u8>,
+    ) -> Result<Self, triomphe::AllocError> {
+        #[cfg(test)]
+        if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
+            return Err(triomphe::AllocError);
+        }
+        let mut owner = with_current_category(AllocationCategory::Binary, || {
+            ThinArc::try_from_header_and_iter(Vec::<u8>::new(), std::iter::empty::<u8>())
+        })?;
+        let retained_byte_charge = bytes.len();
+        owner.with_arc_mut(|owner| {
+            triomphe::Arc::get_mut(owner)
+                .expect("an unpublished copied iovec seat is uniquely owned")
+                .header.header = std::mem::take(bytes);
+        });
         Ok(Self {
-            storage: BinaryOwnerLeaseStorage::IovecCopied(root),
-            retained_byte_charge: owner.retained_byte_charge,
+            storage: BinaryOwnerLeaseStorage::IovecCopied(owner),
+            retained_byte_charge,
         })
     }
 
