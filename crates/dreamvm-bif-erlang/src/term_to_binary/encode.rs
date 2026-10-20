@@ -314,49 +314,7 @@ pub(super) fn advance(
                         frames.push(Frame::Value(source));
                     } else {
                         frames.push(if deterministic && !size_only {
-                            Frame::MapStream {
-            source,
-            mut cursor,
-            remaining,
-            pending,
-        } => {
-            let selected = match pending {
-                Some(selected) => Some(selected),
-                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
-                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
-            };
-            if let Some((pair, mut internal)) = selected {
-                if remaining == 0 {
-                    return Err(YieldingResumeFailure::Projection);
-                }
-                if !pay_map_internal(&mut internal, size_only, units) {
-                    frames.push(Frame::MapStream {
-                        source,
-                        cursor,
-                        remaining,
-                        pending: Some((pair, internal)),
-                    });
-                    return Ok(SelectedEtfEncodeAdvance::Trapped);
-                }
-                // The common pre-pop reserve admits these three seats before
-                // progress. LIFO visits the complete key, then its value,
-                // before selecting another pair from the original provider.
-                frames.push(Frame::MapStream { source, cursor, remaining: remaining - 1, pending: None });
-                frames.push(Frame::Value(pair.1));
-                frames.push(Frame::Value(pair.0));
-                Ok(SelectedEtfEncodeAdvance::Advanced)
-            } else {
-                if remaining != 0 {
-                    return Err(YieldingResumeFailure::Projection);
-                }
-                let result = push(stream, Event::End);
-                if retry(&result) {
-                    frames.push(Frame::MapStream { source, cursor, remaining, pending: None });
-                }
-                Ok(result)
-            }
-        }
-        Frame::MapCollect {
+                            Frame::MapCollect {
                                 source,
                                 cursor: RegionSetEtfEncodeMapCursor::default(),
                                 pairs: Vec::new(),
@@ -655,6 +613,48 @@ pub(super) fn advance(
             });
             frames.push(Frame::Value(head));
             Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        Frame::MapStream {
+            source,
+            mut cursor,
+            remaining,
+            pending,
+        } => {
+            let selected = match pending {
+                Some(selected) => Some(selected),
+                None => project(reader.etf_encode_map_next(&source, &mut cursor))?
+                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+            };
+            if let Some((pair, mut internal)) = selected {
+                if remaining == 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                if !pay_map_internal(&mut internal, size_only, units) {
+                    frames.push(Frame::MapStream {
+                        source,
+                        cursor,
+                        remaining,
+                        pending: Some((pair, internal)),
+                    });
+                    return Ok(SelectedEtfEncodeAdvance::Trapped);
+                }
+                // The common pre-pop reserve admits these three seats before
+                // progress. LIFO visits the complete key, then its value,
+                // before selecting another pair from the original provider.
+                frames.push(Frame::MapStream { source, cursor, remaining: remaining - 1, pending: None });
+                frames.push(Frame::Value(pair.1));
+                frames.push(Frame::Value(pair.0));
+                Ok(SelectedEtfEncodeAdvance::Advanced)
+            } else {
+                if remaining != 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::MapStream { source, cursor, remaining, pending: None });
+                }
+                Ok(result)
+            }
         }
         Frame::MapCollect {
             source,
