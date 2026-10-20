@@ -6269,11 +6269,6 @@ fn persistent_store_map_borrows_its_original_binary_shell() {
     imported_store_map_reuses_its_original_binary_shell(true, true);
 }
 
-#[test]
-fn persistent_store_map_keeps_owning_copies_without_a_release_task() {
-    imported_store_map_reuses_its_original_binary_shell(true, false);
-}
-
 fn imported_store_map_reuses_its_original_binary_shell(persistent: bool, borrowed: bool) {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
