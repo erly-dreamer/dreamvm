@@ -45,6 +45,15 @@ fn run_probe(entry: &str, args: &[i64]) -> Run {
     )
 }
 
+fn run_probe_on_scheduler_stack(entry: &'static str) -> Run {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || run_probe(entry, &[]))
+        .expect("start the scheduler thread")
+        .join()
+        .expect("the probe thread finishes")
+}
+
 fn run_checked_probe(
     module_name: &str,
     entry: &str,
@@ -285,14 +294,29 @@ fn a_hoisted_self_send_has_no_effect_settlement() {
 }
 
 #[test]
+fn self_send_preserves_otp_word_identity_only_on_heap() {
+    let on_heap = run_probe_on_scheduler_stack("self_heap_identity");
+    assert_eq!(
+        on_heap.counts.stops_of("SelectedSendRequested"),
+        0,
+        "the on-heap self-send preserves its original boxed word"
+    );
+    let off_heap = run_probe_on_scheduler_stack("self_offheap_identity");
+    assert!(
+        off_heap.counts.stops_of("SelectedSendRequested") >= 1,
+        "the off-heap self-send retains copying settlement"
+    );
+}
+
+#[test]
 fn a_self_sent_heap_word_survives_collection_and_offheap_copies() {
-    let on_heap = run_probe("self_heap_gc", &[]);
+    let on_heap = run_probe_on_scheduler_stack("self_heap_gc");
     assert_eq!(
         on_heap.counts.stops_of("SelectedSendRequested"),
         0,
         "the on-heap self-send publishes before collection"
     );
-    let off_heap = run_probe("self_offheap_gc", &[]);
+    let off_heap = run_probe_on_scheduler_stack("self_offheap_gc");
     assert!(
         off_heap.counts.stops_of("SelectedSendRequested") >= 2,
         "the off-heap self-send keeps its copying settlement"

@@ -3006,6 +3006,14 @@ AliasMsg transaction; dead, channel, external and self aliases retain their
 original owning consumer. Receiver signal order still decides alias conversion,
 drop and final priority.
 
+A plain domain-qualified current-PID self-send can install its already owned
+heap word into one preadmitted final Inbox root while the same term scope
+validates and holds that word stable. It borrows the existing empty owner-local
+arrival frontier and introduces no second heap, route, or message owner.
+Refusal leaves the original selected send available for owning settlement.
+External same-wire PIDs, off-heap message queues, and aliases addressed to self
+continue through that ordinary consumer.
+
 ## Borrowed tokenless receive removal
 
 The exact current ResidentOps borrower may remove a tokenless receive candidate

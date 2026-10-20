@@ -234,6 +234,16 @@ without a trace holder or retirement incident, and the original guarded suffix
 probe must atomically consume an empty ingress claim. Existing Action, Service,
 Trap, owner-exit and materialization obligations keep the original Action path.
 
+A plain on-heap send to the domain-qualified current PID may instead publish
+the original validated term word into the current Inbox during the Dispatcher
+loan. It first checks the exact current generation's staged ingress and the
+process's empty arrival frontier, then refuses pending signals, a waiting
+mailbox trap, an active sequential trace token, or receive trace routes. An
+external same-wire PID, off-heap queue, alias-to-self, or any refusal keeps
+the selected send and its ordinary copying settlement. The direct path creates
+no fragment, new route, or retained sender effect. The Inbox becomes a GC root
+before the term view ends.
+
 An already queued peer restores its exact position; a parked peer uses the
 existing checked queue disposition. Every finish refusal or postpublication
 unwind publishes the original prepared Action and never replays the send.

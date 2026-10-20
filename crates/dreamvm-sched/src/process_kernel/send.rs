@@ -448,7 +448,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     };
     if target == sender {
         return if alias.is_none() {
-            try_dispatcher_self_send(context, source, sender, message, priority, vm)
+            try_dispatcher_self_send(context, source, target, message, priority, vm)
         } else {
             Outcome::Miss
         };
@@ -618,7 +618,7 @@ pub(crate) fn commit_owner_local_alias_copy(
 fn try_dispatcher_self_send(
     context: &mut ResidentCallbackContext<'_, '_>,
     source: &mut dreamvm_gc::ProcessTermScope<'_>,
-    sender: &DreamPid,
+    target: &DreamPid,
     message: dreamvm_term::ExecutionWord,
     priority: bool,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
@@ -627,7 +627,10 @@ fn try_dispatcher_self_send(
     let ResidentAccess::Current(resident) = &mut context.residents else {
         return Outcome::Miss;
     };
-    if !resident.is_current_pid(sender) || resident.generation_has_staged_arrival() {
+    // Wire equality with the caller also admits an External-origin PID carrying
+    // the same node incarnation. Only the current resident's domain-qualified
+    // target may use its private heap word and Inbox.
+    if !resident.is_current_pid(target) || resident.generation_has_staged_arrival() {
         return Outcome::Miss;
     }
     let process = resident.process_mut();

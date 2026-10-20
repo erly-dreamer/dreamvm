@@ -13980,6 +13980,31 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn current_self_send_target_requires_internal_pid_provenance() {
+        let mut fixture = Fixture::new();
+        let (current, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let external_same_wire = Pid::external(current.to_erly());
+        assert_eq!(external_same_wire, current, "PID equality is wire based");
+        let runtime_owner =
+            dreamvm_term::VmIdentityRuntimeOwner::new(fixture.table.identity_domain().clone());
+        let mut lease = fixture.store.lease(address).expect("current resident");
+        install_active_beam(&mut lease, &fixture.table);
+
+        lease
+            .with_active_beam_owner(Some(&runtime_owner), |scope| {
+                let (_, _, _, resident) = scope.into_parts();
+                assert!(resident.is_current_pid(&current));
+                assert!(
+                    !resident.is_current_pid(&external_same_wire),
+                    "an external same-wire target cannot publish into the current Inbox"
+                );
+            })
+            .expect("the resident owns active BEAM execution");
+        lease.finish_parked();
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn active_beam_scope_splits_task_current_process_and_peer_store() {
         let mut fixture = Fixture::new();
         let (current, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);

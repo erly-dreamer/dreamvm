@@ -8,6 +8,7 @@
 %% laws file). `server/0` answers the same way gen:reply/2 does.
 -module(inline_effect_probes).
 -export([gen_calls/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
+         self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
          monitor_cycles/1, monitor_alias_cycles/1, server/0, relay/1, idle/0]).
 
@@ -98,8 +99,30 @@ self_sends_hoisted(Self, N) ->
         {ping, N} -> self_sends_hoisted(Self, N - 1)
     end.
 
-%% The compound first message must survive a full GC after its send. The
-%% off-heap twin must keep the ordinary copy-and-settle path.
+%% OTP preserves the original boxed word for an on-heap self-send and copies
+%% it for an off-heap queue. Check identity inside the receiving process while
+%% the original dynamic term is still live, independently from the GC probe.
+self_heap_identity() ->
+    self_identity(on_heap, true).
+
+self_offheap_identity() ->
+    self_identity(off_heap, false).
+
+self_identity(Mode, ExpectedSame) ->
+    process_flag(message_queue_data, Mode),
+    Ref = make_ref(),
+    Message = {payload, {Ref, [Ref, Ref]}, <<1, 2, 3, 4>>},
+    self() ! Message,
+    receive
+        {payload, _, _} = Received ->
+            true = (Message =:= Received),
+            ExpectedSame = erts_debug:same(Message, Received),
+            ok
+    end.
+
+%% The compound first message must survive a full GC after its sender frame
+%% returns. The second message checks publication order, and the off-heap twin
+%% must keep the ordinary copy-and-settle path.
 self_heap_gc() ->
     self_gc(on_heap).
 
@@ -108,13 +131,22 @@ self_offheap_gc() ->
 
 self_gc(Mode) ->
     process_flag(message_queue_data, Mode),
-    Self = self(),
-    Ref = make_ref(),
-    Self ! {first, {Ref, [one, two, three]}, <<1, 2, 3, 4>>},
-    Self ! {second, Ref},
+    Nonce = make_ref(),
+    self_gc_send_unretained(self(), Nonce),
     true = erlang:garbage_collect(),
-    receive {first, {Ref, [one, two, three]}, <<1, 2, 3, 4>>} -> ok end,
-    receive {second, Ref} -> ok end.
+    receive
+        First ->
+            {first, {FirstRef, [one, two, three]}, <<1, 2, 3, 4>>} = First,
+            true = is_reference(FirstRef)
+    end,
+    receive
+        Second -> {second, Nonce} = Second, ok
+    end.
+
+self_gc_send_unretained(Self, Nonce) ->
+    Self ! {first, {make_ref(), [one, two, three]}, <<1, 2, 3, 4>>},
+    Self ! {second, Nonce},
+    ok.
 
 %% --- sends to one's own alias --------------------------------------------
 
