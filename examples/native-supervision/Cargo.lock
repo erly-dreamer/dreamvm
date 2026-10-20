@@ -306,6 +306,7 @@ dependencies = [
  "erly-etf",
  "erly-node-substrate",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
  "tokio",
 ]

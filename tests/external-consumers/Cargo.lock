@@ -1027,6 +1027,9 @@ version = "0.8.0-dev"
 dependencies = [
  "allocator-api2",
  "hashbrown 0.17.1",
+ "libc",
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
 ]
 
 [[package]]
@@ -1477,6 +1480,8 @@ dependencies = [
  "erly-erldist-tokio",
  "erly-etf",
  "erly-symbols",
+ "indexmap",
+ "rustc-hash",
  "rustls",
  "rustls-pemfile",
  "thiserror",
@@ -1557,6 +1562,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",
+ "dreamvm-interp",
  "dreamvm-logging",
  "dreamvm-messaging",
  "dreamvm-nif",
@@ -1844,6 +1850,7 @@ dependencies = [
  "erly-etf",
  "erly-node-substrate",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
  "tokio",
 ]
@@ -5831,7 +5838,6 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror",
  "time",
