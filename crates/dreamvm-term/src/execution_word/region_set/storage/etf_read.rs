@@ -272,20 +272,21 @@ fn resident_hamt_next(
         MapPhase::Complete => return Ok(None),
         _ => return Err(invalid()),
     };
-    let (token, next) = match checkpoint {
+    let (key, value, next) = match checkpoint {
         None => {
             let mut scan = descriptor.origins.map.cursor().map_err(|_| invalid())?;
             let Some(entry) = scan.current() else {
                 cursor.phase = MapPhase::Complete;
                 return Ok(None);
             };
-            let token = *entry.key();
+            let key = *entry.key();
+            let value = *entry.value();
             let next = if scan.advance().map_err(|_| invalid())? {
                 scan.checkpoint()
             } else {
                 None
             };
-            (token, next)
+            (key, value, next)
         }
         Some(checkpoint) => {
             let mut scan = descriptor
@@ -293,17 +294,19 @@ fn resident_hamt_next(
                 .map
                 .cursor_from_checkpoint(checkpoint)
                 .map_err(|_| invalid())?;
-            let token = *scan.current().ok_or_else(invalid)?.key();
+            let entry = scan.current().ok_or_else(invalid)?;
+            let key = *entry.key();
+            let value = *entry.value();
             let next = if scan.advance().map_err(|_| invalid())? {
                 scan.checkpoint()
             } else {
                 None
             };
-            (token, next)
+            (key, value, next)
         }
     };
     let source = term.source.ok_or_else(invalid)?;
-    let role_word = |role| {
+    let role_word = |token, role| {
         let qualified = source
             .qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
             .map_err(|_| invalid())?;
@@ -313,8 +316,8 @@ fn resident_hamt_next(
             .ok_or_else(invalid)
     };
     let pair = (
-        role_word(ResidentMapOriginRole::Key)?,
-        role_word(ResidentMapOriginRole::Value)?,
+        role_word(key, ResidentMapOriginRole::Key)?,
+        role_word(value, ResidentMapOriginRole::Value)?,
     );
     cursor.phase = next.map_or(MapPhase::Complete, |next| MapPhase::Origins(Some(next)));
     Ok(Some((
@@ -425,9 +428,7 @@ impl EncodeRead<'_> {
     }
 }
 
-#[track_caller]
 fn invalid() -> RegionSetTermProjectionRejection {
-    eprintln!("ETF raw invalid at {}", core::panic::Location::caller());
     RegionSetTermProjectionRejection::OwnerStorageMalformed
 }
 
