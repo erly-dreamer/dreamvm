@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-20T15:07:45Z"
-git_commit       = "60b139e220614af68804f2a93c39523bef892f94"
+generated_at     = "2026-10-20T15:33:25Z"
+git_commit       = "6d412202b55e97245750a955b1d566b86e9a54d5"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -481,6 +481,7 @@ telemetry_handler_fire_probe = "f85b3ff03156b7c089ade28217a6f28e088c4b967e70c1c8
 term_call_ext_effect_probe = "b5297684fd9a84b6752f9fe408efff04dacc88803afe078747748898ee1df573"
 term_call_ext_effect_target = "f5a03c05273f3d6641dc3d804b088aa378e911a29a8eca666fe6806f7a179886"
 term_to_binary_fun_environment_test = "f7b03d25dde11115a97eeab6538bd4c80a63e7fcde25da986f8245b4597c40db"
+term_to_integer_direct_probe = "41b1193cb188c036ae4aef39141349c74a40c9d37e62f50e883fe795aab2d895"
 time_offset_monitor_oracle = "df81f48f7aef45e39e557cfaa7ecf7eb770caaf3d9ed765bfef7f11cd3b373c5"
 timetrap_SUITE = "f579d6eb7056962ba08649c7a07fc1c0a19091b761f884c49665f84694dea787"
 tls_acceptor_failed_handshake_liveness = "8bb1d68404080af6c03d7363cc5ace874fddb1cc253c6f380c470191ac07d0af"
