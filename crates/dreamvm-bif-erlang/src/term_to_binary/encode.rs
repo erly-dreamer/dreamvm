@@ -641,7 +641,12 @@ pub(super) fn advance(
                 // The common pre-pop reserve admits these three seats before
                 // progress. LIFO visits the complete key, then its value,
                 // before selecting another pair from the original provider.
-                frames.push(Frame::MapStream { source, cursor, remaining: remaining - 1, pending: None });
+                frames.push(Frame::MapStream {
+                    source,
+                    cursor,
+                    remaining: remaining - 1,
+                    pending: None,
+                });
                 frames.push(Frame::Value(pair.1));
                 frames.push(Frame::Value(pair.0));
                 Ok(SelectedEtfEncodeAdvance::Advanced)
@@ -651,7 +656,12 @@ pub(super) fn advance(
                 }
                 let result = push(stream, Event::End);
                 if retry(&result) {
-                    frames.push(Frame::MapStream { source, cursor, remaining, pending: None });
+                    frames.push(Frame::MapStream {
+                        source,
+                        cursor,
+                        remaining,
+                        pending: None,
+                    });
                 }
                 Ok(result)
             }
