@@ -897,6 +897,12 @@ pub(crate) fn commit_owner_local_alias_copy(
             &target_pid,
             action,
             |peer, mut target, stopped_stack_words, ready| {
+                // Fenced receivers retain raw codec coordinates. Keep both direct
+                // publication and the same-owner heap-copy fallback out of their
+                // heap; the original send route still owns detached delivery.
+                if target.is_encode_fenced() {
+                    return (false, false);
+                }
                 let Some(stack_words) = stopped_stack_words else {
                     return (false, false);
                 };
@@ -1071,6 +1077,12 @@ pub(crate) fn commit_owner_local_send_copy(
             &target_pid,
             action,
             |peer, mut target, stopped_stack_words, front_publication_ready| {
+                // Fenced receivers retain raw codec coordinates. Keep both direct
+                // publication and the same-owner heap-copy fallback out of their
+                // heap; the original send route still owns detached delivery.
+                if target.is_encode_fenced() {
+                    return (false, false);
+                }
                 let Some(stack_words) = stopped_stack_words else {
                     return (false, false);
                 };
@@ -1226,7 +1238,8 @@ pub(crate) fn try_commit_owner_local_direct_message(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     published: &mut bool,
 ) -> OwnerLocalDirectMessageAttempt {
-    if !front_publication_ready
+    if target.is_encode_fenced()
+        || !front_publication_ready
         || process.has_selected_receive_trace_holder()
         || process.has_pending_signals()
         || process.flags.is_fiber

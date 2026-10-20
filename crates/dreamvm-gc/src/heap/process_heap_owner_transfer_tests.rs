@@ -95,3 +95,45 @@ fn original_heap_transfer_retains_refusals_and_joins_only_same_publication() {
     assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
     drop(heap);
 }
+
+#[test]
+fn encode_fence_refuses_direct_and_scoped_collection_before_inventory() {
+    use core::num::NonZeroU64;
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let original = heap.region_set.root_scan_identity(&lease).unwrap();
+    let before = heap.observation();
+    let serial = NonZeroU64::new(1).unwrap();
+    let claim = heap.with_term_scope(|mut scope| scope.arm_encode_fence(&lease, serial).unwrap());
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        let result = heap.collect_with_region_root_inventory(&lease, kind, |_| -> Result<_, ()> {
+            panic!("a fenced direct collection must not enumerate or rewrite roots")
+        });
+        assert!(matches!(
+            result,
+            Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced
+            ))
+        ));
+        heap.with_term_scope(|mut scope| {
+            let result =
+                scope.collect_with_region_root_inventory(&lease, kind, |_| -> Result<_, ()> {
+                    panic!("a fenced scoped collection must not enumerate or rewrite roots")
+                });
+            assert!(matches!(
+                result,
+                Err(ProcessRegionCollectionFailure::Collection(
+                    RegionSetCollectionRejection::EncodeFenced
+                ))
+            ));
+        });
+    }
+    assert_eq!(heap.observation(), before);
+    assert!(original.same_publication(&heap.region_set.root_scan_identity(&lease).unwrap()));
+    heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());
+    assert!(!heap.is_encode_fenced());
+}

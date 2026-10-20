@@ -271,6 +271,11 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetLiteralReleaseCommit,
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.copy_retired_persistent_literals_inner(
             lease,
             Some(capability),
@@ -303,6 +308,11 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetLiteralReleaseCommit,
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.copy_retired_persistent_literals_inner(lease, None, source, allocation, build)
     }
 
@@ -322,6 +332,11 @@ impl ProcessTermScope<'_> {
         dreamvm_term::RegionSetLiteralReleaseCommit,
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         let identity = self
             .region
             .owner()
@@ -391,6 +406,11 @@ impl ProcessTermScope<'_> {
         (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.copy_retired_persistent_message_literals_inner(lease, Some(capability), source, build)
     }
 
@@ -427,6 +447,11 @@ impl ProcessTermScope<'_> {
         (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.copy_retired_persistent_message_literals_inner(lease, None, source, build)
     }
 
@@ -453,6 +478,11 @@ impl ProcessTermScope<'_> {
         (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
         ProcessRegionCollectionFailure<InventoryError>,
     > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         let identity = self
             .region
             .owner()
@@ -606,6 +636,14 @@ impl ProcessTermScope<'_> {
             ProcessRegionCollectionFailure<InventoryError>,
         ),
     > {
+        if self.is_encode_fenced() {
+            return Err((
+                phase,
+                ProcessRegionCollectionFailure::Collection(
+                    RegionSetCollectionRejection::EncodeFenced,
+                ),
+            ));
+        }
         let identity = match self.region.owner().root_scan_identity(lease) {
             Ok(identity) => identity,
             Err(error) => return Err((phase, ProcessRegionCollectionFailure::TermDomain(error))),
@@ -643,6 +681,11 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.with_parts(|heap| {
             heap.collect_with_region_root_inventory_and_min_heap_size(
                 lease,
@@ -672,6 +715,11 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.with_parts(|heap| {
             heap.collect_with_region_root_inventory_and_min_heap_size(
                 lease,
@@ -702,6 +750,11 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.with_parts(|heap| {
             heap.collect_with_region_root_inventory_and_max_heap_semantics(
                 lease,
@@ -737,6 +790,11 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.with_parts(|heap| {
             heap.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
                 lease,
@@ -1396,6 +1454,9 @@ impl HeapParts<'_> {
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         >,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
+        if self.policy.encode_fence.is_some() {
+            return Err(RegionSetCollectionRejection::EncodeFenced);
+        }
         let RegionSetCollectionPolicy {
             kind,
             min_heap_size,
@@ -1625,6 +1686,9 @@ impl HeapParts<'_> {
             RegionSetCollectionRejection,
         ),
     > {
+        if self.policy.encode_fence.is_some() {
+            return Err((phase, RegionSetCollectionRejection::EncodeFenced));
+        }
         #[cfg(feature = "test-observability")]
         if let ProcessRegionCollectionAdmission::Prepare(request) = &phase {
             self.region_set.record_collection_allocation_phase(
@@ -1796,6 +1860,11 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         let identity = self
             .region_set
             .root_scan_identity(lease)
@@ -1838,6 +1907,11 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
             lease,
             kind,
@@ -1870,6 +1944,11 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
             lease,
             kind,
@@ -1900,6 +1979,11 @@ impl HeapParts<'_> {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.policy.encode_fence.is_some() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         let identity = self
             .region_set
             .root_scan_identity(lease)
@@ -1939,6 +2023,11 @@ impl ProcessHeap {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
         self.with_term_scope(|mut scope| {
             scope.collect_with_region_root_inventory(lease, kind, build)
         })
