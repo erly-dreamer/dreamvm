@@ -6849,14 +6849,19 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
         );
         let mut pairs = vec![
             (persistent_small(0), binary.clone()),
-            (persistent_small(1), binary.clone()),
+            (persistent_small(1), persistent_small(1)),
             (persistent_small(2), distinct),
         ];
         pairs.extend((3..40).map(|value| (persistent_small(value), persistent_small(value))));
-        let store = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
-        );
-        let edge = PersistentNestedStoreEdge::from_shared(store);
+        let store =
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap();
+        // Join the second field through the production cohort point-update
+        // authority, rather than mislabeling repeated roots as independent.
+        let (store, release) = store
+            .persistent_term_put_cohort(persistent_small(1), binary.clone())
+            .unwrap();
+        drop(release);
+        let edge = PersistentNestedStoreEdge::from_shared(Arc::new(store));
         let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
         let map = fragment
             .into_owned_roots()
