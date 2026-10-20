@@ -7086,7 +7086,9 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
 #[test]
 fn etf_raw_hamt_walk_matches_original_reverse_provider_and_flat_base_union() {
     fn small(root: &PersistentRoot) -> i64 {
-        let crate::execution_word::persistent_map::PersistentRootProjection::Inline(value) = root.project().unwrap() else {
+        let crate::execution_word::persistent_map::PersistentRootProjection::Inline(value) =
+            root.project().unwrap()
+        else {
             panic!("scalar map fixture")
         };
         value.as_small().unwrap()
