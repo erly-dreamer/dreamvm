@@ -7255,6 +7255,7 @@ mod tests {
                     let vm = Arc::clone(&environment.vm_registries);
                     let epoch = Arc::clone(&environment.code_load_epoch);
                     let tracer = pid.clone();
+                    let signal_from = signal_from.clone();
                     let (step, published) = dreamvm_interp::with_native_call_trace_frontier(
                         trace_frontier.unwrap(),
                         move |resident_ops| {
