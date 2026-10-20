@@ -41,19 +41,24 @@ external calls about 700 to under 173 (historical 173), identity append about
 500 (1,087), parser about 744M to about 485M per pass (239.8M; S5 removes most
 of the rest). Section 10 derives them.
 
-## Current-ABI first cut
+## Current-ABI production boundary
 
-The current-ABI S4 consumer candidate keeps the execution-word integer artifact
-and its scalar Scratch banks. A Direct cold call, return and retained resume
+The current-ABI consumer keeps the execution-word integer artifact. A Direct
+cold call, return and retained resume
 enter through the dispatcher's original slot, current BIF context and
 `NativeLocalCallLoan`. The same mutable loan remains live across a quiet
 budget refill; its immutable reader ends before polling and raw input pointers
-are reconstructed before each machine entry. No term view, machine pointer or
-unpublished Scratch bank escapes that lexical loan. A refused quiet poll
-publishes the exact latest bank through the existing frame publisher before
-ordinary scheduling or collection. Every other actual boundary still
-publishes. This cut does not introduce `NativeStack`, link cells, helper calls
-or ABI 4.0, and it does not claim their counter laws.
+are reconstructed before each machine entry. No term view or machine pointer
+escapes that lexical loan.
+
+The process owns the Direct X/Y bank and typed parent records across physical
+budget yields under the original code lease. A refused quiet poll freezes the
+sealed live roles; collection rewrites only those roles and active parent Y0
+words. Excluded current X/Y cells become nil/NonValue before freezing, so later
+materialization never revalidates stale dead words. Ordinary opcode, external,
+deoptimization, exception and frame-observer boundaries materialize through the
+existing interpreter publisher. This cut does not introduce `NativeStack`,
+link cells, helper calls or ABI 4.0, and it does not claim their counter laws.
 
 The first doorbell is one `AtomicBool` per home. External producers ring with
 Release only after publishing their payload; the ordinary slot head takes it

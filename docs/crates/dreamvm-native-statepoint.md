@@ -104,7 +104,10 @@ capacity, active prefix and each semantic continuation coordinate. It returns
 only active root word ordinals and exact reconstruction actions. Inactive rows
 contribute no roots. Runtime still must qualify the selected words through the
 term owner's complete root loan and retain the exact binding and run leases.
-A scalar-only refusal is never a reconstructed activation. Current-frame
+A scalar-only refusal is never a reconstructed activation. The process-owned
+bank uses typed `NativeIntegerParentWord` rows with the same 16-byte ABI layout.
+Verification and root iteration borrow those rows directly; only `y0` is a
+term, and the return coordinate never enters a root slice. Current-frame
 before-instruction exits remain distinct from V1 operation descriptors: guard
 and overflow deoptimization re-executes original bytecode before its operation,
 so no exception result or completed action is fabricated.

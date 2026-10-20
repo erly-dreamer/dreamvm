@@ -2170,7 +2170,15 @@ while equal plans in separate VMs construct separate owners. Lifecycle-only
 construction has no execution consumer. Generic or inexact composition installs
 no owner and remains interpreter-only at this boundary.
 
-The selected native execution capsule owns the actual withdrawn `RunLease`.
+Direct integer entries borrow the dispatcher's existing `RunLease`. A quiet
+budget refill preserves that loan and performs the original logical turn
+accounting. Physical yields retain the process-owned typed bank and original
+code lease; the running root inventory visits its sealed live X/Y roles and
+active parent Y0 words. Frame-reading services materialize before using the
+canonical interpreter frames. Wedge snapshots read frozen return coordinates
+through the same retained code lease.
+
+The separate non-Direct native execution capsule owns the withdrawn `RunLease`.
 It lends typed integer state through the original Task interpreter and process
 heap scope, without exposing mutable Task or resident projections. Binding
 preparation borrows the original environment code server and BIF table; that
@@ -2184,8 +2192,8 @@ and elapsed time back into ordinary settlement, without a duplicate schedule
 trace or reduction fold. Native yield control remains in Task until the next
 real slot; published words stay in canonical interpreter roots. Protocol
 failure enters the existing contained transaction failure path. Entry nomination
-requires the paired executor, and the backend invocation feature remains off
-pending integrated execution and safety qualification.
+requires the paired executor. Optional term-control and prepared-effect
+consumers retain their own feature and admission boundaries.
 
 For a context-backed term entry, the run loop also lends the Environment's
 existing identity runtime owner through the selected execution scope. The

@@ -1979,19 +1979,24 @@ canonical head was qualified at first admission; subsequent entry binding
 still checks the exact generation and sealed entry identity. Cold preparation
 still recomputes actual BIF and helper fingerprints.
 
-The private bridge consumes the scheduler's original run capsule and lends
-only the interpreter's typed small, nil and nonvalue slots. It keeps the exact
-request and service binding across reduction yields. Original interpreter
-stacks retain every current and parked-parent term and supply canonical roots.
+Direct integer execution borrows the dispatcher's original run lease and
+qualified heap reader. The process owns its X/Y bank and typed parent records,
+including opaque execution words carried only through sealed root roles.
+Quiet budget expiry can refill in place. A real budget yield freezes the bank
+under the original request and code lease; collection visits sealed live X/Y
+and active parent Y0 words without publishing interpreter frames. Excluded
+current cells are normalized before freezing. Frame observers, external calls,
+exceptions and deoptimization materialize through the existing publisher.
+
 The bridge independently checks packet source, current extent, parent return
-actions and debit before typed publication. Completed returns must name a
-retained Return instruction and have no parked parents. Interrupt exits publish
-then continue bytecode to process changed code or trace policy. Malformed
-publication and changed refusal are protocol failures, never bytecode replay.
+actions and debit. Completed returns must name a retained Return instruction
+and have no parked parents. Malformed publication and changed refusal are
+protocol failures, never bytecode replay. Separate non-Direct modes retain
+their existing run-capsule consumer and canonical published roots.
 
 The only generated call uses the exact sealed role-seven entry and the actual
 adapter prefix types. Its synchronous pointer loans end before publication.
-Scratch initially admits at most 256 parent records, bounded by the packet's
+The current bank admits at most 256 parent records, bounded by the packet's
 hard maximum; capacity exhaustion deopts before pushing another parent. This
 is conservative admission, not a measured memory or performance claim. The
 selected semantic graph must become acyclic after deleting actual call/return

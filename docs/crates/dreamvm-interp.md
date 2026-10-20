@@ -3861,10 +3861,14 @@ Frame drop retires the backend control immediately during unwind. These
 attachments move with the existing complete stopped interpreter owner.
 
 Fresh selected integer entry checks its actual X argument prefix through the
-original current lexical lender before consulting the backend readiness probe
-or creating a scheduler request. Non-Small inputs retain ordinary bytecode
-without binding or caller-control admission. This applies the existing product
-input restriction, not a cached eligibility or alternate execution authority.
+original current lexical lender before consulting the backend readiness probe.
+Opaque values may pass through the artifact's sealed transport and root roles;
+unsupported operations retain ordinary bytecode. Direct entry and resume use
+the dispatcher's current loan. The process retains the X/Y bank, typed parent
+Y0 records and original code lease across physical budget yields. Collection
+rewrites sealed live roles, while dead current cells are normalized before
+freezing. Observers and ordinary interpreter boundaries materialize the same
+bank before consuming canonical frames; no second frame authority is retained.
 
 ## Fitting OwnerLocal sends
 
