@@ -8159,7 +8159,7 @@ impl Scheduler {
                 // its admitted first descriptor attempt finishes. Advance its
                 // same bank before testing readiness; the unrelated nominated
                 // scan and actual reply publication remain behind the cutoff.
-                if matches!(operation, 0x03f1_a307 | 0x03f1_a31a | 0x03f1_a32a)
+                if matches!(operation, 0x03f1_a307 | 0x03f1_a31a | 0x03f1_a32a | 0x03f1_a32b)
                     && self
                         .io
                         .port_table

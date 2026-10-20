@@ -2420,3 +2420,20 @@ even if ResourceRef aliases survive. If its mutex is poisoned, the original
 Resource close take transfers the value offguard so existing cohort revocation
 and state destruction can complete independently. Native Resource close and
 canonical immediate no-output close keep their existing boundaries.
+
+### Linked driver legacy interface and service queries
+
+Linked `tcp_inet` and `udp_inet` port drivers process legacy control queries
+prior to or following host socket creation. Opcodes `INET_REQ_GETHOSTNAME` (12),
+`INET_REQ_GETSERVBYNAME` (17), `INET_REQ_GETSERVBYPORT` (18), and `INET_REQ_GETSTAT` (11)
+function on unpromoted driver descriptors as well as open sockets; `GETSTAT`
+returns zeroed counters for unopened ports without error. Interface queries
+`INET_REQ_GETIFLIST` (21), `INET_REQ_IFGET` (22), `INET_REQ_IFSET` (23), and
+`INET_REQ_GETIFADDRS` (25) reject unopened ports with `exbadport` and query host
+interfaces via `ioctl` and `getifaddrs` on open sockets. `INET_REQ_GETLADDRS` (29)
+and `INET_REQ_GETPADDRS` (30) query the host socket's true local and peer endpoints
+without consulting `SETNAME` or `SETPEER` overrides, rejecting unopened ports with
+`exbadport` and unconnected peers with `enotconn`. `TCP_REQ_UNRECV` (43) prepends
+bytes into the stream receive buffer, rejecting UDP ports with `exbadport` and
+unconnected TCP with `enotconn`.
+

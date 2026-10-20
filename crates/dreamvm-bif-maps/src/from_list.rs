@@ -235,7 +235,8 @@ impl Construction {
 /// Steps one slice may take. A slice that bills nothing still costs the
 /// scheduler a reduction, so a slice is long enough that those stay a small
 /// part of what OTP bills.
-const WORK_PER_SLICE: u32 = 8192;
+const WORK_PER_SLICE: u32 = 1024;
+const LARGE_WORK_PER_SLICE: u32 = 8192;
 
 /// What OTP 29.0.5 bills `maps:from_list/1` and `maps:from_keys/2` for `pairs`
 /// associations: a flat two up to the flatmap limit of 32, then the yield
@@ -260,7 +261,13 @@ impl YieldingBifContinuation for Construction {
         // Sorting and merging are not billed again.
         let mut work: u32 = 0;
         let mut billed: u32 = 0;
-        while work < WORK_PER_SLICE {
+        while work
+            < if self.rows.len() > 1024 || self.pair_count > 1024 {
+                LARGE_WORK_PER_SLICE
+            } else {
+                WORK_PER_SLICE
+            }
+        {
             work += 1;
             match self.phase {
                 Phase::ValidateMerge => {
@@ -323,6 +330,14 @@ impl YieldingBifContinuation for Construction {
                                     Phase::OpenMerge
                                 } else {
                                     self.pair_count = self.rows.len();
+                                    if self.maps.is_none() {
+                                        let target_reductions =
+                                            otp_build_reductions(self.pair_count);
+                                        let remaining =
+                                            target_reductions.saturating_sub(self.total_billed);
+                                        billed = billed.saturating_add(remaining);
+                                        self.total_billed = target_reductions;
+                                    }
                                     Phase::Sort
                                 };
                                 continue;
@@ -371,7 +386,7 @@ impl YieldingBifContinuation for Construction {
                         billed = billed.saturating_add(1);
                     } else {
                         self.read_count += 1;
-                        if self.read_count.is_multiple_of(4) {
+                        if self.rows.len() > 1024 && self.read_count.is_multiple_of(4) {
                             let target_reductions = otp_build_reductions(self.rows.len());
                             if self.total_billed < target_reductions {
                                 billed = billed.saturating_add(1);
@@ -445,13 +460,6 @@ impl YieldingBifContinuation for Construction {
                         row
                     };
                     self.scratch.push(row);
-                    if self.maps.is_none() && work.is_multiple_of(16) {
-                        let target_reductions = otp_build_reductions(self.pair_count);
-                        if self.total_billed < target_reductions {
-                            billed = billed.saturating_add(1);
-                            self.total_billed = self.total_billed.saturating_add(1);
-                        }
-                    }
                 }
                 Phase::Dedup => {
                     if self.read == self.rows.len() {
@@ -485,13 +493,6 @@ impl YieldingBifContinuation for Construction {
                         self.unique.push((row.key, row.value));
                     }
                     self.read += 1;
-                    if self.maps.is_none() && self.read.is_multiple_of(8) {
-                        let target_reductions = otp_build_reductions(self.pair_count);
-                        if self.total_billed < target_reductions {
-                            billed = billed.saturating_add(1);
-                            self.total_billed = self.total_billed.saturating_add(1);
-                        }
-                    }
                 }
                 Phase::Build => {
                     // Qualification and its live pair seats survive refusal.
@@ -501,12 +502,6 @@ impl YieldingBifContinuation for Construction {
                     self.phase = Phase::Return;
                 }
                 Phase::Return => {
-                    if self.maps.is_none() {
-                        let target_reductions = otp_build_reductions(self.pair_count);
-                        let remaining = target_reductions.saturating_sub(self.total_billed);
-                        billed = billed.saturating_add(remaining);
-                        self.total_billed = target_reductions;
-                    }
                     context.return_root(self.result)?;
                     return Ok(YieldingBifStep::Complete { reductions: billed });
                 }

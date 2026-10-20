@@ -974,6 +974,26 @@ fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Servic
     ServiceNameLookup::Name(copied)
 }
 
+pub(crate) fn inet_drv_getservbyname(name: &[u8], proto: &[u8]) -> Option<u16> {
+    if name.contains(&0) || proto.contains(&0) {
+        return None;
+    }
+    let c_name = CString::new(name).ok()?;
+    let c_proto = CString::new(proto).ok()?;
+    getservbyname_lookup(c_name.as_ptr(), c_proto.as_ptr())
+}
+
+pub(crate) fn inet_drv_getservbyport(port: u16, proto: &[u8]) -> Option<Vec<u8>> {
+    if proto.contains(&0) {
+        return None;
+    }
+    let c_proto = CString::new(proto).ok()?;
+    match getservbyport_lookup(port.to_be() as libc::c_int, c_proto.as_ptr()) {
+        ServiceNameLookup::Name(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // prim_net:if_name2index/1, if_index2name/1, if_names/0
 // ---------------------------------------------------------------------------

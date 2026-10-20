@@ -1607,7 +1607,7 @@ impl PortTable {
         let Ok(key) = self.require_local_port(port) else {
             return false;
         };
-        if operation == 0x03f1_a307 && reply == [1] {
+        if matches!(operation, 0x03f1_a307 | 0x03f1_a32b) && reply == [1] {
             return matches!(self.classic_ports.get(&key), Some(ClassicPortSeat::Live {
                 port: actual, accepts: Some(bank), ..
             }) if actual == port && bank.setopts_input_pending());
@@ -1669,7 +1669,7 @@ impl PortTable {
         if self.linked_setup_is_pending(port, operation, reply) {
             return Ok(false);
         }
-        if operation == 0x03f1_a307 && reply == [1] {
+        if matches!(operation, 0x03f1_a307 | 0x03f1_a32b) && reply == [1] {
             return match self.classic_ports.get(&key) {
                 Some(ClassicPortSeat::Live {
                     port: actual,

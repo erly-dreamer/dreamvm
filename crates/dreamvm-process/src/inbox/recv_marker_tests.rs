@@ -117,6 +117,8 @@ fn recv_marker_clear_by_ref_and_token() {
     assert_eq!(
         inbox
             .recv_markers
+            .as_ref()
+            .unwrap()
             .slots
             .iter()
             .filter(|s| s.state != RecvMarkerState::Free)
@@ -127,6 +129,8 @@ fn recv_marker_clear_by_ref_and_token() {
     assert_eq!(
         inbox
             .recv_markers
+            .as_ref()
+            .unwrap()
             .slots
             .iter()
             .filter(|s| s.state != RecvMarkerState::Free)
@@ -148,12 +152,14 @@ fn recv_marker_rebinding_clears_previous_slot() {
     inbox.bind_recv_marker(t2, Some([99, 0, 0]));
 
     assert_eq!(
-        inbox.recv_markers.slots.iter().filter(|s| matches!(s.state, RecvMarkerState::Bound { ref_words } if ref_words == [99, 0, 0])).count(),
+        inbox.recv_markers.as_ref().unwrap().slots.iter().filter(|s| matches!(s.state, RecvMarkerState::Bound { ref_words } if ref_words == [99, 0, 0])).count(),
         1
     );
     assert_eq!(
         inbox
             .recv_markers
+            .as_ref()
+            .unwrap()
             .slots
             .iter()
             .filter(|s| s.state != RecvMarkerState::Free)

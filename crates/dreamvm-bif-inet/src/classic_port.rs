@@ -863,6 +863,39 @@ impl ClassicPortResource {
         }
     }
 
+    /// Raw file descriptor owned by this classic resource, if open.
+    #[must_use]
+    pub fn control_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering;
+        match &self.resource {
+            ClassicResource::Connected(socket) => socket
+                .with_value(|state| {
+                    let inner = state.inner();
+                    if inner.closed.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        inner.socket_fd.with_descriptor(|descriptor| {
+                            (descriptor.0 >= 0).then_some(descriptor.0)
+                        })
+                    }
+                })
+                .ok()
+                .flatten(),
+            ClassicResource::Listener(listener) => listener
+                .with_value(|state| state.clone_inner().kind().map(|kind| kind.as_raw_fd()))
+                .ok()
+                .flatten(),
+            ClassicResource::Datagram(socket) => socket
+                .with_value(|state| {
+                    let inner = state.inner();
+                    (!inner.is_closed()).then(|| inner.sock_handle.as_raw_fd())
+                })
+                .ok()
+                .flatten(),
+        }
+    }
+
     /// Borrow the original callback and reader source from this same resource.
     /// Legacy modern or native resources do not have a classic port source.
     #[must_use]

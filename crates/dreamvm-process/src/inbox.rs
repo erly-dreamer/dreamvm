@@ -1427,8 +1427,8 @@ pub struct Inbox {
     received_fragment_words: u32,
     /// Fragment words of on-heap messages currently waiting in the inbox.
     queued_on_heap_fragment_words: u32,
-    /// Selective receive marker table (OTP parity optimization).
-    recv_markers: RecvMarkerTable,
+    /// Selective receive marker table (OTP parity optimization), lazily boxed on first non-empty reservation.
+    recv_markers: Option<Box<RecvMarkerTable>>,
 }
 
 impl Inbox {
@@ -1548,7 +1548,7 @@ impl Inbox {
             removals: 0,
             received_fragment_words: 0,
             queued_on_heap_fragment_words: 0,
-            recv_markers: RecvMarkerTable::default(),
+            recv_markers: None,
         }
     }
 
@@ -2538,15 +2538,15 @@ impl Inbox {
         }
 
         // Pick first free slot, or evict slot with minimum alloc_order (LRU reuse).
-        let slot_idx = if let Some(idx) = self
-            .recv_markers
+        let recv_markers = self.recv_markers.get_or_insert_with(Box::default);
+        let slot_idx = if let Some(idx) = recv_markers
             .slots
             .iter()
             .position(|slot| slot.state == RecvMarkerState::Free)
         {
             idx
         } else {
-            self.recv_markers
+            recv_markers
                 .slots
                 .iter()
                 .enumerate()
@@ -2555,16 +2555,16 @@ impl Inbox {
                 .unwrap_or(0)
         };
 
-        self.recv_markers.next_token = self.recv_markers.next_token.wrapping_add(1);
-        if self.recv_markers.next_token <= 0 {
-            self.recv_markers.next_token = 1;
+        recv_markers.next_token = recv_markers.next_token.wrapping_add(1);
+        if recv_markers.next_token <= 0 {
+            recv_markers.next_token = 1;
         }
-        let token = self.recv_markers.next_token;
+        let token = recv_markers.next_token;
 
-        self.recv_markers.next_alloc_order = self.recv_markers.next_alloc_order.wrapping_add(1);
-        let alloc_order = self.recv_markers.next_alloc_order;
+        recv_markers.next_alloc_order = recv_markers.next_alloc_order.wrapping_add(1);
+        let alloc_order = recv_markers.next_alloc_order;
 
-        self.recv_markers.slots[slot_idx] = RecvMarkerSlot {
+        recv_markers.slots[slot_idx] = RecvMarkerSlot {
             state: RecvMarkerState::Reserved { token },
             ordinary_watermark: self.entries.len(),
             priority_watermark: self.priority_messages.len(),
@@ -2580,23 +2580,26 @@ impl Inbox {
     /// Any other slot bound to the same reference is cleared.
     /// If `ref_words` is `None`, the matching reservation is cleared.
     pub fn bind_recv_marker(&mut self, token: i64, ref_words: Option<[u32; 3]>) {
-        let Some(slot_idx) = self.recv_markers.slots.iter().position(
+        let Some(recv_markers) = self.recv_markers.as_mut() else {
+            return;
+        };
+        let Some(slot_idx) = recv_markers.slots.iter().position(
             |slot| matches!(slot.state, RecvMarkerState::Reserved { token: t } if t == token),
         ) else {
             return;
         };
 
         if let Some(words) = ref_words {
-            for (idx, other) in self.recv_markers.slots.iter_mut().enumerate() {
+            for (idx, other) in recv_markers.slots.iter_mut().enumerate() {
                 if idx != slot_idx
                     && matches!(other.state, RecvMarkerState::Bound { ref_words: w } if w == words)
                 {
                     *other = RecvMarkerSlot::default();
                 }
             }
-            self.recv_markers.slots[slot_idx].state = RecvMarkerState::Bound { ref_words: words };
+            recv_markers.slots[slot_idx].state = RecvMarkerState::Bound { ref_words: words };
         } else {
-            self.recv_markers.slots[slot_idx] = RecvMarkerSlot::default();
+            recv_markers.slots[slot_idx] = RecvMarkerSlot::default();
         }
     }
 
@@ -2606,7 +2609,8 @@ impl Inbox {
     /// Otherwise resets save pointers to 0 and returns `false`.
     pub fn use_recv_marker(&mut self, ref_words: Option<[u32; 3]>) -> bool {
         if let Some(words) = ref_words
-            && let Some(slot) = self.recv_markers.slots.iter().find(
+            && let Some(recv_markers) = self.recv_markers.as_ref()
+            && let Some(slot) = recv_markers.slots.iter().find(
                 |slot| matches!(slot.state, RecvMarkerState::Bound { ref_words: w } if w == words),
             )
         {
@@ -2620,15 +2624,18 @@ impl Inbox {
 
     /// Clear receive marker slots matching the given reference words or reserved token.
     pub fn clear_recv_marker(&mut self, ref_words: Option<[u32; 3]>, token: Option<i64>) {
+        let Some(recv_markers) = self.recv_markers.as_mut() else {
+            return;
+        };
         if let Some(words) = ref_words {
-            for slot in &mut self.recv_markers.slots {
+            for slot in &mut recv_markers.slots {
                 if matches!(slot.state, RecvMarkerState::Bound { ref_words: w } if w == words) {
                     *slot = RecvMarkerSlot::default();
                 }
             }
         }
         if let Some(tok) = token {
-            for slot in &mut self.recv_markers.slots {
+            for slot in &mut recv_markers.slots {
                 if matches!(slot.state, RecvMarkerState::Reserved { token: t } if t == tok) {
                     *slot = RecvMarkerSlot::default();
                 }
@@ -2637,7 +2644,10 @@ impl Inbox {
     }
 
     fn adjust_markers_for_ordinary_removal(&mut self, index: usize) {
-        for slot in &mut self.recv_markers.slots {
+        let Some(recv_markers) = self.recv_markers.as_mut() else {
+            return;
+        };
+        for slot in &mut recv_markers.slots {
             if !matches!(slot.state, RecvMarkerState::Free) && index < slot.ordinary_watermark {
                 slot.ordinary_watermark -= 1;
             }
@@ -2645,7 +2655,10 @@ impl Inbox {
     }
 
     fn adjust_markers_for_priority_removal(&mut self, index: usize) {
-        for slot in &mut self.recv_markers.slots {
+        let Some(recv_markers) = self.recv_markers.as_mut() else {
+            return;
+        };
+        for slot in &mut recv_markers.slots {
             if !matches!(slot.state, RecvMarkerState::Free) && index < slot.priority_watermark {
                 slot.priority_watermark -= 1;
             }
@@ -2653,7 +2666,10 @@ impl Inbox {
     }
 
     fn adjust_markers_for_ordinary_insertion(&mut self, index: usize) {
-        for slot in &mut self.recv_markers.slots {
+        let Some(recv_markers) = self.recv_markers.as_mut() else {
+            return;
+        };
+        for slot in &mut recv_markers.slots {
             if !matches!(slot.state, RecvMarkerState::Free) && index <= slot.ordinary_watermark {
                 slot.ordinary_watermark += 1;
             }
@@ -2710,7 +2726,7 @@ impl Inbox {
         let _: &mut u64 = removals;
         let _: &mut u32 = received_fragment_words;
         let _: &mut u32 = queued_on_heap_fragment_words;
-        let _: &mut RecvMarkerTable = recv_markers;
+        let _: &mut Option<Box<RecvMarkerTable>> = recv_markers;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         let mut pending_roots = 0usize;

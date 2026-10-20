@@ -66,6 +66,13 @@ impl InetDriverSocket {
             Self::External(s) => s.with_descriptor(|descriptor| descriptor.address(false)),
         }
     }
+    fn peer_addr(&self) -> std::io::Result<socket2::SockAddr> {
+        match self {
+            Self::Plain(s) => s.peer_addr(),
+            Self::Registered(s) => s.get_ref().peer_addr(),
+            Self::External(s) => s.with_descriptor(|descriptor| descriptor.address(true)),
+        }
+    }
     fn bind(&self, address: &socket2::SockAddr) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.bind(address),
@@ -475,6 +482,152 @@ impl PreparedInetDriverOpen<'_> {
     }
 }
 
+fn encode_name_endpoint(
+    endpoint: &crate::resource::Endpoint,
+) -> Result<Vec<u8>, InetDriverNameError> {
+    use InetDriverNameError as Error;
+    let size = match endpoint {
+        crate::resource::Endpoint::Inet(address) => {
+            if address.is_ipv4() {
+                8
+            } else {
+                20
+            }
+        }
+        crate::resource::Endpoint::Unix(path) => 3 + path.len(),
+    };
+    let mut reply = Vec::new();
+    reply.try_reserve_exact(size).map_err(|_| Error::Storage)?;
+    reply.push(1);
+    match endpoint {
+        crate::resource::Endpoint::Inet(address) => {
+            reply.push(if address.is_ipv4() { 1 } else { 2 });
+            reply.extend_from_slice(&address.port().to_be_bytes());
+            match address.ip() {
+                std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+                std::net::IpAddr::V6(ip) => reply.extend_from_slice(&ip.octets()),
+            }
+        }
+        crate::resource::Endpoint::Unix(path) => {
+            let size = u8::try_from(path.len()).map_err(|_| Error::Invalid)?;
+            reply.extend_from_slice(&[5, size]);
+            reply.extend_from_slice(path);
+        }
+    }
+    Ok(reply)
+}
+
+fn encode_name_sockaddr(address: &socket2::SockAddr) -> Result<Vec<u8>, InetDriverNameError> {
+    use InetDriverNameError as Error;
+    use std::net::SocketAddr;
+    let mut reply = Vec::new();
+    match address.as_socket() {
+        Some(SocketAddr::V4(address)) => {
+            reply.try_reserve_exact(8).map_err(|_| Error::Storage)?;
+            reply.extend_from_slice(&[1, 1]);
+            reply.extend_from_slice(&address.port().to_be_bytes());
+            reply.extend_from_slice(&address.ip().octets());
+        }
+        Some(SocketAddr::V6(address)) => {
+            reply.try_reserve_exact(20).map_err(|_| Error::Storage)?;
+            reply.extend_from_slice(&[1, 2]);
+            reply.extend_from_slice(&address.port().to_be_bytes());
+            reply.extend_from_slice(&address.ip().octets());
+        }
+        #[cfg(not(target_os = "wasi"))]
+        None if address.is_unix() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let pathname = address
+                    .as_pathname()
+                    .map(|path| path.as_os_str().as_bytes());
+                let abstract_name = address.as_abstract_namespace();
+                let byte_len = if let Some(pathname) = pathname {
+                    pathname.len()
+                } else if let Some(abstract_name) = abstract_name {
+                    1 + abstract_name.len()
+                } else {
+                    0
+                };
+                let byte_len = u8::try_from(byte_len).map_err(|_| Error::Invalid)?;
+                reply
+                    .try_reserve_exact(3 + usize::from(byte_len))
+                    .map_err(|_| Error::Storage)?;
+                reply.extend_from_slice(&[1, 5, byte_len]);
+                if let Some(pathname) = pathname {
+                    reply.extend_from_slice(pathname);
+                } else if let Some(abstract_name) = abstract_name {
+                    reply.push(0);
+                    reply.extend_from_slice(abstract_name);
+                }
+            }
+            #[cfg(not(unix))]
+            return Err(Error::Invalid);
+        }
+        None => return Err(Error::Invalid),
+    }
+    Ok(reply)
+}
+
+fn encode_sockaddr_addrs(address: &socket2::SockAddr) -> Result<Vec<u8>, &'static str> {
+    use std::net::SocketAddr;
+    let mut reply = Vec::new();
+    match address.as_socket() {
+        Some(SocketAddr::V4(addr)) => {
+            reply.try_reserve_exact(8).map_err(|_| "einval")?;
+            reply.push(1);
+            reply.push(1);
+            reply.extend_from_slice(&addr.port().to_be_bytes());
+            reply.extend_from_slice(&addr.ip().octets());
+            Ok(reply)
+        }
+        Some(SocketAddr::V6(addr)) => {
+            reply.try_reserve_exact(20).map_err(|_| "einval")?;
+            reply.push(1);
+            reply.push(2);
+            reply.extend_from_slice(&addr.port().to_be_bytes());
+            reply.extend_from_slice(&addr.ip().octets());
+            Ok(reply)
+        }
+        #[cfg(not(target_os = "wasi"))]
+        None if address.is_unix() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let pathname = address
+                    .as_pathname()
+                    .map(|path| path.as_os_str().as_bytes());
+                let abstract_name = address.as_abstract_namespace();
+                let byte_len = if let Some(pathname) = pathname {
+                    pathname.len()
+                } else if let Some(abstract_name) = abstract_name {
+                    1 + abstract_name.len()
+                } else {
+                    0
+                };
+                let byte_len = u8::try_from(byte_len).map_err(|_| "einval")?;
+                reply
+                    .try_reserve_exact(3 + usize::from(byte_len))
+                    .map_err(|_| "einval")?;
+                reply.push(1);
+                reply.push(5);
+                reply.push(byte_len);
+                if let Some(pathname) = pathname {
+                    reply.extend_from_slice(pathname);
+                } else if let Some(abstract_name) = abstract_name {
+                    reply.push(0);
+                    reply.extend_from_slice(abstract_name);
+                }
+                Ok(reply)
+            }
+            #[cfg(not(unix))]
+            Err("einval")
+        }
+        _ => Err("einval"),
+    }
+}
+
 impl InetDriverPort {
     /// Build the source-free descriptor before publication in the port table.
     #[must_use]
@@ -518,6 +671,12 @@ impl InetDriverPort {
     /// Update the peername alias override.
     pub fn set_peer_override(&mut self, endpoint: Option<crate::resource::Endpoint>) {
         self.peer_override = endpoint;
+    }
+
+    /// Address family tag selected by `INET_REQ_OPEN` or `INET_REQ_FDOPEN`, if open.
+    #[must_use]
+    pub fn opened_family(&self) -> Option<u8> {
+        self.opened_family
     }
 
     /// Bind the original Port's callback and later stream accounting at birth.
@@ -704,90 +863,115 @@ impl InetDriverPort {
     /// reservation fails. Descriptor state remains unchanged.
     pub fn local_name_reply(&self) -> Result<Vec<u8>, InetDriverNameError> {
         use InetDriverNameError as Error;
-        use std::net::SocketAddr;
-
         if let Some(endpoint) = &self.name_override {
-            let size = match endpoint {
-                crate::resource::Endpoint::Inet(address) => {
-                    if address.is_ipv4() {
-                        8
-                    } else {
-                        20
-                    }
-                }
-                crate::resource::Endpoint::Unix(path) => 3 + path.len(),
-            };
-            let mut reply = Vec::new();
-            reply.try_reserve_exact(size).map_err(|_| Error::Storage)?;
-            reply.push(1);
-            match endpoint {
-                crate::resource::Endpoint::Inet(address) => {
-                    reply.push(if address.is_ipv4() { 1 } else { 2 });
-                    reply.extend_from_slice(&address.port().to_be_bytes());
-                    match address.ip() {
-                        std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
-                        std::net::IpAddr::V6(ip) => reply.extend_from_slice(&ip.octets()),
-                    }
-                }
-                crate::resource::Endpoint::Unix(path) => {
-                    let size = u8::try_from(path.len()).map_err(|_| Error::Invalid)?;
-                    reply.extend_from_slice(&[5, size]);
-                    reply.extend_from_slice(path);
-                }
-            }
-            return Ok(reply);
+            return encode_name_endpoint(endpoint);
         }
-
         let socket = self.socket.as_ref().ok_or(Error::Unopened)?;
         let address = socket.local_addr().map_err(Error::Host)?;
-        let mut reply = Vec::new();
-        match address.as_socket() {
-            Some(SocketAddr::V4(address)) => {
-                reply.try_reserve_exact(8).map_err(|_| Error::Storage)?;
-                reply.extend_from_slice(&[1, 1]);
-                reply.extend_from_slice(&address.port().to_be_bytes());
-                reply.extend_from_slice(&address.ip().octets());
-            }
-            Some(SocketAddr::V6(address)) => {
-                reply.try_reserve_exact(20).map_err(|_| Error::Storage)?;
-                reply.extend_from_slice(&[1, 2]);
-                reply.extend_from_slice(&address.port().to_be_bytes());
-                reply.extend_from_slice(&address.ip().octets());
-            }
-            #[cfg(not(target_os = "wasi"))]
-            None if address.is_unix() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::ffi::OsStrExt;
-                    let pathname = address
-                        .as_pathname()
-                        .map(|path| path.as_os_str().as_bytes());
-                    let abstract_name = address.as_abstract_namespace();
-                    let byte_len = if let Some(pathname) = pathname {
-                        pathname.len()
-                    } else if let Some(abstract_name) = abstract_name {
-                        1 + abstract_name.len()
-                    } else {
-                        0
-                    };
-                    let byte_len = u8::try_from(byte_len).map_err(|_| Error::Invalid)?;
-                    reply
-                        .try_reserve_exact(3 + usize::from(byte_len))
-                        .map_err(|_| Error::Storage)?;
-                    reply.extend_from_slice(&[1, 5, byte_len]);
-                    if let Some(pathname) = pathname {
-                        reply.extend_from_slice(pathname);
-                    } else if let Some(abstract_name) = abstract_name {
-                        reply.push(0);
-                        reply.extend_from_slice(abstract_name);
-                    }
-                }
-                #[cfg(not(unix))]
-                return Err(Error::Invalid);
-            }
-            None => return Err(Error::Invalid),
+        encode_name_sockaddr(&address)
+    }
+
+    /// Read and encode the socket's peer address for `INET_REQ_PEER`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InetDriverNameError::Unopened`] if the socket is unconnected or not
+    /// yet opened, or [`InetDriverNameError::Host`] if the kernel query fails.
+    pub fn local_peer_reply(&self) -> Result<Vec<u8>, InetDriverNameError> {
+        use InetDriverNameError as Error;
+        if !self.is_connected() {
+            return Err(Error::Unopened);
         }
-        Ok(reply)
+        if let Some(endpoint) = &self.peer_override {
+            return encode_name_endpoint(endpoint);
+        }
+        let socket = self.socket.as_ref().ok_or(Error::Unopened)?;
+        let address = socket.peer_addr().map_err(Error::Host)?;
+        encode_name_sockaddr(&address)
+    }
+
+    /// Read addresses for `INET_REQ_GETLADDRS` or `INET_REQ_GETPADDRS`.
+    /// OTP inspects the host socket directly, ignoring SETNAME/SETPEER overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"einval"` on malformed input, `"exbadport"` if the socket is
+    /// unopened, or `"enotconn"` if a peer address is requested on an unconnected socket.
+    pub fn local_addrs_reply(&self, data: &[u8], peer: bool) -> Result<Vec<u8>, &'static str> {
+        if data.len() != 4 {
+            return Err("einval");
+        }
+        if self.socket.is_none() {
+            return Err("exbadport");
+        }
+        let socket = self.socket.as_ref().ok_or("exbadport")?;
+        if peer {
+            if !self.is_connected() {
+                return Err("enotconn");
+            }
+            let address = socket.peer_addr().map_err(|_| "enotconn")?;
+            encode_sockaddr_addrs(&address)
+        } else {
+            let address = socket.local_addr().map_err(|_| "einval")?;
+            encode_sockaddr_addrs(&address)
+        }
+    }
+
+    /// Encode interface names for `INET_REQ_GETIFLIST`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"exbadport"` if the socket is unopened or `"einval"` if the
+    /// kernel `SIOCGIFCONF` ioctl fails.
+    pub fn local_getiflist_reply(&self, _data: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let fd = self.raw_fd().ok_or("exbadport")?;
+        crate::socket_ioctl::inet_drv_getiflist(fd).map_err(|_| "einval")
+    }
+
+    /// Query interface configuration for `INET_REQ_IFGET`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"exbadport"` if the socket is unopened or an error atom string if
+    /// the payload or ioctl fails.
+    pub fn local_ifget_reply(&self, data: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let fd = self.raw_fd().ok_or("exbadport")?;
+        crate::socket_ioctl::inet_drv_ctl_ifget(fd, data)
+    }
+
+    /// Set interface configuration for `INET_REQ_IFSET`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"exbadport"` if the socket is unopened or an error atom string if
+    /// the payload or ioctl fails.
+    pub fn local_ifset_reply(&self, data: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let fd = self.raw_fd().ok_or("exbadport")?;
+        crate::socket_ioctl::inet_drv_ctl_ifset(fd, data)
+    }
+
+    /// Enumerate network interfaces for `INET_REQ_GETIFADDRS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"exbadport"` if the socket is unopened or `"einval"` if interface
+    /// enumeration fails.
+    pub fn local_ifaddrs_reply(&self, _data: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let _fd = self.raw_fd().ok_or("exbadport")?;
+        crate::getifaddrs::encode_inet_drv_getifaddrs().map_err(|_| "einval")
+    }
+
+    /// Raw file descriptor of the opened socket, if any.
+    #[must_use]
+    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.socket.as_ref().map(|s| s.as_raw_fd())
+    }
+
+    /// Whether this driver is in connected state.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.state == InetDriverState::Connected
     }
 
     /// Read OTP's status, family, and socket type for `INET_REQ_GETTYPE`.

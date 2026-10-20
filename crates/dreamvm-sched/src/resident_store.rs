@@ -14719,7 +14719,12 @@ mod tests {
     // collection (OTP `mbuf_sz`), which `total_heap_size` reports and the
     // collection trigger compares with the free block (2026-10-19). The
     // receive commit adds to it, so it lives beside the entries it counts.
-    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1288;
+    //
+    // 1296 = 1288 + 8 (one `Inbox` pointer word): `recv_markers`, the lazily
+    // boxed selective-receive marker table (`Option<Box<RecvMarkerTable>>`,
+    // OTP's `ErtsMsgQMarkers *`), which stays `None` until `recv_marker_reserve`
+    // runs on a non-empty mailbox.
+    const RECORDED_LIVE_RESIDENT_BYTES: usize = 1296;
 
     /// Structural density of one current resident.
     ///

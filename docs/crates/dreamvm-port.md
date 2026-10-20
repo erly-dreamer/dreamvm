@@ -1263,3 +1263,12 @@ fanout continues to use `killed`. Refusal still returns the original reason
 without calling a driver; callback and source retirement retain their existing
 postlease containment. No additional cause flag or close owner is stored.
 The physical `kill` versus literal `killed` control agrees with pinned OTP.
+
+Linked inet control queries in `prepare_inet_driver_control` handle legacy
+interface and service opcodes (`GETHOSTNAME`, `GETSERVBYNAME`, `GETSERVBYPORT`,
+`GETIFLIST`, `IFGET`, `IFSET`, `GETIFADDRS`, `GETSTAT`, `GETLADDRS`, `GETPADDRS`,
+`TCP_REQ_UNRECV`) matching pinned OTP `inet_drv.c`. Service, hostname, and
+initial zero-counter statistics queries succeed on unopened descriptors before
+socket promotion, while interface and address lookups enforce exact `exbadport`
+and `enotconn` reply semantics without admitting fake host state.
+

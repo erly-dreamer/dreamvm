@@ -743,3 +743,359 @@ pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
     ("dhcprunning", 0),
     ("private", 0),
 ];
+
+pub(crate) const fn ifget_flags(cflags: i32) -> u32 {
+    let mut flags = 0u32;
+    if (cflags & libc::IFF_UP) != 0 {
+        flags |= 0x0001; // INET_IFF_UP
+        flags |= 0x0010; // INET_IFF_RUNNING
+    }
+    if (cflags & libc::IFF_BROADCAST) != 0 {
+        flags |= 0x0002; // INET_IFF_BROADCAST
+    }
+    if (cflags & libc::IFF_LOOPBACK) != 0 {
+        flags |= 0x0004; // INET_IFF_LOOPBACK
+    }
+    if (cflags & libc::IFF_POINTOPOINT) != 0 {
+        flags |= 0x0008; // INET_IFF_POINTTOPOINT
+    }
+    if (cflags & libc::IFF_MULTICAST) != 0 {
+        flags |= 0x0020; // INET_IFF_MULTICAST
+    }
+    flags
+}
+
+fn sockaddr_to_buf_slice(data: &[u8; IF_REQ_UNION_SIZE]) -> Option<Vec<u8>> {
+    let family = u16::from_ne_bytes([data[0], data[1]]) as i32;
+    if family == libc::AF_INET || family == 0 {
+        let mut out = Vec::with_capacity(5);
+        out.push(1u8); // INET_AF_INET
+        out.extend_from_slice(&data[4..8]);
+        Some(out)
+    } else if family == libc::AF_INET6 {
+        let mut out = Vec::with_capacity(17);
+        out.push(2u8); // INET_AF_INET6
+        out.extend_from_slice(&data[8..24]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn inet_drv_getiflist(fd: std::os::fd::RawFd) -> Result<Vec<u8>, i32> {
+    let entries = ioctl_ifconf(fd).map_err(|e| e.raw_os_error().unwrap_or(libc::EINVAL))?;
+    let mut out = Vec::new();
+    out.push(1u8); // INET_REP_OK
+    for (name, sockaddr) in entries {
+        let family = u16::from_ne_bytes([sockaddr[0], sockaddr[1]]) as i32;
+        if family == libc::AF_INET || family == libc::AF_INET6 {
+            out.extend_from_slice(&name);
+            out.push(0u8);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn inet_drv_ifget(
+    fd: std::os::fd::RawFd,
+    name: &[u8],
+    opts: &[u8],
+) -> Result<Vec<u8>, ()> {
+    let mut req = IfReq::named(name);
+    let mut out = Vec::new();
+    out.push(1u8); // INET_REP_OK
+    for &opt in opts {
+        match opt {
+            1 => {
+                // INET_IFOPT_ADDR
+                if ioctl_ifreq(fd, libc::SIOCGIFADDR as _, &mut req).is_ok()
+                    && let Some(encoded) = sockaddr_to_buf_slice(&req.data)
+                {
+                    out.push(1);
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            2 => {
+                // INET_IFOPT_BROADADDR
+                if ioctl_ifreq(fd, libc::SIOCGIFBRDADDR as _, &mut req).is_ok()
+                    && let Some(encoded) = sockaddr_to_buf_slice(&req.data)
+                {
+                    out.push(2);
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            3 => {
+                // INET_IFOPT_DSTADDR
+                if ioctl_ifreq(fd, libc::SIOCGIFDSTADDR as _, &mut req).is_ok()
+                    && let Some(encoded) = sockaddr_to_buf_slice(&req.data)
+                {
+                    out.push(3);
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            5 => {
+                // INET_IFOPT_NETMASK
+                if ioctl_ifreq(fd, libc::SIOCGIFNETMASK as _, &mut req).is_ok()
+                    && let Some(encoded) = sockaddr_to_buf_slice(&req.data)
+                {
+                    out.push(5);
+                    out.extend_from_slice(&encoded);
+                }
+            }
+            4 => {
+                // INET_IFOPT_MTU
+                if ioctl_ifreq(fd, libc::SIOCGIFMTU as _, &mut req).is_ok() {
+                    out.push(4);
+                    out.extend_from_slice(&(req.int() as u32).to_be_bytes());
+                }
+            }
+            6 => {
+                // INET_IFOPT_FLAGS
+                let flags = if ioctl_ifreq(fd, libc::SIOCGIFFLAGS as _, &mut req).is_ok() {
+                    i32::from(req.short())
+                } else {
+                    0
+                };
+                let mapped = ifget_flags(flags);
+                out.push(6);
+                out.extend_from_slice(&mapped.to_be_bytes());
+            }
+            7 => {
+                // INET_IFOPT_HWADDR
+                if ioctl_ifreq(fd, libc::SIOCGIFHWADDR as _, &mut req).is_ok() {
+                    out.push(7);
+                    out.extend_from_slice(&6u16.to_be_bytes());
+                    out.extend_from_slice(&req.data[2..8]);
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn inet_drv_ifset(
+    fd: std::os::fd::RawFd,
+    name: &[u8],
+    mut data: &[u8],
+) -> Result<Vec<u8>, ()> {
+    let mut req = IfReq::named(name);
+    while !data.is_empty() {
+        let opt = data[0];
+        data = &data[1..];
+        match opt {
+            1 => {
+                // INET_IFOPT_ADDR
+                if data.is_empty() {
+                    return Err(());
+                }
+                let family = data[0];
+                data = &data[1..];
+                if family == 1 {
+                    if data.len() < 4 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+                    req.data[4..8].copy_from_slice(&data[..4]);
+                    data = &data[4..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFADDR as _, &mut req);
+                } else if family == 2 {
+                    if data.len() < 16 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+                    req.data[8..24].copy_from_slice(&data[..16]);
+                    data = &data[16..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFADDR as _, &mut req);
+                } else {
+                    return Err(());
+                }
+            }
+            2 => {
+                // INET_IFOPT_BROADADDR
+                if data.is_empty() {
+                    return Err(());
+                }
+                let family = data[0];
+                data = &data[1..];
+                if family == 1 {
+                    if data.len() < 4 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+                    req.data[4..8].copy_from_slice(&data[..4]);
+                    data = &data[4..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFBRDADDR as _, &mut req);
+                } else if family == 2 {
+                    if data.len() < 16 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+                    req.data[8..24].copy_from_slice(&data[..16]);
+                    data = &data[16..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFBRDADDR as _, &mut req);
+                } else {
+                    return Err(());
+                }
+            }
+            3 => {
+                // INET_IFOPT_DSTADDR
+                if data.is_empty() {
+                    return Err(());
+                }
+                let family = data[0];
+                data = &data[1..];
+                if family == 1 {
+                    if data.len() < 4 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+                    req.data[4..8].copy_from_slice(&data[..4]);
+                    data = &data[4..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFDSTADDR as _, &mut req);
+                } else if family == 2 {
+                    if data.len() < 16 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+                    req.data[8..24].copy_from_slice(&data[..16]);
+                    data = &data[16..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFDSTADDR as _, &mut req);
+                } else {
+                    return Err(());
+                }
+            }
+            5 => {
+                // INET_IFOPT_NETMASK
+                if data.is_empty() {
+                    return Err(());
+                }
+                let family = data[0];
+                data = &data[1..];
+                if family == 1 {
+                    if data.len() < 4 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+                    req.data[4..8].copy_from_slice(&data[..4]);
+                    data = &data[4..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFNETMASK as _, &mut req);
+                } else if family == 2 {
+                    if data.len() < 16 {
+                        return Err(());
+                    }
+                    req.data = [0; IF_REQ_UNION_SIZE];
+                    req.data[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+                    req.data[8..24].copy_from_slice(&data[..16]);
+                    data = &data[16..];
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFNETMASK as _, &mut req);
+                } else {
+                    return Err(());
+                }
+            }
+            4 => {
+                // INET_IFOPT_MTU
+                if data.len() < 4 {
+                    return Err(());
+                }
+                let mtu = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                data = &data[4..];
+                req.set_int(mtu);
+                let _ = ioctl_ifreq(fd, libc::SIOCSIFMTU as _, &mut req);
+            }
+            6 => {
+                // INET_IFOPT_FLAGS
+                if data.len() < 4 {
+                    return Err(());
+                }
+                let eflags = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                data = &data[4..];
+                let flags0 = if ioctl_ifreq(fd, libc::SIOCGIFFLAGS as _, &mut req).is_ok() {
+                    i32::from(req.short())
+                } else {
+                    0
+                };
+                let mut flags = flags0;
+                if (eflags & 0x0001) != 0 {
+                    flags |= libc::IFF_UP;
+                }
+                if (eflags & 0x0100) != 0 {
+                    flags &= !libc::IFF_UP;
+                }
+                if (eflags & 0x0002) != 0 {
+                    flags |= libc::IFF_BROADCAST;
+                }
+                if (eflags & 0x0200) != 0 {
+                    flags &= !libc::IFF_BROADCAST;
+                }
+                if (eflags & 0x0008) != 0 {
+                    flags |= libc::IFF_POINTOPOINT;
+                }
+                if (eflags & 0x0800) != 0 {
+                    flags &= !libc::IFF_POINTOPOINT;
+                }
+                if flags != flags0 {
+                    req.set_short(flags as i16);
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFFLAGS as _, &mut req);
+                }
+            }
+            7 => {
+                // INET_IFOPT_HWADDR
+                if data.len() < 2 {
+                    return Err(());
+                }
+                let hwalen = u16::from_be_bytes([data[0], data[1]]) as usize;
+                data = &data[2..];
+                if data.len() < hwalen {
+                    return Err(());
+                }
+                req.data = [0; IF_REQ_UNION_SIZE];
+                let copy_len = hwalen.min(IF_REQ_UNION_SIZE - 2);
+                req.data[2..2 + copy_len].copy_from_slice(&data[..copy_len]);
+                data = &data[hwalen..];
+                let _ = ioctl_ifreq(fd, libc::SIOCSIFHWADDR as _, &mut req);
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(vec![1u8])
+}
+
+pub(crate) fn inet_drv_ctl_ifget(
+    fd: std::os::fd::RawFd,
+    data: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if data.is_empty() {
+        return Err("einval");
+    }
+    let namlen = data[0] as usize;
+    if namlen + 1 > data.len() {
+        return Err("einval");
+    }
+    let name = &data[1..=namlen];
+    let opts = &data[namlen + 1..];
+    inet_drv_ifget(fd, name, opts).map_err(|()| "einval")
+}
+
+pub(crate) fn inet_drv_ctl_ifset(
+    fd: std::os::fd::RawFd,
+    data: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if data.is_empty() {
+        return Err("einval");
+    }
+    let namlen = data[0] as usize;
+    if namlen + 1 > data.len() {
+        return Err("einval");
+    }
+    let name = &data[1..=namlen];
+    let opts = &data[namlen + 1..];
+    inet_drv_ifset(fd, name, opts).map_err(|()| "einval")
+}

@@ -372,6 +372,89 @@ fn hwaddr_bytes(sa: *const libc::sockaddr) -> Result<Option<Vec<u8>>, CollectFai
     Ok(Some(copy_bytes(&addr[..n])?))
 }
 
+pub(crate) fn encode_inet_drv_getifaddrs() -> Result<Vec<u8>, i32> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs allocates the linked list into head
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL));
+    }
+    let list = IfaddrsList(head);
+    let mut out = Vec::new();
+    out.push(1u8); // INET_REP_OK
+    let mut cur = list.0;
+    while !cur.is_null() {
+        let entry = unsafe { &*cur };
+        cur = entry.ifa_next;
+        if entry.ifa_name.is_null() {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes();
+        out.extend_from_slice(name);
+        out.push(0u8);
+        out.push(6u8); // INET_IFOPT_FLAGS
+        let flags = crate::socket_ioctl::ifget_flags(entry.ifa_flags as i32);
+        out.extend_from_slice(&flags.to_be_bytes());
+        if !entry.ifa_addr.is_null() {
+            let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET || family == 0 || family == libc::AF_INET6 {
+                push_opt_sockaddr(&mut out, 1u8, entry.ifa_addr); // INET_IFOPT_ADDR
+                push_opt_sockaddr(&mut out, 5u8, entry.ifa_netmask); // INET_IFOPT_NETMASK
+                let ifa_flags = entry.ifa_flags as i32;
+                if !entry.ifa_ifu.is_null() {
+                    if ifa_flags & libc::IFF_POINTOPOINT != 0 {
+                        push_opt_sockaddr(&mut out, 3u8, entry.ifa_ifu); // INET_IFOPT_DSTADDR
+                    } else if ifa_flags & libc::IFF_BROADCAST != 0 {
+                        push_opt_sockaddr(&mut out, 2u8, entry.ifa_ifu); // INET_IFOPT_BROADADDR
+                    }
+                }
+            } else if family == libc::AF_PACKET {
+                let sll = entry.ifa_addr as *const libc::sockaddr_ll;
+                let halen = unsafe { (*sll).sll_halen as usize };
+                if halen > 1 {
+                    let addr = unsafe { (*sll).sll_addr };
+                    let n = halen.min(addr.len());
+                    out.push(7u8); // INET_IFOPT_HWADDR
+                    out.extend_from_slice(&(n as u16).to_be_bytes());
+                    out.extend_from_slice(&addr[..n]);
+                }
+            }
+        }
+        out.push(0u8);
+    }
+    drop(list);
+    Ok(out)
+}
+
+fn push_opt_sockaddr(out: &mut Vec<u8>, opt_tag: u8, sa: *const libc::sockaddr) {
+    if sa.is_null() {
+        return;
+    }
+    let prev_len = out.len();
+    out.push(opt_tag);
+    encode_ifa_sockaddr(out, sa);
+    if out.len() == prev_len + 1 {
+        out.pop();
+    }
+}
+
+fn encode_ifa_sockaddr(out: &mut Vec<u8>, sa: *const libc::sockaddr) {
+    let family = unsafe { (*sa).sa_family } as i32;
+    if family == libc::AF_INET || family == 0 {
+        let sin = sa as *const libc::sockaddr_in;
+        let octets = unsafe { (*sin).sin_addr.s_addr }.to_ne_bytes();
+        out.push(1u8); // INET_AF_INET
+        out.extend_from_slice(&octets);
+    } else if family == libc::AF_INET6 {
+        let sin6 = sa as *const libc::sockaddr_in6;
+        let bytes = unsafe { (*sin6).sin6_addr.s6_addr };
+        out.push(2u8); // INET_AF_INET6
+        out.extend_from_slice(&bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
