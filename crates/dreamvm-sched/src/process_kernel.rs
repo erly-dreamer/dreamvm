@@ -277,7 +277,7 @@ pub(crate) use root_authority::{
     admit_native_selected_process_roots, native_selected_holder_root_authority,
 };
 #[cfg(all(feature = "beam", feature = "test-observability"))]
-pub(crate) use send::refuse_next_fitting_relationship_commit;
+pub(crate) use send::{refuse_next_fitting_relationship_commit, panic_next_fitting_relationship_commit};
 #[cfg(feature = "beam")]
 pub(crate) use send::{
     PreparedSelectedSendDestination, SelectedMailboxAwaitEnvelope, commit_owner_local_alias_copy,

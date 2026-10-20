@@ -60,15 +60,18 @@ fn run_checked_probe(
     args: &[i64],
     expected: erly_etf::Term,
 ) -> Run {
-    run_checked_probe_with_refusal(module_name, entry, args, expected, false)
+    run_checked_probe_with_fault(module_name, entry, args, expected, RelationshipFault::None)
 }
 
-fn run_checked_probe_with_refusal(
+#[derive(Clone, Copy)]
+enum RelationshipFault { None, Refuse, Panic }
+
+fn run_checked_probe_with_fault(
     module_name: &str,
     entry: &str,
     args: &[i64],
     expected: erly_etf::Term,
-    refuse_relationship_commit: bool,
+    fault: RelationshipFault,
 ) -> Run {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
@@ -103,8 +106,10 @@ fn run_checked_probe_with_refusal(
         .collect();
     drop(effect_counters::take());
     let before = dreamvm_alloc::thread_allocations();
-    if refuse_relationship_commit {
-        effect_counters::refuse_next_fitting_relationship_commit();
+    match fault {
+        RelationshipFault::None => {},
+        RelationshipFault::Refuse => effect_counters::refuse_next_fitting_relationship_commit(),
+        RelationshipFault::Panic => effect_counters::panic_next_fitting_relationship_commit(),
     }
     let pid = scheduler.spawn_activated_module(
         module,
@@ -121,9 +126,9 @@ fn run_checked_probe_with_refusal(
         }
         match step {
             RunResult::Exited(exited, reason, value) if exited == pid => {
-                if refuse_relationship_commit {
+                if !matches!(fault, RelationshipFault::None) {
                     let dreamvm_sched::SchedulerExitReason::Abnormal(reason) = reason else {
-                        panic!("a typed post-terminal refusal must terminate the original caller");
+                        panic!("a post-terminal fault must terminate the original caller");
                     };
                     assert_eq!(
                         reason.as_portable_atom(),
@@ -522,15 +527,24 @@ fn local_monitor_relationships_commit_without_owning_settlement() {
 
 #[test]
 fn typed_relationship_refusal_after_terminal_exits_without_replay() {
+    assert_relationship_fault_does_not_replay(RelationshipFault::Refuse);
+}
+
+#[test]
+fn relationship_panic_after_terminal_exits_without_replay() {
+    assert_relationship_fault_does_not_replay(RelationshipFault::Panic);
+}
+
+fn assert_relationship_fault_does_not_replay(fault: RelationshipFault) {
     std::thread::Builder::new()
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
-        .spawn(|| {
-            let run = run_checked_probe_with_refusal(
+        .spawn(move || {
+            let run = run_checked_probe_with_fault(
                 "inline_effect_probes",
                 "monitor_cycles",
                 &[40],
                 erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
-                true,
+                fault,
             );
             assert_eq!(
                 run.counts.fitting_relationship_terminals, 1,
@@ -539,7 +553,7 @@ fn typed_relationship_refusal_after_terminal_exits_without_replay() {
             );
             assert_eq!(
                 run.counts.fitting_relationship_commits, 0,
-                "typed refusal cannot replay its provider or commit another relationship: {:?}",
+                "post-terminal fault cannot replay its provider or commit another relationship: {:?}",
                 run.counts
             );
         })

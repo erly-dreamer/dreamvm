@@ -337,6 +337,11 @@ pub mod effect_counters {
         crate::process_kernel::refuse_next_fitting_relationship_commit();
     }
 
+    /// Panic at the same post-terminal checkpoint as the typed refusal probe.
+    pub fn panic_next_fitting_relationship_commit() {
+        crate::process_kernel::panic_next_fitting_relationship_commit();
+    }
+
     pub(crate) fn record_fitting_send_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_sends_published += 1);
     }

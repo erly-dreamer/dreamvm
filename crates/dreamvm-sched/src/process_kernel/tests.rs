@@ -11835,3 +11835,90 @@ fn empty_fiber_membership_skips_pid_projection_and_populated_checks_provenance()
     let fiber = kernel.fibers.take_exact(&pid, directory, key).unwrap();
     drop(fiber);
 }
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
+fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loan() {
+    struct TagResource {
+        source_lent: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for TagResource {
+        fn drop(&mut self) {
+            assert!(!self.source_lent.load(Ordering::SeqCst),
+                "the last custom-tag owner must retire after the source loan");
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl ErasedResource for TagResource {
+        fn is_closed(&self) -> bool { false }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn Any { self }
+    }
+
+    let mut kernel = claimed_kernel();
+    let observer = kernel.spawn_resident(SpawnOpts::default());
+    let target = kernel.spawn_resident(SpawnOpts::default());
+    let reference = kernel.state.mint_ref();
+    let source_lent = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resource = ResourceRef::from_erased(Arc::new(TagResource {
+        source_lent: Arc::clone(&source_lent),
+        drops: Arc::clone(&drops),
+    }), "selected_monitor_tag_retirement");
+    let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+        let tag = builder.resource(resource)?;
+        builder.select_result(tag)
+    }).unwrap();
+    let (tag, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+        kernel.state.term_domain_lease(), plan,
+        |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+    ).unwrap();
+    assert!(!incident);
+    kernel.with_resident_mut(&observer, |process| {
+        process.try_reserve_selected_process_monitor_origin().unwrap();
+        process.commit_selected_process_monitor_origin(reference.clone(), target.clone());
+        process.try_reserve_selected_monitor_tag().unwrap();
+        process.rare_mut().selected_monitor_tags.insert(reference.clone(), tag);
+    }).expect("the original observer owns its tag");
+
+    let mut lease = kernel.residents.lease_pid(&observer).unwrap().unwrap();
+    install_selected_relationship_test_task(&mut lease, &kernel.state);
+    lease.with_active_beam(|scope| {
+        let (_, mut source, _, resident) = scope.into_parts();
+        let mut context = ResidentCallbackContext {
+            state: &mut kernel.state,
+            residents: ResidentAccess::Current(resident),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let effect = dreamvm_process::SelectedProcessBifEffect::Demonitor {
+            reference: Some(reference.clone()), flush: false, info: false,
+        };
+        let mut install = |_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+            _lease: &dreamvm_term::SchedulerTermLease| -> bool {
+            panic!("a tagged demonitor must retain its original result for owning settlement");
+        };
+        let mut receipt = None;
+        source_lent.store(true, Ordering::SeqCst);
+        let outcome = try_dispatcher_owner_local_effect(
+            &mut context, &mut source, &observer,
+            dreamvm_process::FittingOwnerLocalEffect::Relationship { effect: &effect, install: &mut install },
+            &mut kernel.hosts, &mut kernel.fibers, None, &mut receipt,
+        );
+        assert_eq!(outcome, dreamvm_process::FittingOwnerLocalEffectResult::Miss);
+        assert!(receipt.is_none(), "refusal precedes terminal preparation");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(context.residents.current_process().unwrap().rare_opt().unwrap()
+            .selected_monitor_tags.contains_key(&reference));
+        drop(source);
+        source_lent.store(false, Ordering::SeqCst);
+        // Exercise the unchanged owning relationship consumer after its source
+        // lender has ended, including last-owner arbitrary-resource retirement.
+        assert!(context.commit_selected_process_demonitor(&observer, Some(&target), &reference, false));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!context.residents.current_process().unwrap().rare_opt().unwrap()
+            .selected_monitor_tags.contains_key(&reference));
+    }).unwrap();
+    lease.finish_parked();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
