@@ -2242,7 +2242,7 @@ fn direct_identity_builders_preserve_otp_shapes_aliases_and_resource_identity() 
         )
         .unwrap();
     assert_eq!(commit.constructed_words, 19);
-    assert_eq!(commit.allocation_words, 19 + 3 + 4 + 6 + 4);
+    assert_eq!(commit.allocation_words, 19 + 3 + 4 + 6 + 4 + 3);
     assert_eq!(commit.replacement_young_binary_words, 71);
     assert_eq!(commit.replacement_old_binary_words, 73);
     let identity = owner.root_scan_identity(&domain.lease).unwrap();

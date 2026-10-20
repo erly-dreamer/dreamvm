@@ -1663,33 +1663,35 @@ impl RegionSetOwner {
                 ));
             }
 
+            let schedule_budget = work_budget.saturating_sub(work_charged).clamp(1, 64);
             match workspace.step_hybrid_schedule_with_open_source(
                 self,
                 roots,
                 source_role,
                 mode,
                 PreparedMapUpdateSemanticTaskTarget::Snapshot,
+                schedule_budget,
                 &mut open_source,
             ) {
-                Ok(PreparedHybridScheduleStep::Advanced) => {
-                    work_charged = work_charged.checked_add(1).ok_or_else(|| {
+                Ok((PreparedHybridScheduleStep::Advanced, drained)) => {
+                    work_charged = work_charged.checked_add(drained).ok_or_else(|| {
                         workspace.clear();
                         fail(
                             PreparedMapUpdateSemanticPlanRejection::Candidate,
                             work_charged,
                         )
                     })?;
-                    if work_charged == work_budget {
+                    if work_charged >= work_budget {
                         return Ok(PreparedResidentMapSnapshotProgress::Pending { work_charged });
                     }
                     continue;
                 }
-                Ok(PreparedHybridScheduleStep::NeedCapacity) => {
+                Ok((PreparedHybridScheduleStep::NeedCapacity, _)) => {
                     return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
                         work_charged,
                     });
                 }
-                Ok(PreparedHybridScheduleStep::Ready) => {}
+                Ok((PreparedHybridScheduleStep::Ready, _)) => {}
                 Err(rejection) => {
                     workspace.clear();
                     return Err(fail(rejection, work_charged));
@@ -1703,65 +1705,26 @@ impl RegionSetOwner {
                         work_charged,
                     )
                 })?;
-                match workspace.step_hybrid_schedule_order(
+                let remaining_budget = work_budget
+                    .checked_sub(work_charged)
+                    .ok_or_else(|| {
+                        workspace.clear();
+                        fail(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            work_charged,
+                        )
+                    })?
+                    .max(1);
+                let (preflight, drained) = match workspace.step_hybrid_schedule_order_with_budget(
                     self,
                     roots,
                     snapshot_generation,
                     PreparedLexicalSemanticAuthority::Activated(capability),
                     source_role,
+                    remaining_budget,
+                    &mut open_source,
                 ) {
-                    Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
-                    Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
-                        work_charged = work_charged.checked_add(1).ok_or_else(|| {
-                            workspace.clear();
-                            fail(
-                                PreparedMapUpdateSemanticPlanRejection::Candidate,
-                                work_charged,
-                            )
-                        })?;
-                        if work_charged == work_budget {
-                            return Ok(PreparedResidentMapSnapshotProgress::Pending {
-                                work_charged,
-                            });
-                        }
-                        continue;
-                    }
-                    Ok(PreparedRootedSemanticChildPreflight::NeedPairCapacity {
-                        required_tasks,
-                        required_seen,
-                    }) => {
-                        return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
-                            work_charged,
-                            required_tasks,
-                            required_seen,
-                        });
-                    }
-                    Ok(PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity) => {
-                        return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
-                            work_charged,
-                        });
-                    }
-                    Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family)) => {
-                        return Ok(PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
-                            work_charged,
-                            family,
-                        });
-                    }
-                    Ok(PreparedRootedSemanticChildPreflight::NeedResidentRoot(need)) => {
-                        return Ok(
-                            PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
-                                work_charged,
-                                need,
-                            },
-                        );
-                    }
-                    Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(_)) => {
-                        workspace.clear();
-                        return Err(fail(
-                            PreparedMapUpdateSemanticPlanRejection::Candidate,
-                            work_charged,
-                        ));
-                    }
+                    Ok(result) => result,
                     Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
                         return Ok(
                             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
@@ -1772,6 +1735,60 @@ impl RegionSetOwner {
                     Err(rejection) => {
                         workspace.clear();
                         return Err(fail(rejection, work_charged));
+                    }
+                };
+                work_charged = work_charged.checked_add(drained).ok_or_else(|| {
+                    workspace.clear();
+                    fail(
+                        PreparedMapUpdateSemanticPlanRejection::Candidate,
+                        work_charged,
+                    )
+                })?;
+                match preflight {
+                    PreparedRootedSemanticChildPreflight::Ready => {}
+                    PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule => {
+                        if work_charged >= work_budget {
+                            return Ok(PreparedResidentMapSnapshotProgress::Pending {
+                                work_charged,
+                            });
+                        }
+                        continue;
+                    }
+                    PreparedRootedSemanticChildPreflight::NeedPairCapacity {
+                        required_tasks,
+                        required_seen,
+                    } => {
+                        return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                            work_charged,
+                            required_tasks,
+                            required_seen,
+                        });
+                    }
+                    PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity => {
+                        return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
+                            work_charged,
+                        });
+                    }
+                    PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family) => {
+                        return Ok(PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
+                            work_charged,
+                            family,
+                        });
+                    }
+                    PreparedRootedSemanticChildPreflight::NeedResidentRoot(need) => {
+                        return Ok(
+                            PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                work_charged,
+                                need,
+                            },
+                        );
+                    }
+                    PreparedRootedSemanticChildPreflight::NeedResidentRootPair(_) => {
+                        workspace.clear();
+                        return Err(fail(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            work_charged,
+                        ));
                     }
                 }
             }

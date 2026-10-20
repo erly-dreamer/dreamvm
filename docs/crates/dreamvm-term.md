@@ -614,7 +614,10 @@ projection retains its slot, VM and version checks; no reader survives return.
 Fresh or sole scalar root pairs use the remaining invocation quantum for
 equality and ordering in the same engine. Compound values, pending admission,
 and failed scalar probes retain preflight between engine units and the
-original refusal ordering.
+original refusal ordering. Hybrid schedule ordered snapshot preparation
+batches base entry discovery and drains bounded work slices across the shared
+reader, preserving step-by-step progress invariants and qualified by
+`dream_t2b_deterministic_diff` against pinned OTP.
 
 Resident Flat-map selection and point membership compare tuple keys with
 immediate fields through the same immutable reader before requesting a
