@@ -131,7 +131,8 @@ fn map_entries<'a>(
             .filter(|start| atom_end - start > 1)
             .map(|start| start..atom_end)
     } else {
-        for (key, value, _) in map.entries() {
+        let mut selected = map.entries()?;
+        while let Some((key, value, _)) = selected.next()? {
             push(
                 &mut entries,
                 Entry {
@@ -140,7 +141,7 @@ fn map_entries<'a>(
                 },
             )?;
         }
-        (!matches!(map, ExactMap::Indexed(..))).then_some(0..entries.len())
+        (!map.is_indexed()).then_some(0..entries.len())
     };
     Ok(MapInput { entries, sort })
 }
@@ -563,16 +564,18 @@ impl RegionSetTermRef<'_> {
         if core::ptr::eq(self.owner, other.owner) && self.word == other.word {
             return Ok(Ordering::Equal);
         }
-        let left = ExactSource::Resident(SocketMessageSource {
+        let left_source = SocketMessageSource {
             live: self
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
-        let right = ExactSource::Resident(SocketMessageSource {
+        };
+        let right_source = SocketMessageSource {
             live: other
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
+        };
+        let left = ExactSource::Resident(&left_source);
+        let right = ExactSource::Resident(&right_source);
         order(&left, &right, mode).map_err(term_ref::map_live_semantic_rejection)
     }
 
@@ -581,11 +584,12 @@ impl RegionSetTermRef<'_> {
         other: &ActivatedModuleLiteralTermRef<'_>,
         mode: OrderMode,
     ) -> Result<Ordering, RegionSetTermProjectionRejection> {
-        let left = ExactSource::Resident(SocketMessageSource {
+        let left_source = SocketMessageSource {
             live: self
                 .semantic_source()
                 .map_err(term_ref::map_live_semantic_rejection)?,
-        });
+        };
+        let left = ExactSource::Resident(&left_source);
         let right = ExactSource::Activated(other);
         order(&left, &right, mode).map_err(term_ref::map_live_semantic_rejection)
     }

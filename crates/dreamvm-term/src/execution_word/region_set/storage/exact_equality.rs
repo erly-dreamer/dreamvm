@@ -324,7 +324,7 @@ impl<'a> ExactMap<'a> {
                         .decode()
                         .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
                     {
-                        let entry = atom_registry::resolve(index)
+                        let entry = crate::atom_registry::resolve(index)
                             .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
                         push(&mut atom_order, (pair, entry))?;
                     }
