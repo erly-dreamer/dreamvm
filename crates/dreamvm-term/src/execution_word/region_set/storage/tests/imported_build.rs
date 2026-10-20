@@ -7068,7 +7068,16 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
             assert_eq!(count, Some(40));
             assert_eq!(seen, 3);
             let binaries = owner.scan_binary_vheap(&roots).unwrap();
-            assert_eq!(binaries.young_leases + binaries.old_leases, 2);
+            // These exact source binaries belong to the admitted literal
+            // area. Shared and distinct literal loci add no process vheap
+            // charge; ordinary copied-binary accounting is covered above.
+            assert_eq!(
+                (
+                    binaries.young_words + binaries.old_words,
+                    binaries.young_leases + binaries.old_leases
+                ),
+                (0, 0)
+            );
         }
         owner.close();
     }
