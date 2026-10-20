@@ -1768,16 +1768,23 @@ fn bounded_fragment_detach_materializes_hybrid_overlay_before_sealing() {
         .unwrap();
     let ResidentDescriptorView::FlatMap(synchronous_map) = synchronous_receiver
         .project_descriptor(root_descriptor_reference(
-            &synchronous_receiver, synchronous_installed.exported_roots[0],
-        )).unwrap()
+            &synchronous_receiver,
+            synchronous_installed.exported_roots[0],
+        ))
+        .unwrap()
     else {
         panic!("copying the detached two-pair logical map selects FlatMap");
     };
     assert_eq!(synchronous_map.pair_count, 2);
-    assert_eq!(synchronous_map.children.slots.as_ref(), [
-        ExecutionWord::small(1).unwrap(), ExecutionWord::small(99).unwrap(),
-        ExecutionWord::small(2).unwrap(), ExecutionWord::small(20).unwrap(),
-    ]);
+    assert_eq!(
+        synchronous_map.children.slots.as_ref(),
+        [
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(99).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+            ExecutionWord::small(20).unwrap(),
+        ]
+    );
     synchronous_receiver.close();
 
     let mut session = owner
@@ -1785,8 +1792,11 @@ fn bounded_fragment_detach_materializes_hybrid_overlay_before_sealing() {
         .unwrap();
     finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
     assert_eq!(session.hybrid.replacements.len(), 1);
-    assert_eq!(detached_store_small_pairs(&session.hybrid.replacements[0].store),
-        vec![(1, 99), (2, 20)], "the complete Hybrid is materialized before sealing");
+    assert_eq!(
+        detached_store_small_pairs(&session.hybrid.replacements[0].store),
+        vec![(1, 99), (2, 20)],
+        "the complete Hybrid is materialized before sealing"
+    );
     let detached = owner
         .finish_fragment_root_batch_detach(&domain.lease, session)
         .unwrap();
@@ -1806,16 +1816,24 @@ fn bounded_fragment_detach_materializes_hybrid_overlay_before_sealing() {
         )
         .unwrap();
     let ResidentDescriptorView::FlatMap(map) = receiver
-        .project_descriptor(root_descriptor_reference(&receiver, installed.exported_roots[0]))
+        .project_descriptor(root_descriptor_reference(
+            &receiver,
+            installed.exported_roots[0],
+        ))
         .unwrap()
     else {
         panic!("copying the materialized two-pair map selects FlatMap");
     };
     assert_eq!(map.pair_count, 2);
-    assert_eq!(map.children.slots.as_ref(), [
-        ExecutionWord::small(1).unwrap(), ExecutionWord::small(99).unwrap(),
-        ExecutionWord::small(2).unwrap(), ExecutionWord::small(20).unwrap(),
-    ]);
+    assert_eq!(
+        map.children.slots.as_ref(),
+        [
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(99).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+            ExecutionWord::small(20).unwrap(),
+        ]
+    );
     receiver.close();
     owner.close();
 }
@@ -2231,8 +2249,13 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
     {
         let child = &session.hybrid.replacements[0].store;
         assert_eq!(detached_store_small_pairs(child), vec![(3, 30)]);
-        let pairs = session.hybrid.replacements[1].store.persistent_term_snapshot().unwrap();
-        let [(PersistentMapPairRoot::NestedMap(key), PersistentMapPairRoot::NestedMap(value))] = pairs.as_slice() else {
+        let pairs = session.hybrid.replacements[1]
+            .store
+            .persistent_term_snapshot()
+            .unwrap();
+        let [(PersistentMapPairRoot::NestedMap(key), PersistentMapPairRoot::NestedMap(value))] =
+            pairs.as_slice()
+        else {
             panic!("the materialized parent retains its nested map in both roles");
         };
         assert!(std::ptr::eq(key.store(), child.as_ref()));
@@ -2252,25 +2275,37 @@ fn bounded_fragment_detach_materializes_nested_shared_hybrid_dag_once() {
         )
         .unwrap();
     let ResidentDescriptorView::FlatMap(parent) = receiver
-        .project_descriptor(root_descriptor_reference(&receiver, installed.exported_roots[0]))
+        .project_descriptor(root_descriptor_reference(
+            &receiver,
+            installed.exported_roots[0],
+        ))
         .unwrap()
     else {
         panic!("the copied one-pair parent is FlatMap");
     };
     assert_eq!(parent.pair_count, 1);
-    assert_eq!(parent.children.slots.as_ref(), [
-        installed.exported_roots[1], installed.exported_roots[1],
-    ], "both roles and the explicit child export share the same resident word");
+    assert_eq!(
+        parent.children.slots.as_ref(),
+        [installed.exported_roots[1], installed.exported_roots[1],],
+        "both roles and the explicit child export share the same resident word"
+    );
     let ResidentDescriptorView::FlatMap(child) = receiver
-        .project_descriptor(root_descriptor_reference(&receiver, installed.exported_roots[1]))
+        .project_descriptor(root_descriptor_reference(
+            &receiver,
+            installed.exported_roots[1],
+        ))
         .unwrap()
     else {
         panic!("the copied one-pair child is FlatMap");
     };
     assert_eq!(child.pair_count, 1);
-    assert_eq!(child.children.slots.as_ref(), [
-        ExecutionWord::small(3).unwrap(), ExecutionWord::small(30).unwrap(),
-    ]);
+    assert_eq!(
+        child.children.slots.as_ref(),
+        [
+            ExecutionWord::small(3).unwrap(),
+            ExecutionWord::small(30).unwrap(),
+        ]
+    );
     receiver.close();
     owner.close();
 }

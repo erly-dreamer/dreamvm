@@ -705,9 +705,14 @@ impl RegionSetMapValueRef<'_> {
         // Both immutable base and resident overlay follow the same exact-key
         // hash route. Admit their combined collision bucket before key reads.
         if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
-            let hash = hash_scalar(&FixedMapKeyState, &key.scalar(), &mut SemanticWork::default())
-                .map_err(map_live_semantic_rejection)?;
-            let route = store.prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+            let hash = hash_scalar(
+                &FixedMapKeyState,
+                &key.scalar(),
+                &mut SemanticWork::default(),
+            )
+            .map_err(map_live_semantic_rejection)?;
+            let route = store
+                .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
                 .map_err(map_live_semantic_rejection)?;
             return self.with_store_route_value(&route, key, limit, read);
         }
@@ -723,21 +728,38 @@ impl RegionSetMapValueRef<'_> {
                 .project_hamt_descriptor(*reference)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let hash = MapKeyHash64::from_raw(
-                hash_scalar(&FixedMapKeyState, &key.scalar(), &mut SemanticWork::default())
-                    .map_err(map_live_semantic_rejection)?,
+                hash_scalar(
+                    &FixedMapKeyState,
+                    &key.scalar(),
+                    &mut SemanticWork::default(),
+                )
+                .map_err(map_live_semantic_rejection)?,
             );
-            let base = descriptor.store.prepare_map_update_query_route(hash)
+            let base = descriptor
+                .store
+                .prepare_map_update_query_route(hash)
                 .map_err(map_live_semantic_rejection)?;
-            let overlay = descriptor.origins.map.prepare_query_route(hash)
+            let overlay = descriptor
+                .origins
+                .map
+                .prepare_query_route(hash)
                 .map_err(|error| map_live_semantic_rejection(map_overlay_query_rejection(error)))?;
-            let count = overlay.candidate_count().checked_add(base.candidate_count())
+            let count = overlay
+                .candidate_count()
+                .checked_add(base.candidate_count())
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             if count > limit {
-                return Err(RegionSetMapLookupRejection::Limit { pair_count: count, limit });
+                return Err(RegionSetMapLookupRejection::Limit {
+                    pair_count: count,
+                    limit,
+                });
             }
             for index in 0..overlay.candidate_count() {
-                let entry = overlay.candidate(index)
-                    .map_err(|error| map_live_semantic_rejection(map_overlay_query_rejection(error)))?
+                let entry = overlay
+                    .candidate(index)
+                    .map_err(|error| {
+                        map_live_semantic_rejection(map_overlay_query_rejection(error))
+                    })?
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let candidate = self
                     .source
@@ -755,7 +777,12 @@ impl RegionSetMapValueRef<'_> {
                     })));
                 }
             }
-            return self.with_store_route_value(&base, key, limit - overlay.candidate_count(), read);
+            return self.with_store_route_value(
+                &base,
+                key,
+                limit - overlay.candidate_count(),
+                read,
+            );
         }
         if pair_count > limit {
             return Err(RegionSetMapLookupRejection::Limit { pair_count, limit });
