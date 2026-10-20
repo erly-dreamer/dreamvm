@@ -11,6 +11,7 @@ pub(in crate::native_code_service) struct Counts {
     pub retained_parents: usize,
     pub published_external_parents: usize,
     pub recollected_parents: usize,
+    pub parent_capacity_refusals: usize,
     pub duplicate_resumes: usize,
 }
 
@@ -113,6 +114,18 @@ pub(super) fn record_parent_recollection(request: &NativeLocalCallEntryRequest, 
                 .expect("watched caller")
                 .counts
                 .recollected_parents += parents;
+        });
+    }
+}
+
+pub(super) fn record_parent_capacity_refusal(request: &NativeLocalCallEntryRequest) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| {
+            watch
+                .as_mut()
+                .expect("watched caller")
+                .counts
+                .parent_capacity_refusals += 1;
         });
     }
 }

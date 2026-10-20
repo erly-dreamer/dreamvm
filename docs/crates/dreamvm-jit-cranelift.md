@@ -66,9 +66,22 @@ Emitter checks, statepoint extents, typed entry storage and interpreter
 reconstruction share that contract. Bank widths remain part of the packet and
 provider fingerprints; larger banks and frames retain bytecode fallback.
 Recursive parent records still save only Y0 and require a one-word frame.
-Non-tail external calls admit three arguments through the same publication
-boundary. An atom literal move exits before its instruction for ordinary
-literal activation.
+Non-tail external calls admit zero through three arguments through the same
+source-bound handoff. Zero arguments publish an empty canonical X argument
+slice while Y and native parents retain their actual terms. An atom literal
+move exits before its instruction for ordinary literal activation.
+
+The integer producer shares SCC discovery and Y-depth analysis with the
+historical compiler through a private emitter selection. Only integer-body
+selection admits non-tail external calls inside recursive members. The
+historical object emitter and its public compiler wrappers retain their
+external-call refusal. The existing integer lowerer and statepoint sealing
+prove initialized terms, handler state, frames and zero-debit successors;
+the shared discovery pass adds no alternate proof authority. The integer
+artifact admission schema distinguishes this source domain without changing
+the execution ABI or parent-bank layout. Real recursive opaque-term fixtures
+exercise an external call during unwind and a paused base call beneath active
+native parents, including an external callee with no arguments.
 
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy and existing entry refusal. Passthrough entries and leading

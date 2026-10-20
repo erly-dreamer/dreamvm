@@ -334,14 +334,24 @@ autoload and other call targets still use the original interpreter dispatch;
 the first cut materializes before a fallback target's first effect unless its
 actual completion, trap and return paths also consume the retained caller.
 
-The current producer admits acyclic external-call heads. Recursive members
-still pass the stricter typed-hot gate, which excludes external instructions.
-Consequently the reachable external handoff currently retains current Y slots
-with an empty native parent prefix. The ownership and root consumers cover
-actual parent prefixes too, but a real recursive-member external producer and
-its semantic proof must precede any claim that external handoff removes deep
-native-parent publication. Nested native callees have their own active bank
-and are reachable through the existing acyclic caller.
+The selected integer producer admits external calls in acyclic heads and
+non-tail recursive members. It shares SCC discovery and frame-depth analysis
+with the historical compiler, but only the integer-body selector admits a
+member's non-tail `CallExt`. Historical compiler wrappers remain strict
+because their emitter has no external context over a foreign member frame.
+The integer lowerer and sealed statepoints remain the authorities for
+initialized term uses, handler state, frame shape and a real zero-debit
+successor. No separate fixture-shaped proof substitutes for those checks.
+
+An external call can retain the current Y slots and a nonempty actual native
+parent prefix. The recursive fixture exercises a member return followed by an
+external call while ancestors remain active, and pauses at a base-clause
+external call beneath those parents. A zero-argument external callee receives
+no copy of the opaque term held in Y0 and the parents. An empty argument slice
+fits the existing bank; the external argument domain now includes zero while
+keeping its prior maximum. The integer artifact admission schema changes,
+while its ABI, bank widths and debit rules stay unchanged. Nested native
+callees continue to own separate active banks.
 
 Qualification reuses the activated caller's existing immutable BIF-table
 miss fact and positive remote-target cache under the current code epoch. Only

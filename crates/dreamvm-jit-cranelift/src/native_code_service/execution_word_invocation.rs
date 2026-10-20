@@ -1451,6 +1451,16 @@ fn execute(
         return Ok(NativeExit::External);
     }
     #[cfg(test)]
+    if status == 3
+        && frame.parent_count == capacity
+        && matches!(
+            module.instructions.get(site.source().offset.index()),
+            Some(Instruction::Call { .. })
+        )
+    {
+        deep_external_observation::record_parent_capacity_refusal(request);
+    }
+    #[cfg(test)]
     if status == 3 && packet.external_call(site.source()).is_some() {
         deep_external_observation::record_external_publication(request, frame.parent_count);
     }

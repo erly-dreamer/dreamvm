@@ -6757,6 +6757,7 @@ mod tests {
         retained_parents: usize,
         published_external_parents: usize,
         recollected_parents: usize,
+        parent_capacity_refusals: usize,
         max_owned_controls: usize,
         collections: u64,
         collection_ends: Vec<dreamvm_gc::GcObservationSnapshot>,
@@ -6831,6 +6832,22 @@ mod tests {
         caller_name: &str,
         head: &str,
         action: RetainedCallerAction,
+    ) -> RetainedCallerRun {
+        real_scheduler_retained_external_with_capacity(native, caller_name, head, action, 256)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    fn real_scheduler_retained_external_with_capacity(
+        native: bool,
+        caller_name: &str,
+        head: &str,
+        action: RetainedCallerAction,
+        parent_capacity: usize,
     ) -> RetainedCallerRun {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();
@@ -6967,6 +6984,7 @@ mod tests {
             retained_parents: 0,
             published_external_parents: 0,
             recollected_parents: 0,
+            parent_capacity_refusals: 0,
             max_owned_controls: 0,
             collections: 0,
             collection_ends: Vec::new(),
@@ -7025,6 +7043,9 @@ mod tests {
             }
             if head == "hold_retire" {
                 execution_word_invocation::observation::begin(sources[1], 256);
+            }
+            if recursive {
+                execution_word_invocation::observation::begin(sources[0], parent_capacity);
             }
             let mut inspected = None;
             let mut acted = !measured_run;
@@ -7206,7 +7227,8 @@ mod tests {
             );
             if measured_run {
                 let counts = execution_word_invocation::deep_external_observation::finish();
-                if native {
+                if native && parent_capacity == 256 {
+                    assert!(counts.fresh > 0, "actual native entry: {counts:?}");
                     assert!(
                         counts.retained_calls > 0
                             && (if recursive {
@@ -7224,6 +7246,7 @@ mod tests {
                 result.retained_parents = counts.retained_parents;
                 result.published_external_parents = counts.published_external_parents;
                 result.recollected_parents = counts.recollected_parents;
+                result.parent_capacity_refusals = counts.parent_capacity_refusals;
                 result.max_owned_controls = counts.max_owned_controls;
                 result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
                 result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
@@ -7387,6 +7410,42 @@ mod tests {
     ))]
     #[test]
     fn real_scheduler_retained_recursive_external_matches_interpreter() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
+        otp.require_canonical_beam().expect("canonical OTP runtime");
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dreamvm-test-fixtures/fixtures");
+        let eval = r#"code:add_patha("$FIXTURES"),
+            T={kept,{73},binary:copy(<<90>>,64)},
+            T=jit_retained_recursive:hold(16,T),
+            T=jit_retained_recursive:hold_native(16,T),
+            T=jit_retained_recursive:hold_zero(16,T),
+            {'EXIT',{T,_}}=catch jit_retained_recursive:hold_raise(16,T),
+            {'EXIT',{{badmatch,T},_}}=catch jit_retained_recursive:hold_badmatch(16,T),
+            Wait=fun W(_,0)->erlang:error(wait_timeout); W(P,N)->
+                case process_info(P,status) of {status,waiting}->ok;
+                    _->receive after 1->W(P,N-1) end end end,
+            lists:foreach(fun({H,Size})->
+                P=spawn(jit_retained_recursive,H,[16,T]),R=monitor(process,P),
+                ok=Wait(P,1000),{stack_size,Size}=process_info(P,stack_size),
+                P!continue,
+                receive {'DOWN',R,process,P,normal}->ok
+                    after 1000->erlang:error(exit_timeout) end
+                end,[{hold_pause,4132},{hold_zero_pause,35}]),
+            io:format("recursive_retained_oracle_ok~n"),halt()."#
+            .replace("$FIXTURES", &fixtures.display().to_string());
+        let output = std::process::Command::new(otp.executable("erl").unwrap())
+            .args(["+S", "1:1", "+A", "0", "-noshell", "-eval", &eval])
+            .output()
+            .expect("run pinned recursive external-call oracle");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "recursive_retained_oracle_ok"
+        );
         for (head, action) in [
             ("hold", RetainedCallerAction::Return),
             ("hold_native", RetainedCallerAction::Return),
@@ -7408,6 +7467,18 @@ mod tests {
             );
             assert_eq!(native.outcome, control.outcome, "{head}");
             assert_eq!(native.observation, control.observation, "{head}");
+            if action == RetainedCallerAction::Observe {
+                let expected = if head == "hold_zero_pause" { 35 } else { 4132 };
+                let Some(erly_etf::Term::Tuple(observed)) = &native.observation else {
+                    panic!("real recursive frame observer result: {native:?}");
+                };
+                let size = match observed[0] {
+                    erly_etf::Term::SmallInteger(size) => i64::from(size),
+                    erly_etf::Term::Integer(size) => i64::from(size),
+                    _ => panic!("scalar stack size: {native:?}"),
+                };
+                assert_eq!(size, expected, "{native:?}");
+            }
             if action == RetainedCallerAction::Return && matches!(head, "hold" | "hold_zero") {
                 assert_eq!(native.published_external_parents, 0, "{native:?}");
                 assert_eq!(native.recollected_parents, 0, "{native:?}");
@@ -7444,6 +7515,32 @@ mod tests {
                 assert_eq!(native.observation, control.observation, "{head}");
             }
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_recursive_external_parent_capacity_refusal() {
+        let native = real_scheduler_retained_external_with_capacity(
+            true,
+            "jit_retained_recursive",
+            "hold_zero",
+            RetainedCallerAction::Return,
+            1,
+        );
+        let control = real_scheduler_retained_external_from(
+            false,
+            "jit_retained_recursive",
+            "hold_zero",
+            RetainedCallerAction::Return,
+        );
+        assert!(native.parent_capacity_refusals > 0, "{native:?}");
+        assert_eq!(native.outcome, control.outcome);
+        native.assert_same_semantic_reductions(&control);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
