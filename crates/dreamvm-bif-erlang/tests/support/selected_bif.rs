@@ -522,6 +522,18 @@ impl YieldingResumeDestination for UnsignedDestination {
     ) -> Result<bool, YieldingResumeFailure> {
         self.with_root(root, |value| value.copy_binary_window(start, destination))
     }
+    fn visit_binary_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        len: usize,
+        visitor: &mut dyn dreamvm_error::YieldingBinaryWindowVisitor,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.with_root(root, |value| {
+            value.with_binary_window(start, len, |bytes| visitor.visit(bytes))
+        })
+        .map(|window| window.is_some())
+    }
     fn integer_sign_magnitude(
         &mut self,
         root: YieldingRootId,
@@ -804,23 +816,11 @@ pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
             let outcome = table.dispatch(bif, &mut call, args).unwrap();
             let returned = match outcome {
                 NativeOutcome::Return(_) => true,
-                NativeOutcome::YieldingBifStart(start) => {
-                    assert!(!call.terminal_installed());
-                    assert_eq!(start.root_seed_count(), 2);
-                    assert_eq!(start.map_snapshot_seed_count(), 0);
-                    assert!(matches!(
-                        start.root_seed(0),
-                        Some(YieldingRootSeed::Argument(0))
-                    ));
-                    assert!(matches!(
-                        start.root_seed(1),
-                        Some(YieldingRootSeed::Argument(1))
-                    ));
-                    false
-                }
+                NativeOutcome::Except(_) => false,
                 other => panic!("unexpected inequality transaction: {other:?}"),
             };
-            assert_eq!(call.take_extra_reductions(), u32::from(returned));
+            assert!(call.terminal_installed());
+            assert_eq!(call.take_extra_reductions(), 0);
             returned
         };
         assert_eq!(returned, rejection.is_none());
@@ -835,7 +835,9 @@ pub fn assert_inequality_terminal_transaction(function: &str, expected: bool) {
             );
             assert!(exception_value.is_none());
         } else {
-            assert!(terminal.pending.is_none());
+            let (result, exception_value) = terminal.finish(&mut resident.into_inner());
+            assert!(matches!(result, Err(ExceptionSpec::SystemLimit)));
+            assert!(exception_value.is_none());
         }
     }
 }

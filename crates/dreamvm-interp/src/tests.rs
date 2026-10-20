@@ -8165,6 +8165,15 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
 
 #[test]
 fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
+    check_real_call_ext_original_argument_completion(false);
+}
+
+#[test]
+fn real_paid_call_ext_original_argument_completion_invokes_once_and_charges_once() {
+    check_real_call_ext_original_argument_completion(true);
+}
+
+fn check_real_call_ext_original_argument_completion(prepaid: bool) {
     let atoms = Arc::new(make_atom_table());
     let bifs = BifTable::new();
     let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
@@ -8240,10 +8249,43 @@ fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
             let mut dispatcher =
                 test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
                     .with_preemptible(false);
+            if prepaid {
+                // Execute the committed fixture's zero-cost entry prefix, then
+                // retain its actual CallExt debit as an admission retry would.
+                let image = dispatcher.cur_module.owner().dispatch_borrow();
+                let mut ip = dispatcher.process.ip;
+                let mut fcalls = dispatcher.process.fcalls;
+                while !matches!(&image.instructions[ip], Instruction::CallExt { .. }) {
+                    assert!(matches!(
+                        &image.instructions[ip],
+                        Instruction::Allocate { .. }
+                            | Instruction::Line { .. }
+                            | Instruction::Label { .. }
+                    ));
+                    assert!(
+                        dispatcher
+                            .dispatch_instr(
+                                &image.instructions[ip],
+                                &image,
+                                fcalls,
+                                &mut ip,
+                                &mut fcalls,
+                            )
+                            .is_ok()
+                    );
+                }
+                dispatcher.process.ip = ip;
+                dispatcher.process.fcalls = fcalls - 1;
+                *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
+                    owner: Arc::clone(&dispatcher.cur_module.owner().record),
+                    ip,
+                });
+            }
             let result = dispatcher
                 .run_slot()
                 .expect("the real CallExt fixture returns normally");
             assert_eq!(result, expected);
+            assert!(dispatcher.process.gates.paid_call_source().is_none());
             (
                 dispatcher.process.fcalls,
                 dispatcher.test_inline_stateless_bif_invocations,
