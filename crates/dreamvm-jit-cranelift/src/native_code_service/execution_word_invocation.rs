@@ -231,11 +231,20 @@ fn bind_requested_entry(
     bifs: &BifTable,
     request: &NativeLocalCallEntryRequest,
 ) -> Option<CodeBindingLease> {
-    if let Ok(binding) = service.bind_callable_head(
-        server,
-        request.callable(),
-        Some((request.entry_ip(), request.arity())),
-    ) {
+    // A warming term head can coexist with a ready integer module. Direct
+    // requests must bind the integer product they were nominated for, even
+    // while the separate term product is still building.
+    let product = (request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct)
+        .then_some(dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20);
+    let bind = |server: &mut dreamvm_code_server::CodeServer| {
+        service.bind_callable_product_head(
+            server,
+            request.callable(),
+            Some((request.entry_ip(), request.arity())),
+            product,
+        )
+    };
+    if let Ok(binding) = bind(server) {
         return Some(binding);
     }
     let declaration = service
@@ -251,13 +260,7 @@ fn bind_requested_entry(
         bifs,
         declaration,
     ) {
-        NativeTextRequest::Owned => service
-            .bind_callable_head(
-                server,
-                request.callable(),
-                Some((request.entry_ip(), request.arity())),
-            )
-            .ok(),
+        NativeTextRequest::Owned => bind(server).ok(),
         NativeTextRequest::Pending(waiter) => {
             drop(waiter);
             None
