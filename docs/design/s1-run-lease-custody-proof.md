@@ -296,9 +296,18 @@ Each item names what a missed revalidation would look like.
    clean `RecoveryPending` restore. Allocation failure during close
    preparation restores the claim to the body. Migration destination refusal
    returns the original claim.
-6. **Concurrency.** A Loom model in `dreamvm-process`: the owner holds a
-   claim and reads `has_staged_arrival` while a remote producer installs
-   ingress and stages; the cell phase never changes. A stress test with
+6. **Concurrency.** The real implementation thread test
+   `resident_claim_observes_remote_first_ingress_install_and_staging` in
+   `dreamvm-process` retains the unique claim on its owner thread while
+   remote producers race first ingress installation and stage real signals.
+   Bounded channel checkpoints separate installation from accepted work;
+   the owner observes no work before staging, then observes staged work.
+   Both producers retain the same ingress, and generation, route epoch,
+   home and live phase remain unchanged. This exercises production
+   `OnceLock`, route locks and staging locks rather than substituting a
+   separate atomic model. The existing `loom_pid_route_epoch` lifecycle
+   model remains complementary evidence for its own modeled transitions.
+   A stress test with
    three schedulers sending, monitoring, killing, and calling
    `process_info` on a busy resident while it runs.
 7. **Differential (ADR 0008, pinned OTP 29.0.1).** Existing corpus plus:

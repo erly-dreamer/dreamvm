@@ -2616,3 +2616,92 @@ fn collection_completed_preserves_queued_off_heap_fragments() {
     inbox.commit_resident_mailbox_await_candidate(second);
     assert_eq!(inbox.received_fragment_words(), 7);
 }
+
+#[test]
+fn resident_claim_observes_remote_first_ingress_install_and_staging() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let directory = crate::PidDirectory::new(domain, Arc::new(crate::PidGenerator::new()), 1);
+    directory.enable_inbox_routes();
+    let mut reservation = directory.reserve_fresh().expect("one routed resident");
+    let target = reservation.pid().clone();
+    reservation
+        .prepare_publication(Some(0), PublicationPhase::Active)
+        .expect("the resident publishes active on its original owner");
+    assert!(reservation.try_publish());
+    let claim = reservation
+        .take_published_generation_claim()
+        .expect("the original owner retains its unique claim");
+    let route = directory.resolve_route(&target).unwrap();
+    let generation = claim.generation();
+    let epoch = claim.route_epoch();
+    let home = claim.home();
+    let phase = route.state();
+    assert!(!claim.has_staged_arrival());
+    assert!(!route.has_staged_arrival().unwrap());
+
+    // Both producers race first ingress installation using the real OnceLock
+    // and route lock. Neither can stage until the owner observes installation.
+    let (installed_tx, installed_rx) = mpsc::channel();
+    let mut starts = Vec::new();
+    let mut stages = Vec::new();
+    let mut producers = Vec::new();
+    for _ in 0..2 {
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        let (stage_tx, stage_rx) = mpsc::sync_channel(1);
+        starts.push(start_tx);
+        stages.push(stage_tx);
+        let installed_tx = installed_tx.clone();
+        let route = route.clone();
+        let from = target.clone();
+        producers.push(std::thread::spawn(move || {
+            start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let ingress = route.open_arrival_ingress().unwrap();
+            installed_tx.send(Arc::clone(&ingress)).unwrap();
+            stage_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let wake = ingress
+                .begin_prepared_resident_signal_commit(
+                    PreparedResidentSignalBatch::try_identity(link_signal(from)).unwrap(),
+                )
+                .unwrap_or_else(|_| panic!("the retained live generation admits its signal"))
+                .commit();
+            (ingress, wake)
+        }));
+    }
+    drop(installed_tx);
+    for start in starts {
+        start.send(()).unwrap();
+    }
+    // These owner observations may overlap either producer's installation.
+    // Installation alone cannot make accepted work visible.
+    for _ in 0..64 {
+        assert!(!claim.has_staged_arrival());
+    }
+    let first = installed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = installed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(route.same_arrival_ingress(&first));
+    assert!(!claim.has_staged_arrival());
+    assert_eq!(directory.directory_generation(&target), Some(generation));
+    assert_eq!(route.state(), phase);
+    assert!(matches!(directory.re_resolve_route(&route), crate::PidRouteRelation::Current));
+    for stage in stages {
+        stage.send(()).unwrap();
+    }
+    // Keep the real wake owners alive while checking staged visibility.
+    let published = producers
+        .into_iter()
+        .map(|producer| producer.join().expect("the bounded producer completes"))
+        .collect::<Vec<_>>();
+    assert_eq!(published.iter().filter(|(_, wake)| wake.is_some()).count(), 1);
+    assert!(claim.has_staged_arrival());
+    assert!(route.has_staged_arrival().unwrap());
+    assert_eq!(claim.generation(), generation);
+    assert_eq!(claim.route_epoch(), epoch);
+    assert_eq!(claim.home(), home);
+    assert_eq!(directory.directory_generation(&target), Some(generation));
+    assert_eq!(route.state(), phase);
+    assert!(matches!(directory.re_resolve_route(&route), crate::PidRouteRelation::Current));
+}
