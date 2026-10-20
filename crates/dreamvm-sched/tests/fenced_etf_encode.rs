@@ -37,7 +37,14 @@ fn run_fixture(function: &str, arguments: &[Term]) -> (Term, StorageAccessCounts
                 let reads = storage_access_observation::snapshot();
                 return (dreamvm_etf::owned_to_etf(value).unwrap(), reads);
             }
-            RunResult::Exception(exited, error) if exited == pid => panic!("{function}: {error:?}"),
+            RunResult::Exception(exited, error) if exited == pid => {
+                if let dreamvm_sched::InterpError::OwnedUncaughtException(exception) = error {
+                    let (class, flags, reason, stack) = exception.into_parts();
+                    panic!("{function}: {class:?} {flags:?}, reason={:?}, stack={:?}",
+                        dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stack));
+                }
+                panic!("{function}: {error:?}");
+            }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("{function} stopped VM")
             }
@@ -115,7 +122,8 @@ fn actual_map_scalar_sizing_covers_persistent_projection_without_payload_reads()
                         digits: vec![0x5a; 1024],
                     })
                 };
-                (Term::Integer(key), value)
+                // OTP external.c SMALL_DEF uses SMALL_INTEGER_EXT below 256.
+                (Term::SmallInteger(key as u8), value)
             })
             .collect(),
     );
