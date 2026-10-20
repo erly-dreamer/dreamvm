@@ -5,7 +5,8 @@
          retained_self_message/1, iovec_identity/1,
          iovec_subbinary_identity/1, iovec_partial_identity/1,
          iovec_unaligned/1, iovec_map_identity/2,
-         iovec_literal_map_identity/0]).
+         iovec_literal_map_identity/0, suspend_then_resume/1,
+         encode_receive_order/2]).
 
 size(Term) -> erlang:external_size(Term).
 size(Term, Options) -> erlang:external_size(Term, Options).
@@ -133,3 +134,24 @@ iovec_literal_map_identity() ->
         62 => 62,
         63 => 63},
     iovec_map_identity(Map, 42).
+
+%% Use the same real origin for both operations. A target's deferred data must
+%% not block this control request, and its source roots survive the hold.
+suspend_then_resume(Target) ->
+    true = erlang:suspend_process(Target),
+    receive resume -> true = erlang:resume_process(Target) end,
+    resumed.
+
+%% The first mailbox value is the original resident source, not a copied
+%% process_info answer. Later accepted data and converting exits retain FIFO.
+encode_receive_order(Term, Count) ->
+    _ = process_flag(trap_exit, true),
+    self() ! Term,
+    Encoded = term_to_binary(Term),
+    receive
+        Original -> {erts_debug:same(Term, Original), Encoded, receive_count(Count)}
+    end.
+
+receive_count(0) -> [];
+receive_count(Count) ->
+    receive Message -> [Message | receive_count(Count - 1)] end.
