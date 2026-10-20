@@ -7323,6 +7323,7 @@ mod tests {
                             action,
                             RetainedCallerAction::PendingEpoch
                                 | RetainedCallerAction::CandidateEpoch
+                                | RetainedCallerAction::TraceFrontier
                         ) {
                             assert_eq!(
                                 (banks, parents, reserved),
