@@ -2476,10 +2476,7 @@ impl ProcessKernel {
         }
         #[cfg(feature = "beam")]
         let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
-        loop {
-            let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
-                break;
-            };
+        while let Some(encode_fenced) = self.resident_encode_fenced(pid) {
             #[cfg(feature = "beam")]
             if self
                 .with_beam_task(pid, |task| {
