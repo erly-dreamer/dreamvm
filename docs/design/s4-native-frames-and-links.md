@@ -43,7 +43,7 @@ of the rest). Section 10 derives them.
 
 ## Current-ABI first cut
 
-The first S4 consumer cut keeps the existing execution-word integer artifact
+The current-ABI S4 consumer candidate keeps the execution-word integer artifact
 and its scalar Scratch banks. A Direct cold call, return and retained resume
 enter through the dispatcher's original slot, current BIF context and
 `NativeLocalCallLoan`. The same mutable loan remains live across a quiet
@@ -69,8 +69,14 @@ current reductions, resets the original virtual adjustment and budget,
 records a context switch, and advances the logical slot clock without a new
 lease. The existing non-Direct native return consumer remains for its actual
 separate modes; Direct cannot enter that out-of-slot request path.
+Direct binding names the exact integer product. A term-control head that is
+building or ready for the same function cannot mask its integer artifact.
 
-## 1. What the native boundary costs today
+## 1. Pre-cut native boundary attribution
+
+The measurements and source locations in this section describe the frozen
+boundary before the current-ABI consumer cut. They remain the comparison
+point for the proposed stack, link and helper work below.
 
 ### 1.1 Publication and re-collection (F1, M7)
 
@@ -809,7 +815,13 @@ Interop checks for the stage are those listed in the
   ADR 0009 (the entry and helper bridges are one audited module; no new class
   of unsafe).
 
-Deleted at the series tip (line counts at the frozen tip):
+Proposed deletions at the full ABI 4.0 series tip (source locations at the
+frozen baseline):
+
+The current-ABI cut already removes the lease-based Direct integer runner.
+The separate non-Direct consumer, parked external callers and canonical
+frame publication remain live until their own full producer and consumer
+boundaries change.
 
 | What | Where |
 | --- | --- |
