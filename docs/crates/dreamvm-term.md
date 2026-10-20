@@ -2084,3 +2084,11 @@ semantic word counts. This ensures that processes importing large module literal
 report heap sizes matching OTP's separate literal area, and prevents GC sizing,
 allocation pressure checks, and on-heap incoming message fit from distorting
 survivor limits or thrashing collections.
+
+Collection's exclusive-root census uses the same semantic direct-object sizes
+as ordinary heap observation. Binary windows omit B5's extra metadata word;
+each reachable owned BinRef contributes its separate three-word shell once.
+Borrowed literal leases contribute no shell. Physical direct extents remain
+separate relocation quantities and cannot substitute for semantic young,
+fragment, survivor or old occupancy. The marked cold-record directory supplies
+the semantic census without a parallel partial counter in the trace state.

@@ -953,7 +953,6 @@ fn new_b5_reachability_trace(
         binary_charge_descriptor_start: 0,
         binary_vheap: B5BinaryVHeapScan::default(),
         young_binary_survivors: B5BinaryVHeapScan::default(),
-        cold_heap_words: RegionSetHeapWordObservation::default(),
     };
     Ok((
         reachability,
@@ -963,46 +962,26 @@ fn new_b5_reachability_trace(
     ))
 }
 
-fn reachable_direct_words(
+// Physical direct extents remain relocation quantities. Semantic heap words
+// follow OTP's HeapBits/SubBits layout and count an owned BinRef separately.
+fn direct_object_heap_words(
     source: &LiveB5Source<'_>,
-    reachability: &B5Reachability,
     space: DirectSpace,
-    literal_marks: Option<&B5Reachability>,
-) -> Result<usize, B5RelocationRejection> {
-    reachable_direct_words_in_prefix(
-        source,
-        reachability,
-        space,
-        direct_live_len(source, space),
-        literal_marks,
-    )
-}
-
-fn reachable_direct_words_in_prefix(
-    source: &LiveB5Source<'_>,
-    reachability: &B5Reachability,
-    space: DirectSpace,
+    index: usize,
     end: usize,
-    literal_marks: Option<&B5Reachability>,
 ) -> Result<usize, B5RelocationRejection> {
-    if end > direct_live_len(source, space) {
-        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-    }
-    let mut words = 0_usize;
-    let mut index = 0_usize;
-    while index < end {
-        let object_end = direct_object_end(source, space, index)?;
-        if object_end > end {
-            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-        }
-        let is_literal =
-            literal_marks.is_some_and(|lit| lit.object_marks(space).get(index).copied() == Some(1));
-        if reachability.object_marks(space).get(index).copied() == Some(1) && !is_literal {
+    let mut words = end - index;
+    if source.start(space, index)? == DirectStartShape::Boxed {
+        let header = match source.word(space, index)?.decode_control() {
+            Ok(ObjectStorageControl::Header(header)) => header,
+            _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+        };
+        if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+            source.validate_binary_window(space, index, header)?;
             words = words
-                .checked_add(object_end - index)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                .checked_sub(1)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
         }
-        index = object_end;
     }
     Ok(words)
 }
@@ -1012,53 +991,56 @@ fn b5_reachability_totals(
     reachability: &B5Reachability,
     literal_marks: Option<&B5Reachability>,
 ) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
-    let young_direct_words =
-        reachable_direct_words(source, reachability, DirectSpace::Young, literal_marks)?;
-    let young_survivor_direct_words = reachable_direct_words_in_prefix(
-        source,
-        reachability,
-        DirectSpace::Young,
-        source.descriptor.young_survivor_words,
-        literal_marks,
-    )?;
-    let mut young_fragment_words = 0_usize;
-    let mut index = 0_usize;
-    while index < source.descriptor.young_len {
-        let end = direct_object_end(source, DirectSpace::Young, index)?;
-        let is_literal = literal_marks
-            .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1));
-        if reachability.object_marks(DirectSpace::Young)[index] == 1
-            && !is_literal
-            && source.start_metadata(DirectSpace::Young, index)?.placement
-                == HeapObjectPlacement::Fragment
-        {
-            young_fragment_words = young_fragment_words
-                .checked_add(end - index)
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-        }
-        index = end;
+    if source.descriptor.young_survivor_words > source.descriptor.young_len {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
-    let old_direct_words =
-        reachable_direct_words(source, reachability, DirectSpace::Old, literal_marks)?;
-    let cold = reachable_cold_heap_words(source, reachability, literal_marks)?;
-    let add = |direct: usize, cold: usize| {
-        direct
-            .checked_add(cold)
-            .ok_or(B5RelocationRejection::TraversalBoundExceeded)
-    };
-    Ok(B5ReachabilityTotals {
-        young_direct_words,
-        young_survivor_direct_words,
-        old_direct_words,
-        heap_words: RegionSetHeapWordObservation {
-            young_words: add(young_direct_words, cold.young_words)?,
-            young_fragment_words: add(young_fragment_words, cold.young_fragment_words)?,
-            old_words: add(old_direct_words, cold.old_words)?,
-            young_survivor_words: add(young_survivor_direct_words, cold.young_survivor_words)?,
-        },
+    let mut totals = B5ReachabilityTotals {
+        heap_words: reachable_cold_heap_words(source, reachability, literal_marks)?,
         binary_vheap: reachability.binary_vheap,
         young_binary_survivors: reachability.young_binary_survivors,
-    })
+        ..B5ReachabilityTotals::default()
+    };
+    for space in [DirectSpace::Young, DirectSpace::Old] {
+        let mut index = 0usize;
+        while index < direct_live_len(source, space) {
+            let end = direct_object_end(source, space, index)?;
+            if space == DirectSpace::Young
+                && index < source.descriptor.young_survivor_words
+                && end > source.descriptor.young_survivor_words
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            let is_literal = literal_marks.is_some_and(|lit| lit.object_marks(space)[index] == 1);
+            if reachability.object_marks(space)[index] == 1 && !is_literal {
+                let physical_words = end - index;
+                let direct = match space {
+                    DirectSpace::Young => &mut totals.young_direct_words,
+                    DirectSpace::Old => &mut totals.old_direct_words,
+                };
+                *direct = direct
+                    .checked_add(physical_words)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                let age = match space {
+                    DirectSpace::Old => HeapObjectAge::Old,
+                    DirectSpace::Young if index < source.descriptor.young_survivor_words => {
+                        totals.young_survivor_direct_words = totals
+                            .young_survivor_direct_words
+                            .checked_add(physical_words)
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                        HeapObjectAge::Survivor
+                    }
+                    DirectSpace::Young => HeapObjectAge::Fresh,
+                };
+                totals.heap_words.include_cold(
+                    age,
+                    source.start_metadata(space, index)?.placement,
+                    direct_object_heap_words(source, space, index, end)?,
+                )?;
+            }
+            index = end;
+        }
+    }
+    Ok(totals)
 }
 
 fn checked_reachability_difference(
@@ -1950,22 +1932,7 @@ pub(super) fn semantic_heap_observation(
                 .as_ref()
                 .is_some_and(|lit| lit.object_marks(space)[index] == 1);
             if marks.is_none_or(|marks| marks.object_marks(space)[index] == 1) && !is_literal {
-                let mut count = end - index;
-                if metadata.shape == DirectStartShape::Boxed {
-                    let header = match source.word(space, index)?.decode_control() {
-                        Ok(ObjectStorageControl::Header(header)) => header,
-                        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
-                    };
-                    if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-                        source.validate_binary_window(space, index, header)?;
-                        // B5 stores the mode and extent explicitly. OTP uses
-                        // HeapBits2 or SubBits5; the shared BinRef is counted at
-                        // its original descriptor below, not per payload owner.
-                        count = count
-                            .checked_sub(1)
-                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-                    }
-                }
+                let count = direct_object_heap_words(&source, space, index, end)?;
                 let age = match space {
                     DirectSpace::Old => HeapObjectAge::Old,
                     DirectSpace::Young if index < source.descriptor.young_survivor_words => {

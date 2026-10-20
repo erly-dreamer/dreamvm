@@ -2476,6 +2476,8 @@ fn collection_exclusion_tracks_binary_payload_across_a_full_generation_transitio
     assert_eq!(commit.report.excluded.old_direct_words_before, 6);
     assert_eq!(commit.report.excluded.young_direct_words_after, 6);
     assert_eq!(commit.report.excluded.old_direct_words_after, 0);
+    assert_eq!(commit.report.excluded.old_heap_words_before, 8);
+    assert_eq!(commit.report.excluded.young_heap_words_after, 8);
     assert_eq!(
         (
             commit.report.excluded.young_binary_words_before,

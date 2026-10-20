@@ -488,6 +488,14 @@ retains complete message roots across both transitions. Subgraphs reachable from
 imported module literals (`literal_origins`) are excluded from semantic `heap_word_observation()`
 and post-collection survivor sizing.
 
+Off-heap mailbox exclusion subtracts semantic occupancy from the same source
+census used by collection admission and settlement. Binary windows use OTP's
+HeapBits/SubBits size, including an owned BinRef shell once, independently of
+B5's physical direct extent. The checked subset relation holds for fresh,
+fragment, survivor and old objects, before and after relocation. OTP's
+`erl_gc.c` minor and major maximum-heap checks consume heap usage rather than
+storage-format metadata; binary payload credit remains a separate quantity.
+
 A message's fragment words join `total_heap_size` only once its receiver takes
 the message, in either queue mode (`erts_save_message_in_proc`). The copy that
 delivers a message reports its fragment words when it lands outside the heap
