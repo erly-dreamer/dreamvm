@@ -433,7 +433,12 @@ the packet's verified publisher, and retires that control before ordinary
 frame inspection. Exception unwind must request this materialization before
 its resident stacktrace and catch plan reads or truncates an attached return
 frame; the existing scheduler-owned resident-exception unwind boundary can
-service that request and retry the unchanged exception. Soft and hard purge
+service that request and retry the unchanged exception. When an older bank
+inserts return metadata, rebase younger frame-attached and active callers and
+the still-pending external caller. The pending caller's canonical prefix must
+include the older caller's original return frame before its own publisher can
+truncate that prefix; the external call need not have committed yet.
+Soft and hard purge
 inspect the original return-module owner in each attached frame and the Task's exact
 binding control. Exit, hibernate and cancelled calls retire both attached
 bank and control at their existing terminal boundary. Attachment destruction

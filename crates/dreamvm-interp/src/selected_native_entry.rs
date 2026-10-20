@@ -5874,6 +5874,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         )
         .expect("retained caller has preadmitted canonical materialization");
         self.call_stack[base_calls..].rotate_right(parents);
+        if let Some(state) = self
+            .native_local_call
+            .pending_external
+            .as_mut()
+            .and_then(|attachment| attachment.state.as_mut())
+        {
+            // A pending caller is younger than this attached caller: its
+            // canonical prefix includes this caller's actual return frame,
+            // but not its own still-retained parents. The inserted older
+            // parents must join that prefix before its publisher truncates it.
+            assert!(
+                state.base_calls > base_calls && state.base_calls <= old_calls,
+                "pending caller prefix follows the materialized caller's return frame"
+            );
+            state.base_calls += parents;
+        }
         for frame in &mut self.call_stack[base_calls + parents..] {
             if let Some(attachment) = frame.native_caller.as_mut()
                 && let Some(state) = attachment.state.as_mut()
