@@ -1791,8 +1791,8 @@ moves; its stale-word rejection remains required.
 Resident binary matching retains unsigned resolved big-endian fields guaranteed
 to fit the canonical small range as scalar extracted values. The original
 cohort builder publishes them through its small constructor and the same tail
-writer. Other integer fields through 64 bits use a checked unsigned reader,
-with sign extension in i128 and direct BigInt construction only outside the
+writer. Other nonzero integer fields through 64 bits use a checked unsigned
+reader, with sign extension in i128 and direct BigInt construction only outside the
 canonical small range. Wider fields retain the arbitrary-width fallback.
 Float extraction uses the same checked reader; UTF get returns a scalar Small,
 and UTF skip validates and advances without constructing a discarded result.
