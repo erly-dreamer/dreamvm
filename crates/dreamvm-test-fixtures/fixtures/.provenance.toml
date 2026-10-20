@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-20T19:12:57Z"
-git_commit       = "cc74dc6ca6925b22061553f32549a72fb6cdae7b"
+generated_at     = "2026-10-20T19:31:51Z"
+git_commit       = "0b4cb735699accd0b44f099ab45e00e1586bd8f8"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -262,7 +262,7 @@ jit_nested_external_drv = "716d7405eb2f321b3456cae60a128aa9058371845094de267d6c5
 jit_recursion_callout_ext = "0b9db25cfc01b0d3ae57bce441fd9bfe7913be30cecbdeb9e5163bf091a8e9d5"
 jit_recursion_callout_leaf = "93323b9c17e887764397dddff2dae8cbe2a4dd6051bb3223412645397091ae01"
 jit_retained_external = "02094d11cd52390006f725d120c8f9af94248ed256b0c09473554e3ab1f887de"
-jit_retained_external_observer = "335aae7f26985e9c59dc85c00e6f263d17f0eccc16717d53f582ec14f2ee40e5"
+jit_retained_external_observer = "50bd16f7753a518f3adef172a3b2e13f162edff93046b87fe6d7f3964ae4f31a"
 jit_retained_external_target = "81a422c18042b287d9233c65d253c329858c4dd8b9cf6dc16f59e7ec3f1bec92"
 jit_shared_callout_literals = "5905148edda6d7b6808ed87909b6a2c1d68293e330b7a5b775dfb22a9d765f99"
 jit_slot_callee = "81ffecb8794edd3aa9e86ae52cf7bb82a03ab3e1a4b1c7496b5cdcd21261cec9"

@@ -6739,7 +6739,7 @@ mod tests {
         Observe,
         Cancel,
         CodeBarrier,
-        Repeat,
+        Repeat(u8),
     }
 
     #[cfg(all(
@@ -6756,6 +6756,9 @@ mod tests {
         retained_calls: usize,
         retained_parents: usize,
         max_owned_controls: usize,
+        collections: u64,
+        put_boundary: Option<dreamvm_native_code::NativeBoundarySnapshot>,
+        nested_execution: Option<execution_word_invocation::observation::Counts>,
     }
 
     #[cfg(all(
@@ -6781,6 +6784,36 @@ mod tests {
             _ => panic!("committed source-backed fixture"),
         };
         let sources = [source(&caller), source(&nested)];
+        let put_selector = (head == "hold_retire").then(|| {
+            let entry = target
+                .resolve_exported_function(&erly_symbols::Atom::known("retire_nested"), 1)
+                .unwrap();
+            let function = target.function_at_ip(entry).unwrap();
+            let offset = target
+                .instructions
+                .iter()
+                .position(|instruction| {
+                    matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if target.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && target.atom_image.get(dest.function).unwrap().as_str() == "put")
+                })
+                .expect("actual put source before nested native work");
+            dreamvm_native_code::NativeBoundarySelector::new(
+                dreamvm_native_code::SharedNativeDefinitionIdentity::new(
+                    target.metadata.source_identity,
+                    dreamvm_native_code::NativeFunctionIdentity::new(
+                        function.entry.0,
+                        dreamvm_native_code::NativeFunctionRole::Entry,
+                    ),
+                ),
+                dreamvm_native_code::NativeSourceLocation::BeamInstruction {
+                    offset: offset as u64,
+                },
+                "erlang",
+                "put",
+                2,
+            )
+        });
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
@@ -6827,15 +6860,44 @@ mod tests {
             Scheduler::with_environment(dreamvm_atom_table::AtomTable::default(), bifs, environment)
                 .unwrap()
         };
-        let caller = scheduler.activate_portable_module(caller).unwrap();
+        let _caller = scheduler.activate_portable_module(caller).unwrap();
         scheduler.activate_portable_module(target).unwrap();
         scheduler.activate_portable_module(nested).unwrap();
         let observer = scheduler.activate_portable_module(observer).unwrap();
+        if let Some(service) = provider.as_ref().and_then(|provider| provider.upgrade()) {
+            let callable = scheduler
+                .code_server()
+                .admit_current_module(&erly_symbols::Atom::known("jit_retained_external"))
+                .expect("actual published callable generation");
+            let module = callable.module().module();
+            let entry = module
+                .resolve_exported_function(&erly_symbols::Atom::known(head), 2)
+                .expect("the exact tested export");
+            assert!(
+                service.integer_entry_ready(&callable, entry, 2),
+                "published native entry {head}/2 at {entry}"
+            );
+            let range = module
+                .function_instruction_range(module.function_at_ip(entry).unwrap())
+                .unwrap();
+            assert!(
+                !integer_entry_is_declined_before_nomination(
+                    &module.instructions[range.clone()],
+                    scheduler.arc_environment().bifs.bif_table.as_ref()
+                ),
+                "opaque transport remains nominated for {head}/2: {:?}",
+                &module.instructions[range]
+            );
+        }
         let expected = erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(erly_symbols::Atom::known("kept")),
             erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(73)]),
             erly_etf::Term::Binary(vec![0x5a; 64]),
         ]);
+        let put_probe = put_selector.map(|selector| {
+            dreamvm_native_code::NativeBoundaryProbe::install(selector)
+                .expect("exact original put boundary")
+        });
         let mut result = RetainedCallerRun {
             outcome: None,
             observation: None,
@@ -6843,11 +6905,18 @@ mod tests {
             retained_calls: 0,
             retained_parents: 0,
             max_owned_controls: 0,
+            collections: 0,
+            put_boundary: None,
+            nested_execution: None,
         };
         // Warm the actual external source and positive target under this same
         // activated owner. The second invocation is the retained consumer.
-        for depth in [0, 64] {
-            let repeated = depth != 0 && action == RetainedCallerAction::Repeat;
+        let measured = match action {
+            RetainedCallerAction::Repeat(count) => i64::from(count),
+            _ => 64,
+        };
+        for depth in [0, measured] {
+            let repeated = depth != 0 && matches!(action, RetainedCallerAction::Repeat(_));
             let function = scheduler
                 .atom_table()
                 .intern(if repeated {
@@ -6867,12 +6936,9 @@ mod tests {
                 )
                 .unwrap();
             let pid = scheduler
-                .try_spawn_activated_boot_driver(
-                    Arc::clone(if repeated { &observer } else { &caller }),
-                    entry,
-                )
+                .try_spawn_activated_boot_driver(Arc::clone(&observer), entry)
                 .unwrap();
-            if action != RetainedCallerAction::Repeat {
+            if !matches!(action, RetainedCallerAction::Repeat(_)) {
                 scheduler
                     .test_with_resident_mut_preserving_membership(&pid, |process| {
                         process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
@@ -6880,6 +6946,13 @@ mod tests {
                     .unwrap();
             }
             let before = scheduler.vm_registries().runtime_metrics.reductions_total();
+            let gc_before = scheduler.vm_registries().gc_accounting.totals().0;
+            if let Some(probe) = &put_probe {
+                probe.reset();
+            }
+            if head == "hold_retire" {
+                execution_word_invocation::observation::begin(sources[1], 256);
+            }
             let mut inspected = None;
             let mut acted = depth == 0;
             let mut finished = false;
@@ -7048,7 +7121,7 @@ mod tests {
                 if native {
                     assert!(
                         counts.retained_calls > 0 && counts.retained_parents == 0,
-                        "{counts:?}"
+                        "{head}/2 depth={depth}: {counts:?}"
                     );
                 }
                 result.outcome = outcome;
@@ -7057,6 +7130,12 @@ mod tests {
                 result.retained_calls = counts.retained_calls;
                 result.retained_parents = counts.retained_parents;
                 result.max_owned_controls = counts.max_owned_controls;
+                result.collections = scheduler.vm_registries().gc_accounting.totals().0 - gc_before;
+                result.put_boundary = put_probe.as_ref().map(|probe| probe.snapshot());
+                if head == "hold_retire" {
+                    result.nested_execution =
+                        Some(execution_word_invocation::observation::snapshot());
+                }
             }
         }
         if let Some(service) = provider.and_then(|provider| provider.upgrade()) {
@@ -7111,6 +7190,7 @@ mod tests {
             ("hold_native", RetainedCallerAction::Return),
             ("hold_raise", RetainedCallerAction::Return),
             ("hold_badmatch", RetainedCallerAction::Return),
+            ("hold_retire", RetainedCallerAction::Return),
             ("hold_pause", RetainedCallerAction::Observe),
             ("hold_pause", RetainedCallerAction::Cancel),
             ("hold_native", RetainedCallerAction::CodeBarrier),
@@ -7122,7 +7202,7 @@ mod tests {
             if action != RetainedCallerAction::Cancel {
                 assert_eq!(
                     native.reductions, control.reductions,
-                    "{head}: exact original reductions"
+                    "{head}: exact original reductions; native={native:?}; control={control:?}"
                 );
             }
         }
@@ -7156,8 +7236,10 @@ mod tests {
     ))]
     #[test]
     fn real_scheduler_retained_external_repeated_calls_bound_controls() {
-        let native = real_scheduler_retained_external(true, "hold", RetainedCallerAction::Repeat);
-        let control = real_scheduler_retained_external(false, "hold", RetainedCallerAction::Repeat);
+        let native =
+            real_scheduler_retained_external(true, "hold", RetainedCallerAction::Repeat(64));
+        let control =
+            real_scheduler_retained_external(false, "hold", RetainedCallerAction::Repeat(64));
         assert_eq!(native.outcome, control.outcome);
         assert_eq!(native.reductions, control.reductions);
         assert!(
@@ -7166,16 +7248,49 @@ mod tests {
         );
         assert!(native.max_owned_controls <= 4, "{native:?}");
         let retired =
-            real_scheduler_retained_external(true, "hold_retire", RetainedCallerAction::Repeat);
-        let control =
-            real_scheduler_retained_external(false, "hold_retire", RetainedCallerAction::Repeat);
+            real_scheduler_retained_external(true, "hold_retire", RetainedCallerAction::Repeat(64));
+        let control = real_scheduler_retained_external(
+            false,
+            "hold_retire",
+            RetainedCallerAction::Repeat(64),
+        );
         assert_eq!(retired.outcome, control.outcome);
-        assert_eq!(retired.reductions, control.reductions);
+        assert_eq!(
+            retired.reductions, control.reductions,
+            "native={retired:?}; control={control:?}"
+        );
         assert!(retired.retained_calls >= 32, "{retired:?}");
         assert!(
             retired.max_owned_controls > 0 && retired.max_owned_controls <= 4,
             "actual retired owners stay bounded through untraced native work: {retired:?}"
         );
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn real_scheduler_retained_external_retirement_reduction_prefixes() {
+        for count in [1, 2, 4, 8] {
+            let native = real_scheduler_retained_external(
+                true,
+                "hold_retire",
+                RetainedCallerAction::Repeat(count),
+            );
+            let control = real_scheduler_retained_external(
+                false,
+                "hold_retire",
+                RetainedCallerAction::Repeat(count),
+            );
+            assert_eq!(native.outcome, control.outcome, "prefix={count}");
+            assert_eq!(
+                native.reductions, control.reductions,
+                "prefix={count}; native={native:?}; control={control:?}"
+            );
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

@@ -1,7 +1,9 @@
 %% The target waits at the bottom of its real interpreted stack. Read both
 %% scalar stack accounting and canonical frames before releasing its call.
 -module(jit_retained_external_observer).
--export([inspect/1, repeat/2, repeat_retire/2]).
+-export([inspect/1, repeat/2, repeat_retire/2,
+         hold/2, hold_native/2, hold_raise/2, hold_badmatch/2, hold_retire/2,
+         hold_pause/2]).
 
 inspect(Pid) ->
     {stack_size, Size} = process_info(Pid, stack_size),
@@ -18,3 +20,12 @@ repeat_retire(0, T) -> T;
 repeat_retire(N, T) ->
     _ = jit_retained_external:hold_retire(64, T),
     repeat_retire(N - 1, T).
+
+%% Initial boot bytecode is interpreted. Actual calls into these distinct
+%% caller MFAs nominate their already published native heads.
+hold(N, T) -> jit_retained_external:hold(N, T).
+hold_native(N, T) -> jit_retained_external:hold_native(N, T).
+hold_raise(N, T) -> jit_retained_external:hold_raise(N, T).
+hold_badmatch(N, T) -> jit_retained_external:hold_badmatch(N, T).
+hold_retire(N, T) -> jit_retained_external:hold_retire(N, T).
+hold_pause(N, T) -> jit_retained_external:hold_pause(N, T).
