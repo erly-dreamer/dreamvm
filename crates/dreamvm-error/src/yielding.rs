@@ -887,12 +887,7 @@ pub trait YieldingResumeDestination {
     fn with_etf_encode_reader(
         &mut self,
         source: YieldingRootId,
-        visit: &mut dyn FnMut(
-            &dreamvm_term::RegionSetTermReadLoan<'_>,
-            dreamvm_term::ExecutionWord,
-            u32,
-            &mut YieldingEtfOutputRootAdmission<'_>,
-        ) -> Result<bool, YieldingResumeFailure>,
+        visit: &mut YieldingEtfEncodeReader<'_>,
     ) -> Result<(), YieldingResumeFailure> {
         let _ = (source, visit);
         Err(YieldingResumeFailure::BackendInvariant)
@@ -1740,12 +1735,7 @@ impl<'resume> YieldingResumeContext<'resume> {
     pub fn with_etf_encode_reader(
         &mut self,
         source: YieldingRootId,
-        visit: &mut dyn FnMut(
-            &dreamvm_term::RegionSetTermReadLoan<'_>,
-            dreamvm_term::ExecutionWord,
-            u32,
-            &mut YieldingEtfOutputRootAdmission<'_>,
-        ) -> Result<bool, YieldingResumeFailure>,
+        visit: &mut YieldingEtfEncodeReader<'_>,
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.destination.with_etf_encode_reader(source, visit)
@@ -4110,4 +4100,15 @@ pub type YieldingEtfOutputRootAdmission<'a> = dyn FnMut(
         &[dreamvm_term::ExecutionWord],
         &mut Vec<YieldingRootId>,
     ) -> Result<(), YieldingResumeFailure>
+    + 'a;
+
+/// One qualified raw encode slice and its completed-output admission callback.
+/// Returning true retains raw traversal in the original yielding holder.
+#[doc(hidden)]
+pub type YieldingEtfEncodeReader<'a> = dyn FnMut(
+        &dreamvm_term::RegionSetTermReadLoan<'_>,
+        dreamvm_term::ExecutionWord,
+        u32,
+        &mut YieldingEtfOutputRootAdmission<'_>,
+    ) -> Result<bool, YieldingResumeFailure>
     + 'a;
