@@ -8,6 +8,14 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The [structural runtime batch](runs/structural-runtime-batch-2026-10-20.md)
+uses 89.6% fewer instructions and 71.8% less child CPU on the same bounded
+30,000-call gen_server input, including startup and teardown. Peak RSS rises
+1.7%. This qualifies the combined frozen batch, without individual-change
+attribution, original 300,000-call recovery or a full-basket claim. Later
+retained external callers and fenced ETF encoding are absent from these
+products.
+
 The [claim-backed custody and Dispatcher-send batch](runs/custody-and-dispatcher-effects-2026-10-20.md)
 uses 9.1% fewer instructions and 6.0% less child CPU on ring, and 1.9% fewer
 instructions and 4.4% less CPU on gen_server. These matched ordinary CLI runs

@@ -193,6 +193,64 @@ cost without restoring metadata allocation to the real copy consumers. A new
 candidate needs a new matched comparison; retain this losing campaign rather
 than substituting the favorable reuse measurements.
 
+## Refined message-copy writer
+
+**Verdict:** reject the simpler borrowing refinement too. Its ordinary CLI
+uses fewer instructions but more CPU. The repeated loss does not justify
+adding scratch ownership or a second writer configuration to production.
+This is a separate experiment from the initial field-view rejection above.
+
+**Source and products:** measured on 2026-10-20. Control is
+`2edba4880bbfb5d44174a616f83c8f6931a0c3d6`; candidate is
+`1537557269734118b53279d3b6b159512dbddab2`, retained by tag
+`perf-rejected/dreamvm-term/message-copy-refinement`. Both use Rust 1.95.0
+and erly `5f1f01c08dc2b72d8aa4e69e57e91d69a022487e`. Control builds with
+`CARGO_BUILD_JOBS=2 cargo build --release -p dreamvm-cli`; candidate adds
+`--features dreamvm-term/message-copy-scratch`. These are ordinary CLI
+release products with the default allocator and no observation features or
+extra `RUSTFLAGS`. The source stays outside production.
+
+Baseline executable SHA-256 is
+`5b47bdf3b183762847bdf8b112978377f5cbda70fb4d3e9797f55e672957bbb5`;
+candidate is
+`22a79c4532675426d8bef5a7913d0379d522f6c6f7b11cf957be34f722f3447b`.
+The [raw artifact](dreamvm-term-message-copy-refinement-2026-10-20.json.zst)
+retains the freeze manifest, fixture and wrapper hashes, commands, build
+and correctness logs, every sample and CPU snapshots. Full TERM default and
+scratch runs each pass 961 tests with one skipped. Both frozen CLI products
+execute the same `ping_pong_bench:run/1` input at 30,000 rounds and check
+exact stdout `30000` followed by a newline. All work digests agree.
+
+The AMD RYZEN AI MAX+ 395 is pinned to CPU 8, with SMT sibling 24 and the
+powersave governor. Workers stop builds, tests, formatting and fixture
+compilation during timing. The precheck observes 0.938% whole-host activity
+and idle CPU 8 and 24. Per-sample snapshots and continuous one-second load
+records cover both campaigns. During the extended campaign, whole-host
+activity averages 3.844% including the workload; sibling 24 averages 0.067%.
+
+`scripts/perf-fixed-compare.py` first runs seven A/A and seven interleaved
+A/B pairs, then twenty-one further pairs of each phase under the load
+monitor. CPU is wait4 child user plus system time, including startup and
+teardown. Hardware instructions and cycles also include the observation
+wrapper. No allocation-count or VM-owned-byte observation runs.
+
+| Campaign | Instructions | Child CPU, ms | CPU change | A/A CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Seven pairs per phase | -1.061% | 1770.119 / 1820.343 | +2.837% | -0.107% |
+| Twenty-one further pairs per phase | -1.059% | 1789.677 / 1820.793 | +1.739% | +0.214% |
+
+All seven initial pairs and nineteen of twenty-one extended pairs use more
+candidate CPU. Extended CPU ranges overlap, but the median paired increase
+is +1.675%, with a 95% bootstrap interval of +1.114% to +2.492%. The interval
+uses 5,000 resamples, seed 20261020, and sorted order statistics 125 and 4874
+(zero based). Do not subtract the A/A variation or call the loss a win based
+on fewer instructions. Extended cycles increase 1.180%. Peak RSS medians are
+152,368 / 154,584 KiB (+1.454%), with overlapping ranges.
+
+**Reopen when:** a simpler real consumer removes the CPU cost in a new
+matched ordinary-CLI comparison. These bounded 30,000-round measurements do
+not qualify historical 300,000-round recovery or current-tip performance.
+
 ## Initial resident binary reader
 
 **Verdict:** reject the initial combined reader. It removes temporary work
