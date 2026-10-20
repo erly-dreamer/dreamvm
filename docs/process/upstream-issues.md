@@ -41,6 +41,26 @@ upstream with the reduced compile example and proposed higher-ranked signature.
 
 ## Erlang/OTP
 
+### Use-after-free and NULL dereference in `trace_send_session` / `trace_receive_session` when match specification clears the last trace flag
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_trace.c`
+- **Found while:** qualifying message match-spec association removal during event evaluation.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+When a match specification action such as `{disable_trace, Flag}` or `{disable_trace, [all]}` clears the last active trace flag for a tracee during message send or receive event evaluation, `erl_trace.c::clear_tracer_ref` and `delete_tracer_ref(&t_p->common, ref)` unlink and free the tracer reference, setting `ref->session = NULL`.
+
+If the match specification returns `{message, false}`, `pam_result == am_false`, so `trace_send_session` returns early and avoids dereferencing `ref`. However, if `{message, false}` is omitted (or the action does not return `am_false`), execution proceeds to check `is_tracer_ref_enabled(tracer_flags, ref, tracer_ref_type)` at `erl_trace.c:834` (or `erl_trace.c:908` in `trace_receive_session`). At `erl_trace.c:3330`:
+
+```c
+erts_is_trace_session_alive(ref->session)
+```
+
+Because `ref->session` was set to `NULL` (and `ref` was deleted/freed), this performs a NULL pointer dereference (and use-after-free if the memory was unmapped or reallocated), causing ERTS to crash immediately with `SIGSEGV` (exit status 139).
+
+DREAM avoids this crash: when match-spec actions clear the last trace flag for a tracee during event evaluation, removing its association from `selected_tracees`, DREAM cleans up the association and cleanly drops event emission for that session without crashing, treating the missing association as a semantic failure, or raising `error:system_limit`.
+
+
 ### Sensitive saved-call documentation promises events the runtime suppresses
 
 - **Project / module:** Erlang/OTP, `erts/preloaded/src/erlang.erl`,

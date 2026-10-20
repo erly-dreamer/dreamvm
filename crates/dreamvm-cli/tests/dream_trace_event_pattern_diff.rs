@@ -634,3 +634,266 @@ RECEIVE_TRACER={named,module,badarg}\n\
 RECEIVE_TRACER={named,invalid,badarg}\n",
     );
 }
+
+const ASSOCIATION_REMOVAL_PROBE: &str = r#"
+main(["case_c"]) ->
+    Parent = self(),
+    Target = spawn(fun Echo() -> receive {ping, From, Tag} -> From ! {pong, Tag}, Echo() end end),
+    Worker = spawn(fun() ->
+        receive go ->
+            Res1 = (Target ! {ping, self(), c1}),
+            receive {pong, c1} -> ok after 5000 -> error(pong_c1_timeout) end,
+            Res2 = (Target ! {ping, self(), c2}),
+            receive {pong, c2} -> ok after 5000 -> error(pong_c2_timeout) end,
+            Parent ! {done_c, self(), Res1 =:= {ping, self(), c1}, Res2 =:= {ping, self(), c2}},
+            receive stop -> ok end
+        end
+    end),
+    1 = erlang:trace_pattern(send, [{['_', '_'], [], [{disable_trace, send}]}], []),
+    1 = erlang:trace(Worker, true, [send]),
+    Worker ! go,
+    receive {done_c, Worker, true, true} -> ok after 5000 -> error(timeout_c) end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok after 5000 -> error(trace_timeout_c) end,
+    {flags, Flags} = erlang:trace_info(Worker, flags),
+    Worker ! stop,
+    Events = drain_tags(),
+    io:format("CASE_C={default,~w,~w}~n", [Flags, Events]),
+
+    %% Also test with a named session
+    S = trace:session_create(sess_c, Parent, []),
+    WorkerS = spawn(fun() ->
+        receive go ->
+            Res1s = (Target ! {ping, self(), cs1}),
+            receive {pong, cs1} -> ok after 5000 -> error(pong_cs1_timeout) end,
+            Res2s = (Target ! {ping, self(), cs2}),
+            receive {pong, cs2} -> ok after 5000 -> error(pong_cs2_timeout) end,
+            Parent ! {done_cs, self(), Res1s =:= {ping, self(), cs1}, Res2s =:= {ping, self(), cs2}},
+            receive stop -> ok end
+        end
+    end),
+    1 = trace:send(S, [{['_', '_'], [], [{disable_trace, send}]}], []),
+    1 = trace:process(S, WorkerS, true, [send]),
+    WorkerS ! go,
+    receive {done_cs, WorkerS, true, true} -> ok after 5000 -> error(timeout_cs) end,
+    RefS = erlang:trace_delivered(WorkerS),
+    receive {trace_delivered, WorkerS, RefS} -> ok after 5000 -> error(trace_timeout_cs) end,
+    {flags, FlagsS} = trace:info(S, WorkerS, flags),
+    WorkerS ! stop,
+    EventsS = drain_tags(),
+    io:format("CASE_C={named,~w,~w}~n", [FlagsS, EventsS]),
+    trace:session_destroy(S),
+    halt(0);
+
+main(_) ->
+    Parent = self(),
+    Target = spawn(fun Echo() -> receive {ping, From, Tag} -> From ! {pong, Tag}, Echo() end end),
+
+    %% Default session: Case A (residual flags remain: [send, procs] + {disable_trace, send})
+    WorkerA = spawn(fun() ->
+        receive go ->
+            Target ! {ping, self(), a1},
+            receive {pong, a1} -> ok after 5000 -> error(pong_a1_timeout) end,
+            Target ! {ping, self(), a2},
+            receive {pong, a2} -> ok after 5000 -> error(pong_a2_timeout) end,
+            Parent ! {done_a, self()},
+            receive stop -> ok end
+        end
+    end),
+    1 = erlang:trace_pattern(send, [{['_', '_'], [], [{disable_trace, send}]}], []),
+    1 = erlang:trace(WorkerA, true, [send, procs]),
+    WorkerA ! go,
+    receive {done_a, WorkerA} -> ok after 5000 -> error(timeout_a) end,
+    RefA = erlang:trace_delivered(WorkerA),
+    receive {trace_delivered, WorkerA, RefA} -> ok after 5000 -> error(trace_timeout_a) end,
+    {flags, FlagsA} = erlang:trace_info(WorkerA, flags),
+    EventsA = drain_tags(),
+    MRefA = monitor(process, WorkerA),
+    WorkerA ! stop,
+    receive {'DOWN', MRefA, process, WorkerA, _} -> ok end,
+    drain_tags(),
+    io:format("CASE_A={default,~w,~w,~w}~n", [lists:member(send, FlagsA), lists:member(procs, FlagsA), EventsA]),
+
+    %% Default session: Case B (association removed + {message, false})
+    WorkerB = spawn(fun() ->
+        receive go ->
+            Target ! {ping, self(), b1},
+            receive {pong, b1} -> ok after 5000 -> error(pong_b1_timeout) end,
+            Target ! {ping, self(), b2},
+            receive {pong, b2} -> ok after 5000 -> error(pong_b2_timeout) end,
+            Parent ! {done_b, self()},
+            receive stop -> ok end
+        end
+    end),
+    1 = erlang:trace_pattern(send, [{['_', '_'], [], [{message, false}, {disable_trace, send}]}], []),
+    1 = erlang:trace(WorkerB, true, [send]),
+    WorkerB ! go,
+    receive {done_b, WorkerB} -> ok after 5000 -> error(timeout_b) end,
+    RefB = erlang:trace_delivered(WorkerB),
+    receive {trace_delivered, WorkerB, RefB} -> ok after 5000 -> error(trace_timeout_b) end,
+    {flags, FlagsB} = erlang:trace_info(WorkerB, flags),
+    EventsB = drain_tags(),
+    MRefB = monitor(process, WorkerB),
+    WorkerB ! stop,
+    receive {'DOWN', MRefB, process, WorkerB, _} -> ok end,
+    drain_tags(),
+    io:format("CASE_B={default,~w,~w}~n", [FlagsB, EventsB]),
+
+    %% Named session: Case A (residual flags remain: [send, procs] + {disable_trace, send})
+    S = trace:session_create(sess_ab, Parent, []),
+    WorkerNA = spawn(fun() ->
+        receive go ->
+            Target ! {ping, self(), na1},
+            receive {pong, na1} -> ok after 5000 -> error(pong_na1_timeout) end,
+            Target ! {ping, self(), na2},
+            receive {pong, na2} -> ok after 5000 -> error(pong_na2_timeout) end,
+            Parent ! {done_na, self()},
+            receive stop -> ok end
+        end
+    end),
+    1 = trace:send(S, [{['_', '_'], [], [{disable_trace, send}]}], []),
+    1 = trace:process(S, WorkerNA, true, [send, procs]),
+    WorkerNA ! go,
+    receive {done_na, WorkerNA} -> ok after 5000 -> error(timeout_na) end,
+    RefNA = erlang:trace_delivered(WorkerNA),
+    receive {trace_delivered, WorkerNA, RefNA} -> ok after 5000 -> error(trace_timeout_na) end,
+    {flags, FlagsNA} = trace:info(S, WorkerNA, flags),
+    EventsNA = drain_tags(),
+    MRefNA = monitor(process, WorkerNA),
+    WorkerNA ! stop,
+    receive {'DOWN', MRefNA, process, WorkerNA, _} -> ok end,
+    drain_tags(),
+    io:format("CASE_A={named,~w,~w,~w}~n", [lists:member(send, FlagsNA), lists:member(procs, FlagsNA), EventsNA]),
+
+    %% Named session: Case B (association removed + {message, false})
+    WorkerNB = spawn(fun() ->
+        receive go ->
+            Target ! {ping, self(), nb1},
+            receive {pong, nb1} -> ok after 5000 -> error(pong_nb1_timeout) end,
+            Target ! {ping, self(), nb2},
+            receive {pong, nb2} -> ok after 5000 -> error(pong_nb2_timeout) end,
+            Parent ! {done_nb, self()},
+            receive stop -> ok end
+        end
+    end),
+    1 = trace:send(S, [{['_', '_'], [], [{message, false}, {disable_trace, send}]}], []),
+    1 = trace:process(S, WorkerNB, true, [send]),
+    WorkerNB ! go,
+    receive {done_nb, WorkerNB} -> ok after 5000 -> error(timeout_nb) end,
+    RefNB = erlang:trace_delivered(WorkerNB),
+    receive {trace_delivered, WorkerNB, RefNB} -> ok after 5000 -> error(trace_timeout_nb) end,
+    {flags, FlagsNB} = trace:info(S, WorkerNB, flags),
+    EventsNB = drain_tags(),
+    MRefNB = monitor(process, WorkerNB),
+    WorkerNB ! stop,
+    receive {'DOWN', MRefNB, process, WorkerNB, _} -> ok end,
+    drain_tags(),
+    io:format("CASE_B={named,~w,~w}~n", [FlagsNB, EventsNB]),
+    trace:session_destroy(S),
+
+    halt(0).
+
+drain_tags() ->
+    receive
+        T when is_tuple(T), element(1, T) =:= trace ->
+            [element(3, T) | drain_tags()]
+    after 0 ->
+        []
+    end.
+"#;
+
+#[test]
+fn send_message_match_spec_association_removal_cases_a_and_b() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{ASSOCIATION_REMOVAL_PROBE}");
+    let script = executable_tempfile("trace-send-removal", ".escript", source);
+    let run_checked = |command: &mut Command| {
+        let output = command
+            .output()
+            .expect("spawn bounded association removal control");
+        assert!(
+            output.status.success(),
+            "association removal control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        probe_lines(&String::from_utf8_lossy(&output.stdout))
+    };
+    let oracle = run_checked(
+        Command::new("timeout")
+            .arg("30")
+            .arg(otp_root.join("bin/escript"))
+            .arg(&script),
+    );
+    assert_eq!(
+        oracle,
+        "CASE_A={default,false,true,[send]}\nCASE_B={default,[],[]}\nCASE_A={named,false,true,[send]}\nCASE_B={named,[],[]}\n"
+    );
+    for schedulers in ["1", "2"] {
+        let dream = run_checked(
+            Command::new("timeout")
+                .arg("30")
+                .arg(support::dream_bin())
+                .arg("escript")
+                .arg(&script)
+                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAM_SCHEDULERS", schedulers)
+                .env("RUST_LOG", "off"),
+        );
+        assert_eq!(dream, oracle);
+    }
+}
+
+#[test]
+fn send_message_match_spec_association_removal_case_c_divergence() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        return;
+    };
+    let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{ASSOCIATION_REMOVAL_PROBE}");
+    let script = executable_tempfile("trace-send-removal-c", ".escript", source);
+
+    // Case C: When the match specification disables the last trace flag without {message, false},
+    // OTP 29.0.5 crashes with SIGSEGV in erl_trace.c:3330 (use-after-free).
+    let otp_output = Command::new("timeout")
+        .arg("30")
+        .arg(otp_root.join("bin/escript"))
+        .arg(&script)
+        .arg("case_c")
+        .output()
+        .expect("spawn OTP Case C probe");
+    assert!(
+        !otp_output.status.success(),
+        "OTP 29.0.5 must crash with SIGSEGV on Case C; got success: {:?}",
+        otp_output.status
+    );
+
+    // DREAM drops emission cleanly and completes send operations without error.
+    let expected = "CASE_C={default,[],[]}\nCASE_C={named,[],[]}\n";
+    for schedulers in ["1", "2"] {
+        let output = Command::new("timeout")
+            .arg("30")
+            .arg(support::dream_bin())
+            .arg("escript")
+            .arg(&script)
+            .arg("case_c")
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAM_SCHEDULERS", schedulers)
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("spawn DREAM Case C probe");
+        assert!(
+            output.status.success(),
+            "DREAM Case C control failed: {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dream = probe_lines(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(dream, expected);
+    }
+}

@@ -406,7 +406,11 @@ do not requalify suppression through a live PID lookup.
 
 Selected message trace admission checks the original resident sensitive flag
 before snapshotting registry routes. Already admitted trace sources retain
-their original replay and retirement protocol.
+their original replay and retirement protocol. When message match-specification
+actions (such as `{disable_trace, send}`) clear a process's last trace flag
+during event evaluation and remove its association from `selected_tracees`, the
+scheduler drops trace event emission for that session cleanly without treating
+the absent association as a semantic failure or raising `error:system_limit`.
 An unpublished yielding trace seed retains inert transfer custody until the
 original root-bank owner restores it locally for binding; refusal returns any
 unconsumed seed to that same custody. Evaluator source requests and completed

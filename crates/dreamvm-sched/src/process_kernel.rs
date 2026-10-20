@@ -1133,20 +1133,20 @@ fn advance_selected_send_trace_filter(
             }
             // OTP's trace_send_session uses the same session reference after
             // running the program, including its changed tracer and flags.
+            // When match-spec actions disable the last trace flag, the association
+            // was removed from selected_tracees; drop emission cleanly rather than
+            // failing with Failure::Semantic (Row 105/109).
             let association = if outcome.emit {
-                Some(
-                    vm.trace
-                        .read()
-                        .unwrap()
-                        .get(route.session_id)
-                        .and_then(|session| session.selected_tracees.get(&process.pid))
-                        .and_then(|(flags, association, _)| {
-                            association
-                                .destination()
-                                .map(|destination| (*flags, destination))
-                        })
-                        .ok_or((Failure::Semantic, work))?,
-                )
+                vm.trace
+                    .read()
+                    .unwrap()
+                    .get(route.session_id)
+                    .and_then(|session| session.selected_tracees.get(&process.pid))
+                    .and_then(|(flags, association, _)| {
+                        association
+                            .destination()
+                            .map(|destination| (*flags, destination))
+                    })
             } else {
                 None
             };
@@ -1284,17 +1284,29 @@ fn advance_selected_receive_trace_filters(
             }
             // OTP checks this same session after its program, rather than
             // suppressing the program from the earlier route snapshot.
-            let silent = context
-                .registries()
-                .trace
-                .read()
-                .unwrap()
-                .get(route.session_id)
-                .and_then(|session| session.selected_tracees.get(&process.pid))
-                .map_or(route.flags, |(flags, _, _)| *flags)
-                & dreamvm_trace::flags::TRACE_SILENT
-                != 0;
-            if outcome.emit && !silent {
+            // If the association was removed, drop emission cleanly.
+            let association = if outcome.emit {
+                context
+                    .registries()
+                    .trace
+                    .read()
+                    .unwrap()
+                    .get(route.session_id)
+                    .and_then(|session| session.selected_tracees.get(&process.pid))
+                    .and_then(|(flags, association, _)| {
+                        association
+                            .destination()
+                            .map(|destination| (*flags, destination))
+                    })
+            } else {
+                None
+            };
+            let emit = if let Some((flags, _destination)) = association {
+                flags & dreamvm_trace::flags::TRACE_SILENT == 0
+            } else {
+                false
+            };
+            if emit {
                 filters.timestamps[filters.next_route] =
                     Some(dreamvm_trace::message::snapshot_timestamp(
                         dreamvm_trace::flags::ts_type(route.flags),
@@ -1302,10 +1314,7 @@ fn advance_selected_receive_trace_filters(
             }
             filters
                 .results
-                .push(PendingSelectedReceiveTraceFilterResult {
-                    emit: outcome.emit && !silent,
-                    result,
-                });
+                .push(PendingSelectedReceiveTraceFilterResult { emit, result });
             filters.next_route += 1;
             if let Some(evaluation) = filters.evaluation.take()
                 && let Err(payload) = evaluation.retire()
