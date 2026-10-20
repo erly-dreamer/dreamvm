@@ -259,3 +259,63 @@ fn actual_iovec_activated_literal_reuses_original_qualified_fragment_leaf_across
     assert_iovec_wire(&fields[3], &expected);
     assert_eq!(reads.etf_binary_chunk_reads, 0);
 }
+
+#[test]
+fn actual_map_wire_order_matches_pinned_otp_with_and_without_deterministic() {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+    otp.require_canonical_beam().unwrap();
+    let erl = otp.executable("erl").unwrap();
+    let output = std::process::Command::new("timeout")
+        .arg("20s")
+        .arg(erl)
+        .args(["+S", "1:1", "+A", "1", "-noshell", "-eval"])
+        .arg(
+            "Maps = [maps:from_list([{I,I+1000} || I <- lists:seq(0,N-1)]) \
+             || N <- [16,64]], \
+             Bins = lists:append([[term_to_binary(M), \
+             term_to_binary(M,[deterministic])] || M <- Maps]), \
+             ok = file:write_file(\"/dev/stdout\",term_to_binary(Bins)), halt().",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "pinned map encoding oracle: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let oracle = erly_etf::decode_with_prefix(&output.stdout).unwrap();
+    let Term::List { elements, tail } = &oracle else {
+        panic!("pinned map oracle must return a binary list");
+    };
+    assert_eq!(tail.as_ref(), &Term::Nil);
+    assert_eq!(elements.len(), 4);
+    assert_ne!(
+        elements[2], elements[3],
+        "the HAMT oracle distinguishes physical traversal from sorted order",
+    );
+    for (map_index, width) in [16, 64].into_iter().enumerate() {
+        let map = Term::Map(
+            (0..width)
+                .map(|key| {
+                    (
+                        Term::SmallInteger(key),
+                        Term::Integer(i32::from(key) + 1000),
+                    )
+                })
+                .collect(),
+        );
+        for (option_index, options) in [
+            Term::Nil,
+            Term::List {
+                elements: vec![Term::Atom(erly_symbols::Atom::known("deterministic"))],
+                tail: Box::new(Term::Nil),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (encoded, _) = run_fixture("encode", &[map.clone(), options]);
+            assert_eq!(encoded, elements[map_index * 2 + option_index]);
+        }
+    }
+}
