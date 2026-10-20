@@ -20,6 +20,7 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
         .unwrap();
     let _entered = runtime.enter();
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -75,10 +76,11 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
                 } else {
                     rounds
                 };
-                assert_eq!(
-                    dreamvm_etf::owned_to_etf(value).unwrap(),
-                    Term::Integer(expected)
-                );
+                let expected = match u8::try_from(expected) {
+                    Ok(value) => Term::SmallInteger(value),
+                    Err(_) => Term::Integer(expected),
+                };
+                assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), expected);
                 return scheduler.test_generation_reads() - before;
             }
             RunResult::Exception(

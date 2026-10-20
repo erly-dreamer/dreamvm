@@ -54,7 +54,7 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
                             dreamvm_etf::owned_to_etf(value).unwrap(),
                             Term::Tuple(vec![
                                 Term::Atom(erly_symbols::Atom::known("ok")),
-                                Term::Integer(128),
+                                Term::SmallInteger(128),
                                 Term::Atom(erly_symbols::Atom::known("true")),
                             ])
                         );
