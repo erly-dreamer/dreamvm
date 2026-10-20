@@ -629,6 +629,15 @@ remain part of the canonical root inventory. The former owning-term hooks and
 parked-parent zero-root reservations are deleted. Offline object inspection
 uses the canonical cost model without granting binding or invocation authority.
 
+Selected native call tracing and profiling are qualified against pinned OTP:
+activation and deactivation transitions for call tracing, return tracing
+(`return_trace`), exception tracing (`exception_trace`), and profiling
+(`call_count`, `call_time`, and `call_memory` activation, pause, restart, and
+clear) operate across local compiled functions and native BIFs. Dynamic dispatch
+seams (`apply/3` and higher-order primitives like `lists:map/2`) observe active
+trace patterns and restore baseline untraced execution upon deactivation.
+
+
 Selected call tracing prepares one argument list from the exact live register
 prefix in the process heap, then detaches that list through the bounded cohort
 session. Its source root and detach roots participate in the complete running

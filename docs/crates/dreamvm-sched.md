@@ -376,6 +376,14 @@ immediately after positive bounded document or comparison work and successful
 cursor reservation. Storage refusal retains exponential retry delay. Each
 service visit still performs one probe slice within the existing FIFO pass;
 the caller's yielding continuation never substitutes for the target owner.
+Selected custom tracer callback resolution qualifies the target module and its
+loaded NIF resource capability under the current code permission without a
+persistent module cache. The qualifier resolves optional callback families
+(`enabled_send`/`trace_send`, `enabled_call`/`trace_call`) and falls back
+cleanly to mandatory `enabled/3` and `trace/5` callbacks. The enable probe
+verifies arity 3 and event delivery verifies arity 5, ensuring memory-safe
+dispatch without uninitialized stack reads.
+
 
 Completing a parked system task retains the original General service through
 its remaining ordered signal suffix and wake selection. A successful CPC

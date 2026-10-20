@@ -452,3 +452,159 @@ impl dreamvm_resources::NativeLoadTimeslice for ProcessIndependentTimeslice {
         panic!("Rustler process-independent environments have no caller timeslice")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_process::SpawnOpts;
+    use erly_etf::Term;
+
+    fn activate(
+        scheduler: &mut Scheduler,
+        name: &str,
+    ) -> Arc<dreamvm_code_server::ActivatedExecutionModule> {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse committed custom tracer dependency");
+        let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+            .expect("lower committed custom tracer dependency");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact custom tracer module owner")
+    }
+
+    fn run_module_entry(
+        scheduler: &mut Scheduler,
+        module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        function: &str,
+    ) -> Term {
+        let function = scheduler
+            .atom_table()
+            .intern(function)
+            .expect("intern real entry");
+        let entry = scheduler.spawn_activated_module(
+            module,
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        for _ in 0..100_000 {
+            match scheduler.run_one() {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                    return dreamvm_etf::owned_to_etf(value).expect("project real tracer result");
+                }
+                RunResult::Exception(pid, err) if pid == entry => {
+                    panic!("test entry failed: {err:?}");
+                }
+                _ => {}
+            }
+        }
+        panic!("test entry did not finish within 100,000 steps");
+    }
+
+    #[test]
+    fn custom_tracer_callback_family_qualification_and_fallback() {
+        let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+        let _ = dreamvm_bif_maps::selected_stateless_bif_link_anchor();
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+        for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+            activate(&mut scheduler, name);
+        }
+        let native = activate(&mut scheduler, "Elixir.PortedNif.Native");
+        let native_atom = scheduler
+            .atom_table()
+            .intern("Elixir.PortedNif.Native")
+            .expect("intern native module name");
+
+        // 1. Unregistered module fails qualification
+        let unknown = scheduler
+            .atom_table()
+            .intern("unknown_tracer_module")
+            .expect("intern unknown module");
+        let err = qualify_selected_tracer_callback_family(
+            &scheduler.code_server(),
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+            &scheduler.arc_environment().bifs.process_bif_table,
+            unknown.atom(),
+            scheduler.vm_identity_domain(),
+            Some(("enabled_call", "trace_call")),
+        );
+        assert!(matches!(
+            err,
+            Err(SelectedTracerQualificationFailure::Unregistered)
+        ));
+
+        // 2. Before NIF load: module is loaded but NIF resources are not registered
+        let err_unloaded = qualify_selected_tracer_callback_family(
+            &scheduler.code_server(),
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+            &scheduler.arc_environment().bifs.process_bif_table,
+            native_atom.atom(),
+            scheduler.vm_identity_domain(),
+            Some(("enabled_call", "trace_call")),
+        );
+        assert!(matches!(
+            err_unloaded,
+            Err(SelectedTracerQualificationFailure::Unloaded)
+        ));
+
+        // 3. Load NIF resources
+        assert!(matches!(
+            run_module_entry(&mut scheduler, Arc::clone(&native), "load"),
+            Term::Atom(ref atom) if atom.as_str() == "ok"
+        ));
+
+        // 4. Qualify optional send callback family: ("enabled_send", "trace_send")
+        // Elixir.PortedNif.Native declares both enabled_send/3 and trace_send/5.
+        let send_callbacks = qualify_selected_tracer_callback_family(
+            &scheduler.code_server(),
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+            &scheduler.arc_environment().bifs.process_bif_table,
+            native_atom.atom(),
+            scheduler.vm_identity_domain(),
+            Some(("enabled_send", "trace_send")),
+        )
+        .expect("qualify send callback family");
+        assert_eq!(send_callbacks.status.arity, 3);
+        assert_eq!(send_callbacks.enabled.arity, 3);
+        assert_eq!(send_callbacks.trace.arity, 5);
+
+        // 5. Qualify optional call callback family: ("enabled_call", "trace_call")
+        // Elixir.PortedNif.Native declares enabled/3 and trace/5, but not enabled_call/3
+        // or trace_call/5. DREAM independently falls back to enabled/3 and trace/5.
+        let call_callbacks = qualify_selected_tracer_callback_family(
+            &scheduler.code_server(),
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+            &scheduler.arc_environment().bifs.process_bif_table,
+            native_atom.atom(),
+            scheduler.vm_identity_domain(),
+            Some(("enabled_call", "trace_call")),
+        )
+        .expect("qualify call callback family with fallback");
+        assert_eq!(call_callbacks.status.arity, 3);
+        assert_eq!(call_callbacks.enabled.arity, 3);
+        assert_eq!(call_callbacks.trace.arity, 5);
+
+        // 6. Mandatory qualification without event-specific family
+        let mandatory = qualify_selected_tracer_callback_family(
+            &scheduler.code_server(),
+            scheduler.arc_environment().bifs.bif_table.as_ref(),
+            &scheduler.arc_environment().bifs.process_bif_table,
+            native_atom.atom(),
+            scheduler.vm_identity_domain(),
+            None,
+        )
+        .expect("qualify mandatory callbacks");
+        assert_eq!(mandatory.status.arity, 3);
+        assert_eq!(mandatory.enabled.arity, 3);
+        assert_eq!(mandatory.trace.arity, 5);
+    }
+}

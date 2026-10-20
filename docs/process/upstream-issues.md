@@ -61,6 +61,44 @@ Because `ref->session` was set to `NULL` (and `ref` was deleted/freed), this per
 DREAM avoids this crash: when match-spec actions clear the last trace flag for a tracee during event evaluation, removing its association from `selected_tracees`, DREAM cleans up the association and cleanly drops event emission for that session without crashing, treating the missing association as a semantic failure, or raising `error:system_limit`.
 
 
+### Out-of-bounds stack read and wrong callback arity in `erts_call_trace` when custom NIF tracer exports `trace_call/5`
+
+- **Project / module:** `erlang/otp`, `erts/emulator/beam/erl_trace.c:1234`
+- **Found while:** qualifying custom meta callback ABI and differential call tracing.
+- **Status:** noted
+- **Reference release:** OTP 29.0.5
+
+In `erts/emulator/beam/erl_trace.c::erts_call_trace` (lines 1226-1240):
+
+```c
+    if (meta_tracer_flags) {
+        Eterm tracer = meta_tracer;
+        Eterm tag = am_call;
+        int flags = 0;
+        Eterm argv[] = {tag, ERTS_TRACER_STATE(tracer), t_p_id};
+
+        if (call_enabled_tracer(t_p, &tracer, TRACE_FUN_T_CALL, argv, 3)) {
+            ...
+        }
+    }
+```
+
+`call_enabled_tracer` is called with `TRACE_FUN_T_CALL` (`trace_call`, arity 5) instead of `TRACE_FUN_E_CALL` (`enabled_call`, arity 3) alongside a 3-element stack array `argv[3]`. Inside `call_enabled_tracer` (`erl_trace.c:3280-3303`), after probing `TRACE_FUN_ENABLED` (`enabled/3`) for `trace_status`, it invokes:
+
+```c
+argv[0] = am_trace;
+res = erts_tracer_nif(&t, c_p, tracer_p, fun, argv, argc);
+```
+
+Because `fun` is `TRACE_FUN_T_CALL`:
+1. If the custom NIF tracer module exports `trace_call/5`, `erts_tracer_nif` resolves the arity-5 callback and executes it with `argc = 5` over `argv`, reading two uninitialized stack words past the end of `argv[3]`.
+2. If the module does not export `trace_call/5`, `erts_tracer_nif` falls back to `TRACE_FUN_ENABLED` (`enabled/3`), meaning `enabled_call/3` is never invoked by OTP for meta call tracing.
+
+A related defect exists in `erl_trace.c:3405` (`erts_is_tracer_ref_proc_enabled_send`), where `TRACE_FUN_T_SEND` (`trace_send`, arity 5) is passed to `erts_tracer_nif` instead of `TRACE_FUN_E_SEND` (`enabled_send`, arity 3).
+
+DREAM avoids the out-of-bounds stack read and maintains memory safety: the enable check invokes `enabled_call/3` (falling back to `enabled/3`), and event delivery invokes `trace_call/5` (falling back to `trace/5`) with the full 5 arguments.
+
+
 ### Sensitive saved-call documentation promises events the runtime suppresses
 
 - **Project / module:** Erlang/OTP, `erts/preloaded/src/erlang.erl`,

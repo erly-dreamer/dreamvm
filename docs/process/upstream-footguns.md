@@ -1150,3 +1150,31 @@ implementer, and include the audit question, mechanism, mitigation, and test.
   infer the result from a globally unique source-locus count or an `erl_eval`
   expression whose values are runtime-built. The observed behavior is the
   source-backed copy contract, not an OTP defect.
+
+## Custom NIF tracer meta callback resolution
+
+- **Audit:** does a custom NIF tracer implementation assume OTP invokes
+  `enabled_call/3` when probing whether a meta call trace is enabled?
+- **Mechanism:** in OTP 29.0.5 `erts/emulator/beam/erl_trace.c::erts_call_trace`
+  (line 1234), `call_enabled_tracer` is invoked with `TRACE_FUN_T_CALL`
+  (`trace_call/5`) instead of `TRACE_FUN_E_CALL` (`enabled_call/3`), while
+  passing a 3-element stack array `argv = {tag, ERTS_TRACER_STATE(tracer), t_p_id}`.
+  If the custom tracer NIF module exports `trace_call/5`, `erts_tracer_nif`
+  executes `trace_call/5` with `argc = 5`, reading two uninitialized stack words
+  past `argv[3]`. If the module does not export `trace_call/5`, `erts_tracer_nif`
+  falls back to `TRACE_FUN_ENABLED` (`enabled/3`). As a result, OTP 29.0.5 never
+  calls `enabled_call/3`. A similar defect in `erl_trace.c:3405`
+  (`erts_is_tracer_ref_proc_enabled_send`) passes `TRACE_FUN_T_SEND`
+  (`trace_send/5`) instead of `TRACE_FUN_E_SEND` (`enabled_send/3`).
+- **Mitigation:** DREAM diverges intentionally for memory safety: the enable
+  probe queries `enabled_call/3` (falling back to `enabled/3`) with 3 arguments,
+  and event delivery queries `trace_call/5` (falling back to `trace/5`) with 5
+  arguments. Custom NIF tracer authors targeting OTP must export `enabled/3`
+  as fallback and be aware of OTP's stack over-read if exporting `trace_call/5`.
+- **Authority:** pinned OTP 29.0.5 `erts/emulator/beam/erl_trace.c`, lines
+  1226-1240 (`erts_call_trace`), lines 3280-3303 (`call_enabled_tracer`), and
+  line 3405 (`erts_is_tracer_ref_proc_enabled_send`).
+- **Test:** `custom_tracer_callback_family_qualification_and_fallback` in
+  `crates/dreamvm-sched/src/selected_tracer_callback.rs`, and
+  `crates/dreamvm-cli/tests/dream_trace_meta_diff.rs`.
+
