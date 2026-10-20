@@ -524,6 +524,11 @@ holder. A missing module uses the ordinary scheduler autoload and instruction
 retry, before any monitor effect can publish. Failed autoload consumes the
 existing refusal hint instead of retrying indefinitely. Flush settlement keeps
 OTP's receive body as its single selective-message authority.
+Converted notification sources canceled before that receive loop join the
+existing trace-cleanup holder. The original builder and token retire together
+after heap and resident restoration, including terminal and whole-owner
+transfer paths. An empty flush needs no holder; a sourceful terminal must
+already own its exact retirement capacity before withdrawing any source.
 Preflight identifies the already selected process-BIF declaration by its slot.
 Flush availability uses canonical protocol atoms and borrowed activated-module
 metadata, without constructing temporary dispatch ownership for the probe.

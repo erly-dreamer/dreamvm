@@ -508,7 +508,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &caller,
                     Some(&completion.target),
                     &completion.monitor_ref,
-                    true,
                 );
             }
             Monitor::Routed {
@@ -543,6 +542,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .take_selected_process_monitor_origin(&completion.monitor_ref);
             }
         }
+        self.process_mut()
+            .inbox
+            .remove_delivered_monitor_down(&completion.monitor_ref);
+        self.process_mut()
+            .inbox
+            .flush_down_signal(&completion.monitor_ref);
         self.process_mut().trap_wants_mailbox = false;
         let _ = task.interp.abort_parked_direct_process_bif_trap();
     }
@@ -1244,6 +1249,8 @@ impl ProcessKernel {
         if self.residents.claim_current_thread().is_err() {
             return SelectedMailboxAwaitDrive::Fatal { incident: None };
         }
+        // This outer owner outlives the RunLease on every return and unwind.
+        let mut retirement = None;
         let Some(mut lease) = (match self.residents.lease_pid(pid) {
             Ok(lease) => lease,
             Err(_) => return SelectedMailboxAwaitDrive::Fatal { incident: None },
@@ -1296,13 +1303,26 @@ impl ProcessKernel {
                 code_server: None,
                 terminal: &mut terminal,
             };
-            resident.drive_selected_mailbox_await(task, &mut heap_scope)
+            let outcome = resident.drive_selected_mailbox_await(task, &mut heap_scope);
+            retirement = task.interp.take_resident_code_mutation_retirement();
+            outcome
         });
         let outcome = match driven {
             Ok(outcome) => outcome,
             Err(_) => SelectedMailboxAwaitDrive::Fatal { incident: None },
         };
-        if lease.restore_origin().is_err() {
+        let restored = lease.restore_origin().is_ok();
+        if let Some(retirement) = retirement
+            && let Err(incident) = retirement.retire()
+        {
+            if let Some(later) = retire_selected_send_values(outcome) {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+            return SelectedMailboxAwaitDrive::Fatal {
+                incident: Some(incident),
+            };
+        }
+        if !restored {
             return SelectedMailboxAwaitDrive::Fatal { incident: None };
         }
         outcome

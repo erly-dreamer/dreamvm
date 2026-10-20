@@ -6200,6 +6200,22 @@ out-of-band precedence through exclusion, wake and slot admission checks.
 Once removal or abort retires the candidate, the unchanged ordinary signal
 FIFO becomes eligible again.
 
+Monitor-flushing completion preadmits its entire original reference cohort
+before receive tracing, alias removal, timer cancellation, or relationship
+teardown. MultiCall timeout uses one inbox reservation for all remaining refs;
+duplicate refs cannot withdraw a source twice. Accepted replies and native
+mailbox-await join selected removal and converted-source withdrawal in the
+same original inbox terminal. The existing interpreter cleanup holder owns
+all withdrawn sources before commit starts. Standalone receive service drivers
+restore their RunLease and retire that holder before publishing another resume;
+the ordinary BEAM instruction path uses its existing cleanup barrier.
+
+Native send source preparation seats its exact original phase in the Task
+before fallible sequential trace preparation. Borrowed immutable role clones
+cannot become final owners on refusal or unwind. Fatal preparation retains
+that same original phase for terminal retirement, including when monitor-flush
+admission refuses before any cleanup effect.
+
 Rejected optimistic ETS insertion returns its original admitted batch to the
 interpreter-owned hash or ordered query. The completed commit action releases
 its scheduler request before that source transition resumes; generation and

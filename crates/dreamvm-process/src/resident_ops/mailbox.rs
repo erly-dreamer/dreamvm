@@ -632,6 +632,19 @@ pub(super) enum ResidentSendFinishedPayload {
 }
 
 impl ResidentSendSources {
+    /// Borrow the original event while its immutable roles are retained by
+    /// the existing materialization owner throughout preparation and unwind.
+    #[doc(hidden)]
+    pub fn seq_trace_event(&self) -> Option<&(OwnedTerm, crate::OwnedSeqTraceToken)> {
+        self.seq_trace_event.as_ref()
+    }
+
+    /// Inspect cardinality before consuming the original source cohort.
+    #[doc(hidden)]
+    pub fn ordinary_trace_message_count(&self) -> usize {
+        self.ordinary_trace_messages.len()
+    }
+
     /// Split the exact destination roles without exposing a resident word.
     #[doc(hidden)]
     #[allow(

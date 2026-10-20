@@ -3024,7 +3024,22 @@ fn selected_self_demonitor_cleans_current_and_unleased_relationships() {
                     "the exact DOWN is pending before demonitor"
                 );
             });
-            assert!(context.commit_selected_process_demonitor(&pid, Some(&pid), &reference, true));
+            let (flush, mut retirement) = context
+                .prepare_selected_process_demonitor_flush(&pid, &reference)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !retirement.has_reserved_capacity(),
+                "this control holds an original queued DOWN, not a deferred builder"
+            );
+            assert!(context.commit_prepared_selected_process_demonitor(
+                &pid,
+                Some(&pid),
+                &reference,
+                flush,
+                &mut retirement,
+            ));
+            retirement.retire().unwrap();
             assert!(context.state.resolve_alias(&reference).is_none());
             context.read_process(&pid, |process| {
                 let process = process.unwrap();
@@ -3118,12 +3133,22 @@ fn selected_monitor_projects_two_noncurrent_peer_endpoints() {
                     Some(&observer)
                 );
             });
-            assert!(context.commit_selected_process_demonitor(
+            let (flush, mut retirement) = context
+                .prepare_selected_process_demonitor_flush(&observer, &reference)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !retirement.has_reserved_capacity(),
+                "the peer control contains no converted message source"
+            );
+            assert!(context.commit_prepared_selected_process_demonitor(
                 &observer,
                 Some(&target),
                 &reference,
-                true
+                flush,
+                &mut retirement,
             ));
+            retirement.retire().unwrap();
             context.read_process(&observer, |process| {
                 assert!(
                     !process

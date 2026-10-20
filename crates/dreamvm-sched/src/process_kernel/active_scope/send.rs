@@ -1567,97 +1567,117 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSeqTraceSend,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
-        let PendingResidentSend::SourcesPrepared {
-            preflight,
-            sources,
-            retirement_incident,
-        } = pending
-        else {
-            unreachable!("the selected send dispatcher preserves its exact phase");
-        };
-        let prepared = {
-            let crate::task::PendingResidentSendPreflight {
-                mut completion,
-                destination,
-                trace_target,
-                seq_trace_receiver,
-                operation,
-                routes,
-                mut ordinary,
-            } = preflight;
-            if retirement_incident {
-                drop(sources);
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::Publication,
-                );
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
-
-            let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
-                sources.into_parts();
-            assert!(
-                authored_trace_target.is_empty(),
-                "a native send has no authored invalid-target source"
-            );
-            if ordinary_messages.len() != routes.len() {
-                drop((payload_message, ordinary_messages, seq_trace_event));
-                let failure =
-                    self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
-                return Err(RunningResidentSendSettlement::Fatal(failure));
-            }
-            let sender = self.process().pid.clone();
-            for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
-                let (route, recipe) = dreamvm_bif_erlang::trace::prepare_selected_send_event(
-                    route,
-                    ordinary_message,
-                    &sender,
-                    trace_target.clone(),
-                    operation,
-                );
-                ordinary.push(PendingResidentOrdinarySendTrace::from_recipe(route, recipe));
-            }
-            let seq_trace = match (seq_trace_event, seq_trace_receiver) {
-                (None, _) => None,
-                (Some((seq_message, token)), Some(seq_trace_receiver)) => {
-                    match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
-                        vm,
-                        seq_trace_receiver,
-                        seq_message,
-                        token,
-                    ) {
-                        Ok(Some((tracer, recipe))) => {
-                            Some(PendingResidentSeqTraceSend::Recipe { tracer, recipe })
-                        }
-                        Ok(None) => None,
-                        Err((message_source, token_source)) => {
-                            drop((message_source, token_source, payload_message, ordinary));
-                            let failure = self.abort_selected_send_completion(
-                                task,
-                                &mut completion,
-                                Failure::Detach,
-                            );
-                            return Err(RunningResidentSendSettlement::Fatal(failure));
-                        }
-                    }
-                }
-                (Some((seq_message, token)), None) => {
-                    drop((seq_message, token, payload_message, ordinary));
-                    let failure =
-                        self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
-                    return Err(RunningResidentSendSettlement::Fatal(failure));
-                }
+        // Keep the original phase in its existing Task seat while selected
+        // trace preparation can fail or unwind. Temporary immutable role
+        // clones cannot become final owners under the current heap loan.
+        assert!(task.pending_resident_materialization.is_none());
+        task.pending_resident_materialization.set(Some(
+            crate::task::PendingResidentMaterialization::Send(pending),
+        ));
+        let seq_trace = {
+            let Some(crate::task::PendingResidentMaterialization::Send(
+                PendingResidentSend::SourcesPrepared {
+                    preflight,
+                    sources,
+                    retirement_incident,
+                },
+            )) = task.pending_resident_materialization.as_ref()
+            else {
+                unreachable!("the original source phase remains seated");
             };
-            PendingResidentSend::Prepared {
-                admission: None,
-                completion,
-                ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
-                seq_trace,
-                payload: destination.bind_payload(sender, payload_message),
+            if *retirement_incident {
+                Err(Failure::Publication)
+            } else if sources.ordinary_trace_message_count() != preflight.routes.len() {
+                Err(Failure::Detach)
+            } else {
+                match (
+                    sources.seq_trace_event(),
+                    preflight.seq_trace_receiver.as_ref(),
+                ) {
+                    (None, _) => Ok(None),
+                    (Some((message, token)), Some(receiver)) => {
+                        dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
+                            vm,
+                            receiver.clone(),
+                            message.clone(),
+                            token.clone(),
+                        )
+                        .map(|event| {
+                            event.map(|(tracer, recipe)| PendingResidentSeqTraceSend::Recipe {
+                                tracer,
+                                recipe,
+                            })
+                        })
+                        .map_err(|_original_role_clones| Failure::Detach)
+                    }
+                    (Some(_), None) => Err(Failure::Detach),
+                }
             }
         };
-        Ok(prepared)
+        let Some(crate::task::PendingResidentMaterialization::Send(
+            PendingResidentSend::SourcesPrepared {
+                mut preflight,
+                sources,
+                retirement_incident,
+            },
+        )) = task.pending_resident_materialization.take()
+        else {
+            unreachable!("selected preparation retains the exact original source phase");
+        };
+        let seq_trace = match seq_trace {
+            Ok(trace) => trace,
+            Err(failure) => {
+                let failure =
+                    self.abort_selected_send_completion(task, &mut preflight.completion, failure);
+                task.pending_resident_materialization.set(Some(
+                    crate::task::PendingResidentMaterialization::Send(
+                        PendingResidentSend::SourcesPrepared {
+                            preflight,
+                            sources,
+                            retirement_incident,
+                        },
+                    ),
+                ));
+                return Err(RunningResidentSendSettlement::Fatal(failure));
+            }
+        };
+        let crate::task::PendingResidentSendPreflight {
+            completion,
+            destination,
+            trace_target,
+            seq_trace_receiver: _,
+            operation,
+            routes,
+            mut ordinary,
+        } = preflight;
+        let (payload_message, ordinary_messages, original_seq_event, authored_trace_target) =
+            sources.into_parts();
+        assert!(
+            authored_trace_target.is_empty(),
+            "a native send has no authored invalid-target source"
+        );
+        // Message roles share the immutable payload backing and event labels
+        // share the payload delivery-token cohort. The original source stays
+        // retained by that payload (and any selected recipe) on every result.
+        drop(original_seq_event);
+        let sender = self.process().pid.clone();
+        for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+            let (route, recipe) = dreamvm_bif_erlang::trace::prepare_selected_send_event(
+                route,
+                ordinary_message,
+                &sender,
+                trace_target.clone(),
+                operation,
+            );
+            ordinary.push(PendingResidentOrdinarySendTrace::from_recipe(route, recipe));
+        }
+        Ok(PendingResidentSend::Prepared {
+            admission: None,
+            completion,
+            ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
+            seq_trace,
+            payload: destination.bind_payload(sender, payload_message),
+        })
     }
 
     #[inline(never)]
@@ -4731,6 +4751,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         completion: &mut crate::task::PendingResidentSendCompletion,
         failure: dreamvm_interp::SelectedSendFailure,
     ) -> dreamvm_interp::SelectedSendFailure {
+        // Cancellation may allocate its original inbox rewrite, but failure
+        // leaves the entire send continuation untouched for the caller's
+        // existing fatal materialization owner. Nothing has been withdrawn.
+        let cleanup_refs = match &*completion {
+            crate::task::PendingResidentSendCompletion::NativeFiber(
+                crate::task::PendingNativeFiberSendContinuation::GenCall {
+                    wait:
+                        crate::task::PendingResidentFiberReceive::Waiting {
+                            refs,
+                            purpose:
+                                crate::task::PendingResidentFiberReceivePurpose::GenCall {
+                                    reply_ref,
+                                    ..
+                                },
+                            ..
+                        },
+                    ..
+                },
+            ) => {
+                if refs.as_slice() != std::slice::from_ref(reply_ref) {
+                    return dreamvm_interp::SelectedSendFailure::Publication;
+                }
+                Some(refs.as_slice())
+            }
+            crate::task::PendingResidentSendCompletion::NativeFiber(
+                crate::task::PendingNativeFiberSendContinuation::MultiCall { scatter, current },
+            ) => {
+                if scatter.reply_refs.get(current.outcome_index) != Some(&current.reply_ref)
+                    || !scatter.monitors.iter().all(|monitor| {
+                        scatter.reply_refs.get(monitor.outcome_index) == Some(&monitor.reply_ref)
+                    })
+                {
+                    return dreamvm_interp::SelectedSendFailure::Publication;
+                }
+                Some(scatter.reply_refs.as_slice())
+            }
+            crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
+                Some(std::slice::from_ref(&completion.monitor_ref))
+            }
+            _ => None,
+        };
+        if let Some(cleanup_refs) = cleanup_refs {
+            let flush = match self.prepare_running_deferred_monitor_flush(task, cleanup_refs) {
+                Ok(prepared) => prepared,
+                Err(()) => return dreamvm_interp::SelectedSendFailure::Publication,
+            };
+            self.commit_running_deferred_monitor_flush(task, flush);
+        }
         match completion {
             crate::task::PendingResidentSendCompletion::Beam(request) => task
                 .interp

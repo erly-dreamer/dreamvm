@@ -1054,6 +1054,18 @@ Selected builders expose their actual resident execution-word fields through
 the process's typed root census. Exit drops the builder with the process, and
 migration is refused while one is live.
 
+Converted monitor notifications retain their original DOWN or CHANGE purpose
+beside the builder. A flushing terminal reserves one inbox rewrite for the
+complete reference cohort, selecting the first DOWN once per distinct ref and
+all matching CHANGE notifications. Admission leaves every original builder,
+token, count, and relationship intact. Commit withdraws each builder with its
+original placeholder into one preadmitted postlease retirement carrier.
+A selected receive and cancellation validate the same original inbox snapshot;
+the original receive terminal runs first and only its ordinary coordinate
+adjusts subsequent placeholder indices. Native mailbox-await retains its
+independent cursor behavior. The retired raw token words are Drop-only and
+are excluded from the resident root inventory.
+
 Direct untrappable `kill` occupies the original arrival queue. It prevents
 bytecode and trap resumption while pending, but earlier relationship effects
 and retained signal-fold sources settle before it. A front kill needs no

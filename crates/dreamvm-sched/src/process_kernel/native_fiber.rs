@@ -4932,6 +4932,8 @@ impl ProcessKernel {
         if self.residents.claim_current_thread().is_err() {
             return SelectedFiberReceiveDrive::Fatal { incident: None };
         }
+        // This outer owner outlives the RunLease on every return and unwind.
+        let mut retirement = None;
         let Some(mut lease) = (match self.residents.lease_pid(pid) {
             Ok(lease) => lease,
             Err(_) => return SelectedFiberReceiveDrive::Fatal { incident: None },
@@ -4987,13 +4989,26 @@ impl ProcessKernel {
                 code_server: None,
                 terminal: &mut terminal,
             };
-            resident.drive_selected_fiber_receive(task, &mut heap_scope, now_ms)
+            let outcome = resident.drive_selected_fiber_receive(task, &mut heap_scope, now_ms);
+            retirement = task.interp.take_resident_code_mutation_retirement();
+            outcome
         });
         let outcome = match driven {
             Ok(outcome) => outcome,
             Err(_) => SelectedFiberReceiveDrive::Fatal { incident: None },
         };
-        if lease.restore_origin().is_err() {
+        let restored = lease.restore_origin().is_ok();
+        if let Some(retirement) = retirement
+            && let Err(incident) = retirement.retire()
+        {
+            if let Some(later) = retire_selected_send_values(outcome) {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+            return SelectedFiberReceiveDrive::Fatal {
+                incident: Some(incident),
+            };
+        }
+        if !restored {
             return SelectedFiberReceiveDrive::Fatal { incident: None };
         }
         outcome

@@ -647,7 +647,7 @@ impl ResidentSeqTraceMetadata {
 /// The arbitrary label remains an owned term. Distribution consumes it beside
 /// these scalar fields and builds the canonical five-tuple at the connection;
 /// no source resident tuple or legacy term is manufactured.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct OwnedSeqTraceToken {
     label: OwnedTerm,
