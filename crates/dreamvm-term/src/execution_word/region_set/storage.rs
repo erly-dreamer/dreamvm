@@ -12252,7 +12252,6 @@ impl RegionSetOwner {
             return;
         }
 
-        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
         {
             let source =
                 LiveB5Source::open(self).expect("a published detach source remains a valid owner");
@@ -12268,12 +12267,8 @@ impl RegionSetOwner {
 
         for &slot_index in slots {
             let mut record = {
-                #[cfg(all(test, dreamvm_active_local_opener_candidate))]
                 let source = LiveB5Source::open_region_set_detach(self)
                     .expect("a validated published detach source remains available");
-                #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-                let source = LiveB5Source::open(self)
-                    .expect("a published detach source remains a valid owner");
                 let (_, plan, record) = source
                     .record_pointer(slot_index)
                     .expect("detach preflight retained an exact descriptor slot");

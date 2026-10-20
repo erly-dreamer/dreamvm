@@ -127,6 +127,14 @@ and selected array offset, checks word capacity and alignment, then reads the
 same exact object-start tag. No source geometry, owner identity or locus
 certificate is retained beyond that borrow.
 
+Loan-backed bounded map and binary-size projections reuse the loan's checked
+geometry and validate the selected root, descriptor, and traversed children.
+Standalone term references open the full descriptor directory before
+projection, so malformed unrelated records retain standalone refusal
+precedence. Writable detach pinning first validates the full directory and
+every selected binary-lease kind before mutation, then opens each selected
+slot from local geometry and ends that source borrow before pinning it.
+
 Moving term-build preparation consumes Binary, Resource and MagicRef payloads
 directly from its exclusively owned plan at each original descriptor writer.
 Earlier presence and kind validation stays complete. Remaining payloads keep

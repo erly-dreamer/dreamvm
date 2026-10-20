@@ -1,4 +1,4 @@
-//! Local published-source opener experiments and regression laws.
+//! Local published-source regression laws.
 
 use super::*;
 
@@ -11,7 +11,7 @@ fn bounded_map_fixture(
 ) -> (RegionSetOwner, ExecutionWord) {
     // Keep a small address-like tuple in the immutable Store, and add a
     // resident overlay value that points to a nested FlatMap. The latter
-    // exercises the candidate's borrowed-source compound projection without
+    // exercises borrowed-source compound projection without
     // adding a fixture-only resident tuple constructor.
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let (address_tuple, _tuple_backing_probe) = fragments.tuple_root(&[6, 60]);
@@ -166,10 +166,6 @@ fn standalone_term<'owner>(
     }
 }
 
-fn digest_step(digest: u64, word: u64) -> u64 {
-    (digest ^ word).wrapping_mul(0x100_0000_01b3)
-}
-
 fn assert_fixture_map_projection(projection: RegionSetBoundedMapProjection) {
     let RegionSetBoundedMapProjection::Pairs(mut pairs) = projection else {
         panic!("the fixture map projects to bounded pairs")
@@ -216,46 +212,22 @@ fn assert_fixture_map_projection(projection: RegionSetBoundedMapProjection) {
     );
 }
 
-fn measurement_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
 #[test]
 fn local_map_projection_skips_unrelated_malformed_cold_slot_but_standalone_does_not() {
     let domain = Domain::new();
     let (mut owner, map) = bounded_map_fixture(&domain, 1);
     let original_locator = owner.corrupt_descriptor_locator_for_test(0).unwrap();
 
-    #[cfg(feature = "test-observability")]
-    crate::storage_access_observation::reset();
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
             .unwrap()
     });
-    #[cfg(feature = "test-observability")]
-    assert_eq!(
-        crate::storage_access_observation::snapshot().source_openings,
-        if cfg!(dreamvm_active_local_opener_candidate) {
-            1
-        } else {
-            2
-        }
-    );
 
     let standalone = standalone_term(&owner, map).bounded_map_pairs(5, 2);
     owner
         .restore_descriptor_locator_for_test(0, original_locator)
         .unwrap();
-    #[cfg(all(test, dreamvm_active_local_opener_candidate))]
     assert_fixture_map_projection(local.unwrap());
-    #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-    assert_eq!(
-        local,
-        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-    );
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -270,34 +242,15 @@ fn local_binary_size_reuses_source_and_standalone_retains_full_open_refusal() {
     let binary = roots[0];
     let original_locator = owner.corrupt_descriptor_locator_for_test(1).unwrap();
 
-    #[cfg(feature = "test-observability")]
-    crate::storage_access_observation::reset();
     let local = owner.with_owner_term_read_loan(|loan| {
         loan.with_term_ref(binary, |term| term.bitstring_referenced_byte_size())
             .unwrap()
     });
-    #[cfg(feature = "test-observability")]
-    let source_openings = crate::storage_access_observation::snapshot().source_openings;
     let standalone = standalone_term(&owner, binary).bitstring_referenced_byte_size();
     owner
         .restore_descriptor_locator_for_test(1, original_locator)
         .unwrap();
-    #[cfg(all(test, dreamvm_active_local_opener_candidate))]
     assert_eq!(local, Ok(Some(ACTIVE_WRITER_CAPACITY as u64)));
-    #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-    assert_eq!(
-        local,
-        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-    );
-    #[cfg(feature = "test-observability")]
-    assert_eq!(
-        source_openings,
-        if cfg!(dreamvm_active_local_opener_candidate) {
-            1
-        } else {
-            2
-        }
-    );
     assert_eq!(
         standalone,
         Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
@@ -363,117 +316,4 @@ fn detaching_multiple_active_writers_pins_each_epoch_and_keeps_windows_readable(
     }
     drop(commit);
     owner.close();
-}
-
-#[test]
-#[ignore = "fixed-work local published-source comparison"]
-fn measure_local_published_opener_baseline_or_candidate() {
-    let workload =
-        std::env::var("DREAMVM_LOCAL_OPENER_WORKLOAD").unwrap_or_else(|_| "map".to_owned());
-    let cold_slots = measurement_usize("DREAMVM_LOCAL_OPENER_COLD_SLOTS", 64);
-    let repetitions = measurement_usize("DREAMVM_LOCAL_OPENER_REPETITIONS", 4096);
-    assert!(cold_slots <= 4096, "cold occupancy remains bounded");
-    assert!(repetitions > 0, "measurement needs at least one operation");
-    let domain = Domain::new();
-    let mut digest = 0xcbf2_9ce4_8422_2325;
-    #[cfg(feature = "test-observability")]
-    let mut source_openings = 0_u64;
-
-    match workload.as_str() {
-        "map" => {
-            let (owner, map) = bounded_map_fixture(&domain, cold_slots);
-            #[cfg(feature = "test-observability")]
-            crate::storage_access_observation::reset();
-            owner.with_owner_term_read_loan(|loan| {
-                for _ in 0..repetitions {
-                    let observed = loan
-                        .with_term_ref(map, |term| term.bounded_map_pairs(5, 2))
-                        .unwrap()
-                        .unwrap();
-                    assert_fixture_map_projection(observed);
-                    digest = digest_step(digest, 5);
-                }
-            });
-            #[cfg(feature = "test-observability")]
-            {
-                source_openings = crate::storage_access_observation::snapshot().source_openings;
-            }
-            owner.close();
-        }
-        "binary-size" => {
-            let (owner, roots) = active_writers_fixture(&domain, 1, cold_slots);
-            let binary = roots[0];
-            #[cfg(feature = "test-observability")]
-            crate::storage_access_observation::reset();
-            owner.with_owner_term_read_loan(|loan| {
-                for _ in 0..repetitions {
-                    let size = loan
-                        .with_term_ref(binary, |term| term.bitstring_referenced_byte_size())
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(size, Some(ACTIVE_WRITER_CAPACITY as u64));
-                    digest = digest_step(digest, size.unwrap());
-                }
-            });
-            #[cfg(feature = "test-observability")]
-            {
-                source_openings = crate::storage_access_observation::snapshot().source_openings;
-            }
-            owner.close();
-        }
-        "writers" => {
-            const WRITER_COUNT: usize = 4;
-            let mut final_owner = None;
-            let mut final_slots = Box::<[usize]>::default();
-            for iteration in 0..repetitions {
-                let (mut owner, roots) = active_writers_fixture(&domain, WRITER_COUNT, cold_slots);
-                #[cfg(feature = "test-observability")]
-                crate::storage_access_observation::reset();
-                let commit = owner
-                    .detach_fragment_root_batch(&domain.lease, &roots)
-                    .unwrap();
-                assert_eq!(commit.active_writable_slots.len(), WRITER_COUNT);
-                for slot in commit.active_writable_slots.iter().copied() {
-                    digest = digest_step(digest, slot as u64);
-                }
-                digest = digest_step(digest, iteration as u64);
-                #[cfg(feature = "test-observability")]
-                {
-                    source_openings +=
-                        crate::storage_access_observation::snapshot().source_openings;
-                }
-                if iteration + 1 == repetitions {
-                    final_slots = commit.active_writable_slots.clone();
-                    final_owner = Some((owner, roots, commit));
-                } else {
-                    drop(commit);
-                    owner.close();
-                }
-            }
-            let (owner, roots, commit) = final_owner.expect("at least one writer transaction ran");
-            assert_eq!(final_slots.as_ref(), &[0, 1, 2, 3]);
-            for root in roots.iter().copied() {
-                let state = active_writable_state(&owner, root);
-                assert_eq!(state.0, Some(1));
-                assert_eq!(state.1, 1);
-                assert!(!state.2 && !state.3);
-                let mut expected_bytes =
-                    vec![0xa5; usize::try_from(ACTIVE_WRITER_BITS.div_ceil(8)).unwrap()];
-                let tail_bits = usize::try_from(ACTIVE_WRITER_BITS % 8).unwrap();
-                if tail_bits != 0 {
-                    *expected_bytes.last_mut().unwrap() &= u8::MAX << (8 - tail_bits);
-                }
-                assert_eq!(state.5, expected_bytes);
-            }
-            drop(commit);
-            owner.close();
-        }
-        _ => panic!("unknown local opener workload: {workload}"),
-    }
-
-    println!(
-        "workload={workload} cold_slots={cold_slots} repetitions={repetitions} work_digest={digest:016x}"
-    );
-    #[cfg(feature = "test-observability")]
-    println!("storage_source_openings={source_openings}");
 }

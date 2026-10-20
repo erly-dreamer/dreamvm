@@ -1473,6 +1473,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// owner-qualified resident overlay under the same borrowed RegionSet.
     /// Tuple fields are retained only when every element is a small integer
     /// and the arity fits `tuple_small_limit`. All other values become `Other`.
+    /// Loan-backed references reuse their checked geometry and validate the
+    /// selected map and children. Standalone references validate the full
+    /// descriptor directory before projecting the map.
     /// No word, Fragment root, or owner reference leaves this call.
     ///
     /// # Errors
@@ -1491,7 +1494,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
             let opened;
-            #[cfg(all(test, dreamvm_active_local_opener_candidate))]
             let live = match self.source {
                 Some(source) => source,
                 None => {
@@ -1500,16 +1502,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     &opened
                 }
             };
-            #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-            let live = {
-                opened = LiveB5Source::open(self.owner)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                &opened
-            };
-            #[cfg(all(test, dreamvm_active_local_opener_candidate))]
             let projection_source = Some(live);
-            #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-            let projection_source = None;
             live.validate_external(reference, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let slot = NonZeroU32::new(reference.owner_slot())
@@ -1578,13 +1571,9 @@ impl<'owner> RegionSetTermRef<'owner> {
                             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
                     };
                     let project_resident = |word| {
-                        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
                         let source =
                             LiveRegionSemanticSource::from_open_source(self.owner, live, word)
                                 .map_err(map_live_semantic_rejection)?;
-                        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-                        let source = LiveRegionSemanticSource::new(self.owner, word)
-                            .map_err(map_live_semantic_rejection)?;
                         lexical_bounded_map_field(
                             &source,
                             source.root_value().map_err(map_live_semantic_rejection)?,
@@ -3429,6 +3418,8 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// when its visible slice is shorter. An inline bitstring has no BinRef,
     /// so its complete-byte count excludes a partial final byte. The result
     /// carries no lease or owner coordinate outside this lexical borrow.
+    /// Loan-backed references reuse their checked geometry; standalone
+    /// references validate the full descriptor directory before projection.
     ///
     /// # Errors
     ///
@@ -3438,7 +3429,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
     ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
         let opened;
-        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
         let source = match self.source {
             Some(source) => source,
             None => {
@@ -3447,16 +3437,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 &opened
             }
         };
-        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-        let source = {
-            opened = LiveB5Source::open(self.owner)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            &opened
-        };
-        #[cfg(all(test, dreamvm_active_local_opener_candidate))]
         let projection_source = Some(source);
-        #[cfg(not(all(test, dreamvm_active_local_opener_candidate)))]
-        let projection_source = None;
         let mut source_word = self.word;
         if let DecodedExecutionWord::External(reference) = source_word
             .decode()
