@@ -1999,6 +1999,22 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.write_process_by_status(pid, visit)
     }
 
+    fn with_resident_and_state_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl FnOnce(&mut ProcessState, &mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        let Self {
+            state, residents, ..
+        } = self;
+        match residents {
+            ResidentAccess::Current(resident) if resident.is_current_pid(pid) => {
+                Some(visit(state, resident.process_mut()))
+            }
+            ResidentAccess::Current(_) | ResidentAccess::Unleased(_) => None,
+        }
+    }
+
     fn queue_fiber_apply_cancel(&mut self, runner: DreamPid) {
         self.residents.queue_fiber_apply_cancel(runner);
     }

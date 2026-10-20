@@ -1255,12 +1255,18 @@ status republishes exactly the prior membership. The leased resident holds no
 lane membership while it is out of the arena, so its flip becomes the lease
 disposition its own slice applies.
 
+The terminal state-and-resident visit lends only the exact current leased
+process together with `ProcessState`. A seated peer and an unleased store
+cannot withdraw a generation claim through this capability. Fallible common
+exit preparation retains that claim in the process; the admitted terminal
+consumes it under the original alias lock. Test-only close helpers restore
+the returned claim before restoring a lease when lifecycle admission refuses.
+
 The common walk does not retire storage through that borrowed context. It
 returns a move-only `ResidentRetirement` containing the exact PID and directory
-claim. A run-slice caller then recovers its actual `RunLease` from the context
-by value and consumes the composite contained terminal. A
-boundary removal recovers the unleased store and leases the named resident for
-the same consuming close. The consuming close transitions the resident process
+claim. The caller recovers its actual `RunLease` from the context by value and
+consumes the composite contained terminal. Boundary removals first lease their
+selected target before entering the common walk and consuming that same lease. The consuming close transitions the resident process
 to `Exited` before destroying any `ResidentBody` field, matching the table
 cleanup order. Every close consumes the lease value. Most removals reach the
 store with no resident of their own (a cascade, a kill, or a shutdown sweep),

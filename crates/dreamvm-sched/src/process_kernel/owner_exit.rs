@@ -6204,21 +6204,28 @@ pub(crate) fn finish_prepared_resident_close(
 /// unit tests can fault the private contained-close machinery in isolation.
 #[cfg(test)]
 pub(crate) fn finish_prepared_resident_terminal_with_test_claim(
-    lease: RunLease<'_>,
+    mut lease: RunLease<'_>,
     prepared: PreparedResidentTerminal,
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     directory: &Arc<dreamvm_process::PidDirectory>,
     vm_halt: bool,
 ) -> std::thread::Result<()> {
+    let generation = lease
+        .process_mut()
+        .take_generation_claim()
+        .expect("the test-only close harness owns the exact generation claim");
     let claim = if vm_halt {
-        directory.claim_resident_close_for_vm_halt(&prepared.pid, prepared.directory)
+        directory.claim_resident_close_for_vm_halt(generation, &prepared.pid)
     } else {
-        directory
-            .claim_resident_close(&prepared.pid, prepared.directory)
-            .expect("the source-free test close is lifecycle-admitted")
-    }
-    .expect("the test-only close harness retains its exact directory claim");
+        match directory.claim_resident_close(generation, &prepared.pid) {
+            Ok(claim) => claim,
+            Err((_reason, generation)) => {
+                lease.process_mut().install_generation_claim(generation);
+                panic!("the source-free test close is lifecycle-admitted");
+            }
+        }
+    };
     finish_prepared_resident_terminal_with_claim(lease, prepared, hosts, fibers, claim)
 }
 

@@ -5666,6 +5666,26 @@ fn the_lease_callback_context_answers_process_aware_operations() {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
 
+            assert!(
+                dreamvm_process::ResidentOwner::with_resident_and_state_mut(
+                    &mut context,
+                    &peer,
+                    |_, _| {
+                        panic!("a peer cannot obtain the current resident's generation claim")
+                    },
+                )
+                .is_none()
+            );
+            let current_matches = dreamvm_process::ResidentOwner::with_resident_and_state_mut(
+                &mut context,
+                &current,
+                |state, process| {
+                    process.pid.local_parts(state.identity_domain())
+                        == current.local_parts(state.identity_domain())
+                },
+            );
+            assert_eq!(current_matches, Some(true));
+
             ResidentOps::with_callbacks(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
@@ -5700,6 +5720,19 @@ fn the_lease_callback_context_answers_process_aware_operations() {
         .expect("the callback fixture installs active BEAM execution");
     assert_eq!(lease.process().pid, current);
     lease.finish_parked();
+    let mut context = ResidentCallbackContext {
+        state: &mut state,
+        residents: ResidentAccess::Unleased(&mut store),
+        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+    };
+    assert!(
+        dreamvm_process::ResidentOwner::with_resident_and_state_mut(
+            &mut context,
+            &current,
+            |_, _| { panic!("an unleased resident cannot lend terminal generation authority") },
+        )
+        .is_none()
+    );
 
     let peer_lease = store
         .lease_pid(&peer)

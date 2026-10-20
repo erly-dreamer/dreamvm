@@ -11129,19 +11129,26 @@ impl<'store> RunLease<'store> {
     }
 
     #[cfg(all(test, feature = "test-observability"))]
-    fn begin_close(self) -> Result<CloseTransaction<'store>, Self> {
+    fn begin_close(mut self) -> Result<CloseTransaction<'store>, Self> {
         self.prevalidate();
         if self.body().execution.has_external_attachment() {
             return Err(self);
         }
-        let Some(directory_claim) = self
+        let generation = self
+            .body_mut()
+            .process
+            .take_generation_claim()
+            .expect("a leased live resident owns its generation claim");
+        let directory_claim = match self
             .store()
             .directory
-            .claim_resident_close(&self.body().process.pid, self.address.directory)
-            .ok()
-            .flatten()
-        else {
-            return Err(self);
+            .claim_resident_close(generation, &self.body().process.pid)
+        {
+            Ok(claim) => claim,
+            Err((_reason, generation)) => {
+                self.body_mut().process.install_generation_claim(generation);
+                return Err(self);
+            }
         };
         Ok(self.begin_close_with_claim(directory_claim))
     }
@@ -12621,20 +12628,25 @@ impl<'store> PeerWithdrawal<'store> {
                 {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
-                let claim = self
+                let process = &mut self
+                    .body
+                    .as_mut()
+                    .expect("an armed peer withdrawal owns its body")
+                    .process;
+                let generation = process
+                    .take_generation_claim()
+                    .expect("a withdrawn live peer owns its generation claim");
+                let claim = match self
                     .store
                     .directory
-                    .claim_resident_close(
-                        &self
-                            .body
-                            .as_ref()
-                            .expect("an armed peer withdrawal owns its body")
-                            .process
-                            .pid,
-                        self.address.directory,
-                    )
-                    .map_err(|_| ResidentSeatError::StaleDirectory)?
-                    .ok_or(ResidentSeatError::StaleDirectory)?;
+                    .claim_resident_close(generation, &process.pid)
+                {
+                    Ok(claim) => claim,
+                    Err((_reason, generation)) => {
+                        process.install_generation_claim(generation);
+                        return Err(ResidentSeatError::StaleDirectory);
+                    }
+                };
                 self.commit_current_origin(
                     current_address,
                     current_lease,
@@ -13768,37 +13780,6 @@ mod tests {
             assert!(fixture.store.dequeue().unwrap().is_none());
             assert!(!fixture.store.has_online_queued(1));
         }
-    }
-
-    /// A close claimed on the directory while a lease is armed reaches the
-    /// lease through its retained arrival cell, without a directory lookup.
-    #[cfg(feature = "beam")]
-    #[test]
-    fn an_armed_lease_sees_a_directory_close_through_its_retained_route() {
-        let mut fixture = Fixture::new();
-        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let directory = route_fixture_residents(&mut fixture);
-        let mut lease = fixture.store.dequeue().unwrap().unwrap();
-        assert_eq!(lease.process().pid, pid);
-        assert!(
-            lease.route.is_some(),
-            "dequeue retains the route observation its address proof made"
-        );
-        lease
-            .prevalidate_armed_with_runtime(None)
-            .expect("an untouched armed lease validates against its retained cell");
-        let claim = directory
-            .claim_resident_close(&pid, lease.address.directory)
-            .unwrap()
-            .expect("the exact generation claims its close");
-        assert!(
-            matches!(
-                lease.prevalidate_armed_with_runtime(None),
-                Err(ResidentSeatError::Route(_))
-            ),
-            "a closing cell is no longer this lease's route"
-        );
-        drop(claim);
     }
 
     #[cfg(feature = "beam")]
@@ -15465,6 +15446,45 @@ mod tests {
             lease.finish_parked();
             assert_eq!(fixture.queue_state(), before);
         }
+    }
+
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn refused_close_restores_the_generation_claim_for_exact_retry() {
+        let mut fixture = Fixture::new();
+        let directory = fixture.table.pid_directory_handle();
+        let control = Arc::new(dreamvm_resources::trace_lifecycle::TraceLifecycleControl::new(1));
+        let _owners = control.try_set_owners(1).expect("one actual owner");
+        directory.bind_trace_lifecycle(&control);
+        let (pid, address) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        let blocked = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("close lifecycle exclusion"));
+        let lease = fixture.store.lease(address).expect("live resident");
+        let lease = match lease.begin_close() {
+            Ok(_) => panic!("a lifecycle exclusion refuses the close"),
+            Err(lease) => lease,
+        };
+        assert_eq!(lease.process().pid, pid);
+        assert_eq!(
+            directory.directory_generation(&pid),
+            Some(address.directory)
+        );
+        // Restoring the seat and leasing it again must preserve the sole
+        // claim, so an admitted retry closes the original generation.
+        lease.finish_parked();
+        drop(blocked);
+        let lease = fixture
+            .store
+            .lease(address)
+            .expect("original live resident");
+        let close = match lease.begin_close() {
+            Ok(close) => close,
+            Err(_) => panic!("the original generation claim survives refusal"),
+        };
+        close.finish();
+        assert!(directory.directory_generation(&pid).is_none());
+        assert_eq!(fixture.store.stopped_len(), 0);
     }
 
     #[cfg(feature = "test-observability")]
