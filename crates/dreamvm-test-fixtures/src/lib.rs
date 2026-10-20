@@ -425,6 +425,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "term_call_ext_effect_probe",
     "term_call_ext_effect_target",
     "ping_pong_bench",
+    "soak_mailbox",
     "portable_hash_sites",
     // Multi-scheduler fairness fixtures.
     // Multi-scheduler fairness fixtures.

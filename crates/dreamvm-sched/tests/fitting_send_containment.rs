@@ -23,7 +23,7 @@ fn fitting_send_burst_reuses_dispatcher_containment() {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
-            let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
+            let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
             let scheduler = &mut schedulers[0];
             let mut module = None;
             for name in ["otp/erlang", "otp/maps", "soak_mailbox"] {

@@ -23,9 +23,9 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
-    // Keep routes enabled, as in the daemon, while executing this deliberately
-    // same-owner workload on the first scheduler.
-    let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
+    // Scheduler-set wiring installs the shared route directory even with one
+    // scheduler. Keep every spawned actor on this driven owner.
+    let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
     let scheduler = &mut schedulers[0];
     let mut entry_module = None;
     for name in [
@@ -80,6 +80,17 @@ fn generation_reads(module_name: &str, rounds: i32) -> u64 {
                     Term::Integer(expected)
                 );
                 return scheduler.test_generation_reads() - before;
+            }
+            RunResult::Exception(
+                exited,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (_, _, reason, stack) = exception.into_parts();
+                panic!(
+                    "{module_name} raised {:?} at {:?}",
+                    dreamvm_etf::owned_to_etf(reason),
+                    dreamvm_etf::owned_to_etf(stack)
+                );
             }
             RunResult::Exception(exited, error) if exited == pid => {
                 panic!("{module_name} raised {error:?}");
