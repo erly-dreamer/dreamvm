@@ -1791,10 +1791,16 @@ moves; its stale-word rejection remains required.
 Resident binary matching retains unsigned resolved big-endian fields guaranteed
 to fit the canonical small range as scalar extracted values. The original
 cohort builder publishes them through its small constructor and the same tail
-writer. Signed, resolved little-endian and wider extraction retain the existing
-arbitrary-width path. Unaligned reads use the original source bit reader, and
-failed extent checks leave the cursor unchanged. No source qualification or
-cursor ownership changes accompany this arithmetic allocation reduction.
+writer. Other integer fields through 64 bits use a checked unsigned reader,
+with sign extension in i128 and direct BigInt construction only outside the
+canonical small range. Wider fields retain the arbitrary-width fallback.
+Float extraction uses the same checked reader; UTF get returns a scalar Small,
+and UTF skip validates and advances without constructing a discarded result.
+Unaligned windows, resolved endianness, zero-width representation and unchanged
+cursors on invalid input remain part of the same source contract. The
+[component campaign](../perf/runs/resident-binary-reader-2026-10-20.md)
+records the targeted gains, aligned instruction cost and small wide-fallback
+CPU cost without claiming whole-runtime recovery.
 
 The single-source BsMatch tail transaction retains its original opened source
 through command preparation and immutable tail preflight. Exact root, backing
