@@ -1,0 +1,710 @@
+//! Canonical implementation of ERTS 29.0.5 `erts_internal_hash` and `make_internal_hash`.
+//!
+//! Pinned OTP hashes map keys using `erts_map_hash(key)`, which forwards to
+//! `erts_internal_hash(key)`. Immediate terms take the fast path `ihash_mix64(tagged)`,
+//! while non-immediates traverse a streaming hash state (`alpha`, `beta`, `ticks`)
+//! with MurmurHash3-style mixing.
+
+use core::hash::{Hash, Hasher};
+use std::collections::HashSet;
+
+use super::fragment_lifecycle::{
+    JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
+};
+use super::persistent_map_store::{
+    ExactMapKeySemanticSource, PersistentMapRejection, SemanticBinary, SemanticCanonicalIdentity,
+    SemanticLocalIdentity, SemanticObjectHeader, SemanticScalar, SemanticValue,
+    copy_semantic_binary,
+};
+
+pub(crate) const IHASH_C1: u64 = 0x87c3_7b91_1142_53d5;
+pub(crate) const IHASH_C2: u64 = 0x4cf5_ad43_2745_937f;
+
+pub(crate) const IHASH_TYPE_IMMEDIATE: u64 = 1;
+pub(crate) const IHASH_TYPE_ARRAY_ELEMENT: u64 = 2;
+pub(crate) const IHASH_TYPE_CAR: u64 = 3;
+pub(crate) const IHASH_TYPE_CDR: u64 = 4;
+pub(crate) const IHASH_TYPE_STRING: u64 = 5;
+pub(crate) const IHASH_TYPE_TUPLE: u64 = 6;
+pub(crate) const IHASH_TYPE_RECORD: u64 = 7;
+pub(crate) const IHASH_TYPE_FLATMAP: u64 = 8;
+pub(crate) const IHASH_TYPE_BINARY: u64 = 12;
+pub(crate) const IHASH_TYPE_LOCAL_FUN: u64 = 13;
+pub(crate) const IHASH_TYPE_EXTERNAL_FUN: u64 = 14;
+pub(crate) const IHASH_TYPE_NEG_BIGNUM: u64 = 15;
+pub(crate) const IHASH_TYPE_POS_BIGNUM: u64 = 16;
+pub(crate) const IHASH_TYPE_LOCAL_REF: u64 = 17;
+pub(crate) const IHASH_TYPE_EXTERNAL_REF: u64 = 18;
+pub(crate) const IHASH_TYPE_EXTERNAL_PID: u64 = 19;
+pub(crate) const IHASH_TYPE_EXTERNAL_PORT: u64 = 20;
+pub(crate) const IHASH_TYPE_FLOAT: u64 = 21;
+
+#[inline]
+pub(crate) fn otp_ihash_mix64(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^= hash >> 33;
+    hash
+}
+
+/// OTP 64-bit immediate term encoding for fixnum (small integer).
+#[inline]
+pub(crate) fn otp_small_word(val: i64) -> u64 {
+    ((val as u64) << 4) | 0x0f
+}
+
+/// OTP 64-bit immediate term encoding for atom.
+#[inline]
+pub(crate) fn otp_atom_word(atom_index: u32) -> u64 {
+    ((atom_index as u64) << 6) | 0x0b
+}
+
+/// OTP 64-bit immediate term encoding for nil `[]`.
+#[inline]
+pub(crate) fn otp_nil_word() -> u64 {
+    0x3b
+}
+
+/// OTP 64-bit immediate term encoding for local pid.
+#[inline]
+pub(crate) fn otp_local_pid_word(id: u32, serial: u32) -> u64 {
+    (((serial as u64) << 28 | (id as u64)) << 4) | 0x03
+}
+
+/// OTP 64-bit immediate term encoding for local port.
+#[inline]
+pub(crate) fn otp_local_port_word(id: u32) -> u64 {
+    ((id as u64) << 4) | 0x07
+}
+
+/// State of OTP's `make_internal_hash`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OtpInternalHasher {
+    pub(crate) alpha: u64,
+    pub(crate) beta: u64,
+    pub(crate) ticks: u64,
+}
+
+impl OtpInternalHasher {
+    #[inline]
+    pub(crate) fn new(salt: u64) -> Self {
+        Self {
+            alpha: salt,
+            beta: salt,
+            ticks: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mix_alpha(&mut self, expr: u64) {
+        let mut expr = expr.wrapping_mul(IHASH_C1);
+        expr = expr.rotate_left(31);
+        expr = expr.wrapping_mul(IHASH_C2);
+        self.alpha ^= expr;
+        self.alpha = self.alpha.rotate_left(27);
+        self.alpha = self.alpha.wrapping_add(self.beta);
+        self.alpha = self.alpha.wrapping_mul(5).wrapping_add(0x52dc_e729);
+        self.ticks = self.ticks.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn mix_alpha_2f32(&mut self, expr1: u32, expr2: u32) {
+        self.mix_alpha((expr1 as u64) | ((expr2 as u64) << 32));
+    }
+
+    #[inline]
+    pub(crate) fn mix_beta(&mut self, expr: u64) {
+        let mut expr = expr.wrapping_mul(IHASH_C2);
+        expr = expr.rotate_left(33);
+        expr = expr.wrapping_mul(IHASH_C1);
+        self.beta ^= expr;
+        self.beta = self.beta.rotate_left(31);
+        self.beta = self.beta.wrapping_add(self.alpha);
+        self.beta = self.beta.wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        self.ticks = self.ticks.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn mix_beta_2f32(&mut self, expr1: u32, expr2: u32) {
+        self.mix_beta((expr1 as u64) | ((expr2 as u64) << 32));
+    }
+
+    #[inline]
+    pub(crate) fn mix_immediate(&mut self, term: u64) {
+        self.mix_alpha(IHASH_TYPE_IMMEDIATE);
+        self.mix_beta(term);
+    }
+
+    pub(crate) fn finish(mut self) -> u64 {
+        self.alpha ^= self.ticks;
+        self.beta ^= self.ticks;
+
+        self.alpha = self.alpha.wrapping_add(self.beta);
+        self.beta = self.beta.wrapping_add(self.alpha);
+
+        self.alpha = otp_ihash_mix64(self.alpha);
+        self.beta = otp_ihash_mix64(self.beta);
+
+        self.alpha = self.alpha.wrapping_add(self.beta);
+        self.beta = self.beta.wrapping_add(self.alpha);
+
+        self.alpha ^ self.beta
+    }
+}
+
+/// Bit-exact binary / bitstring mixing from OTP `erl_term_hashing.c` lines 2020-2099.
+pub(crate) fn mix_binary_bytes(hasher: &mut OtpInternalHasher, bytes: &[u8], size: u64) {
+    hasher.mix_alpha(IHASH_TYPE_BINARY);
+    hasher.mix_beta(size);
+
+    if size == 0 {
+        return;
+    }
+
+    let byte_size = usize::try_from(size / 8).unwrap_or(0);
+    let mut it = 0;
+    while it + 16 <= byte_size {
+        let w1 = u64::from_le_bytes(bytes[it..it + 8].try_into().unwrap());
+        let w2 = u64::from_le_bytes(bytes[it + 8..it + 16].try_into().unwrap());
+        hasher.mix_alpha(w1);
+        hasher.mix_beta(w2);
+        it += 16;
+    }
+
+    let rem = byte_size % 16;
+    let mut value: u64 = 0;
+    if rem >= 9 {
+        for i in 8..rem {
+            value ^= (bytes[it + i] as u64) << ((i - 8) * 8);
+        }
+        value = value.wrapping_mul(IHASH_C2);
+        value = value.rotate_left(33);
+        value = value.wrapping_mul(IHASH_C1);
+        hasher.beta ^= value;
+        value = 0;
+    }
+
+    if rem >= 1 {
+        let first_chunk_len = rem.min(8);
+        for i in 0..first_chunk_len {
+            value ^= (bytes[it + i] as u64) << (i * 8);
+        }
+        value = value.wrapping_mul(IHASH_C1);
+        value = value.rotate_left(31);
+        value = value.wrapping_mul(IHASH_C2);
+        hasher.alpha ^= value;
+    }
+
+    let tail_bits = (size % 8) as u8;
+    if tail_bits != 0 {
+        let shift = 8 - tail_bits;
+        let last_byte = bytes.get(byte_size).copied().unwrap_or(0);
+        hasher.mix_alpha((last_byte >> shift) as u64);
+    }
+}
+
+pub(crate) fn mix_semantic_binary(
+    hasher: &mut OtpInternalHasher,
+    binary: SemanticBinary<'_>,
+) -> Result<(), PersistentMapRejection> {
+    match binary {
+        SemanticBinary::Borrowed {
+            data,
+            bit_start,
+            bit_len,
+        }
+        | SemanticBinary::Leased {
+            data,
+            bit_start,
+            bit_len,
+        } if bit_start % 8 == 0 => {
+            let byte_start = usize::try_from(bit_start / 8)
+                .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            let byte_len = usize::try_from(bit_len.div_ceil(8))
+                .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            let slice = data
+                .get(byte_start..byte_start + byte_len)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            mix_binary_bytes(hasher, slice, bit_len);
+            Ok(())
+        }
+        _ => {
+            let (bytes, bit_len) = copy_semantic_binary(binary)?;
+            mix_binary_bytes(hasher, &bytes, bit_len);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn mix_external_identity(
+    hasher: &mut OtpInternalHasher,
+    ext: &JoinedFragmentExternalIdentitySemantic<'_>,
+) -> Result<(), PersistentMapRejection> {
+    ext.with_parts(|_kind, node, _creation, numeric| {
+        let node_word = otp_atom_word(crate::atom_registry::intern_atom(node).index());
+        match numeric {
+            JoinedFragmentExternalIdentityNumericRef::Ref(words) => {
+                let n = words.len();
+                hasher.mix_alpha_2f32(IHASH_TYPE_EXTERNAL_REF as u32, n as u32);
+                let mut i = 0;
+                while i + 2 <= n {
+                    hasher.mix_beta_2f32(words[i], words[i + 1]);
+                    i += 2;
+                }
+                if i < n {
+                    hasher.mix_beta(words[i] as u64);
+                }
+                hasher.mix_alpha(node_word);
+            }
+            JoinedFragmentExternalIdentityNumericRef::Port(id) => {
+                hasher.mix_alpha(IHASH_TYPE_EXTERNAL_PORT);
+                hasher.mix_beta(node_word);
+                hasher.mix_alpha(id);
+            }
+            JoinedFragmentExternalIdentityNumericRef::Pid { id, serial } => {
+                hasher.mix_alpha(IHASH_TYPE_EXTERNAL_PID);
+                hasher.mix_beta(node_word);
+                hasher.mix_alpha_2f32(id, serial);
+            }
+        }
+    });
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn is_immediate_scalar(scalar: &SemanticScalar<'_>) -> bool {
+    matches!(
+        scalar,
+        SemanticScalar::Small(_)
+            | SemanticScalar::Nil
+            | SemanticScalar::Atom(_)
+            | SemanticScalar::LocalIdentity(SemanticLocalIdentity::Pid { .. })
+            | SemanticScalar::LocalIdentity(SemanticLocalIdentity::Port { .. })
+            | SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity {
+                value: SemanticLocalIdentity::Pid { .. } | SemanticLocalIdentity::Port { .. },
+                ..
+            })
+    )
+}
+
+#[inline]
+pub(crate) fn otp_immediate_word(
+    scalar: &SemanticScalar<'_>,
+) -> Result<u64, PersistentMapRejection> {
+    match scalar {
+        SemanticScalar::Small(val) => Ok(otp_small_word(val.value())),
+        SemanticScalar::Nil => Ok(otp_nil_word()),
+        SemanticScalar::Atom(name) => {
+            let atom_idx = crate::atom_registry::intern(name).index();
+            Ok(otp_atom_word(atom_idx))
+        }
+        SemanticScalar::LocalIdentity(SemanticLocalIdentity::Pid { id, serial, .. }) => {
+            Ok(otp_local_pid_word(*id, *serial))
+        }
+        SemanticScalar::LocalIdentity(SemanticLocalIdentity::Port { id, .. }) => {
+            Ok(otp_local_port_word(*id as u32))
+        }
+        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity { value, .. }) => match value {
+            SemanticLocalIdentity::Pid { id, serial, .. } => Ok(otp_local_pid_word(*id, *serial)),
+            SemanticLocalIdentity::Port { id, .. } => Ok(otp_local_port_word(*id as u32)),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        },
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+#[inline]
+pub(crate) fn is_immediate_value<Object>(val: &SemanticValue<'_, Object>) -> bool {
+    match val {
+        SemanticValue::Scalar(scalar) => is_immediate_scalar(scalar),
+        SemanticValue::Object(_) => false,
+    }
+}
+
+#[inline]
+pub(crate) fn otp_immediate_value_word<Object>(
+    val: &SemanticValue<'_, Object>,
+) -> Result<u64, PersistentMapRejection> {
+    match val {
+        SemanticValue::Scalar(scalar) => otp_immediate_word(scalar),
+        SemanticValue::Object(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+pub(crate) fn otp_mix_non_immediate_scalar(
+    hasher: &mut OtpInternalHasher,
+    scalar: &SemanticScalar<'_>,
+) -> Result<(), PersistentMapRejection> {
+    match scalar {
+        SemanticScalar::Float(val) => {
+            hasher.mix_alpha(IHASH_TYPE_FLOAT);
+            hasher.mix_beta(val.0);
+            Ok(())
+        }
+        SemanticScalar::BigInt(big) => {
+            let n = big.limb_count() as u32;
+            let tag = if big.negative() {
+                IHASH_TYPE_NEG_BIGNUM
+            } else {
+                IHASH_TYPE_POS_BIGNUM
+            };
+            hasher.mix_alpha_2f32(tag as u32, n);
+            let mut i = 0;
+            while i + 2 <= big.limb_count() {
+                let l0 = big
+                    .limb(i)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let l1 = big
+                    .limb(i + 1)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                hasher.mix_alpha(l0);
+                hasher.mix_beta(l1);
+                i += 2;
+            }
+            if i < big.limb_count() {
+                let l0 = big
+                    .limb(i)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                hasher.mix_beta(l0);
+            }
+            Ok(())
+        }
+        SemanticScalar::Binary(binary) => mix_semantic_binary(hasher, *binary),
+        SemanticScalar::LocalIdentity(SemanticLocalIdentity::Ref { words, len }) => {
+            hasher.mix_alpha_2f32(IHASH_TYPE_LOCAL_REF as u32, words[0]);
+            hasher.mix_beta_2f32(words[1], words[2]);
+            if *len > 3 {
+                hasher.mix_alpha_2f32(words[3], words.get(4).copied().unwrap_or(0));
+            }
+            Ok(())
+        }
+        SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity { value, .. }) => {
+            if let SemanticLocalIdentity::Ref { words, len } = value {
+                hasher.mix_alpha_2f32(IHASH_TYPE_LOCAL_REF as u32, words[0]);
+                hasher.mix_beta_2f32(words[1], words[2]);
+                if *len > 3 {
+                    hasher.mix_alpha_2f32(words[3], words.get(4).copied().unwrap_or(0));
+                }
+                Ok(())
+            } else {
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            }
+        }
+        SemanticScalar::ExternalIdentity(ext) => mix_external_identity(hasher, ext),
+        SemanticScalar::Resource(res) => {
+            hasher.mix_alpha(IHASH_TYPE_LOCAL_REF);
+            hasher.mix_beta(res.address() as u64);
+            Ok(())
+        }
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+/// Compute the exact 64-bit OTP internal hash for a scalar term.
+fn otp_internal_hash_scalar(scalar: &SemanticScalar<'_>) -> Result<u64, PersistentMapRejection> {
+    if is_immediate_scalar(scalar) {
+        let word = otp_immediate_word(scalar)?;
+        Ok(otp_ihash_mix64(word))
+    } else {
+        let mut hasher = OtpInternalHasher::new(0);
+        otp_mix_non_immediate_scalar(&mut hasher, scalar)?;
+        Ok(hasher.finish())
+    }
+}
+
+enum OtpStackItem<'source, Object> {
+    Value(SemanticValue<'source, Object>),
+    CdrMarker,
+    ExitObject(Object),
+}
+
+#[inline]
+fn push_term_to_stack<'source, Source: ExactMapKeySemanticSource>(
+    hasher: &mut OtpInternalHasher,
+    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
+    term: SemanticValue<'source, Source::Object>,
+) -> Result<(), PersistentMapRejection> {
+    if is_immediate_value(&term) {
+        let word = otp_immediate_value_word(&term)?;
+        hasher.mix_immediate(word);
+    } else {
+        hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
+        stack.push(OtpStackItem::Value(term));
+    }
+    Ok(())
+}
+
+fn is_cons_value<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+    val: &SemanticValue<'_, Source::Object>,
+) -> bool {
+    if let SemanticValue::Object(obj) = val
+        && let Ok(SemanticObjectHeader::Cons) = source.object_header(*obj)
+    {
+        return true;
+    }
+    false
+}
+
+/// Compute the exact 64-bit OTP internal hash for any qualified semantic value graph.
+pub(super) fn otp_internal_hash_source<Source: ExactMapKeySemanticSource>(
+    source: &Source,
+    root: SemanticValue<'_, Source::Object>,
+) -> Result<u64, PersistentMapRejection> {
+    match root {
+        SemanticValue::Scalar(scalar) => otp_internal_hash_scalar(&scalar),
+        SemanticValue::Object(root_obj) => {
+            let mut hasher = OtpInternalHasher::new(0);
+            let mut stack: Vec<OtpStackItem<'_, Source::Object>> = Vec::new();
+            let mut active: HashSet<Source::Object> = HashSet::new();
+            let mut curr = SemanticValue::Object(root_obj);
+
+            loop {
+                match curr {
+                    SemanticValue::Scalar(scalar) => {
+                        if is_immediate_scalar(&scalar) {
+                            let word = otp_immediate_word(&scalar)?;
+                            hasher.mix_immediate(word);
+                        } else {
+                            otp_mix_non_immediate_scalar(&mut hasher, &scalar)?;
+                        }
+                    }
+                    SemanticValue::Object(object) => {
+                        if !active.insert(object) {
+                            return Err(PersistentMapRejection::CyclicFragmentGraph);
+                        }
+
+                        let header = source.object_header(object)?;
+
+                        match header {
+                            SemanticObjectHeader::Tuple { arity } => {
+                                hasher.mix_alpha(IHASH_TYPE_TUPLE);
+                                hasher.mix_beta(arity as u64);
+                                if arity > 0 {
+                                    stack.push(OtpStackItem::ExitObject(object));
+                                    for i in 0..arity - 1 {
+                                        let elem = source.object_field_value(object, i)?;
+                                        push_term_to_stack::<Source>(
+                                            &mut hasher,
+                                            &mut stack,
+                                            elem,
+                                        )?;
+                                    }
+                                    curr = source.object_field_value(object, arity - 1)?;
+                                    continue;
+                                } else {
+                                    active.remove(&object);
+                                }
+                            }
+                            SemanticObjectHeader::Cons => {
+                                let mut cell_term = curr;
+                                let mut bytes = 0_usize;
+                                let mut value = 0_u32;
+                                let mut is_first = true;
+                                let mut inner_cons: Vec<Source::Object> = Vec::new();
+                                while let SemanticValue::Object(cons_obj) = cell_term {
+                                    if is_first {
+                                        is_first = false;
+                                    } else {
+                                        if !active.insert(cons_obj) {
+                                            return Err(
+                                                PersistentMapRejection::CyclicFragmentGraph,
+                                            );
+                                        }
+                                        inner_cons.push(cons_obj);
+                                    }
+                                    if !matches!(
+                                        source.object_header(cons_obj)?,
+                                        SemanticObjectHeader::Cons
+                                    ) {
+                                        break;
+                                    }
+                                    let car = source.object_field_value(cons_obj, 0)?;
+                                    if let SemanticValue::Scalar(SemanticScalar::Small(val)) = car {
+                                        let v = val.value();
+                                        if (0..=255).contains(&v) {
+                                            value = (value << 8) | (v as u32);
+                                            bytes += 1;
+                                            if bytes.is_multiple_of(4) {
+                                                hasher.mix_alpha_2f32(
+                                                    (IHASH_TYPE_STRING | ((bytes as u64) << 8))
+                                                        as u32,
+                                                    value,
+                                                );
+                                                value = 0;
+                                                bytes = 0;
+                                            }
+                                            cell_term = source.object_field_value(cons_obj, 1)?;
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if bytes > 0 {
+                                    hasher.mix_alpha_2f32(
+                                        (IHASH_TYPE_STRING | ((bytes as u64) << 8)) as u32,
+                                        value,
+                                    );
+                                }
+                                if let SemanticValue::Object(cons_obj) = cell_term
+                                    && matches!(
+                                        source.object_header(cons_obj)?,
+                                        SemanticObjectHeader::Cons
+                                    )
+                                {
+                                    let head = source.object_field_value(cons_obj, 0)?;
+                                    let tail = source.object_field_value(cons_obj, 1)?;
+                                    if is_immediate_value(&head) {
+                                        hasher.mix_alpha_2f32(
+                                            IHASH_TYPE_IMMEDIATE as u32,
+                                            IHASH_TYPE_CAR as u32,
+                                        );
+                                        hasher.mix_beta(otp_immediate_value_word(&head)?);
+                                        if !is_cons_value(source, &tail) {
+                                            hasher.mix_alpha(IHASH_TYPE_CDR);
+                                        }
+                                        active.remove(&object);
+                                        for c in &inner_cons {
+                                            active.remove(c);
+                                        }
+                                        curr = tail;
+                                        continue;
+                                    } else {
+                                        let tail_is_cons = is_cons_value(source, &tail);
+                                        stack.push(OtpStackItem::ExitObject(object));
+                                        for c in inner_cons {
+                                            stack.push(OtpStackItem::ExitObject(c));
+                                        }
+                                        stack.push(OtpStackItem::Value(tail));
+                                        if !tail_is_cons {
+                                            stack.push(OtpStackItem::CdrMarker);
+                                        }
+                                        hasher.mix_alpha(IHASH_TYPE_CAR);
+                                        curr = head;
+                                        continue;
+                                    }
+                                }
+                                active.remove(&object);
+                                for c in &inner_cons {
+                                    active.remove(c);
+                                }
+                                curr = cell_term;
+                                continue;
+                            }
+                            SemanticObjectHeader::Map { pair_count, .. } => {
+                                hasher.mix_alpha(IHASH_TYPE_FLATMAP);
+                                hasher.mix_beta(pair_count as u64);
+                                if pair_count > 0 {
+                                    stack.push(OtpStackItem::ExitObject(object));
+                                    for i in 0..pair_count - 1 {
+                                        let val =
+                                            source.object_field_value(object, pair_count + i)?;
+                                        let key = source.object_field_value(object, i)?;
+                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, val)?;
+                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, key)?;
+                                    }
+                                    let last_val = source.object_field_value(
+                                        object,
+                                        pair_count + (pair_count - 1),
+                                    )?;
+                                    push_term_to_stack::<Source>(
+                                        &mut hasher,
+                                        &mut stack,
+                                        last_val,
+                                    )?;
+                                    curr = source.object_field_value(object, pair_count - 1)?;
+                                    continue;
+                                } else {
+                                    active.remove(&object);
+                                }
+                            }
+                            SemanticObjectHeader::NativeRecord { field_count, .. } => {
+                                hasher.mix_alpha(IHASH_TYPE_RECORD);
+                                let arity = (field_count as u64)
+                                    .checked_add(1)
+                                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                                hasher.mix_beta(arity);
+                                if field_count > 0 {
+                                    stack.push(OtpStackItem::ExitObject(object));
+                                    for i in 0..field_count - 1 {
+                                        let val = source.object_field_value(object, i)?;
+                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, val)?;
+                                    }
+                                    curr = source.object_field_value(object, field_count - 1)?;
+                                    continue;
+                                } else {
+                                    active.remove(&object);
+                                }
+                            }
+                            SemanticObjectHeader::FunLocal {
+                                index,
+                                old_uniq,
+                                env_count,
+                                module,
+                                ..
+                            } => {
+                                hasher
+                                    .mix_alpha_2f32(IHASH_TYPE_LOCAL_FUN as u32, env_count as u32);
+                                hasher.mix_beta_2f32(index, old_uniq);
+                                let mod_word =
+                                    otp_atom_word(crate::atom_registry::intern(module).index());
+                                hasher.mix_alpha(IHASH_TYPE_IMMEDIATE);
+                                hasher.mix_beta(mod_word);
+                                if env_count > 0 {
+                                    stack.push(OtpStackItem::ExitObject(object));
+                                    for i in 0..env_count - 1 {
+                                        let val = source.object_field_value(object, i)?;
+                                        push_term_to_stack::<Source>(&mut hasher, &mut stack, val)?;
+                                    }
+                                    curr = source.object_field_value(object, env_count - 1)?;
+                                    continue;
+                                } else {
+                                    active.remove(&object);
+                                }
+                            }
+                            SemanticObjectHeader::FunExternal {
+                                module,
+                                function,
+                                arity,
+                            } => {
+                                hasher.mix_alpha(IHASH_TYPE_EXTERNAL_FUN);
+                                let mut exp_hasher =
+                                    std::collections::hash_map::DefaultHasher::new();
+                                module.hash(&mut exp_hasher);
+                                function.hash(&mut exp_hasher);
+                                arity.hash(&mut exp_hasher);
+                                hasher.mix_beta(exp_hasher.finish());
+                                active.remove(&object);
+                            }
+                        }
+                    }
+                }
+
+                // Pop loop: pop next item from stack
+                loop {
+                    match stack.pop() {
+                        None => {
+                            return Ok(hasher.finish());
+                        }
+                        Some(OtpStackItem::ExitObject(obj)) => {
+                            active.remove(&obj);
+                        }
+                        Some(OtpStackItem::CdrMarker) => {
+                            hasher.mix_beta(IHASH_TYPE_CDR);
+                            if let Some(OtpStackItem::Value(term)) = stack.pop() {
+                                curr = term;
+                                break;
+                            }
+                        }
+                        Some(OtpStackItem::Value(term)) => {
+                            curr = term;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

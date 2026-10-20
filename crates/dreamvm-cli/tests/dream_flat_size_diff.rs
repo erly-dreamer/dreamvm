@@ -172,3 +172,70 @@ fn flat_size_hamt_small_integers_matches_pinned_otp() {
     );
     assert_eq!(stock.stdout.trim(), "m40=148\nm64=234");
 }
+
+#[test]
+fn flat_size_hamt_non_small_integer_keys_matches_pinned_otp() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    // Note: OTP's `erts_internal_hash` hashes immediate atoms as
+    // `ihash_mix64((atom_index << 6) | 0x0b)` using the VM instance's runtime
+    // `atom_tab` slot index (`erl_term_hashing.c:1611` Limitation #1: not
+    // portable between VM instances with different boot atom-interning orders).
+    // All non-atom-index-dependent key types (binaries, tuples, floats,
+    // bignums, lists, strings, and nested maps) produce bit-identical hashes
+    // and identical HAMT `erts_debug:flat_size/1` geometry across both VMs.
+    let eval = concat!(
+        "B40 = maps:from_list([{<<I:32>>, I} || I <- lists:seq(1, 40)]),\n",
+        "B64 = maps:from_list([{<<I:32>>, I} || I <- lists:seq(1, 64)]),\n",
+        "T40 = maps:from_list([{{I, I + 100}, I} || I <- lists:seq(1, 40)]),\n",
+        "T64 = maps:from_list([{{I, I + 100}, I} || I <- lists:seq(1, 64)]),\n",
+        "F40 = maps:from_list([{I * 1.5, I} || I <- lists:seq(1, 40)]),\n",
+        "F64 = maps:from_list([{I * 1.5, I} || I <- lists:seq(1, 64)]),\n",
+        "Big40 = maps:from_list([{1 bsl (64 + I), I} || I <- lists:seq(1, 40)]),\n",
+        "Big64 = maps:from_list([{1 bsl (64 + I), I} || I <- lists:seq(1, 64)]),\n",
+        "L40 = maps:from_list([{[I], I} || I <- lists:seq(1, 40)]),\n",
+        "L64 = maps:from_list([{[I], I} || I <- lists:seq(1, 64)]),\n",
+        "S40 = maps:from_list([{\"k_\" ++ integer_to_list(I), I} || I <- lists:seq(1, 40)]),\n",
+        "S64 = maps:from_list([{\"k_\" ++ integer_to_list(I), I} || I <- lists:seq(1, 64)]),\n",
+        "M40 = maps:from_list([{#{I => I + 1}, I} || I <- lists:seq(1, 40)]),\n",
+        "M64 = maps:from_list([{#{I => I + 1}, I} || I <- lists:seq(1, 64)]),\n",
+        "io:format(\"bins40=~p~nbins64=~p~ntup40=~p~ntup64=~p~nf40=~p~nf64=~p~nbig40=~p~nbig64=~p~nl40=~p~nl64=~p~nstr40=~p~nstr64=~p~nmap40=~p~nmap64=~p~n\", [\n",
+        "    erts_debug:flat_size(B40), erts_debug:flat_size(B64),\n",
+        "    erts_debug:flat_size(T40), erts_debug:flat_size(T64),\n",
+        "    erts_debug:flat_size(F40), erts_debug:flat_size(F64),\n",
+        "    erts_debug:flat_size(Big40), erts_debug:flat_size(Big64),\n",
+        "    erts_debug:flat_size(L40), erts_debug:flat_size(L64),\n",
+        "    erts_debug:flat_size(S40), erts_debug:flat_size(S64),\n",
+        "    erts_debug:flat_size(M40), erts_debug:flat_size(M64)\n",
+        "]),\n",
+        "halt()."
+    );
+    let run = |dream: bool| {
+        let mut command = if dream {
+            let mut command = Command::new(support::dream_bin());
+            command.arg("erl");
+            command
+        } else {
+            Command::new(otp.root().join("bin/erl"))
+        };
+        command
+            .args(["+S", "1", "-noshell", "-eval", eval])
+            .env("DREAM_OTP_ROOT", otp.root())
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off");
+        support::run_bounded(command, Duration::from_secs(30))
+    };
+    let stock = run(false);
+    assert!(!stock.timed_out, "stock OTP: {}", stock.combined());
+    assert_eq!(stock.code(), 0, "stock OTP: {}", stock.combined());
+    let actual = run(true);
+    assert!(!actual.timed_out, "DREAM: {}", actual.combined());
+    assert_eq!(actual.code(), 0, "DREAM: {}", actual.combined());
+    assert_eq!(
+        actual.stdout.trim(),
+        stock.stdout.trim(),
+        "DREAM flat sizes must match pinned OTP: {}",
+        actual.combined()
+    );
+}

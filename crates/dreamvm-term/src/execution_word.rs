@@ -16,6 +16,8 @@ mod atom_resolver;
 mod ets_store;
 mod fragment_lifecycle;
 mod fragment_storage;
+mod otp_internal_hash;
+pub(in crate::execution_word) use otp_internal_hash::otp_internal_hash_source;
 mod owned_term_visit;
 mod persistent_map;
 mod persistent_map_store;

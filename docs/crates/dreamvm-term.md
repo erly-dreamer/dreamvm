@@ -1954,14 +1954,17 @@ borrowed semantic hashing kernel as map iteration, then the same container
 geometry helper. No observed value graph is copied or rooted separately, and
 no alternative key hash or shadow map is introduced.
 
-OTP's internal map hash is representation-local (`erl_term_hashing.h`). Equal
-maps with identical sorted ETF bytes can have different `flat_size` counts
-across VM histories, including atom creation history. Portable scalar, tuple,
-list, flat-map and callable counts remain exact. HAMT laws compare each
-engine's original geometry and unchanged-route child-size deltas; they do not
-pin DREAM's private routes to one OTP process's numeric topology. These are logical copied
-container words, distinct from actual B5 allocation and from the unique-object
-and literal-exclusion contract below.
+OTP's internal map key hash is implemented bit-exact to ERTS 29.0.5 `erts_internal_hash`
+and `make_internal_hash` (`otp_internal_hash.rs`). Immediates (small integers,
+atoms, nil, local pids and ports) take the fast path `ihash_mix64(tagged)`, while
+non-immediates (binaries, floats, bignums, tuples, lists, external identities, maps, funs)
+traverse a streaming MurmurHash3-style hash state (`alpha`, `beta`, `ticks`) with LIFO
+stack evaluation and string list packing. Map key hashing for flat copy sizing and
+`erts_debug:flat_size/1` HAMT container geometry matches pinned OTP across all
+portable key types (in OTP `erl_term_hashing.c`, immediate atom hashes mix the
+VM instance's runtime atom-table slot index `(atom_index << 6) | 0x0b`). These
+are logical copied container words, distinct from actual B5 allocation and from
+the unique-object and literal-exclusion contract below.
 
 ## Unique semantic size observation
 

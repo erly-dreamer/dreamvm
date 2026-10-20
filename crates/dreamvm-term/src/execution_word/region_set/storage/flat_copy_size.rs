@@ -45,9 +45,21 @@ fn container_words(
                 .owner
                 .project_hamt_descriptor(reference)
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let mut origin_routes = Vec::new();
+            for entry in descriptor.origins.entries() {
+                origin_routes
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "copied map routes",
+                    })?;
+                let value =
+                    source.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)?;
+                let digest = otp_internal_hash_source(source, value)?;
+                origin_routes.push(MapKeyHash64::from_raw(digest));
+            }
             descriptor
                 .store
-                .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
+                .flat_copy_hamt_words(origin_routes.into_iter())
         }
         _ => {
             // Large Flat descriptors and raw Fragment pair payloads
@@ -60,7 +72,9 @@ fn container_words(
                     stage: "copied map routes",
                 })?;
             for key in 0..pair_count {
-                routes.push(canonical_map_field_hash(source, object, key)?);
+                let value = source.object_field_value(object, key)?;
+                let digest = otp_internal_hash_source(source, value)?;
+                routes.push(MapKeyHash64::from_raw(digest));
             }
             crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(|error| {
                 match error {

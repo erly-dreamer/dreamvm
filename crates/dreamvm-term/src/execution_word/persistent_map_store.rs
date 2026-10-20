@@ -1708,7 +1708,7 @@ pub(super) fn semantic_scalar_flat_copy_words(
 /// to compare it with a detached Store's compact local identity shell.
 #[derive(Clone)]
 pub(super) struct SemanticCanonicalIdentity {
-    value: SemanticLocalIdentity,
+    pub(super) value: SemanticLocalIdentity,
     node: erly_symbols::Atom,
     creation: u32,
     local_node: erly_symbols::Atom,
@@ -1993,7 +1993,7 @@ impl SemanticResourceIdentity<'_> {
         }
     }
 
-    fn address(self) -> usize {
+    pub(super) fn address(self) -> usize {
         match self {
             Self::Fragment(resource) => resource.address(),
             Self::Borrowed(resource) => resource.as_ptr().addr(),
@@ -5293,36 +5293,6 @@ where
     Source: ExactMapKeySemanticSource,
 {
     exact_semantic_value_hash_using_budget(routing, source, source.root_value()?, budget)
-}
-
-/// Hash an uncached map key through the original canonical semantic kernel.
-/// The field and its graph remain borrowed under the supplied source.
-pub(super) fn canonical_map_field_hash<Source>(
-    source: &Source,
-    object: Source::Object,
-    field: usize,
-) -> Result<MapKeyHash64, PersistentMapRejection>
-where
-    Source: ExactMapKeySemanticSource,
-{
-    let hash = match source.semantic_workspace_budget() {
-        Some(budget) => exact_semantic_value_hash_using_budget(
-            &FixedMapKeyState,
-            source,
-            source.object_field_value(object, field)?,
-            budget,
-        )?,
-        None => {
-            let operation = PreparedSemanticOperation::new(());
-            exact_semantic_value_hash_using_budget(
-                &FixedMapKeyState,
-                source,
-                source.object_field_value(object, field)?,
-                &operation.budget,
-            )?
-        }
-    };
-    Ok(MapKeyHash64::from_raw(hash.0))
 }
 
 fn exact_semantic_value_hash_using_budget<'source, Source>(
@@ -17061,7 +17031,18 @@ impl PersistentMapStore {
         additional: impl Iterator<Item = MapKeyHash64>,
     ) -> Result<u64, PersistentMapRejection> {
         let mut routes = Vec::new();
-        for route in self.map.iter().map(OtpHamtEntry::hash).chain(additional) {
+        for entry in self.map.iter() {
+            routes
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "copied map routes",
+                })?;
+            let source = PersistentRootSemanticSource::new(entry.key())?;
+            let digest =
+                super::otp_internal_hash::otp_internal_hash_source(&source, source.root_value()?)?;
+            routes.push(MapKeyHash64::from_raw(digest));
+        }
+        for route in additional {
             routes
                 .try_reserve(1)
                 .map_err(|_| PersistentMapRejection::Storage {
