@@ -445,6 +445,17 @@ The existing
 attachment and parked Task control remain live after this cut; their deletion
 belongs to the later linked product.
 
+Exact accounting tests separate semantic instruction debits from physical
+collection work. Native parent storage can avoid collections triggered by
+canonical stack growth, so equal BEAM work need not have equal total GC
+charges. The existing collector observation records each completed pass's
+kind and kept words. Tests require one ordinary pass per observed snapshot,
+match the pass count against VM collection accounting, and apply production
+`gc_cost` to each pass separately. They compare semantic debits exactly and
+conserve each product's total as those debits plus its actual observed GC
+cost. Aggregated kept words cannot replace per-pass costs because OTP floors
+each collection's charge independently.
+
 ### 2.1.2 Later native stack and direct cross-binding calls
 
 The whole-S4 product generalizes those retained runs to records in a

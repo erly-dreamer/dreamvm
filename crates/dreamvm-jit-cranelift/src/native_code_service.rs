@@ -6768,6 +6768,48 @@ mod tests {
         not(miri),
         feature = "execution-word-jit"
     ))]
+    impl RetainedCallerRun {
+        fn paid_gc_reductions(&self) -> u64 {
+            let mut passes = 0;
+            let mut reductions = 0;
+            for collection in &self.collection_ends {
+                // Aggregating kept words across passes would lose each pass's
+                // OTP floor. Every observed physical turn must identify one
+                // actual ordinary collection before applying production cost.
+                let completed = collection.minor_passes + collection.major_full_sweep_passes;
+                assert_eq!(completed, 1, "{collection:?}");
+                assert_eq!(collection.hibernate_requests, 0, "{collection:?}");
+                passes += completed;
+                let kept = collection.young_kept_words + collection.old_kept_words;
+                reductions += dreamvm_gc::gc_cost(usize::try_from(kept).unwrap(), 0) as u64;
+            }
+            assert_eq!(passes, self.collections, "{self:?}");
+            reductions
+        }
+
+        fn assert_same_semantic_reductions(&self, control: &Self) {
+            let native_gc = self.paid_gc_reductions();
+            let control_gc = control.paid_gc_reductions();
+            let native_semantic = self.reductions.checked_sub(native_gc).unwrap();
+            let control_semantic = control.reductions.checked_sub(control_gc).unwrap();
+            assert_eq!(
+                native_semantic, control_semantic,
+                "exact semantic debits; native={self:?}; control={control:?}"
+            );
+            // Physical native storage may change collection cadence. Preserve
+            // the exact total by joining the common semantic debit with each
+            // product's actual independently observed collector work.
+            assert_eq!(self.reductions, control_semantic + native_gc);
+            assert_eq!(control.reductions, native_semantic + control_gc);
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
     fn real_scheduler_retained_external(
         native: bool,
         head: &str,
@@ -7210,10 +7252,7 @@ mod tests {
             assert_eq!(native.outcome, control.outcome, "{head}");
             assert_eq!(native.observation, control.observation, "{head}");
             if action != RetainedCallerAction::Cancel {
-                assert_eq!(
-                    native.reductions, control.reductions,
-                    "{head}: exact original reductions; native={native:?}; control={control:?}"
-                );
+                native.assert_same_semantic_reductions(&control);
             }
         }
     }
@@ -7251,7 +7290,7 @@ mod tests {
         let control =
             real_scheduler_retained_external(false, "hold", RetainedCallerAction::Repeat(64));
         assert_eq!(native.outcome, control.outcome);
-        assert_eq!(native.reductions, control.reductions);
+        native.assert_same_semantic_reductions(&control);
         assert!(
             native.retained_calls >= 32 && native.retained_parents == 0,
             "{native:?}"
@@ -7265,10 +7304,7 @@ mod tests {
             RetainedCallerAction::Repeat(64),
         );
         assert_eq!(retired.outcome, control.outcome);
-        assert_eq!(
-            retired.reductions, control.reductions,
-            "native={retired:?}; control={control:?}"
-        );
+        retired.assert_same_semantic_reductions(&control);
         assert!(retired.retained_calls >= 32, "{retired:?}");
         assert!(
             retired.max_owned_controls > 0 && retired.max_owned_controls <= 4,
@@ -7296,10 +7332,7 @@ mod tests {
                 RetainedCallerAction::Repeat(count),
             );
             assert_eq!(native.outcome, control.outcome, "prefix={count}");
-            assert_eq!(
-                native.reductions, control.reductions,
-                "prefix={count}; native={native:?}; control={control:?}"
-            );
+            native.assert_same_semantic_reductions(&control);
         }
     }
 
