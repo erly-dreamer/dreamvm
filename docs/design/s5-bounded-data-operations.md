@@ -35,11 +35,11 @@ with OTP's observable results:
    independent young, old and cold storage. Minor promotes mature survivors
    into the existing old tail and replaces only young storage. It reads no old
    object words or cold children. Reached coordinates retain bounded start,
-   kind and slot-generation checks. Heap sizes, GC counts and GC reductions
-   follow one model of OTP's `erl_gc.c` arithmetic.
+   kind and any explicit lease-generation checks. Heap sizes, GC counts and
+   GC reductions follow one model of OTP's `erl_gc.c` arithmetic.
 5. **Module literals live in literal areas.** A literal is a word into an
-   immutable, shared Fragment named by a per-process descriptor slot.
-   Collection keeps the slot and never enters the area; heap accounting
+   immutable, shared source named by a per-process slot cohort.
+   Collection keeps the cohort and never enters area payloads; heap accounting
    excludes it; local messages and spawn arguments share it; purge copies
    referenced literals into their holders before the area is released.
 
@@ -369,11 +369,11 @@ NativeRecord { header, fields }
 Direct objects are read through the same `LiveB5Source` accessors the
 collector uses (`direct_root_word`, `start`, `record_pointer`), with the S2
 child rule: range test in release, exact start as a debug assertion. A literal
-word (Part E) is an external word naming a literal-area slot; its children are
-returned as words of the same slot (`External(slot, child_offset)`) or as
-immediates, so the kernel never sees a second word encoding. `is_same` is word
-equality within one segment, exactly OTP's pointer test, and it short-circuits
-shared subgraphs and repeated literal edges.
+word (Part E) is an external word naming an original source in a literal-area
+slot cohort. Children name the appropriate source slot and original offset,
+or are immediates (3.5.1); the kernel sees the same execution-word encoding.
+`is_same` is word equality within one segment, exactly OTP's pointer test,
+and it short-circuits shared subgraphs and repeated literal edges.
 
 Nothing in the kernel projects a `RegionSetTermRef`, builds a
 `LiveRegionSemanticSource`, reads wire identity for a non-identity node, or
@@ -947,8 +947,8 @@ Moving those producers, carriers and release consumers to literal-area slots
 deletes `literal_origins` before Minor can retain any old origin entry. The
 existing replacement Major and subsequent literal-copy transaction already
 provide the release boundary; they do not require preserving Minor.
-Repeated literal fetches and projections must retain one canonical slot for
-the same area, including when that slot is old or a lookup hint is evicted.
+Repeated literal fetches and projections must retain one canonical slot cohort
+for the same area, including when it is old or a lookup hint is evicted.
 Ordinary producer lookup may inspect old slots; Minor does not perform that
 lookup. Existing literal and iovec identity differentials remain acceptance
 requirements through this producer cut.
@@ -1011,10 +1011,11 @@ commit (infallible):
 - **Provenance.** Direct decoding yields an address candidate. Compare it to
   the independently owned young and old ranges; derive the accessed value
   from the matched live buffer and checked index. Every reached coordinate
-  retains exact-start and kind validation; cold coordinates retain their
-  slot generation and kind checks. A Minor stops at a validated old reference
-  without reading its object words or children. Only young objects need
-  forwarding. No integer reconstructs a pointer.
+  retains exact-start and kind validation; cold references retain current
+  slot occupancy, kind and offset checks. References that carry an expected
+  generation also retain that comparison (3.5.1). A Minor stops at a validated
+  old reference without reading its object words or children. Only young
+  objects need forwarding. No integer reconstructs a pointer.
 - **Rollback.** Preparation leaves source buffers, roots, slot generations,
   epochs and geometry unchanged. Prepared buffers and typed values own their
   initialized contents and retire on refusal. No raw uninitialized-storage
@@ -1055,25 +1056,28 @@ Cold slot indices and generations stay stable during Minor:
 - The owner keeps one young-slot index for enumeration and membership, with
   `Fresh` or `Survivor` age and transient marks. Installation and reuse admit
   its storage before publishing the slot. Absence from this index means a
-  qualified occupied slot is old; a Minor stops without inspecting it.
+  qualified occupied slot is old; a Minor stops after bounded shallow
+  qualification, without projecting its children.
 - Evacuation marks a young cold slot live when a word reaches it and
   prepares its resident-child rewrites under `&mut owner`. After the scan,
   each listed slot either advances age and leaves the index once `Old`, or
   becomes vacant with an advanced `DescriptorSlotGeneration`. Its dead
   payload enters contained retirement and its slot joins a per-kind free
   list for reuse by the next installation of that kind.
-- `Old` slots are never visited. Their children cannot name young storage
-  (G1).
+- `Old` payload children are never visited. Reached words still qualify
+  against shallow slot metadata. Old children cannot name young storage (G1).
 - Exclusive off-heap unread slots remain young until receive, just like their
   direct objects. Shared ordinary slots retain ordinary aging.
+- Literal-area seats retain, age and reuse their complete block as described
+  in 3.5.3; no surviving member may lose a source seat needed by projection.
 - Full and Hibernate collections compact cold slots and rewrite external
   words through the same safe owner. They rebuild the young index from their
   actual survivors, including the unread suffix; it is not implicitly empty.
 
 Free-list heads and the young index's packing are reversible layout policy
-(ADR 0051). The design fixes three invariants: a minor collection visits no
-`Old` slot; a dead young slot and its record bytes are reusable before the
-next Full; reuse advances the slot generation.
+(ADR 0051). The design fixes three invariants: a minor collection traverses no
+`Old` payload children; a dead young slot and its record bytes are reusable
+before the next Full; reuse advances the slot generation.
 
 #### 3.4.4 Binaries and accounting
 
@@ -1110,7 +1114,7 @@ Every place DREAM could write a reference into an existing object:
 | --- | --- | --- |
 | Writable binary append | No: appends bytes off heap past the published window | `storage.rs:694-706` |
 | Match-context cursor | No: a scalar `Cell<u64>` | S2 J1, `storage.rs:836` |
-| Cold-slot and record-byte reuse | No: reuse installs a new object; stale words fail the generation check | ADR 0041 reuse law |
+| Cold-slot and record-byte reuse | No: reuse installs a new object; complete roots prevent legal stale references, and generation-bearing leases reject a mismatched generation | ADR 0041 reuse law |
 | `update_record`, `setelement` | No: both copy | `dispatch/records.rs:755-761` |
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
 | HAMT origin overlay | Must not: a new map version gets a new overlay `Arc` | Property 8.4 asserts the shared overlay is unchanged by updates |
@@ -1205,49 +1209,149 @@ fault, allocator, density and pinned-OTP evidence for its actual whole cut.
 
 #### 3.5.1 Representation
 
-A literal area is the activation's existing immutable Fragment backing and its
-HAMT stores (`ActivatedModuleLiteralCohort`, `module_literal.rs:165-200`),
-behind one `Arc<LiteralArea>` that also records a release state (3.5.6).
+A literal area retains the original immutable source, not a normalized copy.
+For modules it wraps `ActivatedModuleLiteralCohort`, including its retained
+Fragment roots, HAMT cohort and `PersistentSemanticForest`. For persistent
+values it retains the original binding's Fragment and the same semantic
+forest preparation used for nested maps. The area also owns the single release
+state (3.5.6); the binding's existing publication cell becomes that state,
+not a second eligibility authority.
 
-A process that holds any literal of an area owns one cold descriptor slot of a
-new kind, `ResidentLiteralArea = 0x90`, whose record is
-`{ area: Arc<LiteralArea> }`, the term-graph analogue of
-`ResidentBinaryLeaseDescriptor`. A literal word is
-`External { kind: Boxed | Cons, owner_slot: that slot, word_offset: object
-offset in the area }` (ADR 0041 `execution-word-v1` external class, 28-bit
-slot, 33-bit offset). Projection checks the slot, its generation and kind, and
-that the offset is an object start in the area; children come back as words of
-the same slot or as immediates. Atoms in the area are runtime atom indexes,
-fixed at activation, so atom words compare by bits.
+The physical coordinate is not a single area offset. `ResolvedFragmentRoot`
+contains a 28-bit segment and 33-bit offset. Production
+`ValidatedFragmentStorageProof::into_fragment_backing` admits the full segment
+domain, with dense segment IDs and checked extents. The current module
+planner emits exactly one segment, for both ETF and zero-environment local-fun inputs.
+The historical `compact_coordinate` and its smaller ceilings are test-only.
+Nor does `PersistentSemanticForest` supply a replacement dense object ID:
+`PreparedSemanticObject` retains full Fragment coordinates or Store ordinals,
+while physical boxed numerics, binaries and identities project as semantic
+scalars without any object ID. Its census is not a bounded physical-start
+index. No payload graph or per-object index is built to fit 33 bits.
 
-This is a narrowed instance of the attachment that ADR 0049 defers to slice
-5c: the attached storage is immutable, VM-owned and released only by purge,
-so it needs none of 5c's receiver-exit cleanup, attached retirement or
-inbox zero-copy schema. 5c stays closed for mailbox and public values.
+A process therefore owns one cold slot cohort for an area. Each slot of the
+new `ResidentLiteralArea` descriptor kind selects an original source:
+
+| Slot selection | External offset and shape | Original authority |
+| --- | --- | --- |
+| One exact Fragment backing and segment | Original 33-bit word offset, Boxed or Cons | The retained backing's exact-start metadata |
+| One original Store root with no qualified physical origin | Zero, Boxed | The retained `PersistentNestedStoreEdge` and existing forest's Store binding |
+
+The external execution word keeps its existing 28-bit slot and 33-bit offset.
+A physical Fragment map retains its original locus even when its fields are
+read through a joined Store. A Store-only root gains no invented Fragment
+locus. For module HAMTs, the activation's Store state and
+`ModuleLiteralMapLineage::large_map(state_index)` prove the original physical
+locus. Both public map roles and nested Store projections use that same
+Fragment slot and offset. `prepare_module_literal_hamt_stores` constructs
+nested map roots from those same states in lineage postorder; this rule covers
+maps reached through map fields as well as tuples and lists. Generic Store
+identity alone does not prove that two physical map descriptors are one
+original object. The existing forest's map override selects semantic reads;
+it must not collapse distinct physical loci for word identity.
+
+The source cohort must close over original ownership, not only a selected
+value. Structural sealing rejects `UnreachableObject`: every physical object
+is reached from the complete original `ValidatedFragmentRootTable` retained
+in `SealedFragmentBacking::root_group`. For this literal-area producer, borrow
+all those original root locations for each retained backing before preparing
+its map schedule. The existing
+`register_fragment_root_with_schedule_roots` accepts that root set; opaque-map
+capture then finds every joined Store, and `prepare_nested_maps` recursively
+registers its original key/value roots using existing owner deduplication.
+Each newly found backing receives the same complete-root treatment before
+its schedule is cached. No extra manifest walker, per-object roots or second
+discovery index is needed. Today's selected-root/pair shortcut does not imply
+this closure; a purpose-bound borrow of the retained root table and this
+complete-root producer call are required. Public roles and the selected
+persistent value remain the outputs; extra discovery roots do not become
+process roots. This preparation belongs to activation/put, never Minor.
+
+Admission reserves a contiguous ordinary cold-slot block for the area's
+complete source cohort before publishing any literal word. Its order comes
+from the existing forest's retained Fragment sources and their dense segment
+directories, followed by Store-only roots in the existing Store order.
+Qualified module Store roots select their proven physical loci instead of
+additional slots. Checked source-directory lengths determine block
+positions; no second graph, global registry or per-object coordinate map is
+retained. The descriptor records retain the area's `Arc`, selected source
+and block base/count. Admission needs a narrow read of the existing
+`PackedFragmentStartIndex`: its None/Reserved/Boxed/Cons entries and sealed
+extent validate a word without reading object words. The current
+`resolve_location` reaches `exact_boxed_shape_and_span` and reads a boxed
+header, so Minor cannot reuse that full resolver for old seats. Ordinary
+object/child readers retain the full original projection. No new index or
+validity-bearing root certificate is needed. A cross-segment or cross-Store
+child composes its word from that block and its original coordinate without
+allocation. Same-segment children keep the source slot. All arithmetic
+checks the actual external-slot bound; source-count admission and its
+density cost are real resource requirements. The ordinary typed capacity
+failure occurs before publication; a partial block or a different collection
+kind cannot bypass the external-slot limit.
+
+Shallow admission validates the current slot's occupancy and kind, then the
+original source's exact start, offset and Boxed/Cons shape. Atoms retain
+activation's runtime indexes. Ordinary external words contain no slot generation. Existing
+binary windows and map-overlay tokens carry an expected generation separately
+and compare it; complete canonical roots and their rewrite/retirement lifecycle
+prevent legal stale ordinary words. Arbitrary historical inert word bits are
+not promised rejection after a slot is reused. A vacant or wrong-kind current
+slot and an invalid source offset are still rejected.
+
+This is a narrowed immutable attachment under ADR 0049. General mailbox
+attachment and public values remain outside slice 5c's closed boundary.
 
 #### 3.5.2 Use
 
-The interpreter resolves a literal operand by the current module activation:
-`ProcessImpl` keeps a four-entry cache of `(activation, slot)` pairs,
-invalidated by any collection that renumbers cold slots (Full, Hibernate). A
-hit composes the word from the cached slot and the operand's load-time offset.
-A miss checks the original occupied literal-area slots in both ages before
-installing a new `ResidentLiteralArea` slot through the ordinary capacity
-path. A promoted slot remains the sole slot for that area; a cache miss must
-not install a duplicate young slot.
-`try_reuse_activated_module_literals`, the stateless-BIF install for literal
-operands and `ActivatedModuleLiteralTermRef` as an operand projection are
-deleted. A literal used as a register value, a message, a stored field or an
-argument is that one word.
+The interpreter resolves a literal operand through the current activation's
+original role. `ProcessImpl` keeps a four-entry hint of `(activation, block)`
+pairs, invalidated when Full or Hibernate renumbers slots. A hit selects the
+role's source slot and original offset. A miss searches occupied literal
+cohorts in both ages before admitting a complete new block. An evicted hint
+must never duplicate an existing old cohort. The cold directory is the sole
+process placement authority; the hint owns no literal or validity proof.
+
+Admission prepares the entire block, source qualifications, checked block
+geometry, capacity and retirement storage before the ordinary owner commit.
+Refusal leaves slots, roots, ages and publication unchanged. No lexical reader
+installs a missing child slot. The cut replaces literal operands, map-value projections and
+same-owner builders/importers together: all return these canonical words,
+including a full-source binary selected for `term_to_iovec` output. Original
+Fragment fields and Store `PersistentRoot` roles must be projected before
+semantic scalarization discards their physical locus; semantic value equality
+cannot reconstruct it afterward. Fragment child projection uses the original
+`FragmentStorageWord` and resolved local reference. Store child projection
+uses the original key/value `PersistentRoot` selected by the existing
+`PreparedSemanticSource::nested_root` order/checkpoint lookup, then handles
+Inline, Fragment and NestedMap as above. This needs a purpose-bound lexical
+projection beside the current semantic reader; cloning a semantic scalar or
+calling a map import that replaces a physical map with its Store loses the
+coordinate before the caller can compose the canonical word.
+`try_reuse_activated_module_literals`, the stateless-BIF literal install and
+`ActivatedModuleLiteralTermRef` as an operand projection are deleted.
 
 #### 3.5.3 Collection and accounting
 
-Collection marks the slot live when it reaches a literal word and stops: it
-never enters the area. Minor collection treats the slot like any young cold
-slot (3.4.3). Full collection compacts and rewrites it like any cold slot.
-`heap_word_observation` counts no words for it, so `heap_size`,
-`total_heap_size` and max-heap totals exclude literals, as OTP's do.
-`erts_debug:same/2` on two fetches of one literal compares equal words.
+Collection keeps a literal slot cohort as one placement unit. Reaching any
+seat keeps every seat needed by future source projection, without entering
+area payloads. Minor marks/promotes the young cohort together through the
+existing young-slot index; a kept old cohort needs only the bounded shallow
+qualification of reached words. No old sibling census or area walk occurs.
+Full and Hibernate compact retained blocks together and rewrite all words
+through the complete inventory; a dead block retires as a whole. A partially
+kept block could leave a later cross-source child pointing at a vacant slot
+and is forbidden.
+
+These rules extend the existing cold-slot mark/placement consumer, not a
+parallel collector. Source-slot metadata work for a kept young block counts as
+live young cold work, including seats not directly named by a supplied root.
+`heap_word_observation` counts no semantic words for the block or its area, so
+`heap_size`, `total_heap_size` and max-heap totals exclude literals. Physical
+slot records, retained source metadata and backing allocations keep their
+actual allocation attribution and require fresh density evidence. Repeated
+fetches and projections of one original locus compare as equal words before
+and after collection.
+
 The complete module and persistent-value producer/carrier/release cut deletes
 `B5Header::literal_origins`, `ResidentLiteralOrigin` and the origin rewrite in
 collection (ADR 0049 amendment). Removing the module path alone does not
@@ -1259,12 +1363,18 @@ Literal sharing follows OTP site by site:
 
 | Carrier | OTP | DREAM under S5 |
 | --- | --- | --- |
-| Local message, alias message, `enif_send` | shares (`erl_message.c:771`, `erl_proc_sig_queue.c:2171`, `erl_nif.c:971`) | Fragment external manifest gains a literal entry `(Arc<LiteralArea>, offset)`; the receiver installs it into its own literal slot, like a binary lease |
-| Same-owner direct copy (S3) | shares | the copy maps the source literal slot to the receiver's literal slot |
+| Local message, alias message, `enif_send` | shares (`erl_message.c:771`, `erl_proc_sig_queue.c:2171`, `erl_nif.c:971`) | Fragment external manifest retains the area and exact original source coordinate; the receiver admits or reuses its complete slot cohort |
+| Same-owner direct copy (S3) | shares | the copy maps the source cohort to the receiver's cohort, retaining each original coordinate |
 | Spawn arguments | shares (`erl_process.c:12546-12638`) | literal entries in the pending intent's Fragment |
 | ETS insert | copies (`db_store_term`, `erl_db_util.c:3559-3600`) | copies |
 | `persistent_term:put` | copies into its own literal area | copies into its own area (3.5.7) |
 | Distribution, `term_to_binary`, `OwnedTerm` egress, Rust host replies, timers' stored messages | encode or detach | copy; `OwnedTerm` never names an area |
+
+A manifest entry carries a full qualified Fragment locus or Store-only root,
+not a sender slot or a compressed area offset. Module Store roots canonicalize
+through the same lineage rule as operand and child reads. Imports use the
+existing exact-source cohort transaction, including aliases shared with other
+roles; a per-field import would lose that identity.
 
 A literal entry is created only after checking the area's release epoch under
 the receiver's ingress mutex or owner-local loan, the commit point the
@@ -1291,13 +1401,17 @@ Erlang collector process:
    its literals (3.5.4).
 2. Every process receives a copy-literals system task, iterated over all
    processes as OTP's `erlang:processes_iterator` does. A process that holds
-   no slot for the area answers at once.
+   no cohort for the area answers at once.
 3. A holder runs OTP's literal GC: an ordinary major collection, then a copy
    of every literal object of the area still reachable into its heap with one
-   forwarding table, so sharing inside the process is preserved
-   (`erts_garbage_collect_literals`, `erl_gc.c:1104-1200`), then drops its
-   slot. Arrivals already folded are heap words and are covered; arrivals still
-   staged copy their literal objects into their own Fragment, as `handle_cla`
+   forwarding table keyed by the canonical original source and locus, so
+   sharing across all of its source seats is preserved
+   (`erts_garbage_collect_literals`, `erl_gc.c:1104-1200`), then drops the
+   complete cohort. The replacement collector and carrier copier use the original
+   Fragment/Store source projections; no per-edge wrapper or second importer
+   may change the identity key. Arrivals already folded are heap words and
+   are covered; arrivals still staged copy their literal objects into their
+   own Fragment, as `handle_cla`
    copies into the message's fragment (`erl_proc_sig_queue.c:8185-8263`).
 4. A fenced process saves the task until its fence lifts (F3). An exiting
    process answers after its heap is gone.
@@ -1314,13 +1428,42 @@ it; the parity register records that DREAM does not run
 #### 3.5.7 Persistent terms
 
 OTP stores each persistent-term value in its own literal area and returns it
-without copying; DREAM returns an `OwnedTerm` and imports a copy, losing
-identity and charging the caller's binary heap (parity register row,
-"Compound `persistent_term` lookups"). The same kind serves both: a
-persistent-term value becomes a `LiteralArea` built at `put`, `get` returns a
-literal word, and `erase` or replacement starts the same release. The producer
-cutover edits `dreamvm-persistent-term`, which the boot track owns, so it lands
-after that track's bounded detach and is coordinated with it (section 9).
+without copying. The selected producer is the existing detached key/value
+write cohort, not a second copy at `get`. `copy_literals=1` still copies
+inherited module/global literal occurrences as OTP requires. Before a new
+binding publishes, the original detached roles and retained Fragment/Store
+ownership closure are qualified through the same semantic-forest preparation
+(3.5.1). The selected value role remains distinct from copied key roles. New
+binding provenance supersedes inherited origins. This keeps multi-segment
+and manifest-joined maps in their original storage rather than resealing
+them into a new graph to obtain offsets.
+
+`PersistentTermValueSource` becomes the binding's area owner; equal puts keep
+that owner. Point lookup and snapshot value roles return the same qualified
+area root, while snapshot keys and result containers retain copy purpose.
+Store-only nested maps keep their existing Store root identity, physical maps
+keep their original locus, and module-qualified map aliases use the verified
+inverse lineage in 3.5.1. The writer/import cut must preserve these selections
+through the original multi-role cohort before publication; reconstructing a
+fresh Fragment for each nested map is not that proof. No generic Store cache
+or backing-equality shortcut establishes `erts_debug:same/2`.
+
+Replacement and erase retain the current prepared release queue and one-way
+publication transition. The release service uses the same area epoch and
+literal-copy consumer as purge, including staged unread copies, ordinary Major,
+complete writable roots, request-generation ordering and fenced deferral.
+No binding family may continue installing weak resident literal origins after
+this cut: supported area families use source slots, and any deliberately
+copied family has ordinary charged storage and no origin exemption. The current
+eligibility whitelist and `literal_area_words` census do not themselves prove
+this complete cut. Alias, release and accounting tests must cover every family
+before weak origins are deleted and preserving Minor can follow.
+
+The producer edits `dreamvm-persistent-term`, which the boot track owns, so it
+lands after that track's bounded detach and is coordinated with it (section 9).
+This source design establishes coordinate capacity and required consumers; the
+new block admission, projection, collection and release implementation still
+need their own property, fault, identity, resource and pinned-OTP proof.
 
 ## 4. Types
 
@@ -1339,8 +1482,7 @@ enum RelationFrame {
 }
 
 pub(crate) struct LiteralArea {
-    backing: SharedFragmentRoot,          // the activation's immutable Fragment
-    hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
+    source: LiteralAreaSource,            // original activation or binding sources
     vm: VmIdentityDomain,
     release: AtomicU64,                   // 0 while live, else the release epoch
 }
@@ -1372,7 +1514,7 @@ their own consumer and take that qualified claim by reference.
 | Kill or exit mid-codec | The actual heap and holder explicitly cancel the claim after raw reads and frames retire. Owning continuation sources enter postlease retirement. Cleanup may then move the heap; a token destructor has no such authority. |
 | Owner transfer while fenced | The heap handle moves without copying; the fence and the continuation's words stay valid. |
 | Message to a fenced receiver | Stays staged or on the lane. S3 direct application refuses by the new conjunct. |
-| Hot purge while a process holds literals | Release epoch set; copy-literals tasks; holders copy before dropping their slot; fenced holders defer; staged carriers copy into their own Fragment. A holder the purge misses keeps the area alive through its `Arc`. |
+| Hot purge while a process holds literals | Release epoch set; copy-literals tasks; holders copy before dropping their cohort; fenced holders defer; staged carriers copy into their own Fragment. A holder the purge misses keeps the area alive through its `Arc`. |
 | Purge while a fenced continuation holds literal words | The process's copy task is saved until the fence lifts, so the continuation never sees its words rewritten. |
 | `max_heap_size` | Checked by the geometry model at every collection exactly where OTP checks (`erl_gc.c:1399-1424`, `:1858-1872`, `:1166-1180` for literal GC). Not checked at a decode claim, as OTP does not check at `HAlloc`. Literals never count. |
 | `fullsweep_after` | `gen_gcs` against `max_gen_gcs`; `fullsweep_after = 0` makes every collection major, so preserving Minor never runs. |
@@ -1432,7 +1574,7 @@ section S5:
   retain execution words, without root admission, while its owner holds that
   continuation's movement fence; they are projected as children of the fenced
   owner. The `execution-word-v1` external class also names objects in an
-  immutable literal area through a `ResidentLiteralArea` slot. The
+  immutable literal area through a `ResidentLiteralArea` source slot. The
   "Suspension and completion ownership" sentence that a continuation retains
   only scalar state and `YieldingRootId`s is narrowed to unfenced
   continuations.
@@ -1483,7 +1625,8 @@ Landed first at today's values, tightened per commit:
   replacement allocations when old capacity suffices (young storage still
   changes);
 - literal: zero heap words copied per literal operand use; zero literal-area
-  words traced; one slot per (process, area).
+  payload words traced; one complete source-slot cohort per (process, area),
+  reused after hint eviction and promotion.
 
 A missing fence check shows as a nonzero collection count inside a fenced
 continuation; a missed old-scan deletion shows as old words visited.
@@ -1535,6 +1678,18 @@ pinned `erlc`, committed with `git add -f`:
   reference that detaches both operands and compares the detached values with
   the existing Store semantics. Also: `relate(a, b, Exact)` agrees with
   `key_hash` equality on equal keys.
+- **Literal coordinates.** Construct valid multi-segment and manifest-joined
+  Fragment sources through production constructors, including retained joins
+  outside one selected semantic root; check the full typed
+  coordinate limits without the test-only compact representation. Distinct
+  scalar starts with equal values or shared binary payload remain distinct
+  words. Public and nested module HAMT aliases, Store-only roots and general
+  physical map roots retain their original coordinate selections through
+  Minor, Full, hint eviction, message/spawn import and release. Shared map
+  fields and external roots use one cohort, including earlier, same and later
+  source placements. A full-source `term_to_iovec` binary retains its original
+  word. A failed block admission publishes no prefix; keeping one source seat
+  retains every sibling required by a later cross-source child.
 - **Fence model.** Random interleavings of fenced slices with deliveries, GC
   requests, purge requests, exits and owner transfer. After every step: the
   allocation base and descriptor are unchanged while fenced; every deferred
@@ -1554,10 +1709,11 @@ growth, post-peak shrink and repeated Minor with the same nonempty old block.
 Assert unchanged old allocations and zero old object-word and cold-child
 visits across preparation, commit and accounting. Count shallow start and
 slot-metadata checks separately, bounded by roots and young fields. Reject
-interior, vacant, wrong-kind and stale-generation old roots without mutation.
-Include off-heap unread
-growth, shared roots, both queue-mode transitions and receive after repeated
-collections. A missed old-to-young edge shows as
+interior, vacant and wrong-kind old roots without mutation. Reject mismatched
+expected generations on binary-window and overlay coordinates that actually
+carry them; ordinary external root words carry no generation. Include
+off-heap unread growth, shared roots, both queue-mode transitions and receive
+after repeated collections. A missed old-to-young edge shows as
 a dangling or changed root after a minor. The oracle is test scaffolding and
 never compiles into the runtime.
 
@@ -1575,10 +1731,12 @@ lost reply.
 Existing tagged-word operations with pointers derived from each independent
 live buffer, young replacement while old-to-old words remain live, safe old
 tail initialization, cold-vector growth between loans, slot vacancy and reuse,
-the `ResidentLiteralArea` record with its `Arc`, and a fabricated stale literal
-word rejected after its slot is vacated. Miri must report no undefined
-behavior. This is representation and integration evidence, not permission for
-a new raw collector writer.
+the `ResidentLiteralArea` source cohort with its `Arc`, rejection of a word
+naming a vacant slot, and generation-bearing leases rejected after reuse.
+Complete-root rewriting must leave no legal ordinary word naming the retired
+object; no generation rejection is asserted for inert historical bits alone.
+Miri must report no undefined behavior. This is representation and integration
+evidence, not permission for a new raw collector writer.
 
 ### 8.7 Interop
 
@@ -1680,7 +1838,8 @@ Major followed by replacement relocation. Neither requires preserving Minor.
 
 11. **feat(runtime)!: name module literals through literal-area slots.**
     `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
-    collection skip, accounting exclusion; deletes module-origin production,
+    complete source-block admission/placement, collection retention, accounting
+    exclusion; deletes module-origin production,
     `try_reuse_activated_module_literals` and the literal-operand install.
     Persistent-value weak origins remain until their complete cut in step 14.
     Files: term `region_set/storage.rs` (descriptor
@@ -1843,15 +2002,16 @@ Cut order for ADR 0063 "Literals live in literal areas". Each step carries a
 counter-law test on a real `.beam` fixture and an OTP differential.
 
 1. **LiteralArea type.** Wrap the activated cohort's immutable Fragment and
-   HAMT stores in one `Arc`. Add the cold-slot descriptor kind holding the
-   `Arc`. Retain weak origin metadata only for producers not yet converted;
-   delete it after the complete persistent-value and release cut, before
-   preserving Minor. Measure actual owner and slot sizes and retain the
+   HAMT stores in one `Arc`. Add the source-qualified slot cohort and complete
+   block admission/placement rule (3.5.1 to 3.5.3). Retain weak origin metadata
+   only for producers not yet converted; delete it after the complete
+   persistent-value and release cut, before preserving Minor. Measure actual owner and slot sizes and retain the
    `erts_debug:same/2` identity differential (L2). Owners: `dreamvm-term` storage and
    `module_literal.rs`; the loader's activation call site.
 2. **External literal words.** A literal operand becomes an external word
-   (slot plus object offset) instead of `try_reuse_activated_module_literals`
-   copying. Collection keeps the slot and never enters the area. Measure: the
+   (source slot plus original offset) instead of
+   `try_reuse_activated_module_literals` copying. Collection keeps the complete
+   cohort and never enters the area payloads. Measure: the
    20,000-entry literal case, `total_heap_size` 514,837 to 233, forced GC 128M
    to under 20K instructions, plus a literal-operand microbench A/B. Owners:
    `dreamvm-term` read paths (eq, hash, ETF as copy sites), `dreamvm-gc` slot
@@ -1864,7 +2024,8 @@ counter-law test on a real `.beam` fixture and an OTP differential.
    A/B. Owners: `dreamvm-process` inbox and carriers; the ETS, persistent-term
    and ETF copy-out sites.
 4. **Purge release.** Release epoch plus a copy-literals task to every holder
-   (major collection, one forwarding table, drop the slot), wired to
+   (major collection, one source-qualified forwarding table, drop the complete
+   cohort), wired to
    `erts_internal:wait_release_literal_area_switch` and the literal area
    collector. A missed holder costs memory and never reads freed storage.
    Measure: purge differential against OTP. Owners: `dreamvm-sched` task

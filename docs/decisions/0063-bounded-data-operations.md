@@ -311,9 +311,11 @@ The law forbidding old graph traversal includes qualification, admission,
 accounting, validation and retirement preparation, not only evacuation. Those paths
 consume committed geometry and young indices instead of full-directory
 validation, old reachability censuses or whole-source retirement plans.
-Each reached coordinate still checks exact starts, kind and slot generation
-before stopping at old storage. These shallow metadata reads are bounded by
-the supplied roots and reached young fields; they do not traverse old object
+Each reached coordinate still checks exact starts and current slot occupancy,
+kind and offset before stopping at old storage. Binary windows and overlay
+tokens that carry an expected slot generation retain that comparison; ordinary
+external words contain no generation. These shallow metadata reads are bounded
+by the supplied roots and reached young fields; they do not traverse old object
 words or children. Current inert words carry no validity certificate that
 would justify removing the existing exact-locus rejection. Preserve that
 boundary without a second root registry, and count its metadata work
@@ -338,15 +340,70 @@ entry in the same change.
 
 ### Literals live in literal areas
 
-An activated module's immutable literal Fragment and its HAMT stores form one
-shared `LiteralArea`. A process that holds any of its literals owns one cold
-slot of a new descriptor kind holding the area's `Arc`, and a literal is an
-external word naming that slot and an object offset. Collection keeps the slot
-and never enters the area; heap accounting counts nothing for it.
-`erts_debug:same/2` identity follows from sharing the word. The complete module
-and persistent-value cut deletes B5's weak literal-origin vector. The
-subsequent preserving-Minor owner owns its young cold index separately; its
-core size and backing costs require fresh evidence.
+An activated module's original immutable literal cohort, including its
+Fragment, HAMT stores and semantic forest, forms one shared `LiteralArea`.
+Persistent values retain their original binding sources through the same
+forest preparation. No payload normalization creates a coordinate space.
+
+A whole area cannot in general use one slot plus a 33-bit object offset.
+Production Fragment coordinates need a 28-bit segment and 33-bit offset;
+the module planner's one-segment output and test-only compact coordinates do
+not bound composed persistent inputs. The existing semantic forest also has
+no complete dense object ID: it retains full Fragment coordinates, and boxed
+scalars have semantic values without object IDs. Repacking it would require
+a new graph/index and would lose distinct physical loci.
+
+The process admits one complete source-slot cohort for an area: a contiguous
+cold-slot block with a slot for each original Fragment segment, and a slot at
+offset zero for each Store-only root. Each descriptor retains the area's
+`Arc`, original source selection and block placement. The word keeps the
+existing external encoding, naming a source slot and its original offset.
+Children compose canonical words within that admitted block without allocation.
+The original forest and dense segment directories supply source order, not a
+second object registry. Structural sealing rejects unreachable objects and
+retains the complete original root table. This producer must feed all of each
+backing's original root locations to existing map-schedule preparation before
+that backing is cached; opaque-map capture and nested-map preparation then
+close over joined Store sources using existing owner deduplication. A
+selected-value semantic census is not that proof. This purpose-bound complete
+source preparation is required before area publication, without adding
+process roots or another discovery engine. Actual source-count capacity and density are evidence
+gates, rather than a one-slot claim.
+
+A Fragment-backed map keeps its physical locus when its semantic reader uses
+a joined Store. A Store-only root retains its exact Store identity without a
+fabricated Fragment locus. Module lineage proves the inverse from each HAMT
+state, including nested states, to its original Fragment map start; both
+Store and physical projections use that one coordinate. Generic Store equality
+does not establish physical-map identity. Operand, child, map-value, builder,
+carrier and release consumers must preserve those selections together.
+
+Collection retains and ages a source-slot block together without entering
+area payloads. This keeps future cross-source child slots valid. Minor uses
+only young cohort metadata; reached old words retain bounded shallow
+validation. Fragment admission reads the existing packed start index and
+sealed extent; the current full resolver reads boxed headers and cannot
+serve this old-seat check. No new start index or validity certificate is
+selected. Full and Hibernate compact blocks and rewrite roots through the
+same complete inventory. Heap accounting counts no semantic words for
+literals, while their physical records and original backing retain actual
+allocation attribution. `erts_debug:same/2` follows from canonical words.
+Ordinary external words have no generation bits: complete roots and
+retirement prevent legal stale words; generation-bearing binary-window and
+overlay leases reject stale generations. Historical inert word bits are not
+guaranteed rejection after slot reuse.
+
+The complete module and persistent-value producer, carrier and release cut
+deletes B5's weak literal-origin vector before preserving Minor. Persistent
+writes keep the original multi-role copy purpose and binding provenance;
+lookups return that binding's area root, equal puts preserve it, and replacement
+and erase use the existing single publication/release authority. The current
+eligibility whitelist is not proof that every remaining copied family is
+ordinary charged storage. That whole cut, source-qualified aliases across all
+map forms, and block admission/retirement still require implementation and
+property, fault, allocator, density and pinned-OTP evidence. The subsequent safe
+owner's young cold index remains separate; historical B5 measurements qualify
+neither change.
 
 This is a narrowed attachment: immutable, VM-owned and released only by purge.
 Slice 5c stays closed for mailbox and public values.
@@ -359,12 +416,13 @@ created only after checking the area's release epoch at the carrier's commit
 point; after release starts, the commit copies.
 
 Releasing an area copies first. Purge sets the release epoch and sends a
-copy-literals task to every process. A holder runs a major collection, copies
-every reachable literal object of the area into its heap with one forwarding
-table, and drops its slot; staged carriers copy into their own Fragment; a
-fenced holder defers. The area frees when its last `Arc` drops, so a missed
-holder costs memory and never reads freed storage. Persistent-term values use
-the same kind and release.
+copy-literals task to every process. A holder runs a major collection,
+copies every reachable literal object of the area into its heap with one
+source-qualified forwarding table, and drops its complete source-slot
+cohort; staged carriers copy into their own Fragment; a fenced holder
+defers. The area frees when its last `Arc` drops, so a missed holder costs
+memory and never reads freed storage. Persistent-term values use the same
+kind and release.
 
 ### Evidence gates
 
