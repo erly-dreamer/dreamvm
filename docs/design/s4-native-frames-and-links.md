@@ -38,8 +38,16 @@ Exact counter laws (all on real `.beam` fixtures, test-observability builds):
 Same-loan quiet budget refills reuse the preceding machine exit's parent
 coordinate verification. Their entry keeps constant-time extent checks;
 first entry and physical resume still verify the bank. Every machine exit,
-freeze, materialization and observer retains its existing validation. L5
-therefore remains open for the other O(depth) `verify_parent_records` calls,
+freeze, materialization and observer retains its existing validation.
+
+An empty sealed parent directory selects zero runtime parent capacity: its
+complete emitted local call-return inventory proves that the activation
+cannot push a parent row. Other packets retain the configured bounded
+capacity. The static packet maximum and fingerprint are unchanged. Current
+X/Y storage, external caller attachments and their control owners remain;
+only the unused parent vector allocation and initialization disappear.
+
+L5 therefore remains open for the other O(depth) `verify_parent_records` calls,
 including checks after projected host operations. `ScalarCalls` still searches
 its site list and derives external entry cost for projected calls. The mixed
 external-caller cut removes publication and re-collection at the real

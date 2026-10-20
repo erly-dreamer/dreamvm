@@ -1110,9 +1110,15 @@ impl Scratch {
         let packet = binding.binding.artifact.as_ref()?.integer_packet()?;
         // This initial admission is a bounded capacity, not a claimed peak or
         // a semantic recursion limit. A full bank deopts before its next push.
-        let capacity = usize::try_from(packet.maximum_parent_records())
-            .ok()?
-            .min(256);
+        // The sealed directory covers every emitted non-tail local push.
+        // External caller attachments do not add rows to this activation.
+        let capacity = if packet.parent_directory().is_empty() {
+            0
+        } else {
+            usize::try_from(packet.maximum_parent_records())
+                .ok()?
+                .min(256)
+        };
         #[cfg(test)]
         let capacity = capacity.min(observation::capacity(
             binding
@@ -1368,6 +1374,8 @@ fn execute(
                     original_metadata[2] != 0,
                     status,
                 );
+                #[cfg(test)]
+                deep_external_observation::record_parent_bank(request, capacity as usize);
                 let (x, _, parents, metadata) = inputs.banks_mut();
                 let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
                 if reductions > entry_reductions || metadata[1] != observed_epoch {

@@ -6449,6 +6449,14 @@ mod tests {
                 depth + 1,
                 "every recursive entry is actual native: {counts:?}"
             );
+            assert!(
+                counts.zero_parent_bank_entries > 0,
+                "actual empty parent banks: {counts:?}"
+            );
+            assert_eq!(
+                counts.maximum_parent_capacity, 0,
+                "all A/B entries have no local pushes: {counts:?}"
+            );
             assert_eq!(
                 counts.resumed, depth,
                 "one generated continuation resume per external return: {counts:?}"
@@ -6845,6 +6853,8 @@ mod tests {
         observation: Option<erly_etf::Term>,
         reductions: u64,
         retained_calls: usize,
+        zero_parent_bank_entries: usize,
+        maximum_parent_capacity: usize,
         ready_transfers: usize,
         ready_refusals: usize,
         candidate_epoch_changes: usize,
@@ -7140,6 +7150,8 @@ mod tests {
             observation: None,
             reductions: 0,
             retained_calls: 0,
+            zero_parent_bank_entries: 0,
+            maximum_parent_capacity: 0,
             ready_transfers: 0,
             ready_refusals: 0,
             candidate_epoch_changes: 0,
@@ -7557,6 +7569,8 @@ mod tests {
                 result.reductions =
                     scheduler.vm_registries().runtime_metrics.reductions_total() - before;
                 result.retained_calls = counts.retained_calls;
+                result.zero_parent_bank_entries = counts.zero_parent_bank_entries;
+                result.maximum_parent_capacity = counts.maximum_parent_capacity;
                 result.ready_transfers = counts.ready_transfers;
                 result.ready_refusals = counts.ready_refusals;
                 result.candidate_epoch_changes = counts.candidate_epoch_changes;
@@ -7655,6 +7669,16 @@ mod tests {
             let control = real_scheduler_retained_external(false, head, action);
             assert_eq!(native.outcome, control.outcome, "{head}");
             assert_eq!(native.observation, control.observation, "{head}");
+            assert!(
+                native.zero_parent_bank_entries > 0,
+                "actual acyclic bank: {native:?}"
+            );
+            if head == "hold_native" && action == RetainedCallerAction::Return {
+                assert_eq!(
+                    native.maximum_parent_capacity, 256,
+                    "mixed empty caller and recursive callee banks: {native:?}"
+                );
+            }
             if action != RetainedCallerAction::Cancel {
                 native.assert_same_semantic_reductions(&control);
             }
@@ -8149,6 +8173,10 @@ mod tests {
             RetainedCallerAction::Return,
         );
         assert!(native.parent_capacity_refusals > 0, "{native:?}");
+        assert_eq!(
+            native.maximum_parent_capacity, 1,
+            "configured recursive bank bound remains: {native:?}"
+        );
         assert_eq!(native.outcome, control.outcome);
         native.assert_same_semantic_reductions(&control);
     }

@@ -2237,7 +2237,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn test_frozen_native_integer_parent_word(&self) -> Option<ProcessWord> {
         let (bank, parents) = self.native_local_call.frozen_bank()?;
-        (parents != 0).then_some(bank.parents[0].y0)
+        (parents != 0).then(|| bank.parents[0].y0)
     }
 
     /// Inspect the physical current Y0 and sealed frame extent for a real

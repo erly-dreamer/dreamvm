@@ -4,6 +4,8 @@ use super::*;
 #[derive(Debug, Default)]
 pub(in crate::native_code_service) struct Counts {
     pub fresh: usize,
+    pub zero_parent_bank_entries: usize,
+    pub maximum_parent_capacity: usize,
     pub integer_nominations: usize,
     pub ready_transfers: usize,
     pub ready_refusals: usize,
@@ -74,6 +76,16 @@ pub(super) fn record_integer_nomination(callable: &dreamvm_code_server::Callable
             watch.counts.integer_nominations += 1;
         }
     });
+}
+
+pub(super) fn record_parent_bank(request: &NativeLocalCallEntryRequest, capacity: usize) {
+    if watches(request) {
+        WATCH.with_borrow_mut(|watch| {
+            let counts = &mut watch.as_mut().unwrap().counts;
+            counts.zero_parent_bank_entries += usize::from(capacity == 0);
+            counts.maximum_parent_capacity = counts.maximum_parent_capacity.max(capacity);
+        });
+    }
 }
 
 pub(super) fn record_ready_transfer(request: &NativeLocalCallEntryRequest) {
