@@ -41,6 +41,35 @@ external calls about 700 to under 173 (historical 173), identity append about
 500 (1,087), parser about 744M to about 485M per pass (239.8M; S5 removes most
 of the rest). Section 10 derives them.
 
+## Current-ABI first cut
+
+The first S4 consumer cut keeps the existing execution-word integer artifact
+and its scalar Scratch banks. A Direct cold call, return and retained resume
+enter through the dispatcher's original slot, current BIF context and
+`NativeLocalCallLoan`. The same mutable loan remains live across a quiet
+budget refill; its immutable reader ends before polling and raw input pointers
+are reconstructed before each machine entry. No term view, machine pointer or
+unpublished Scratch bank escapes that lexical loan. A refused quiet poll
+publishes the exact latest bank through the existing frame publisher before
+ordinary scheduling or collection. Every other actual boundary still
+publishes. This cut does not introduce `NativeStack`, link cells, helper calls
+or ABI 4.0, and it does not claim their counter laws.
+
+The first doorbell is one `AtomicBool` per home. External producers ring with
+Release only after publishing their payload; the ordinary slot head takes it
+with Acquire before the existing ordered drains. Bounded queue suffixes rearm
+the same bell. The private quiet poll loads it with Acquire, then reads actual
+local Store, timer, port, profile, fiber, finalizer, code, halt and lifecycle
+owners. It does not drain, collect, retire or reenter while Scratch is private.
+The installed VM clock supplies the timer time and next correction check;
+virtual-clock controls ring every home. An active tracing, profiling,
+monitoring or msacc observer forces a real boundary. Physical Dispatcher
+entries and logical reduction turns are separate: a quiet refill folds the
+current reductions, resets the original virtual adjustment and budget,
+records a context switch, and advances the logical slot clock without a new
+lease. The existing non-Direct native return consumer remains for its actual
+separate modes; Direct cannot enter that out-of-slot request path.
+
 ## 1. What the native boundary costs today
 
 ### 1.1 Publication and re-collection (F1, M7)
