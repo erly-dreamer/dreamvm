@@ -3425,6 +3425,23 @@ pub(super) enum PreparedOwnedTermImportRole {
 }
 
 /// One exact shared backing and all selected roots imported from it.
+/// The one source grouping law for both caller roles and discovered map fields.
+/// Equal bytes never qualify; the immutable backing and persistent publication
+/// binding must both be the original owners.
+fn same_shared_import_binding(
+    left: &SharedImmutableFragment,
+    left_persistent: Option<&Arc<PersistentTermValueSource>>,
+    right: &SharedImmutableFragment,
+    right_persistent: Option<&Arc<PersistentTermValueSource>>,
+) -> bool {
+    Arc::ptr_eq(&left.backing, &right.backing)
+        && match (left_persistent, right_persistent) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+}
+
 pub(super) struct PreparedSharedOwnedTermImport {
     fragment: SharedImmutableFragment,
     roots: Box<[ResolvedFragmentRoot]>,
@@ -4075,12 +4092,12 @@ impl OwnedTerm {
                         .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?;
                     let fragment = root.fragment.clone();
                     let source = shared.iter().position(|candidate| {
-                        Arc::ptr_eq(&candidate.fragment.backing, &fragment.backing)
-                            && match (&candidate.persistent_value_source, persistent_value_source) {
-                                (None, None) => true,
-                                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                                _ => false,
-                            }
+                        same_shared_import_binding(
+                            &candidate.fragment,
+                            candidate.persistent_value_source.as_ref(),
+                            &fragment,
+                            persistent_value_source,
+                        )
                     });
                     let source = match source {
                         Some(source) => {

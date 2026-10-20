@@ -823,6 +823,103 @@ impl FragmentMessageExtent {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PlannedFragmentOrigin {
+    source: usize,
+    root: ResolvedFragmentRoot,
+}
+
+#[derive(Clone, Copy)]
+enum DiscoveredFragmentOrigin {
+    Resident(LiteralResidentCoordinate),
+    Planned(PlannedFragmentOrigin),
+}
+
+/// Layout owns only unpublished planning metadata. Pending immutable-origin
+/// links receive no fabricated destination coordinate and allocate no object.
+struct UnsealedFragmentCopyLayout {
+    objects: PlanVec<PlannedFragmentObject>,
+    by_locus: PlanMap<FragmentLocus, usize>,
+    roots: PlanVec<ResolvedFragmentRoot>,
+    exported: PlanVec<usize>,
+    pending_origins: PlanVec<(ResolvedFragmentRoot, PlannedFragmentOrigin)>,
+    direct_words: usize,
+    imported_allocation_words: usize,
+    direct_starts: PlanBox<DirectStartShape>,
+    descriptor_inputs: PlanBox<Option<PreparedFragmentDescriptor>>,
+    binary_inputs: PlanVec<Option<PreparedFragmentBinary>>,
+    #[cfg(test)]
+    planning_report: FragmentCopyPlanningReport,
+}
+
+impl UnsealedFragmentCopyLayout {
+    fn seal(
+        mut self,
+        resolved: &[LiteralResidentCoordinate],
+    ) -> Result<FragmentCopyPlan, FragmentHeapCopyRejection> {
+        if resolved.len() != self.pending_origins.len() {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        for ((root, _), coordinate) in self
+            .pending_origins
+            .into_iter()
+            .zip(resolved.iter().copied())
+        {
+            let placement = match coordinate {
+                LiteralResidentCoordinate::Direct { index, kind, .. } => {
+                    FragmentCopyPlacement::Direct { index, kind }
+                }
+                LiteralResidentCoordinate::Cold { slot, .. } => FragmentCopyPlacement::Cold {
+                    zero_based_slot: (slot - 1) as usize,
+                },
+            };
+            let index = self.objects.len();
+            if self
+                .by_locus
+                .insert(FragmentLocus::from(root), index)
+                .is_some()
+            {
+                return Err(FragmentHeapCopyRejection::DuplicateObject);
+            }
+            self.objects.push(PlannedFragmentObject {
+                root,
+                placement,
+                reused: Some(coordinate),
+                binary_lease_slot: None,
+                initializes_binary_lease: false,
+                allocation_binary_carrier: None,
+            });
+            self.binary_inputs.push(None);
+        }
+        let root_count = self.roots.len();
+        for root in self.roots {
+            self.exported.push(
+                *self
+                    .by_locus
+                    .get(&FragmentLocus::from(root))
+                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
+            );
+        }
+        let object_count = self.objects.len();
+        Ok(FragmentCopyPlan {
+            objects: finish_exact_plan_box(self.objects, object_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            by_locus: self.by_locus,
+            exported: finish_exact_plan_box(self.exported, root_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            message_occurrences: None,
+            direct_words: self.direct_words,
+            imported_allocation_words: self.imported_allocation_words,
+            direct_starts: self.direct_starts,
+            descriptor_inputs: self.descriptor_inputs,
+            binary_inputs: finish_exact_plan_box(self.binary_inputs, object_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            #[cfg(test)]
+            planning_report: self.planning_report,
+        })
+    }
+}
+
 /// Unpublished graph discovery retained until one destination layout is sealed.
 /// Original export roots remain separate from graph work and visited loci.
 struct FragmentCopyDiscovery {
@@ -831,7 +928,7 @@ struct FragmentCopyDiscovery {
     discovered: PlanVec<ResolvedFragmentRoot>,
     states: PlanMap<FragmentLocus, VisitState>,
     stack: PlanVec<VisitFrame>,
-    reused_by_locus: PlanMap<FragmentLocus, LiteralResidentCoordinate>,
+    reused_by_locus: PlanMap<FragmentLocus, DiscoveredFragmentOrigin>,
     binary_by_locus: PlanMap<FragmentLocus, UnplacedFragmentBinary>,
     binary_lease_by_carrier: PlanMap<FragmentLocus, ResidentBinaryLeaseDescriptor>,
     resource_by_locus: PlanMap<FragmentLocus, ContainedResourceDescriptor>,
@@ -1040,6 +1137,38 @@ impl FragmentCopyPlan {
         else {
             return Ok(None);
         };
+        let layout = Self::layout_discovery(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            map_mode,
+            reuse,
+            charge,
+            discovery,
+        )?;
+        Ok(Some(layout.seal(&[])?))
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        clippy::too_many_arguments,
+        reason = "layout consumes the existing discovery and original qualified source inputs"
+    )]
+    fn layout_discovery(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        map_mode: FragmentCopyMapMode,
+        reuse: Option<(
+            &LiveB5Source<'_>,
+            &crate::vm_identity::VmIdentityDomain,
+            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        )>,
+        mut charge: Option<&mut dyn FnMut(usize)>,
+        discovery: FragmentCopyDiscovery,
+    ) -> Result<UnsealedFragmentCopyLayout, FragmentHeapCopyRejection> {
         let FragmentCopyDiscovery {
             allocator,
             roots,
@@ -1057,7 +1186,6 @@ impl FragmentCopyPlan {
             #[cfg(test)]
             module_literal_hamt_report,
         } = discovery;
-        let root_count = roots.len();
         let module_literal_lineage = match map_mode {
             FragmentCopyMapMode::Canonical => None,
             FragmentCopyMapMode::ModuleLiteral | FragmentCopyMapMode::DirectOnly => {
@@ -1123,12 +1251,23 @@ impl FragmentCopyPlan {
         binary_slot_by_carrier
             .try_reserve(binary_lease_by_carrier.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut pending_origins = PlanVec::new_in(allocator.clone());
         for root in discovered {
             let mut binary_input = None;
             let mut binary_lease_slot = None;
             let mut initializes_binary_lease = false;
             let mut allocation_binary_carrier = None;
-            let reused = reused_by_locus.get(&FragmentLocus::from(root)).copied();
+            let reused = match reused_by_locus.get(&FragmentLocus::from(root)).copied() {
+                Some(DiscoveredFragmentOrigin::Resident(coordinate)) => Some(coordinate),
+                Some(DiscoveredFragmentOrigin::Planned(origin)) => {
+                    pending_origins
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    pending_origins.push((root, origin));
+                    continue;
+                }
+                None => None,
+            };
             if let Some(coordinate) = reused {
                 let placement = match coordinate {
                     LiteralResidentCoordinate::Direct { index, kind, .. } => {
@@ -1734,13 +1873,6 @@ impl FragmentCopyPlan {
         }
         #[cfg(test)]
         let roots_capacity = roots.capacity();
-        for root in roots {
-            exported.push(
-                *by_locus
-                    .get(&FragmentLocus::from(root))
-                    .ok_or(FragmentHeapCopyRejection::InvalidRoot)?,
-            );
-        }
         #[cfg(test)]
         let planning_report = {
             let mut owned_payload_bytes = 0_u64;
@@ -2116,24 +2248,22 @@ impl FragmentCopyPlan {
                 rss_bytes: None,
             }
         };
-        Ok(Some(Self {
-            objects: finish_exact_plan_box(objects, object_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+        Ok(UnsealedFragmentCopyLayout {
+            objects,
             by_locus,
-            exported: finish_exact_plan_box(exported, root_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-            message_occurrences: None,
+            roots,
+            exported,
+            pending_origins,
             direct_words,
             imported_allocation_words,
             direct_starts: finish_exact_plan_box(direct_starts, direct_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             descriptor_inputs: finish_exact_plan_box(descriptor_inputs, descriptor_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-            binary_inputs: finish_exact_plan_box(binary_inputs, object_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            binary_inputs,
             #[cfg(test)]
             planning_report,
-        }))
+        })
     }
 
     #[allow(
@@ -2642,7 +2772,10 @@ impl FragmentCopyPlan {
                         reused_by_locus
                             .try_reserve(1)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        reused_by_locus.insert(FragmentLocus::from(*root), *coordinate);
+                        reused_by_locus.insert(
+                            FragmentLocus::from(*root),
+                            DiscoveredFragmentOrigin::Resident(*coordinate),
+                        );
                     }
                     continue;
                 }
@@ -2693,7 +2826,10 @@ impl FragmentCopyPlan {
                     reused_by_locus
                         .try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                    reused_by_locus.insert(FragmentLocus::from(*root), coordinate);
+                    reused_by_locus.insert(
+                        FragmentLocus::from(*root),
+                        DiscoveredFragmentOrigin::Resident(coordinate),
+                    );
                 }
             }
         }
