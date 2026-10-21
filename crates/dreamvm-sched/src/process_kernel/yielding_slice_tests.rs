@@ -254,72 +254,57 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 .vm_registries
                 .runtime_metrics
                 .reductions_total();
-            let mut yielded_member = 0;
+            let mut first_member_wait = None;
+            let mut first_member_private_work = false;
+            let mut first_member_completed = false;
             let deadline = Instant::now() + Duration::from_secs(60);
             let result = loop {
                 assert!(Instant::now() < deadline, "ETS member receipt deadline");
-                let before_step = scheduler
-                    .env
-                    .vm_registries
-                    .runtime_metrics
-                    .reductions_total();
                 let step = scheduler.run_one();
-                let after_step = scheduler
-                    .env
-                    .vm_registries
-                    .runtime_metrics
-                    .reductions_total();
-                if after_step != before_step {
-                    let source = match &step {
-                        crate::RunResult::Waiting(pid) if pid == &caller => "caller waiting",
-                        crate::RunResult::Yielded(pid) if pid == &caller => "caller yielded",
-                        crate::RunResult::Waiting(pid) if pid == &owner => "owner waiting",
-                        crate::RunResult::Yielded(pid) if pid == &owner => "owner yielded",
-                        _ => "other scheduler event",
+                let member_state = scheduler.kernel.with_beam_task(&caller, |task| {
+                    use dreamvm_ir::Instruction;
+                    let owner = task.interp.current_dispatch_activated_module()?;
+                    let ip = task.interp.ip;
+                    let dest = match owner.module().instructions.get(ip) {
+                        Some(Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) => dest,
+                        _ => return None,
                     };
-                    eprintln!(
-                        "runtime debit {} -> {} at {source}: {step:?}; owner={owner:?}, caller={caller:?}, caller_task={:?}",
-                        before_step, after_step,
-                        scheduler.kernel.with_beam_task(&caller, |task| (
-                            task.interp.ip,
-                            task.interp.fcalls,
-                            task.interp.current_dispatch_activated_module().map(|owner| {
-                                let module = owner.module();
-                                (
-                                    owner.atom(module.name).map(|atom| atom.atom().as_str().to_owned()),
-                                    format!("{:?}", module.instructions.get(task.interp.ip)),
-                                )
-                            }),
-                        )),
-                    );
+                    if owner
+                        .atom(dest.module)
+                        .is_some_and(|atom| atom.atom().as_str() == "ets")
+                        && owner
+                            .atom(dest.function)
+                            .is_some_and(|atom| atom.atom().as_str() == "member")
+                    {
+                        Some((ip, task.interp.fcalls))
+                    } else {
+                        None
+                    }
+                }).flatten();
+                if let Some((ip, fcalls)) = member_state {
+                    // Lexical service returns Waiting under the current run loop.
+                    // A second snapshot at the same call with fewer physical
+                    // calls and unchanged public reductions proves private work
+                    // resumed inside the first (deep-key) member invocation.
+                    if let Some((wait_ip, wait_fcalls, wait_reductions)) = first_member_wait {
+                        if ip == wait_ip && fcalls < wait_fcalls {
+                            let reductions = scheduler
+                                .test_with_resident(&caller, |process| process.reductions)
+                                .expect("member caller remains resident");
+                            assert_eq!(reductions, wait_reductions);
+                            first_member_private_work = true;
+                        }
+                    } else if matches!(&step, crate::RunResult::Waiting(pid) if pid == &caller) {
+                        let reductions = scheduler
+                            .test_with_resident(&caller, |process| process.reductions)
+                            .expect("waiting member caller remains resident");
+                        first_member_wait = Some((ip, fcalls, reductions));
+                    }
+                } else if first_member_wait.is_some() {
+                    first_member_completed = true;
                 }
                 match step {
                     crate::RunResult::Yielded(pid) if pid == caller => {
-                        let at_member = scheduler
-                            .kernel
-                            .with_beam_task(&caller, |task| {
-                                use dreamvm_ir::Instruction;
-                                let Some(owner) = task.interp.current_dispatch_activated_module()
-                                else {
-                                    return false;
-                                };
-                                let instruction = owner.module().instructions.get(task.interp.ip);
-                                let dest = match instruction {
-                                    Some(
-                                        Instruction::CallExt { dest, .. }
-                                        | Instruction::CallExtOnly { dest, .. },
-                                    ) => dest,
-                                    _ => return false,
-                                };
-                                owner
-                                    .atom(dest.module)
-                                    .is_some_and(|atom| atom.atom().as_str() == "ets")
-                                    && owner
-                                        .atom(dest.function)
-                                        .is_some_and(|atom| atom.atom().as_str() == "member")
-                            })
-                            .unwrap_or(false);
-                        yielded_member += usize::from(at_member);
                         let process_reductions = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
                             .expect("yielded process remains resident");
@@ -373,10 +358,9 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                 ],
                 "pinned OTP 29.0.5 reports {{2, 2, 1}}; DREAM returned {result:?}"
             );
-            assert!(
-                yielded_member > 0,
-                "the measured ETS member call must resume semantic work"
-            );
+            assert!(first_member_wait.is_some(), "the deep-key member must wait for lexical service");
+            assert!(first_member_private_work, "the deep-key member must resume private semantic work");
+            assert!(first_member_completed, "the deep-key member must complete before the fixture returns");
         })
         .unwrap()
         .join()
