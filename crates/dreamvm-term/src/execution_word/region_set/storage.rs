@@ -19977,7 +19977,6 @@ struct RegionSetDetachHybridCurrentIn<C: PinCustody> {
     node_ordinal: usize,
     position: usize,
     store: PersistentMapStore,
-    lineage: Weak<ResidentMapOriginLineage>,
     workspace: PreparedMapUpdateCandidateSemanticWorkspaceIn<C>,
     semantic_roots: BuildVec<ExecutionWord>,
     pending_need: Option<(PreparedMapUpdateResidentSemanticRootNeed, Option<usize>)>,
@@ -20299,7 +20298,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
-    hybrid_replacements: Option<&[RegionSetDetachHybridReplacement]>,
+    hybrid_replacements: Option<(&RegionSetDetachTraversal, &[RegionSetDetachHybridReplacement])>,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
     let mut work = BuildVec::<(ExecutionWord, RelocationWordLocation, Option<usize>)>::new_in(
         allocator.clone(),
@@ -20384,16 +20383,12 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     // initialized Hamt descriptor for this source borrow.
                     let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
                     match (&descriptor.semantic, hybrid_replacements) {
-                        (HamtSemanticAuthority::Hybrid { .. }, Some(replacements)) => {
-                            let lineage =
-                                descriptor.origins.lineage.as_ref().ok_or(
-                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                                )?;
+                        (HamtSemanticAuthority::Hybrid { .. }, Some((inventory, replacements))) => {
+                            let original_node = inventory.index.get(&coordinate).copied()
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                             let replacement = replacements
                                 .iter()
-                                .find(|replacement| {
-                                    std::ptr::eq(replacement.lineage.as_ptr(), Arc::as_ptr(lineage))
-                                })
+                                .find(|replacement| replacement.node_ordinal == original_node)
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                             (false, Some(Arc::clone(&replacement.store)))
                         }
@@ -20704,7 +20699,9 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
 }
 
 struct RegionSetDetachHybridReplacement {
-    lineage: Weak<ResidentMapOriginLineage>,
+    // This ordinal belongs to the original qualified cohort inventory. Its
+    // nodes retain order while collection refreshes their words/coordinates.
+    node_ordinal: usize,
     store: Arc<PersistentMapStore>,
 }
 

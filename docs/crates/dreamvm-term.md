@@ -1003,6 +1003,13 @@ including garbage, while skipping immutable-origin bodies. Origin metadata
 alone does not prove that a resident reference remains. Constructed map and
 native-container graft laws qualify custody, not general BEAM map ingress.
 
+Hybrid detach replacements name their original inventoried descriptor node,
+not the overlay lineage. Removing an immutable-base key can publish a distinct
+head that shares the same overlay. The qualified cohort inventory preserves
+node ordinals while collection refreshes their words and coordinates; nested
+materialization and final sealing select each head's own replacement through
+that inventory. Repeated roots of one head still name one inventoried node.
+
 ## Public surface
 
 The bounded detached visitor can optionally retain canonical node sources for

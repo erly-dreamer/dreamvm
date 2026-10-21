@@ -662,17 +662,10 @@ fn persistent_root_from_detach_word(
                 let store = match &descriptor.semantic {
                     HamtSemanticAuthority::Detached { .. } => Arc::clone(&descriptor.store),
                     HamtSemanticAuthority::Hybrid { .. } => {
-                        let lineage = descriptor
-                            .origins
-                            .lineage
-                            .as_ref()
-                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                         Arc::clone(
                             &replacements
                                 .iter()
-                                .find(|replacement| {
-                                    std::ptr::eq(replacement.lineage.as_ptr(), Arc::as_ptr(lineage))
-                                })
+                                .find(|replacement| replacement.node_ordinal == node_ordinal)
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                                 .store,
                         )
@@ -691,7 +684,7 @@ fn persistent_root_from_detach_word(
                 &source,
                 &[word],
                 RegionSetFragmentDetachFaultSelector::default(),
-                Some(replacements),
+                Some((original_traversal, replacements)),
             )?;
             traversal.copy_literals = original_traversal.copy_literals;
             let commit = seal_region_set_detach_traversal(
@@ -809,19 +802,13 @@ fn detach_hybrid_start_current(
         .map_update_hamt_descriptor(word)
         .filter(|descriptor| matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. }))
         .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    let lineage = Arc::downgrade(
-        descriptor
-            .origins
-            .lineage
-            .as_ref()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-    );
+    descriptor.origins.lineage.as_ref()
+        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     Ok(RegionSetDetachHybridCurrent {
         hybrid_ordinal,
         node_ordinal,
         position: 0,
         store: descriptor.store.persistent_term_clone_version(),
-        lineage,
         workspace: PreparedMapUpdateCandidateSemanticWorkspace::new(),
         semantic_roots: BuildVec::new_in(traversal.nodes.allocator().clone()),
         pending_need: None,
@@ -868,7 +855,7 @@ pub(super) fn advance_detach_hybrid_materializer(
                 &source,
                 roots,
                 RegionSetFragmentDetachFaultSelector::default(),
-                Some(&hybrid.replacements),
+                Some((traversal, &hybrid.replacements)),
             )?;
             replaced.copy_literals = traversal.copy_literals;
             cancellation_maps
@@ -1102,7 +1089,7 @@ pub(super) fn advance_detach_hybrid_materializer(
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
             let replacement = RegionSetDetachHybridReplacement {
-                lineage: current.lineage.clone(),
+                node_ordinal: current.node_ordinal,
                 store: Arc::new(current.store.persistent_term_clone_version()),
             };
             hybrid.replacements.push(replacement);

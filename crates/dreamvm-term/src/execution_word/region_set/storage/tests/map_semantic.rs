@@ -6399,3 +6399,89 @@ fn measure_point_binary_validation() {
         "point_binary_validation operation={operation} family={family} bytes={len} repetitions={repetitions} digest={digest}"
     );
 }
+
+#[test]
+fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay() {
+    let domain = Domain::new();
+    let base = Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        vec![(persistent_small(1), persistent_small(10)), (persistent_small(2), persistent_small(20))],
+    ).unwrap());
+    let overlay_hash = base.map_update_hash_for_test(&persistent_small(3)).unwrap();
+    let old = hybrid_hamt_descriptor_for_store_origin_hash(Arc::clone(&base), 2, 1, overlay_hash);
+    let old_descriptor = old.descriptor.as_ref().unwrap();
+    let (removed, changed, _) = base.persistent_term_remove(&persistent_small(1)).unwrap();
+    assert!(changed);
+    // This is the validated BaseRemove publication shape: a new base Store
+    // and distinct head retain exactly the original overlay and semantic plan.
+    let new = FreshHamtDescriptorInput {
+        slot_index: 3,
+        descriptor: Some(HamtDescriptor::relocated(
+            Arc::new(removed),
+            HamtSemanticAuthority::Hybrid { plan: Arc::clone(old_descriptor.semantic_plan()) },
+            Arc::clone(&old_descriptor.origins),
+            BinaryLeaseGeneration::Young,
+        )),
+    };
+    let complete_old = base.persistent_term_put(persistent_small(3), persistent_small(30)).unwrap().0;
+    let old_key = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(complete_old)));
+    let parent_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
+    let parent_hash = parent_base.map_update_hash_for_test(&old_key).unwrap();
+    let parent = hybrid_hamt_descriptor_for_store_origin_hash(parent_base, 4, 2, parent_hash);
+    let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input {
+        young: FreshDirectInput::empty(), old: FreshDirectInput::empty(),
+        resident_descriptors: vec![
+            Some(ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new([
+                ExecutionWord::small(3).unwrap(), ExecutionWord::small(30).unwrap(),
+            ]))),
+            Some(ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new([
+                external_word(3), external_word(4),
+            ]))),
+        ].into_boxed_slice(),
+        hamt_descriptors: vec![old, new, parent].into_boxed_slice(),
+        descriptor_capacity: 5,
+    }).unwrap();
+    let old = owner.map_update_hamt_descriptor(external_word(3)).unwrap();
+    let new = owner.map_update_hamt_descriptor(external_word(4)).unwrap();
+    assert!(Arc::ptr_eq(&old.origins, &new.origins));
+    assert!(!Arc::ptr_eq(&old.store, &new.store));
+    assert_eq!(owner.with_owner_term_ref(external_word(3), |term| term.exact_hash()).unwrap().unwrap(), parent_hash);
+    let assert_pairs = |receiver: &RegionSetOwner, root, expected: &[(i64, i64)]| {
+        let ResidentDescriptorView::FlatMap(map) = receiver.project_descriptor(root_descriptor_reference(receiver, root)).unwrap() else {
+            panic!("these copied logical maps select their canonical small family");
+        };
+        let actual: Vec<_> = map.children.slots.chunks_exact(2).map(|pair| {
+            let (DecodedExecutionWord::Small(key), DecodedExecutionWord::Small(value)) =
+                (pair[0].decode().unwrap(), pair[1].decode().unwrap()) else {
+                    panic!("the version fixture has exact small keys and values");
+                };
+            (key, value)
+        }).collect();
+        assert_eq!(actual.as_slice(), expected);
+    };
+    for bounded in [false, true] {
+        let roots = vec![external_word(5), external_word(3), external_word(4), external_word(3)];
+        let detached = if bounded {
+            let mut session = owner.start_fragment_root_batch_detach(&domain.lease, roots).unwrap();
+            finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+            owner.finish_fragment_root_batch_detach(&domain.lease, session).unwrap()
+        } else {
+            owner.detach_fragment_root_batch(&domain.lease, &roots).unwrap()
+        };
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = receiver.install_fragment_root_batch(&domain.lease, Box::new([]), detached.fragment, 4,
+            RegionSetFragmentInstallVHeapBase::default()).unwrap();
+        let roots = installed.exported_roots;
+        assert_eq!(roots[1], roots[3], "one original head repeated remains one copied object");
+        assert_ne!(roots[1], roots[2]);
+        assert_pairs(&receiver, roots[1], &[(1, 10), (2, 20), (3, 30)]);
+        assert_pairs(&receiver, roots[2], &[(2, 20), (3, 30)]);
+        let ResidentDescriptorView::FlatMap(parent) = receiver.project_descriptor(root_descriptor_reference(&receiver, roots[0])).unwrap() else {
+            panic!("the parent has one nested-map pair");
+        };
+        assert_pairs(&receiver, parent.children.slots[0], &[(1, 10), (2, 20), (3, 30)]);
+        assert_pairs(&receiver, parent.children.slots[1], &[(2, 20), (3, 30)]);
+        receiver.close();
+    }
+    owner.close();
+}
