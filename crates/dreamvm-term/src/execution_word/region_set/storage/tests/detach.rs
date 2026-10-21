@@ -2330,17 +2330,27 @@ fn literal_seal_fixture(
         .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(ordinal as u8)]))
         .collect();
     let inputs: Vec<_> = inputs.iter().map(ModuleLiteralInput::etf).collect();
-    let cohort = domain.lease.activate_module_literal_image(
-        &inputs, module_literal_activation_identity(),
-        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-    ).unwrap();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let ordinals: Vec<_> = (0..origin_count).collect();
-    let literals = owner.install_prepared_same_vm_module_literal_batch(
-        &domain.lease, Box::new([]),
-        prepare_module_literal_batch(&cohort, &ordinals, &domain.lease),
-        RegionSetFragmentInstallVHeapBase::default(),
-    ).unwrap().exported_roots;
+    let literals = if origin_count == 0 {
+        Box::<[ExecutionWord]>::default()
+    } else {
+        owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&cohort, &ordinals, &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots
+    };
     let plan = PreparedTermBuildPlan::build(origin_count, |builder, roots| {
         let mut root = match selected {
             Some(ordinal) => builder.existing(roots.get(ordinal).unwrap())?,
@@ -2350,15 +2360,26 @@ fn literal_seal_fixture(
             root = builder.tuple(&[root, root])?;
         }
         builder.select_result(root)
-    }).unwrap().prepare_same_vm_process_term_build(
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
         TermBuildRootMap::from_complete_inventory_ordinals(
-            origin_count, (0..origin_count).collect::<Vec<_>>().into_boxed_slice(),
-        ).unwrap(),
-    ).unwrap();
-    let root = owner.install_prepared_term_build(
-        &domain.lease, literals, RegionSetFragmentInstallVHeapBase::default(), plan,
-    ).unwrap().exported_root;
+            origin_count,
+            (0..origin_count).collect::<Vec<_>>().into_boxed_slice(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            literals,
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
     (owner, root)
 }
 
@@ -2370,33 +2391,56 @@ fn literal_seal_index_preserves_first_match_and_scratch_refusal() {
     let before = owner_projection_state(&owner);
     let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
     let traversal = trace_region_set_detach_cohort(
-        &source, &[root], RegionSetFragmentDetachFaultSelector::default(),
-    ).unwrap();
+        &source,
+        &[root],
+        RegionSetFragmentDetachFaultSelector::default(),
+    )
+    .unwrap();
     let foreign = Domain::new();
     let (foreign_owner, _) = literal_seal_fixture(&foreign, 1, 0, Some(0));
     let mut origins = source.literal_origins.to_vec();
     let mut first = origins[1].clone();
-    first.origin = foreign_owner.live_header().unwrap().literal_origins[0].origin.clone();
+    first.origin = foreign_owner.live_header().unwrap().literal_origins[0]
+        .origin
+        .clone();
     origins.insert(1, first);
     source.literal_origins = &origins;
     let selected = select_detach_literal_origins(
-        &source, &traversal.nodes, &traversal.index, false,
+        &source,
+        &traversal.nodes,
+        &traversal.index,
+        false,
         RegionSetFragmentDetachFaultSelector::default(),
-    ).unwrap();
+    )
+    .unwrap();
     for (node, selected) in traversal.nodes.iter().zip(selected.iter()) {
-        assert_eq!(*selected, origins.iter().position(|entry| entry.word == node.word));
+        assert_eq!(
+            *selected,
+            origins.iter().position(|entry| entry.word == node.word)
+        );
         if let Some(ordinal) = selected {
             assert_eq!(*ordinal, 1);
-            assert!(!origins[*ordinal].origin.belongs_to_vm(&domain.lease.vm_identity_domain()));
+            assert!(
+                !origins[*ordinal]
+                    .origin
+                    .belongs_to_vm(&domain.lease.vm_identity_domain())
+            );
         }
     }
     assert_eq!(selected.iter().flatten().count(), 1);
     drop(source);
-    assert!(matches!(seal_region_set_detach_traversal(
-        &owner, &domain.lease, &[root], traversal,
-        RegionSetFragmentDetachFaultSelector::selected(
-            RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation),
-    ), Err(RegionSetFragmentDetachRejection::AllocationFailure)));
+    assert!(matches!(
+        seal_region_set_detach_traversal(
+            &owner,
+            &domain.lease,
+            &[root],
+            traversal,
+            RegionSetFragmentDetachFaultSelector::selected(
+                RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation
+            ),
+        ),
+        Err(RegionSetFragmentDetachRejection::AllocationFailure)
+    ));
     assert_eq!(owner_projection_state(&owner), before);
 }
 
@@ -2411,31 +2455,78 @@ fn literal_seal_fixed_work_consumer() {
                     let before = owner_projection_state(&owner);
                     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
                     let mut traversal = trace_region_set_detach_cohort(
-                        &source, &[root], RegionSetFragmentDetachFaultSelector::default(),
-                    ).unwrap();
+                        &source,
+                        &[root],
+                        RegionSetFragmentDetachFaultSelector::default(),
+                    )
+                    .unwrap();
                     traversal.copy_literals = copy_literals;
-                    let expected_origins = traversal.nodes.iter().filter(|node| {
-                        !copy_literals && source.literal_origins.iter().any(|origin| origin.word == node.word)
-                    }).count();
+                    let expected_origins = traversal
+                        .nodes
+                        .iter()
+                        .filter(|node| {
+                            !copy_literals
+                                && source
+                                    .literal_origins
+                                    .iter()
+                                    .any(|origin| origin.word == node.word)
+                        })
+                        .count();
                     #[cfg(feature = "literal-origin-seal-index")]
                     {
                         let selected = select_detach_literal_origins(
-                            &source, &traversal.nodes, &traversal.index, copy_literals,
+                            &source,
+                            &traversal.nodes,
+                            &traversal.index,
+                            copy_literals,
                             RegionSetFragmentDetachFaultSelector::default(),
-                        ).unwrap();
+                        )
+                        .unwrap();
                         for (ordinal, node) in traversal.nodes.iter().enumerate() {
-                            assert_eq!(selected.get(ordinal).copied().flatten(),
-                                (!copy_literals).then(|| source.literal_origins.iter().position(|origin| origin.word == node.word)).flatten());
+                            assert_eq!(
+                                selected.get(ordinal).copied().flatten(),
+                                (!copy_literals)
+                                    .then(|| source
+                                        .literal_origins
+                                        .iter()
+                                        .position(|origin| origin.word == node.word))
+                                    .flatten()
+                            );
                         }
                     }
                     drop(source);
                     let detached = seal_region_set_detach_traversal(
-                        &owner, &domain.lease, &[root], traversal,
+                        &owner,
+                        &domain.lease,
+                        &[root],
+                        traversal,
                         RegionSetFragmentDetachFaultSelector::default(),
-                    ).unwrap();
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        detached
+                            .report
+                            .literal_origin_metadata_requested_allocations,
+                        usize::from(expected_origins != 0)
+                    );
+                    assert_eq!(
+                        detached.report.literal_origin_metadata_requested_bytes,
+                        expected_origins * size_of::<DetachedModuleLiteralOrigin>()
+                    );
                     assert_eq!(owner_projection_state(&owner), before);
-                    assert_eq!(detached.fragment.into_owned_roots().unwrap().into_terms().count(), 1);
-                    assert_eq!(expected_origins, usize::from(!copy_literals && selected.is_some()));
+                    assert_eq!(
+                        detached
+                            .fragment
+                            .into_owned_roots()
+                            .unwrap()
+                            .into_terms()
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        expected_origins,
+                        usize::from(!copy_literals && selected.is_some())
+                    );
                 }
             }
         }
