@@ -394,7 +394,9 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                     dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
                 let lowered =
                     dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
-                let module = scheduler.activate_portable_module(Arc::new(lowered)).unwrap();
+                let module = scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
                 if name == "term_printer_private_work" {
                     fixture = Some(module);
                 }
@@ -465,7 +467,10 @@ fn real_printer_sort_slices_keep_one_public_entry_receipt() {
                 }
             };
             scheduler.test_surrender_slot_per_yielded_slice(false);
-            assert!(printer_slices >= 2, "deep sort must resume inside the printer BIF");
+            assert!(
+                printer_slices >= 2,
+                "deep sort must resume inside the printer BIF"
+            );
             assert!(
                 matches!(
                     result,

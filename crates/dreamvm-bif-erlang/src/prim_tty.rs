@@ -580,7 +580,9 @@ impl TtyInitContinuation {
         }
     }
 
-    fn badarg(context: &mut YieldingResumeContext<'_>) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         match context.raise_badarg() {
             Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
             Err(error) => Self::retry(error),

@@ -16,7 +16,9 @@ fn atom(name: &str) -> Term {
 
 fn run_dream(function: &str) -> Term {
     let mut harness = Harness::new();
-    harness.load_fixture(FIXTURE).expect("load real printer fixture");
+    harness
+        .load_fixture(FIXTURE)
+        .expect("load real printer fixture");
     harness
         .run_scheduled_etf(FIXTURE, function, &[])
         .result
@@ -63,7 +65,9 @@ fn pinned_oracle() -> Term {
         result_path.display(),
     );
     let output = Command::new(otp.executable("erl").expect("pinned erl"))
-        .args(["+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-eval"])
+        .args([
+            "+S", "1:1", "+SDcpu", "1:1", "+SDio", "1", "-noshell", "-eval",
+        ])
         .arg(eval)
         .output()
         .expect("run pinned printer oracle");
@@ -93,7 +97,10 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
         tail: reference_tail,
     } = &reference_parts[0]
     else {
-        panic!("pinned printer receipt rows returned {:?}", reference_parts[0]);
+        panic!(
+            "pinned printer receipt rows returned {:?}",
+            reference_parts[0]
+        );
     };
     assert_eq!(**reference_tail, Term::Nil);
     assert_eq!(receipt_rows(&result), *reference_rows);
@@ -125,9 +132,16 @@ fn real_printer_receipts_match_pinned_otp_without_gc() {
         assert_eq!(receipt[1], atom("true"), "{label} collection count");
         summaries.push(&receipt[2]);
     }
-    assert_eq!(*summaries[0], Term::Tuple(vec![atom("ok"), Term::SmallInteger(1)]));
-    assert!(matches!(summaries[1], Term::Tuple(parts) if parts.len() == 3 && parts[0] == atom("list") && parts[1] == Term::Integer(760)));
-    assert!(matches!(summaries[2], Term::Tuple(parts) if parts.len() == 3 && parts[0] == atom("list") && parts[1] == Term::Integer(1_694)));
+    assert_eq!(
+        *summaries[0],
+        Term::Tuple(vec![atom("ok"), Term::SmallInteger(1)])
+    );
+    assert!(
+        matches!(summaries[1], Term::Tuple(parts) if parts.len() == 3 && parts[0] == atom("list") && parts[1] == Term::Integer(760))
+    );
+    assert!(
+        matches!(summaries[2], Term::Tuple(parts) if parts.len() == 3 && parts[0] == atom("list") && parts[1] == Term::Integer(1_694))
+    );
     assert_eq!(*summaries[3], atom("badarg"));
     for summary in &summaries[4..] {
         assert_eq!(**summary, Term::Tuple(vec![atom("ok"), atom("true")]));
