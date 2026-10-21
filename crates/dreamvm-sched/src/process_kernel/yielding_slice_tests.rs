@@ -156,3 +156,93 @@ fn a_yielded_slice_continues_in_the_slot_and_spends_budget_every_second_slice() 
         .join()
         .unwrap();
 }
+
+#[test]
+fn real_ets_member_semantic_slices_preserve_public_reductions() {
+    use erly_etf::Term;
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut fixture = None;
+            for name in ["otp/erlang", "otp/ets", "ets_basic_test"] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                let module = scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
+                if name == "ets_basic_test" {
+                    fixture = Some(module);
+                }
+            }
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    scheduler
+                        .atom_table()
+                        .intern("member_private_work")
+                        .unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let module = fixture.unwrap();
+            let caller = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+            let runtime_before = scheduler
+                .env
+                .vm_registries
+                .runtime_metrics
+                .reductions_total();
+            let mut yielded = 0;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let result = loop {
+                assert!(Instant::now() < deadline, "ETS member receipt deadline");
+                match scheduler.run_one() {
+                    crate::RunResult::Yielded(pid) if pid == caller => {
+                        yielded += 1;
+                        let process_reductions = scheduler
+                            .test_with_resident(&caller, |process| process.reductions)
+                            .expect("yielded process remains resident");
+                        let runtime_reductions = scheduler
+                            .env
+                            .vm_registries
+                            .runtime_metrics
+                            .reductions_total()
+                            - runtime_before;
+                        assert_eq!(runtime_reductions, process_reductions);
+                    }
+                    crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                        if pid == caller =>
+                    {
+                        break dreamvm_etf::owned_to_etf(value).unwrap();
+                    }
+                    crate::RunResult::Exception(pid, failure) => {
+                        panic!("fixture {pid:?}: {failure:?}")
+                    }
+                    crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                    _ => {}
+                }
+            };
+            assert!(yielded > 0, "the nested key must resume semantic work");
+            let Term::Tuple(ref receipts) = result else {
+                panic!("ETS fixture returned {result:?}");
+            };
+            assert_eq!(receipts.len(), 3);
+            assert_eq!(
+                receipts[0], receipts[1],
+                "key depth changed public member cost"
+            );
+            assert_eq!(receipts[2], Term::SmallInteger(1));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
