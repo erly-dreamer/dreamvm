@@ -4643,6 +4643,10 @@ mod tests {
         slice: usize,
         transfer: bool,
     ) -> (usize, usize, usize) {
+        assert!(matches!(
+            family,
+            "sibling" | "deep" | "shared" | "empty" | "nonmap"
+        ));
         let map_budget = CanonicalMapBuildBudget::new(2, usize::MAX, usize::MAX, 1 << 20);
         let mut digest = 0usize;
         let mut logical_work = 0usize;
@@ -4772,12 +4776,73 @@ mod tests {
                 plan.nodes.len(),
                 count
                     * match family {
-                        "nonmap" => 1,
                         "deep" | "shared" => depth + 1,
                         _ => 1,
                     }
-                    + 1
+                    + usize::from(count != 0)
             );
+            if count == 0 {
+                assert!(matches!(plan.values[plan.root], TermBuildValue::EmptyTuple));
+            } else {
+                let TermBuildValue::Node(root) = plan.values[plan.root] else {
+                    panic!("tuple root")
+                };
+                let TermBuildNode::Tuple { fields } = &plan.nodes[root] else {
+                    panic!("tuple root")
+                };
+                assert_eq!(fields.len(), count);
+                for (index, field) in fields.iter().copied().enumerate() {
+                    let TermBuildValue::Node(node) = plan.values[field] else {
+                        panic!("compound field")
+                    };
+                    let children = if family == "nonmap" {
+                        let TermBuildNode::Tuple { fields } = &plan.nodes[node] else {
+                            panic!("pair tuple")
+                        };
+                        &fields[..]
+                    } else {
+                        let TermBuildNode::FlatMap {
+                            pair_count,
+                            children,
+                        } = &plan.nodes[node]
+                        else {
+                            panic!("map field")
+                        };
+                        assert_eq!(*pair_count, usize::from(family != "empty"));
+                        &children[..]
+                    };
+                    if family == "empty" {
+                        assert!(children.is_empty());
+                        continue;
+                    }
+                    assert_eq!(children.len(), 2);
+                    assert!(matches!(plan.values[children[1]], TermBuildValue::Small(9)));
+                    let mut key = children[0];
+                    if family == "deep" || family == "shared" {
+                        for _ in 0..depth {
+                            let TermBuildValue::Node(node) = plan.values[key] else {
+                                panic!("nested key")
+                            };
+                            let TermBuildNode::Tuple { fields } = &plan.nodes[node] else {
+                                panic!("tuple key")
+                            };
+                            assert_eq!(fields.len(), if family == "shared" { 2 } else { 1 });
+                            if family == "shared" {
+                                assert_eq!(fields[0], fields[1]);
+                            }
+                            key = fields[0];
+                        }
+                    }
+                    let TermBuildValue::Small(actual) = plan.values[key] else {
+                        panic!("scalar key")
+                    };
+                    assert_eq!(actual, index as i64);
+                    digest = digest
+                        .wrapping_mul(31)
+                        .wrapping_add(actual as usize)
+                        .wrapping_add(9);
+                }
+            }
             digest = digest.wrapping_add(
                 plan.values.len().wrapping_mul(31)
                     + plan.nodes.len().wrapping_mul(17)
@@ -4808,6 +4873,10 @@ mod tests {
 
     #[test]
     fn map_census_consumer_controls() {
+        for producer in ["sync", "decoded"] {
+            map_census_consumer(producer, "sibling", 0, 0, 1, 1, true);
+        }
+
         for family in ["sibling", "deep", "empty", "nonmap"] {
             let (ordinary, work, _) = map_census_consumer("decoded", family, 3, 3, 1, 2, false);
             let (transferred, transferred_work, _) =
@@ -4853,7 +4922,7 @@ mod tests {
             dreamvm_alloc::thread_allocations() - allocations_before
         );
         eprintln!(
-            "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest} census_mark_and_touched_capacity_peak_bytes={scratch_peak} builder_bytes={} partial_bytes={} pending_bytes={}",
+            "map_census producer={producer} family={family} count={count} depth={depth} repetitions={repetitions} slice={slice} transfer={transfer} logical_work={logical_work} work_digest={digest}:{logical_work} census_mark_and_touched_capacity_peak_bytes={scratch_peak} builder_bytes={} partial_bytes={} pending_bytes={}",
             size_of::<TermBuilder<'static>>(),
             size_of::<SelectedTermBuildSessionTransfer>(),
             size_of::<SelectedTermBuildPending>(),
