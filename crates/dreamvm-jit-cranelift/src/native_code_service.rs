@@ -4750,10 +4750,25 @@ mod tests {
                 .unwrap()
             };
             scheduler.activate_portable_module(callee).unwrap();
-            let activated = scheduler.activate_portable_module(caller).unwrap();
-            let function = scheduler.atom_table().intern("run").unwrap();
+            scheduler.activate_portable_module(caller).unwrap();
+            // Starting at run/2 executes its first body portably. This real
+            // interpreted apply creates the ordinary native call boundary.
+            let wrapper = lowered_fixture_module(
+                "call_ext_append_probe",
+                scheduler.arc_environment().bifs.bif_table.as_ref(),
+            );
+            let activated = scheduler.activate_portable_module(wrapper).unwrap();
+            let function = scheduler.atom_table().intern("named_apply_mfa").unwrap();
             let entry = scheduler
-                .prepare_selected_direct_entry(function, &[Term::SmallInteger(1), acc])
+                .prepare_selected_direct_entry(
+                    function,
+                    &[
+                        Term::Atom(erly_symbols::Atom::known("jit_callext_a")),
+                        Term::Atom(erly_symbols::Atom::known("run")),
+                        Term::SmallInteger(1),
+                        acc,
+                    ],
+                )
                 .unwrap();
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, entry)
@@ -4817,6 +4832,7 @@ mod tests {
                 reductions,
                 counts.entered_child_stop,
                 expected_source,
+                counts,
             )
         };
         let big = |value: u64| {
@@ -4872,7 +4888,8 @@ mod tests {
                 assert_eq!(
                     native.2,
                     Some((3, native.3)),
-                    "actual entered child deopts at its original integer guard"
+                    "actual entered child deopts at its original integer guard for {acc:?}: {:?}",
+                    native.4
                 );
             }
         }
