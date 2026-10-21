@@ -161,7 +161,6 @@ pub(super) fn emit(
     // original epoch load and predicted post-debit budget qualify its poll.
     let remaining = builder.ins().isub(remaining, debit);
     builder.def_var(variables.reductions, remaining);
-    publish(builder, site, variables, inputs)?;
     let nil = builder.ins().iconst(I64, NIL_WORD as i64);
     let non_value = dreamvm_term::execution_word_proof();
     let non_value = builder
@@ -182,7 +181,15 @@ pub(super) fn emit(
             || index >= successor.y_words as usize
         {
             store(builder, inputs.y, index * 8, nil);
+        } else {
+            let value = builder.use_var(variables.y[index]);
+            store(builder, inputs.y, index * 8, value);
         }
+    }
+    let source = builder.ins().iconst(I64, selector_for(site.source.offset.index())?);
+    let parent_count = builder.use_var(variables.parent_count);
+    for (offset, value) in [(0, remaining), (8, inputs.observed), (16, source), (24, parent_count)] {
+        store(builder, inputs.metadata, offset, value);
     }
     let zero = builder.ins().iconst(I64, 0);
     for (offset, value) in [

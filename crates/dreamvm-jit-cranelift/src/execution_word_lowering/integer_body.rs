@@ -99,6 +99,8 @@ pub(crate) struct IntegerBodyEmittedExit {
     pub(crate) exit: IntegerBodyExit,
     pub(crate) reload_block: Option<Block>,
     pub(crate) term_stores: Vec<(StatepointValueLocation, Inst, Value)>,
+    #[cfg(feature = "integer-machine-child-jit")]
+    pub(crate) normalization_stores: Vec<(Register, Inst)>,
     pub(crate) scalar_stores: [(i32, Inst); 4],
 }
 
@@ -1466,7 +1468,7 @@ pub(crate) fn lower_integer_body(
                 let done = builder.create_block();
                 builder.ins().brif(has_parent, restore, &[], done, &[]);
                 builder.switch_to_block(done);
-                let (term_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+                let (term_stores, _normalization_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
                 emitted_exits
                     .try_reserve(1)
                     .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1476,6 +1478,8 @@ pub(crate) fn lower_integer_body(
                     exit: IntegerBodyExit::Return,
                     reload_block: None,
                     term_stores,
+                    #[cfg(feature = "integer-machine-child-jit")]
+                    normalization_stores: _normalization_stores,
                     scalar_stores,
                 });
                 let status = builder.ins().iconst(I32, IntegerBodyExit::Return as i64);
@@ -1585,7 +1589,7 @@ pub(crate) fn lower_integer_body(
     builder.ins().return_(&[status]);
     for (block, site, exit) in pending_exits {
         builder.switch_to_block(block);
-        let (term_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
+        let (term_stores, _normalization_stores, scalar_stores) = publish(&mut builder, site, &variables, inputs)?;
         emitted_exits
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -1599,6 +1603,8 @@ pub(crate) fn lower_integer_body(
                     .ok_or(RecursiveCallPublicationError::Semantic)?,
             ),
             term_stores,
+            #[cfg(feature = "integer-machine-child-jit")]
+            normalization_stores: _normalization_stores,
             scalar_stores,
         });
         let status = builder.ins().iconst(I32, exit as i64);
@@ -1945,6 +1951,11 @@ fn published_values(site: Site) -> Vec<StatepointValueLocation> {
         .collect()
 }
 
+#[cfg(feature = "integer-machine-child-jit")]
+type NormalizationStores = Vec<(Register, Inst)>;
+#[cfg(not(feature = "integer-machine-child-jit"))]
+type NormalizationStores = ();
+
 #[allow(
     clippy::type_complexity,
     reason = "return the actual term stores and fixed scalar stores used by independent verification"
@@ -1957,6 +1968,7 @@ fn publish(
 ) -> Result<
     (
         Vec<(StatepointValueLocation, Inst, Value)>,
+        NormalizationStores,
         [(i32, Inst); 4],
     ),
     RecursiveCallPublicationError,
@@ -1982,14 +1994,23 @@ fn publish(
         let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
         term_stores.push((value, store, word));
     }
+    #[cfg(feature = "integer-machine-child-jit")]
+    let mut normalization_stores = {
+        let mut stores = Vec::new();
+        stores.try_reserve_exact(INTEGER_RUNNING_X_WORDS + INTEGER_CURRENT_Y_WORDS)
+            .map_err(|_| RecursiveCallPublicationError::Storage)?;
+        stores
+    };
+    #[cfg(not(feature = "integer-machine-child-jit"))]
+    let normalization_stores = ();
     // Dead X cells become canonical nil; an uninitialized active Y cell stays
     // explicitly NonValue and is absent from the emitted term inventory.
     for index in 0..INTEGER_RUNNING_X_WORDS as u16 {
         if variables.used_x[index as usize] && !site.initialized.contains(Register::X(index)) {
             let nil = builder.ins().iconst(I64, NIL_WORD as i64);
-            builder
-                .ins()
-                .store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
+            let _store = builder.ins().store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
+            #[cfg(feature = "integer-machine-child-jit")]
+            normalization_stores.push((Register::X(index), _store));
         }
     }
     for index in 0..site.y_words {
@@ -1998,12 +2019,11 @@ fn publish(
             let non_value = builder
                 .ins()
                 .iconst(I64, proof.execution_bits(proof.non_value()) as i64);
-            builder.ins().store(
-                MemFlagsData::new(),
-                non_value,
-                inputs.y,
-                i32::from(index) * 8,
+            let _store = builder.ins().store(
+                MemFlagsData::new(), non_value, inputs.y, i32::from(index) * 8,
             );
+            #[cfg(feature = "integer-machine-child-jit")]
+            normalization_stores.push((Register::Y(index), _store));
         }
     }
     let remaining = builder.use_var(variables.reductions);
@@ -2023,7 +2043,7 @@ fn publish(
             .store(MemFlagsData::new(), value, inputs.metadata, offset);
         (offset, store)
     });
-    Ok((term_stores, scalar_stores))
+    Ok((term_stores, normalization_stores, scalar_stores))
 }
 
 fn exit_block(

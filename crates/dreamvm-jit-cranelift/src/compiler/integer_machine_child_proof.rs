@@ -347,6 +347,73 @@ fn parent_address(
         })
 }
 
+/// Admit canonical stores only through the original finite publication facts.
+/// Dead-role normalization is complete and unique, not an arbitrary write
+/// permission for the physical canonical banks.
+fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeSet<Inst>> {
+    let function = &draft.context.func;
+    let mut writes = BTreeSet::new();
+    let used_x: [bool; dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS] =
+        std::array::from_fn(|index| draft.execution.iter().flat_map(|ir| ir.instructions()).any(|node| {
+            draft.initialization.iter().find_map(|proof| proof.at(node.source))
+                .is_some_and(|initialized| initialized.contains(Register::X(index as u16)))
+        }));
+    let proof = dreamvm_term::execution_word_proof();
+    for exit in &draft.exits {
+        for inst in exit.term_stores.iter().map(|(_, inst, _)| *inst)
+            .chain(exit.scalar_stores.iter().map(|(_, inst)| *inst))
+        {
+            if !writes.insert(inst) { return None; }
+        }
+        let initialized = draft.initialization.iter().find_map(|proof| proof.at(exit.source))?;
+        let node = draft.semantic_site(exit.source)?;
+        let InstructionReachability::Reachable(state) = node.reachability else { return None; };
+        let frame_words = match state.frame {
+            dreamvm_ir::FrameState::NoFrame => 0,
+            dreamvm_ir::FrameState::Open { slots } => slots,
+        };
+        let expected: Vec<_> = used_x.iter().enumerate().filter_map(|(index, used)| {
+            let register = Register::X(index as u16);
+            (*used && !initialized.contains(register)).then_some(register)
+        }).chain((0..frame_words).filter_map(|index| {
+            let register = Register::Y(index);
+            (!initialized.contains(register)).then_some(register)
+        })).collect();
+        if !exit.normalization_stores.iter().map(|(register, _)| *register).eq(expected) {
+            return None;
+        }
+        for (register, inst) in &exit.normalization_stores {
+            let InstructionData::Store { opcode: Opcode::Store, args, offset, .. } = function.dfg.insts[*inst] else { return None; };
+            let (base, index, value) = match register {
+                Register::X(index) => (params[0], *index, dreamvm_term::fixnum::NIL_WORD),
+                Register::Y(index) => (params[1], *index, proof.execution_bits(proof.non_value())),
+            };
+            if function.layout.inst_block(*inst) != Some(exit.block)
+                || !same(function, args[1], base) || i32::from(offset) != i32::from(index) * 8
+                || constant(function, args[0]) != Some(value) || !writes.insert(*inst)
+            { return None; }
+        }
+    }
+    // Refusal publishes only scalar diagnostics. It cannot authorize term
+    // writes or a resumable state, including after an unmatched parent pop.
+    for ((recorded, inst), offset) in draft.refusal.scalar_stores.into_iter().zip([0, 8, 16, 24]) {
+        let InstructionData::Store { opcode: Opcode::Store, args, offset: actual, .. } = function.dfg.insts[inst] else { return None; };
+        if recorded != offset || i32::from(actual) != offset
+            || function.layout.inst_block(inst) != Some(draft.refusal.block)
+            || !same(function, args[1], params[4]) || !writes.insert(inst)
+        { return None; }
+        let original = match offset { 0 => params[5], 8 => params[6], 16 => params[8], _ => params[9] };
+        if !same(function, args[0], original)
+            && !(matches!(offset, 0 | 24)
+                && matches!(function.dfg.value_def(function.dfg.resolve_aliases(args[0])), ValueDef::Param(block, _) if block == draft.refusal.block))
+        { return None; }
+    }
+    for parent in &draft.parents {
+        if !writes.insert(parent.term_store) || !writes.insert(parent.coordinate_store) { return None; }
+    }
+    Some(writes)
+}
+
 /// Close every memory instruction, including detached/unreachable ones. There
 /// are no address aliases to normalize beyond SSA aliases and the one bounded
 /// parent-record expression above. Unknown bases, widths and opcodes refuse.
@@ -358,6 +425,12 @@ fn verify_body_memory(
     let function = &draft.context.func;
     let cfg = ControlFlowGraph::with_function(function);
     let dom = DominatorTree::with_function(function, &cfg);
+    let mut writes = publication_writes(draft, params)?;
+    if let Some(child) = child {
+        for inst in &child.writes {
+            if !writes.insert(*inst) { return None; }
+        }
+    }
     let parent_accesses: BTreeSet<_> = draft
         .parents
         .iter()
@@ -416,6 +489,7 @@ fn verify_body_memory(
             }
             _ => return None,
         };
+        if write && !writes.contains(&inst) { return None; }
         if let Some(child) = child
             && write
             && child.admission.contains(&function.layout.inst_block(inst)?)
@@ -543,7 +617,9 @@ pub(crate) fn verify_body(
     // GlobalValueData::Load and stack-limit lowering can introduce implicit
     // backend memory operations outside the instruction memory inventory.
     // This closed producer needs neither mechanism.
-    if !draft.context.func.global_values.is_empty() || draft.context.func.stack_limit.is_some() {
+    if !draft.context.func.global_values.is_empty() || draft.context.func.stack_limit.is_some()
+        || !draft.context.func.sized_stack_slots.is_empty() || !draft.context.func.dynamic_stack_slots.is_empty()
+    {
         return None;
     }
     verify_effect_inventory(&draft.context.func)?;
@@ -1491,6 +1567,8 @@ pub(crate) fn verify_entry(
     if identity.role() != NativeFunctionRole::ExecutionWordIntegerEntry
         || !function.global_values.is_empty()
         || function.stack_limit.is_some()
+        || !function.sized_stack_slots.is_empty()
+        || !function.dynamic_stack_slots.is_empty()
     {
         return None;
     }
@@ -1646,6 +1724,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn canonical_stores_need_exact_publication_membership() {
+        for (fixture, head) in [("fib", "fib"), ("jit_callext_a", "run")] {
+            for refusal in [false, true] {
+                let (mut draft, identity) = draft(fixture, head);
+                assert!(verify_body(&draft, identity).is_some());
+                let block = if refusal { draft.refusal.block } else {
+                    draft.exits.iter().find(|exit| {
+                        draft.execution.iter().flat_map(|ir| ir.instructions()).any(|node| {
+                            node.source == exit.source && node.actions().iter().any(|action| {
+                                matches!(action.kind, ControlFlowEdgeKind::CallReturn { target: CallTarget::External { .. } })
+                            })
+                        })
+                    }).unwrap_or(&draft.exits[0]).block
+                };
+                let function = &mut draft.context.func;
+                let parent_x = function.dfg.block_params(function.layout.blocks().next().unwrap())[0];
+                let anchor = function.layout.last_inst(block).unwrap();
+                let mut cursor = FuncCursor::new(function).at_inst(anchor);
+                let nil = cursor.ins().iconst(I64, dreamvm_term::fixnum::NIL_WORD as i64);
+                cursor.ins().store(MemFlagsData::new(), nil, parent_x, 0);
+                assert!(verify_body(&draft, identity).is_none(), "{fixture}, refusal {refusal}");
+            }
+        }
+        let (mut draft, identity) = draft("fib", "fib");
+        let exit = draft.exits.iter_mut().find(|exit| !exit.normalization_stores.is_empty()).unwrap();
+        exit.normalization_stores.pop();
+        assert!(verify_body(&draft, identity).is_none(), "normalization inventory is complete");
+    }
+
+    #[test]
+    fn scalar_refusal_stores_are_independently_qualified() {
+        for mutation in 0..4 {
+            let (mut draft, identity) = draft("fib", "fib");
+            assert!(verify_body(&draft, identity).is_some());
+            let inst = draft.refusal.scalar_stores[1].1;
+            match mutation {
+                0 => draft.refusal.scalar_stores[1].0 = 0,
+                1 => draft.refusal.scalar_stores[1].1 = draft.refusal.scalar_stores[0].1,
+                2 => {
+                    let InstructionData::Store { offset, .. } = &mut draft.context.func.dfg.insts[inst] else { unreachable!() };
+                    *offset = 0.into();
+                }
+                _ => {
+                    let function = &mut draft.context.func;
+                    let reductions = function.dfg.block_params(function.layout.blocks().next().unwrap())[5];
+                    function.dfg.inst_args_mut(inst)[0] = reductions;
+                }
+            }
+            assert!(verify_body(&draft, identity).is_none(), "refusal mutation {mutation}");
+        }
+    }
+
+    #[test]
+    fn unused_stack_declarations_cannot_change_the_native_frame() {
+        let (mut draft, identity) = draft("fib", "fib");
+        assert!(verify_body(&draft, identity).is_some());
+        draft.context.func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 1 << 20, 3,
+        ));
+        assert!(verify_body(&draft, identity).is_none());
     }
 
     #[test]
@@ -1882,7 +2023,7 @@ mod tests {
         use cranelift_codegen::settings;
         use cranelift_module::{Linkage, Module, default_libcall_names};
         use cranelift_object::{ObjectBuilder, ObjectModule};
-        for mutation in 0..10 {
+        for mutation in 0..11 {
             let (body, identity) = draft("fib", "fib");
             let isa = cranelift_native::builder()
                 .unwrap()
@@ -1943,6 +2084,9 @@ mod tests {
                         .iconst(cranelift_codegen::ir::types::I8, 1);
                     function.dfg.inst_args_mut(branch)[0] = value;
                 }
+                10 => { function.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 1 << 20, 3,
+                )); }
                 _ => insert_effect(function, call, (mutation - 4) % 3, mutation >= 7),
             }
             assert!(
