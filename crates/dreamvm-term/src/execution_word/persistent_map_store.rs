@@ -17275,6 +17275,11 @@ impl PersistentMapStore {
         &self,
         additional: impl Iterator<Item = MapKeyHash64>,
     ) -> Result<u64, PersistentMapRejection> {
+        let mut additional = additional.peekable();
+        if self.map.len() <= 32 && additional.peek().is_none() {
+            let pairs = u64::try_from(self.map.len()).expect("a flat map count fits");
+            return Ok(pairs * 2 + if pairs == 0 { 3 } else { 4 });
+        }
         let mut routes = Vec::new();
         let mut keys = Vec::new();
         keys.try_reserve_exact(self.map.len())
