@@ -46,7 +46,11 @@ worker(Label, Module, Function, Args) ->
     {Pid, Monitor} = spawn_opt(
         fun() -> Parent ! {Ref, probe(Module, Function, Args)} end,
         [monitor, {min_heap_size, 1000000}]),
-    Result = receive {Ref, Value} -> Value end,
+    Result = receive
+        {Ref, Value} -> Value;
+        {'DOWN', Monitor, process, Pid, Reason} ->
+            error({probe_failed, Label, Reason})
+    end,
     receive {'DOWN', Monitor, process, Pid, normal} -> ok end,
     {Label, Result}.
 
