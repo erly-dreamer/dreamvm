@@ -8059,7 +8059,8 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
         .into_terms();
     let value = originals.next().unwrap();
     drop(originals);
-    let table = ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain());
+    let table =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain());
     let table = table
         .put(OwnedTerm::portable_small(17).unwrap(), value)
         .unwrap()
@@ -8069,7 +8070,7 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
     drop(table);
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![copied],
-        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
     .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -8099,19 +8100,20 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
 #[test]
 fn original_empty_tuple_binding_copy_imports_without_storage() {
     let domain = Domain::new();
-    let table = ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
-        .put(
-            OwnedTerm::portable_empty_tuple(),
-            OwnedTerm::portable_empty_tuple(),
-        )
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let table =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_empty_tuple(),
+                OwnedTerm::portable_empty_tuple(),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
     let (key, value) = table.snapshot().unwrap().pop().unwrap();
     drop(table);
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![key, value],
-        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
     .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();

@@ -1436,6 +1436,8 @@ mod tests {
     #[test]
     fn canonical_empty_tuple_info_counts_empty_keys_values_and_nested_tuples() {
         let vm = VmIdentityDomain::new();
+        let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         for case in 0..4 {
             let nested =
                 tuple_fixture_word(vm.clone(), execution_word_proof().fragment_empty_tuple());
@@ -1453,11 +1455,12 @@ mod tests {
                 2 => (OwnedTerm::portable_empty_tuple(), nested.owned, 7),
                 _ => (nested.owned, OwnedTerm::portable_empty_tuple(), 7),
             };
-            let version = ResidentPersistentTermStoreVersion::new(vm.clone())
-                .put(key, value)
-                .unwrap()
-                .into_version()
-                .unwrap();
+            let version =
+                ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
+                    .put(key, value)
+                    .unwrap()
+                    .into_version()
+                    .unwrap();
             let mut info = version.begin_info();
             loop {
                 match info.resume(1).unwrap() {

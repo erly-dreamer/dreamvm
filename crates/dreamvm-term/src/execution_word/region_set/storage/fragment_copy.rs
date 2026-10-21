@@ -2744,6 +2744,9 @@ impl FragmentCopyPlan {
                                         })?,
                                     )
                                 }
+                                DecodedFragmentStorageWord::EmptyTuple => {
+                                    PreparedCopiedMapField::Inline(ExecutionWord::empty_tuple())
+                                }
                                 DecodedFragmentStorageWord::Nil => {
                                     PreparedCopiedMapField::Inline(ExecutionWord::nil())
                                 }
