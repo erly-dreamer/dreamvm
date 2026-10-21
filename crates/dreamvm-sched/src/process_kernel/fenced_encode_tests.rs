@@ -130,10 +130,10 @@ pub(super) fn resume_observing_encode(
             address,
             "original continuation custody"
         );
-        if probe.resume_fcalls.is_empty() {
-            if let Some(remaining) = probe.initial_budget {
-                destination.task.interp.fcalls = remaining;
-            }
+        if probe.resume_fcalls.is_empty()
+            && let Some(remaining) = probe.initial_budget
+        {
+            destination.task.interp.fcalls = remaining;
         }
         probe.resume_fcalls.push(destination.task.interp.fcalls);
         if probe.refuse_output && !probe.refusal_armed {
@@ -147,26 +147,24 @@ pub(super) fn resume_observing_encode(
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
     let terminal = context.into_terminal();
-    if let Ok(YieldingBifStep::Yielded { reductions }) = &step {
-        if *reductions != 0
-            && dreamvm_term::storage_access_observation::snapshot().order_comparisons
-                > comparisons_before
-        {
-            assert!(destination.heap_scope.is_encode_fenced());
-            assert!(matches!(terminal, YieldingResumeTerminal::Active));
-            PROBE.with(|probe| {
-                let mut probe = probe.borrow_mut();
-                let host_yields = probe.zero_charge_slices;
-                probe.sort_traps.push((*reductions, host_yields));
-            });
-        }
+    if let Ok(YieldingBifStep::Yielded { reductions }) = &step
+        && *reductions != 0
+        && dreamvm_term::storage_access_observation::snapshot().order_comparisons
+            > comparisons_before
+    {
+        assert!(destination.heap_scope.is_encode_fenced());
+        assert!(matches!(terminal, YieldingResumeTerminal::Active));
+        PROBE.with(|probe| {
+            let mut probe = probe.borrow_mut();
+            let host_yields = probe.zero_charge_slices;
+            probe.sort_traps.push((*reductions, host_yields));
+        });
     }
     if let Ok(YieldingBifStep::Yielded { reductions } | YieldingBifStep::Complete { reductions }) =
         &step
+        && *reductions != 0
     {
-        if *reductions != 0 {
-            PROBE.with(|probe| probe.borrow_mut().charged_steps.push(*reductions));
-        }
+        PROBE.with(|probe| probe.borrow_mut().charged_steps.push(*reductions));
     }
     if PROBE.with(|probe| probe.borrow().option_refusals) != option_refusals_before {
         assert!(
