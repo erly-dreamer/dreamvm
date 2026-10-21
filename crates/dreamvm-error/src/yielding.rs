@@ -3002,6 +3002,26 @@ pub trait YieldingBifContinuation: Send + 'static {
     ) -> Result<YieldingBifStep, YieldingResumeFailure>;
 }
 
+/// Borrowed admission into the original yielding holder's output roots.
+/// Capacity admission precedes every publication in the complete word batch.
+#[doc(hidden)]
+pub type YieldingEtfOutputRootAdmission<'a> = dyn FnMut(
+        &[dreamvm_term::ExecutionWord],
+        &mut Vec<YieldingRootId>,
+    ) -> Result<(), YieldingResumeFailure>
+    + 'a;
+
+/// One qualified raw encode slice and its completed-output admission callback.
+/// Returning true retains raw traversal in the original yielding holder.
+#[doc(hidden)]
+pub type YieldingEtfEncodeReader<'a> = dyn FnMut(
+        &dreamvm_term::RegionSetTermReadLoan<'_>,
+        dreamvm_term::ExecutionWord,
+        u32,
+        &mut YieldingEtfOutputRootAdmission<'_>,
+    ) -> Result<bool, YieldingResumeFailure>
+    + 'a;
+
 #[cfg(test)]
 mod selected_yielding_resume_tests {
     use core::num::NonZeroU64;
@@ -4092,23 +4112,3 @@ mod selected_yielding_resume_tests {
         assert_eq!(destination.crypto_errors, [kind, kind]);
     }
 }
-
-/// Borrowed admission into the original yielding holder's output roots.
-/// Capacity admission precedes every publication in the complete word batch.
-#[doc(hidden)]
-pub type YieldingEtfOutputRootAdmission<'a> = dyn FnMut(
-        &[dreamvm_term::ExecutionWord],
-        &mut Vec<YieldingRootId>,
-    ) -> Result<(), YieldingResumeFailure>
-    + 'a;
-
-/// One qualified raw encode slice and its completed-output admission callback.
-/// Returning true retains raw traversal in the original yielding holder.
-#[doc(hidden)]
-pub type YieldingEtfEncodeReader<'a> = dyn FnMut(
-        &dreamvm_term::RegionSetTermReadLoan<'_>,
-        dreamvm_term::ExecutionWord,
-        u32,
-        &mut YieldingEtfOutputRootAdmission<'_>,
-    ) -> Result<bool, YieldingResumeFailure>
-    + 'a;
