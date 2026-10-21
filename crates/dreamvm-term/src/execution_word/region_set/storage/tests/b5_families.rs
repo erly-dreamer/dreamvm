@@ -106,6 +106,23 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.old.starts.capacity()
         + core.cold.capacity() * size_of::<physical::ColdSlot>()
         + core.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
+        + physical_boxed_requested_bytes(owner)
+}
+
+fn physical_boxed_requested_bytes(owner: &RegionSetOwner) -> usize {
+    owner
+        .core
+        .as_ref()
+        .unwrap()
+        .cold
+        .iter()
+        .map(|slot| match &slot.record {
+            physical::ColdRecord::Fun(record) => size_of_val(&**record),
+            physical::ColdRecord::NativeRecord(record) => size_of_val(&**record),
+            physical::ColdRecord::MagicRef(record) => size_of_val(&**record),
+            _ => 0,
+        })
+        .sum()
 }
 
 pub(super) fn physical_identity(
@@ -136,12 +153,56 @@ fn fresh_requested_bytes(plan: &B5LayoutPlan) -> usize {
         + descriptor.young_capacity.div_ceil(STARTS_PER_BYTE)
         + descriptor.old_capacity.div_ceil(STARTS_PER_BYTE)
         + descriptor.cold_capacity * size_of::<physical::ColdSlot>()
+        + plan
+            .records
+            .iter()
+            .map(|record| match record.kind {
+                DescriptorRecordKind::ResidentFun => size_of::<ResidentFunDescriptor>(),
+                DescriptorRecordKind::ResidentNativeRecord => {
+                    size_of::<ResidentNativeRecordDescriptor>()
+                }
+                DescriptorRecordKind::ResidentMagicRef => size_of::<ContainedMagicRefDescriptor>(),
+                _ => 0,
+            })
+            .sum::<usize>()
 }
 
 #[test]
 fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     let domain = Domain::new();
+    let report = |case: &str, owner: &RegionSetOwner| {
+        let core = owner.core.as_ref().unwrap();
+        eprintln!(
+            "safe_density case={case} requested_bytes={} boxed_requested_bytes={} occupied_cold_words={} cold_len={} cold_capacity={} young_len={} young_words_capacity={} young_starts_capacity={} old_len={} old_words_capacity={} old_starts_capacity={} owner_bytes={} core_bytes={} cold_record_bytes={} cold_slot_bytes={}",
+            owner.requested_bytes().unwrap(),
+            physical_boxed_requested_bytes(owner),
+            owner.occupied_cold_record_words(),
+            core.cold.len(),
+            core.cold.capacity(),
+            core.descriptor.young_len,
+            core.young.words.capacity(),
+            core.young.starts.capacity(),
+            core.descriptor.old_len,
+            core.old.words.capacity(),
+            core.old.starts.capacity(),
+            size_of::<RegionSetOwner>(),
+            size_of::<RegionSetCore>(),
+            size_of::<physical::ColdRecord>(),
+            size_of::<physical::ColdSlot>(),
+        );
+        assert_eq!(
+            owner.requested_bytes().unwrap(),
+            physical_requested_bytes(owner)
+        );
+        assert_eq!(
+            owner.occupied_cold_record_words(),
+            (core.cold.len() * size_of::<physical::ColdRecord>()
+                + physical_boxed_requested_bytes(owner))
+            .div_ceil(BEAM_WORD_BYTES),
+        );
+    };
     let empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    report("empty", &empty);
     assert_eq!(empty.requested_bytes().unwrap(), size_of::<RegionSetCore>());
     let core = empty.core.as_ref().unwrap();
     assert!(core.young.words.is_empty());
@@ -162,10 +223,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         },
     )
     .unwrap();
-    eprintln!(
-        "safe_reserved_empty cold_capacity=7 requested={}",
-        reserved.requested_bytes().unwrap()
-    );
+    report("reserved_empty_c7", &reserved);
     assert_eq!(remaining_cold_slots(&reserved), 7);
     assert_eq!(reserved.occupied_cold_record_words(), 0);
     assert_eq!(
@@ -183,6 +241,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(owner.requested_bytes().unwrap(), expected);
+    report("mixed_y7_o5_c6", &owner);
     eprintln!(
         "safe_region_owner owner_bytes={} core_bytes={} cold_record_bytes={} cold_slot_bytes={} fixture_requested_bytes={}",
         size_of::<RegionSetOwner>(),
@@ -227,24 +286,52 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         size_of_val(&core.literal_origins),
         size_of::<ControlBox<RegionSetCore, OriginAllocator>>()
     );
-    let (resource, _, _) = resource_fixture(None);
-    for (name, record) in [
+    for capacity in [1, 7] {
+        let (resource_ref, close_calls, resource_drops) = resource_fixture(None);
+        for (name, record) in [
+            ("float", float(1.5)),
+            ("ref", reference(&domain, [1, 0, 0])),
+            ("resource", resource(resource_ref)),
+        ] {
+            let small = RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: FreshDirectInput::empty(),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(record)].into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: capacity,
+                },
+            )
+            .unwrap();
+            assert_eq!(small.core.as_ref().unwrap().cold.capacity(), capacity);
+            assert_eq!(physical_boxed_requested_bytes(&small), 0);
+            report(name, &small);
+            small.close();
+        }
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+    }
+    let (payload, saves, magic_drops) = tracked_magic_payload(None);
+    for (name, record, boxed_bytes) in [
         (
-            "float",
-            ResidentDescriptorInput::Float(ResidentFloatDescriptor::new(1.5).unwrap()),
+            "fun_c1",
+            fun(&domain, Box::new([])),
+            size_of::<ResidentFunDescriptor>(),
         ),
         (
-            "ref",
-            ResidentDescriptorInput::Ref(ResidentRefDescriptor {
-                identity: domain.vm.mint_ref_words(&[1]).unwrap(),
-            }),
+            "native_record_c1",
+            native_record(2),
+            size_of::<ResidentNativeRecordDescriptor>(),
         ),
         (
-            "resource",
-            ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(resource)),
+            "magic_ref_c1",
+            magic_reference_input(domain.vm.mint_ref_words(&[2]).unwrap(), payload),
+            size_of::<ContainedMagicRefDescriptor>(),
         ),
     ] {
-        let small = RegionSetOwner::build(
+        let before = test_lifecycle();
+        let large = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: FreshDirectInput::empty(),
@@ -255,23 +342,44 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
             },
         )
         .unwrap();
-        let core = small.core.as_ref().unwrap();
-        eprintln!(
-            "safe_small {} requested={} cold_len={} cold_capacity={} young_words={} young_starts={} old_words={} old_starts={}",
-            name,
-            small.requested_bytes().unwrap(),
-            core.cold.len(),
-            core.cold.capacity(),
-            core.young.words.capacity(),
-            core.young.starts.capacity(),
-            core.old.words.capacity(),
-            core.old.starts.capacity()
-        );
+        assert_eq!(large.core.as_ref().unwrap().cold.len(), 1);
+        assert_eq!(large.core.as_ref().unwrap().cold.capacity(), 1);
+        assert_eq!(physical_boxed_requested_bytes(&large), boxed_bytes);
+        report(name, &large);
+        large.close();
         assert_eq!(
-            small.requested_bytes().unwrap(),
-            physical_requested_bytes(&small)
+            test_lifecycle().initialized_records_dropped - before.initialized_records_dropped,
+            1
         );
-        small.close();
+        assert_eq!(test_lifecycle().deallocations - before.deallocations, 1);
+    }
+    assert_eq!(saves.load(Ordering::SeqCst), 0);
+    assert_eq!(magic_drops.load(Ordering::SeqCst), 1);
+    for (name, young, old) in [
+        (
+            "young_only_y7",
+            direct_input_with_capacity(2, 7, DirectStartShape::Boxed),
+            FreshDirectInput::empty(),
+        ),
+        (
+            "old_only_o5",
+            FreshDirectInput::empty(),
+            direct_input_with_capacity(2, 5, DirectStartShape::Cons),
+        ),
+    ] {
+        let direct = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old,
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        report(name, &direct);
+        direct.close();
     }
     assert_eq!(
         owner.requested_bytes().unwrap(),
@@ -310,7 +418,8 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     assert_eq!(plan.records.len(), 2);
     assert_eq!(
         owner.occupied_cold_record_words(),
-        2 * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES)
+        (2 * size_of::<physical::ColdRecord>() + size_of::<ResidentNativeRecordDescriptor>())
+            .div_ceil(BEAM_WORD_BYTES)
     );
     for (index, plan_record) in plan.records.iter().enumerate() {
         let (_, qualified, record) = source.record_pointer(index).unwrap();
@@ -322,11 +431,11 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     }
     assert!(matches!(
         source.core.cold[0].record,
-        ResidentDescriptorInput::FlatMap(_)
+        physical::ColdRecord::FlatMap(_)
     ));
     assert!(matches!(
         source.core.cold[1].record,
-        ResidentDescriptorInput::NativeRecord(_)
+        physical::ColdRecord::NativeRecord(_)
     ));
     drop(source);
     owner.close();
@@ -520,13 +629,16 @@ fn b5_magic_ref_owner_preserves_every_constructible_shell_and_exact_layout() {
     assert_eq!(size_of::<ContainedMagicRefDescriptor>(), 64);
     assert_eq!(fresh_requested_bytes(&empty), size_of::<RegionSetCore>());
     assert_eq!(
-        fresh_requested_bytes(&reserved),
-        fresh_requested_bytes(&one)
+        fresh_requested_bytes(&one) - fresh_requested_bytes(&reserved),
+        size_of::<ContainedMagicRefDescriptor>()
     );
-    assert_eq!(fresh_requested_bytes(&two), fresh_requested_bytes(&mixed));
+    assert_eq!(
+        fresh_requested_bytes(&two) - fresh_requested_bytes(&mixed),
+        size_of::<ContainedMagicRefDescriptor>()
+    );
     assert_eq!(
         fresh_requested_bytes(&two) - fresh_requested_bytes(&one),
-        size_of::<physical::ColdSlot>()
+        size_of::<physical::ColdSlot>() + size_of::<ContainedMagicRefDescriptor>()
     );
     assert_eq!(one.records[0].index, 0);
     assert_eq!(two.records[0].index, 0);

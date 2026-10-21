@@ -9170,7 +9170,7 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
 
 // Move-only preparation carriers dispatched by the same checked tail writer.
 enum PreparedTermBuildTailRecord {
-    Resident(ResidentDescriptorInput),
+    Resident(ColdRecord),
     Hamt(HamtDescriptor),
 }
 
@@ -9522,6 +9522,11 @@ impl RegionSetOwner {
             .len()
             .checked_mul(size_of::<ColdRecord>())
             .expect("occupied cold payload bytes fit the original vector allocation");
+        let bytes = source.core.cold.iter().fold(bytes, |bytes, slot| {
+            bytes
+                .checked_add(slot.record.boxed_requested_bytes())
+                .expect("occupied boxed payload bytes fit their allocations")
+        });
         bytes.div_ceil(size_of::<ExecutionWord>())
     }
 
@@ -11351,12 +11356,11 @@ impl RegionSetOwner {
         for (ordinal, (plan, record, mut slot)) in records.into_iter().enumerate() {
             assert_eq!(slot.age, HeapObjectAge::Fresh);
             slot.placement = placement;
-            let record = match record
-                .expect("every prepared tail record is filled before publication")
-            {
-                PreparedTermBuildTailRecord::Resident(record) => record,
-                PreparedTermBuildTailRecord::Hamt(record) => ResidentDescriptorInput::Hamt(record),
-            };
+            let record =
+                match record.expect("every prepared tail record is filled before publication") {
+                    PreparedTermBuildTailRecord::Resident(record) => record,
+                    PreparedTermBuildTailRecord::Hamt(record) => ColdRecord::Hamt(record),
+                };
             write_resident_descriptor_record_at(core, plan, record)
                 .expect("the prepared record retains its checked slot and kind");
             write_initialized_descriptor_slot_at(core, descriptor.cold_len + ordinal, slot);
@@ -11494,12 +11498,8 @@ impl RegionSetOwner {
         write_hamt_descriptor_record(core, result_plan, result)
             .expect("the prepared HAMT retains its checked slot and kind");
         if let (Some(origin), Some(plan)) = (origin, origin_plan) {
-            write_resident_descriptor_record_at(
-                core,
-                plan,
-                ResidentDescriptorInput::MapOrigin(origin),
-            )
-            .expect("the prepared origin retains its checked slot and kind");
+            write_resident_descriptor_record_at(core, plan, ColdRecord::MapOrigin(origin))
+                .expect("the prepared origin retains its checked slot and kind");
         }
         core.descriptor.cold_len = new_cold_len;
     }
@@ -20935,6 +20935,7 @@ fn write_resident_descriptor_record(
         .records
         .get(index)
         .ok_or(B5BuildRejection::MissingDescriptorInput)?;
+    let record = ColdRecord::prepare(record, draft.core().cold.allocator())?;
     write_resident_descriptor_record_at(draft.core_mut(), plan, record)?;
     Ok(plan)
 }
@@ -20942,7 +20943,7 @@ fn write_resident_descriptor_record(
 fn write_resident_descriptor_record_at(
     core: &mut RegionSetCore,
     plan: DescriptorRecordPlan,
-    record: ResidentDescriptorInput,
+    record: ColdRecord,
 ) -> Result<(), B5BuildRejection> {
     if plan.kind != record.kind()
         || plan.index != core.cold.len()
@@ -20964,15 +20965,15 @@ fn write_hamt_descriptor_record(
     plan: DescriptorRecordPlan,
     record: HamtDescriptor,
 ) -> Result<(), B5BuildRejection> {
-    write_resident_descriptor_record_at(core, plan, ResidentDescriptorInput::Hamt(record))
+    write_resident_descriptor_record_at(core, plan, ColdRecord::Hamt(record))
 }
 
-fn drop_cold_record(record: ResidentDescriptorInput) {
+fn drop_cold_record(record: ColdRecord) {
     #[cfg(test)]
     let kind = record.kind();
     match record {
-        ResidentDescriptorInput::Resource(record) => drop(record.into_inner()),
-        ResidentDescriptorInput::MagicRef(record) => drop(record.into_inner()),
+        ColdRecord::Resource(record) => drop(record.into_inner()),
+        ColdRecord::MagicRef(record) => drop(ControlBox::into_inner(record).into_inner()),
         record => drop(record),
     }
     #[cfg(test)]

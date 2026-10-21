@@ -3199,7 +3199,10 @@ impl RegionSetOwner {
                 let record_plan = record_plans[ordinal];
                 records.push((
                     record_plan,
-                    Some(PreparedTermBuildTailRecord::Resident(record)),
+                    Some(PreparedTermBuildTailRecord::Resident(
+                        ColdRecord::prepare(record, source.core.cold.allocator())
+                            .map_err(map_fragment_build_rejection)?,
+                    )),
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
                         age: HeapObjectAge::Fresh,

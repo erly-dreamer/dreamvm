@@ -9,11 +9,84 @@
 
 use super::*;
 
-/// The original resident variants also receive HAMT's separately prepared
-/// input. One enum owns each published payload and derives its kind.
-pub(super) type ColdRecord = ResidentDescriptorInput;
+/// One published payload authority. Only measured outlier payloads use boxes.
+pub(super) enum ColdRecord {
+    BigInt(ResidentBigIntDescriptor),
+    Float(ResidentFloatDescriptor),
+    Ref(ResidentRefDescriptor),
+    MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
+    Port(ResidentPortDescriptor),
+    Resource(ContainedResourceDescriptor),
+    Pid(ResidentPidDescriptor),
+    Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
+    FlatMap(ResidentFlatMapDescriptor),
+    MapOrigin(ResidentMapOriginDescriptor),
+    BinaryLease(ResidentBinaryLeaseDescriptor),
+    MatchContext(ResidentMatchContextDescriptor),
+    NativeRecord(ControlBox<ResidentNativeRecordDescriptor, OriginAllocator>),
+    Hamt(HamtDescriptor),
+}
 
 impl ColdRecord {
+    pub(super) fn prepare(
+        input: ResidentDescriptorInput,
+        allocator: &OriginAllocator,
+    ) -> Result<Self, B5BuildRejection> {
+        Ok(match input {
+            ResidentDescriptorInput::BigInt(record) => Self::BigInt(record),
+            ResidentDescriptorInput::Float(record) => Self::Float(record),
+            ResidentDescriptorInput::Ref(record) => Self::Ref(record),
+            ResidentDescriptorInput::MagicRef(record) => Self::MagicRef(
+                ControlBox::try_new_in(record, allocator.clone())
+                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
+            ),
+            ResidentDescriptorInput::Port(record) => Self::Port(record),
+            ResidentDescriptorInput::Resource(record) => Self::Resource(record),
+            ResidentDescriptorInput::Pid(record) => Self::Pid(record),
+            ResidentDescriptorInput::Fun(record) => Self::Fun(
+                ControlBox::try_new_in(record, allocator.clone())
+                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
+            ),
+            ResidentDescriptorInput::FlatMap(record) => Self::FlatMap(record),
+            ResidentDescriptorInput::MapOrigin(record) => Self::MapOrigin(record),
+            ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
+            ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
+            ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(
+                ControlBox::try_new_in(record, allocator.clone())
+                    .map_err(|_| B5BuildRejection::AllocationFailure)?,
+            ),
+            ResidentDescriptorInput::Hamt(record) => Self::Hamt(record),
+        })
+    }
+
+    pub(super) fn kind(&self) -> DescriptorRecordKind {
+        match self {
+            Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
+            Self::Float(_) => DescriptorRecordKind::ResidentFloat,
+            Self::Ref(_) => DescriptorRecordKind::ResidentRef,
+            Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
+            Self::Port(_) => DescriptorRecordKind::ResidentPort,
+            Self::Resource(_) => DescriptorRecordKind::ResidentResource,
+            Self::Pid(_) => DescriptorRecordKind::ResidentPid,
+            Self::Fun(_) => DescriptorRecordKind::ResidentFun,
+            Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
+            Self::MapOrigin(_) => DescriptorRecordKind::ResidentMapOrigin,
+            Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
+            Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
+            Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
+            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
+        }
+    }
+
+    pub(super) fn boxed_requested_bytes(&self) -> usize {
+        match self {
+            Self::MagicRef(_) => size_of::<ContainedMagicRefDescriptor>(),
+            Self::Fun(_) => size_of::<ResidentFunDescriptor>(),
+            Self::NativeRecord(_) => size_of::<ResidentNativeRecordDescriptor>(),
+            _ => 0,
+        }
+    }
+
     pub(super) fn big_int(&self) -> &ResidentBigIntDescriptor {
         match self {
             Self::BigInt(record) => record,
@@ -317,6 +390,11 @@ impl RegionSetCore {
             + self.old.requested_bytes()
             + self.cold.capacity() * size_of::<ColdSlot>()
             + self.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
+            + self
+                .cold
+                .iter()
+                .map(|slot| slot.record.boxed_requested_bytes())
+                .sum::<usize>()
     }
 }
 

@@ -980,19 +980,18 @@ impl RegionSetOwner {
             let record = records
                 .get_mut(ordinal)
                 .expect("every pending magic record has its checked ordinal");
-            assert!(
-                record.1.is_none(),
-                "only a checked magic record remains unfilled"
-            );
+            let Some(PreparedTermBuildTailRecord::Resident(ColdRecord::MagicRef(prepared))) =
+                &mut record.1
+            else {
+                unreachable!("every checked magic hole owns its prepared box");
+            };
+            assert!(prepared.0.is_none());
             let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
                 unreachable!("a prepared magic node retains its sealed kind");
             };
-            record.1 =
-                Some(PreparedTermBuildTailRecord::Resident(
-                    ResidentDescriptorInput::MagicRef(descriptor.take().expect(
-                        "a checked magic node retains its payload until the final handoff",
-                    )),
-                ));
+            **prepared = descriptor
+                .take()
+                .expect("a checked magic node retains its payload until final handoff");
         }
         self.commit_prepared_term_tail(PreparedTermBuildTail {
             placement,
@@ -1700,7 +1699,17 @@ impl RegionSetOwner {
                 };
                 records.push((
                     typed_plan,
-                    record.map(PreparedTermBuildTailRecord::Resident),
+                    Some(PreparedTermBuildTailRecord::Resident(match record {
+                        Some(record) => ColdRecord::prepare(record, source.core.cold.allocator())
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        None => ColdRecord::MagicRef(
+                            ControlBox::try_new_in(
+                                ContainedMagicRefDescriptor(None),
+                                source.core.cold.allocator().clone(),
+                            )
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        ),
+                    })),
                     slot,
                 ));
             }
@@ -2108,7 +2117,7 @@ impl RegionSetOwner {
         records.push((
             record_plan,
             Some(PreparedTermBuildTailRecord::Resident(
-                ResidentDescriptorInput::MatchContext(record),
+                ColdRecord::MatchContext(record),
             )),
             slot,
         ));

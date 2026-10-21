@@ -1718,9 +1718,9 @@ impl RegionSetOwner {
                     .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
                 records.push((
                     result_plan,
-                    Some(PreparedTermBuildTailRecord::Resident(
-                        ResidentDescriptorInput::FlatMap(result),
-                    )),
+                    Some(PreparedTermBuildTailRecord::Resident(ColdRecord::FlatMap(
+                        result,
+                    ))),
                     ColdDescriptorSlot {
                         generation: DescriptorSlotGeneration::INITIAL,
                         age: HeapObjectAge::Fresh,
@@ -2239,7 +2239,7 @@ impl RegionSetOwner {
                     } else {
                         let origin = ResidentMapOriginDescriptor::new(origin_children[ordinal - 1]);
                         Some(PreparedTermBuildTailRecord::Resident(
-                            ResidentDescriptorInput::MapOrigin(origin),
+                            ColdRecord::MapOrigin(origin),
                         ))
                     };
                     records.push((

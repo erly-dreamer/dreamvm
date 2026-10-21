@@ -1355,7 +1355,7 @@ impl RegionSetOwner {
                 )
                 .expect("the checked empty map has no destination children");
                 prepared.tail.records[0].1 = Some(PreparedTermBuildTailRecord::Resident(
-                    ResidentDescriptorInput::FlatMap(record),
+                    ColdRecord::FlatMap(record),
                 ));
                 self.commit_prepared_term_tail_with_literal_origins(
                     prepared.tail,
