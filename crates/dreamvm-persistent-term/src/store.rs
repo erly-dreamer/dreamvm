@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_only_bindings_retire_without_dispatcher_work() {
+    fn empty_tuple_bindings_retire_without_dispatcher_work() {
         use dreamvm_term::external_manifest::ExternalManifestVmOwner;
         use dreamvm_term::{
             FragmentObjectShape, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
@@ -893,7 +893,7 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (_fragment_owner, fragments) = FragmentVmOwner::new(vm.clone(), manifest).unwrap();
-        let copy_only = || {
+        let legacy_empty = || {
             let proof = execution_word_proof();
             let id = SegmentId::new(1).unwrap();
             let offset = WordOffset::new(0).unwrap();
@@ -920,13 +920,14 @@ mod tests {
                 .unwrap()
         };
         let table = PersistentTermTable::new_runtime_in_domain(fragments.clone());
-        table.put(small(1), copy_only()).unwrap();
+        table.put(small(1), legacy_empty()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
-        table.put(small(1), copy_only()).unwrap();
-        assert_eq!(retained.persistent_value_is_published(), Some(true));
-        table.put(small(2), copy_only()).unwrap();
+        table.put(small(1), legacy_empty()).unwrap();
+        assert!(retained.has_same_retained_root(&OwnedTerm::portable_empty_tuple()));
+        assert_eq!(retained.persistent_value_is_published(), None);
+        table.put(small(2), legacy_empty()).unwrap();
         assert!(table.erase(small(1)).unwrap());
-        assert_eq!(retained.persistent_value_is_published(), Some(false));
+        assert_eq!(retained.persistent_value_is_published(), None);
         assert!(table.take_retired_value().is_none());
         table.erase_all().unwrap();
         assert!(table.take_retired_value().is_none());

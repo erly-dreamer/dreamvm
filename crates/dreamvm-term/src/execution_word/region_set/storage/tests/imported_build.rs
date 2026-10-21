@@ -7682,7 +7682,44 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
         .rev()
         .map(|key| (key, key * 10))
         .collect::<Vec<_>>();
-    let (fragment, probe) = fragments.sealed_flat_map(&pairs);
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let mut words = vec![proof.fragment_header(ObjectKind::FlatMap, 80).unwrap()];
+    for (key, value) in &pairs {
+        words.push(proof.fragment_small(*key).unwrap());
+        words.push(if *key == 17 {
+            proof.fragment_empty_tuple()
+        } else {
+            proof.fragment_small(*value).unwrap()
+        });
+    }
+    let structural = proof.structural_fragment_segment(
+        segment,
+        WordCount::new(words.len() as u64).unwrap(),
+        words,
+        vec![
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
+        ],
+    );
+    let root = proof.fragment_root_location(
+        FragmentRootShape::Boxed,
+        segment,
+        WordOffset::new(0).unwrap(),
+    );
+    let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+    let drop_probe = Arc::new(());
+    let probe = Arc::downgrade(&drop_probe);
+    candidate.install_drop_probe(drop_probe);
+    let (storage, _) = candidate.seal().unwrap().into_parts();
+    let fragment = fragments
+        .fragment_domain
+        .begin_local(
+            storage,
+            fragments.fragment_domain.empty_local_manifest().unwrap(),
+        )
+        .unwrap()
+        .seal()
+        .unwrap();
     let original = fragment
         .into_owned_roots()
         .unwrap()
@@ -7713,7 +7750,21 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
     assert_eq!(descriptor.origins.map.len(), 40);
     owner
         .with_owner_term_ref(root, |term| {
-            assert_eq!(term.visit_map_entries(|_, _| true).unwrap(), Some(40));
+            let mut saw_empty = false;
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    if key.as_small() == Some(17) {
+                        assert_eq!(value.word, ExecutionWord::empty_tuple());
+                        saw_empty = true;
+                    } else {
+                        assert_eq!(value.as_small(), key.as_small().map(|key| key * 10));
+                    }
+                    true
+                })
+                .unwrap(),
+                Some(40)
+            );
+            assert!(saw_empty);
         })
         .unwrap();
     let collected = owner
@@ -7723,7 +7774,21 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
     collected
         .owner
         .with_owner_term_ref(collected.roots[0], |term| {
-            assert_eq!(term.visit_map_entries(|_, _| true).unwrap(), Some(40));
+            let mut saw_empty = false;
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    if key.as_small() == Some(17) {
+                        assert_eq!(value.word, ExecutionWord::empty_tuple());
+                        saw_empty = true;
+                    } else {
+                        assert_eq!(value.as_small(), key.as_small().map(|key| key * 10));
+                    }
+                    true
+                })
+                .unwrap(),
+                Some(40)
+            );
+            assert!(saw_empty);
         })
         .unwrap();
 }
