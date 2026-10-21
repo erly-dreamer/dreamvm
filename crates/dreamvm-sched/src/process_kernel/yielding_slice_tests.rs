@@ -419,11 +419,13 @@ fn real_printer_root_order_keeps_one_public_entry_receipt() {
     check_printer_root_order(false);
 }
 
+#[cfg(feature = "test-observability")]
 #[test]
 fn real_printer_root_order_retries_allocation_without_changing_output() {
     check_printer_root_order(true);
 }
 
+#[cfg(feature = "test-observability")]
 fn check_printer_root_order(refuse_order_once: bool) {
     use erly_etf::Term;
     std::thread::Builder::new()

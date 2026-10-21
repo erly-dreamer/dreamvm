@@ -173,27 +173,37 @@ fn real_printer_returns_complete_pinned_otp_byte_charlists() {
 #[test]
 fn real_printer_large_map_preserves_all_associations() {
     let mut harness = Harness::new();
-    harness.load_fixture("otp/erts_internal").unwrap();
+    harness.load_fixture("fun_call_test").unwrap();
     let pairs: Vec<_> = (1..=40)
         .map(|value| (Term::SmallInteger(value), Term::SmallInteger(value)))
         .collect();
     let value = harness
         .run_scheduled_etf(
-            "erts_internal",
-            "term_to_string",
-            &[Term::Map(pairs), atom("undefined")],
+            "fun_call_test",
+            "apply_local",
+            &[
+                Term::Export(erly_etf::Export {
+                    module: Atom::known("erts_internal"),
+                    function: Atom::known("term_to_string"),
+                    arity: 2,
+                }),
+                Term::List {
+                    elements: vec![Term::Map(pairs), atom("undefined")],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
         )
         .result
         .unwrap();
     let value = dreamvm_etf::owned_to_etf(value).unwrap();
-    let Term::List { elements, tail } = value else {
+    let Term::List { elements, tail } = &value else {
         panic!("printer must return a byte charlist")
     };
-    assert_eq!(*tail, Term::Nil);
+    assert_eq!(**tail, Term::Nil);
     let bytes: Vec<_> = elements
-        .into_iter()
+        .iter()
         .map(|value| match value {
-            Term::SmallInteger(byte) => byte,
+            Term::SmallInteger(byte) => *byte,
             _ => panic!("printer charlist must contain bytes"),
         })
         .collect();
