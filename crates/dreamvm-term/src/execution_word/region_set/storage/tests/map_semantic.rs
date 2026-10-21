@@ -7261,10 +7261,19 @@ fn measure_fragment_head_memo_resources() {
     assert!(bytes.completed_memos > 0);
     assert!(bytes.post_insert_high_water_bytes > 0);
     assert_eq!(bytes.post_drop_live_bytes, 0);
+    #[cfg(feature = "fragment-head-memo-index")]
+    if heads >= 65 {
+        assert!(bytes.promotion_overlap_requested_bytes > 0);
+    } else {
+        assert_eq!(bytes.promotion_overlap_requested_bytes, 0);
+    }
+    #[cfg(not(feature = "fragment-head-memo-index"))]
+    assert_eq!(bytes.promotion_overlap_requested_bytes, 0);
     println!(
-        "heads={heads} bindings={bindings} whole_graph_allocation_calls={whole_graph_calls} memo_allocation_calls={} post_insert_high_water_requested_bytes={} last_pre_drop_live_requested_bytes={} post_drop_live_requested_bytes={} completed_memos={} digest={bytes_digest}",
+        "heads={heads} bindings={bindings} whole_graph_allocation_calls={whole_graph_calls} memo_allocation_calls={} post_insert_high_water_requested_bytes={} promotion_overlap_requested_bytes={} last_pre_drop_live_requested_bytes={} post_drop_live_requested_bytes={} completed_memos={} digest={bytes_digest}",
         counts.allocation_calls,
         bytes.post_insert_high_water_bytes,
+        bytes.promotion_overlap_requested_bytes,
         bytes.pre_drop_live_bytes,
         bytes.post_drop_live_bytes,
         bytes.completed_memos,

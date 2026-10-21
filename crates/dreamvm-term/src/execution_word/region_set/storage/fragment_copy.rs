@@ -704,6 +704,7 @@ pub(super) mod head_memo_resources {
     pub(in super::super) struct Evidence {
         pub allocation_calls: u64,
         pub post_insert_high_water_bytes: usize,
+        pub promotion_overlap_requested_bytes: usize,
         pub pre_drop_live_bytes: usize,
         pub post_drop_live_bytes: usize,
         pub completed_memos: usize,
@@ -739,6 +740,18 @@ pub(super) mod head_memo_resources {
                         .post_insert_high_water_bytes
                         .max(other_bytes(accounting));
                 }
+            }
+        });
+    }
+
+    // Observe both live backings before moving any Linear entry. This is
+    // requested live storage, not the allocator peak inside a reallocation.
+    pub(super) fn promoting() {
+        STATE.with(|state| {
+            if let Some((Some(accounting), evidence)) = state.borrow_mut().as_mut() {
+                evidence.promotion_overlap_requested_bytes = evidence
+                    .promotion_overlap_requested_bytes
+                    .max(other_bytes(accounting));
             }
         });
     }
@@ -868,6 +881,8 @@ impl NestedMapCopyMemo {
                 indexed
                     .try_reserve(reserve)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                #[cfg(all(test, feature = "collection-lease-observation"))]
+                head_memo_resources::promoting();
                 for (key, value) in entries.drain(..) {
                     indexed.insert(key, value);
                 }
