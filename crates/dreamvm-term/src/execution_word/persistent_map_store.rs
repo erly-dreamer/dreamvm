@@ -2195,6 +2195,14 @@ impl FragmentSemanticOwner for FragmentHeapCopySource {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
 
+    fn clone_opaque_persistent_map(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, PersistentMapRejection> {
+        self.clone_persistent_map_for_b5(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn is_opaque_persistent_map(
         &self,
         resolved: ResolvedFragmentRoot,
@@ -9000,7 +9008,20 @@ impl PersistentSemanticForest {
             else {
                 return Err(PersistentMapRejection::InvalidFragmentProjection);
             };
-            self.literal_object_field_projection(map, index)
+            let SemanticObjectHeader::Map { pair_count, .. } =
+                source.object_header_borrowed(map)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            // Detach writes interleaved physical pairs; semantic map fields
+            // expose the complete key block followed by the value block.
+            let field = index / 2
+                + if index.is_multiple_of(2) {
+                    0
+                } else {
+                    pair_count
+                };
+            self.literal_object_field_projection(map, field)
         } else {
             self.literal_fragment_word_projection(
                 SemanticFragmentOwnerLocus(owner),
@@ -9020,9 +9041,16 @@ impl PersistentSemanticForest {
             .get(&identity)
             .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
         self.original_copy_store(identity)?;
+        let pair_count = self.source_for(0)?.nested_order(store)?.len;
+        let field = index / 2
+            + if index.is_multiple_of(2) {
+                0
+            } else {
+                pair_count
+            };
         self.literal_object_field_projection(
             PreparedSemanticObject::Map(SemanticMapLocation::Store(store)),
-            index,
+            field,
         )
     }
 
@@ -9616,6 +9644,7 @@ impl PersistentSemanticWorkspace {
                 FragmentMapValidationPolicy::CompleteRoots,
                 budget,
                 true,
+                None,
             )?;
             let UnreportedCanonicalFragmentMapSchedule {
                 mut plan,
@@ -17016,6 +17045,9 @@ fn fragment_map_schedule_report(
 
 // Return the construction frame before semantic validation enters its own
 // iterative traversal. Keep the same budget scratch alive across both phases.
+type FragmentCopyMapRouteConsumer<'consumer> = dyn FnMut(ResolvedFragmentRoot, usize, MapKeyHash64) -> Result<(), PersistentMapRejection>
+    + 'consumer;
+
 #[inline(never)]
 fn prepare_unreported_canonical_fragment_map_schedule(
     owner: &impl FragmentSemanticOwner,
@@ -17023,6 +17055,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
     validation: FragmentMapValidationPolicy,
     budget: Option<&SemanticWorkspaceBudget>,
     capture_opaque_maps: bool,
+    mut copy_route: Option<&mut FragmentCopyMapRouteConsumer<'_>>,
 ) -> Result<UnreportedCanonicalFragmentMapSchedule, PersistentMapRejection> {
     let mut planner_scratch = budget.map(SemanticWorkspaceBudget::scratch);
     let planner_budget = planner_scratch.as_ref().map(|scratch| scratch.owner);
@@ -17065,13 +17098,18 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                         opaque_maps,
                         FragmentPlanRoot::Word(key),
                     )?;
-                    let (_, key_work) = match planner_budget {
+                    let (hash, key_work) = match planner_budget {
                         Some(budget) => {
                             exact_semantic_hash_using_budget(&FixedMapKeyState, &source, budget)?
                         }
                         None => exact_semantic_hash(&FixedMapKeyState, &source)?,
                     };
                     work = work.checked_add(key_work)?;
+                    if projection.pair_count() > 32
+                        && let Some(consume) = copy_route.as_mut()
+                    {
+                        consume(plan.maps[map], index, MapKeyHash64::from_raw(hash))?;
+                    }
                 }
             }
             work
@@ -17560,8 +17598,9 @@ fn prepare_canonical_fragment_map_schedule(
     roots: &[ResolvedFragmentRoot],
     validation: FragmentMapValidationPolicy,
 ) -> Result<CanonicalFragmentMapSchedule, PersistentMapRejection> {
-    let unreported =
-        prepare_unreported_canonical_fragment_map_schedule(owner, roots, validation, None, false)?;
+    let unreported = prepare_unreported_canonical_fragment_map_schedule(
+        owner, roots, validation, None, false, None,
+    )?;
     let mut plan = unreported.plan;
     plan.report = fragment_map_schedule_report(&plan, unreported.report)?;
     Ok(plan)
@@ -17570,8 +17609,18 @@ fn prepare_canonical_fragment_map_schedule(
 pub(super) fn prepare_fragment_copy_map_schedule(
     source: &FragmentHeapCopySource,
     roots: &[ResolvedFragmentRoot],
+    copy_route: Option<&mut FragmentCopyMapRouteConsumer<'_>>,
 ) -> Result<CanonicalFragmentMapSchedule, PersistentMapRejection> {
-    prepare_canonical_fragment_map_schedule(source, roots, FragmentMapValidationPolicy::CopyMapKeys)
+    let mut built = prepare_unreported_canonical_fragment_map_schedule(
+        source,
+        roots,
+        FragmentMapValidationPolicy::CopyMapKeys,
+        None,
+        copy_route.is_some(),
+        copy_route,
+    )?;
+    built.plan.report = fragment_map_schedule_report(&built.plan, built.report)?;
+    Ok(built.plan)
 }
 
 pub(super) fn prepare_module_literal_fragment_map_schedule(

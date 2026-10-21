@@ -2609,7 +2609,7 @@ impl FragmentCopyPlan {
         resident_miss: Option<ResolvedFragmentRoot>,
     ) -> Result<Option<FragmentCopyDiscovery>, FragmentHeapCopyRejection> {
         let mut discovery = Self::open_discovery(source, map_mode, reuse)?;
-        Self::prepare_discovery_schedule(source, map_mode, &mut discovery)?;
+        Self::prepare_discovery_schedule(source, map_mode, &mut discovery, None)?;
         let allocator = discovery.allocator.clone();
         let mut stack = core::mem::replace(&mut discovery.stack, PlanVec::new_in(allocator));
         stack
@@ -2655,16 +2655,148 @@ impl FragmentCopyPlan {
         source: &FragmentHeapCopySource,
         map_mode: FragmentCopyMapMode,
         discovery: &mut FragmentCopyDiscovery,
+        source_ordinal: Option<usize>,
     ) -> Result<(), FragmentHeapCopyRejection> {
+        let mut needs_raw_routes = false;
+        if source_ordinal.is_some() {
+            for &root in &discovery.discovered {
+                let locus = FragmentLocus::from(root);
+                if !matches!(
+                    root.shape(),
+                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                ) || discovery.copied_maps.contains_key(&locus)
+                    || discovery
+                        .origin_results
+                        .get(&locus)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                    || source
+                        .has_joined_persistent_map(root)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                {
+                    continue;
+                }
+                if source
+                    .storage()
+                    .structural_map_projection(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                    .pair_count()
+                    > 32
+                {
+                    needs_raw_routes = true;
+                    break;
+                }
+            }
+        }
         discovery.map_schedule = match map_mode {
             FragmentCopyMapMode::DirectOnly => None,
             FragmentCopyMapMode::ModuleLiteral if source.module_literal_map_lineage().is_some() => {
                 None
             }
-            _ => Some(
-                prepare_fragment_copy_map_schedule(source, &discovery.roots)
+            _ => {
+                let mut consume = |root, index, hash| {
+                    let locus = FragmentLocus::from(root);
+                    if !discovery.states.contains_key(&locus)
+                        || discovery
+                            .origin_results
+                            .get(&locus)
+                            .copied()
+                            .flatten()
+                            .is_some()
+                    {
+                        return Ok(());
+                    }
+                    let ordinal =
+                        source_ordinal.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let projection = source
+                        .storage()
+                        .structural_map_projection(root)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    // Store discovery already provides complete qualified rows.
+                    // Only raw maps without that existing authority need routes.
+                    if discovery
+                        .copied_maps
+                        .get(&locus)
+                        .is_some_and(|rows| rows.len() == projection.pair_count())
+                    {
+                        return Ok(());
+                    }
+                    let (key, value) = projection
+                        .pair(index)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let field = |word: FragmentStorageWord| {
+                        Ok(
+                            match word
+                                .decode()
+                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                            {
+                                DecodedFragmentStorageWord::Small(value) => {
+                                    PreparedCopiedMapField::Inline(
+                                        ExecutionWord::small(value).map_err(|_| {
+                                            PersistentMapRejection::InvalidFragmentProjection
+                                        })?,
+                                    )
+                                }
+                                DecodedFragmentStorageWord::Atom(atom) => {
+                                    PreparedCopiedMapField::Inline(
+                                        ExecutionWord::atom(atom).map_err(|_| {
+                                            PersistentMapRejection::InvalidFragmentProjection
+                                        })?,
+                                    )
+                                }
+                                DecodedFragmentStorageWord::Nil => {
+                                    PreparedCopiedMapField::Inline(ExecutionWord::nil())
+                                }
+                                DecodedFragmentStorageWord::Local(reference) => {
+                                    PreparedCopiedMapField::Source {
+                                        source: ordinal,
+                                        root: source
+                                            .storage()
+                                            .resolve_reference(reference)
+                                            .map_err(|_| {
+                                                PersistentMapRejection::InvalidFragmentProjection
+                                            })?,
+                                    }
+                                }
+                                DecodedFragmentStorageWord::Header(_) => {
+                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                                }
+                            },
+                        )
+                    };
+                    if !discovery.copied_maps.contains_key(&locus) {
+                        discovery.copied_maps.try_reserve(1).map_err(|_| {
+                            PersistentMapRejection::Storage {
+                                stage: "copied structural map rows",
+                            }
+                        })?;
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(projection.pair_count())
+                            .map_err(|_| PersistentMapRejection::Storage {
+                                stage: "copied structural map rows",
+                            })?;
+                        discovery.copied_maps.insert(locus, rows);
+                    }
+                    let rows = discovery
+                        .copied_maps
+                        .get_mut(&locus)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    if rows.len() != index {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    rows.push((hash, field(key)?, field(value)?));
+                    Ok(())
+                };
+                Some(
+                    prepare_fragment_copy_map_schedule(
+                        source,
+                        &discovery.roots,
+                        needs_raw_routes.then_some(&mut consume as &mut dyn FnMut(_, _, _) -> _),
+                    )
                     .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-            ),
+                )
+            }
         };
         #[cfg(test)]
         {
@@ -5293,8 +5425,13 @@ impl RegionSetOwner {
         if let Some(first) = discoveries.first_mut() {
             first.stack = work;
         }
-        for (source, discovery) in sources.iter().zip(&mut discoveries) {
-            FragmentCopyPlan::prepare_discovery_schedule(source, mode(source), discovery)?;
+        for (ordinal, (source, discovery)) in sources.iter().zip(&mut discoveries).enumerate() {
+            FragmentCopyPlan::prepare_discovery_schedule(
+                source,
+                mode(source),
+                discovery,
+                Some(ordinal),
+            )?;
             let mut charge = None;
             FragmentCopyPlan::finish_discovery(
                 source,

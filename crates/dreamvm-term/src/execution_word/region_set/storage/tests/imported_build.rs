@@ -7673,3 +7673,277 @@ fn etf_raw_ownerless_fragment_map_keeps_original_array_order() {
     });
     owner.close();
 }
+
+#[test]
+fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let pairs = (0..40_i64)
+        .rev()
+        .map(|key| (key, key * 10))
+        .collect::<Vec<_>>();
+    let (fragment, probe) = fragments.sealed_flat_map(&pairs);
+    let original = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![original.clone(), original],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!("small map fields") },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert!(probe.upgrade().is_none());
+    assert_eq!(installed.exported_roots[0], installed.exported_roots[1]);
+    let root = installed.exported_roots[0];
+    let descriptor = owner
+        .project_hamt_descriptor(root_descriptor_reference(&owner, root))
+        .unwrap();
+    assert!(descriptor.store.is_empty());
+    assert_eq!(descriptor.origins.map.len(), 40);
+    owner
+        .with_owner_term_ref(root, |term| {
+            assert_eq!(term.visit_map_entries(|_, _| true).unwrap(), Some(40));
+        })
+        .unwrap();
+    let collected = owner
+        .collect_stopped(installed.exported_roots)
+        .unwrap_or_else(|_| panic!("copied map collects"));
+    assert_eq!(collected.roots[0], collected.roots[1]);
+    collected
+        .owner
+        .with_owner_term_ref(collected.roots[0], |term| {
+            assert_eq!(term.visit_map_entries(|_, _| true).unwrap(), Some(40));
+        })
+        .unwrap();
+}
+
+#[test]
+fn copied_persistent_map_key_snapshot_import_preserves_threshold_and_owners() {
+    for count in [32_i64, 33] {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let pairs = (0..count).map(|key| (key, key * 10)).collect::<Vec<_>>();
+        let (fragment, probe) = fragments.sealed_flat_map(&pairs);
+        let original = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let first = crate::ResidentPersistentTermStoreVersion::new(
+            domain.owner.fragment_publication_domain(),
+        )
+        .put(OwnedTerm::portable_small(1).unwrap(), original)
+        .unwrap()
+        .into_version()
+        .unwrap();
+        let inherited = first
+            .lookup(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .unwrap();
+        let second = crate::ResidentPersistentTermStoreVersion::new(
+            domain.owner.fragment_publication_domain(),
+        )
+        .put(inherited, OwnedTerm::portable_small(7).unwrap())
+        .unwrap()
+        .into_version()
+        .unwrap();
+        let (_, release) = first
+            .erase(OwnedTerm::portable_small(1).unwrap())
+            .unwrap()
+            .into_parts();
+        let release = release.unwrap();
+        let expected_words = release.original_area_words().unwrap().unwrap() - 3;
+        release.retire();
+        drop((release, first));
+        assert!(
+            probe.upgrade().is_none(),
+            "new key cannot retain the old binding"
+        );
+        let equal = fragments
+            .sealed_flat_map(&pairs)
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        assert_eq!(
+            second
+                .lookup(equal)
+                .unwrap_or_else(|failure| panic!("threshold {count}: {failure:?}"))
+                .unwrap()
+                .as_portable_small(),
+            Some(7)
+        );
+        let mut snapshot = second.clone().begin_snapshot();
+        let crate::ResidentPersistentTermSnapshotStep::Pair {
+            key,
+            value,
+            has_more: false,
+        } = snapshot.next().unwrap()
+        else {
+            panic!("one actual stored key")
+        };
+        assert_eq!(value.as_portable_small(), Some(7));
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            vec![key],
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!("small fields") },
+        )
+        .unwrap();
+        drop((snapshot, second));
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let root = installed.exported_roots[0];
+        if count == 32 {
+            assert!(matches!(
+                owner.project_descriptor(root_descriptor_reference(&owner, root)),
+                Ok(ResidentDescriptorView::FlatMap(_))
+            ));
+            // OTP copy.c counts the map header and values, then its key tuple.
+            assert_eq!(expected_words, 68);
+        } else {
+            assert_eq!(
+                owner
+                    .project_hamt_descriptor(root_descriptor_reference(&owner, root))
+                    .unwrap()
+                    .origins
+                    .map
+                    .len(),
+                count as usize
+            );
+        }
+        owner
+            .with_owner_term_ref(root, |term| {
+                assert_eq!(
+                    term.visit_map_entries(|_, _| true).unwrap(),
+                    Some(count as usize)
+                );
+                assert_eq!(term.flat_copy_words(), Ok(expected_words as u64));
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn raw_large_map_key_routes_include_actual_opaque_store_children() {
+    let domain = Domain::new();
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let opaque_offset = WordOffset::new(67).unwrap();
+    let opaque = proof.fragment_local(FragmentReferenceKind::Boxed, segment, opaque_offset);
+    let mut words = vec![
+        proof.fragment_header(ObjectKind::FlatMap, 66).unwrap(),
+        opaque,
+        proof.fragment_small(0).unwrap(),
+    ];
+    for key in 1..33 {
+        words.extend([
+            proof.fragment_small(key).unwrap(),
+            proof.fragment_small(key).unwrap(),
+        ]);
+    }
+    words.extend([
+        proof.fragment_header(ObjectKind::HamtMap, 2).unwrap(),
+        FragmentStorageWord::from_region_set_scalar(
+            crate::execution_word::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
+        ),
+        FragmentStorageWord::from_region_set_scalar(1),
+    ]);
+    let structural = proof.structural_fragment_segment(
+        segment,
+        WordCount::new(70).unwrap(),
+        words,
+        vec![
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(opaque_offset, FragmentObjectShape::HamtMap),
+        ],
+    );
+    let root = proof.fragment_root_location(
+        FragmentRootShape::Boxed,
+        segment,
+        WordOffset::new(0).unwrap(),
+    );
+    let (storage, _) = proof
+        .fragment_storage_seal_candidate(vec![structural], vec![root])
+        .seal()
+        .unwrap()
+        .into_parts();
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domain.vm.clone(),
+            (0..40)
+                .map(|key| (persistent_small(key), persistent_small(key * 10)))
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let weak = Arc::downgrade(&store);
+    let manifest = vec![RegionSetDetachBinaryManifestEntry::persistent_map(
+        store,
+        segment,
+        WordOffset::new(69).unwrap(),
+    )]
+    .into_boxed_slice();
+    let original = domain
+        .lease
+        .seal_region_set_detach(storage, manifest)
+        .unwrap()
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![original],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!("small fields") },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "copied rows own children rather than the original Store"
+    );
+    owner
+        .with_owner_term_ref(installed.exported_roots[0], |term| {
+            let mut nested = 0;
+            assert_eq!(
+                term.visit_map_entries(|key, _| {
+                    if key.visit_map_entries(|_, _| true).unwrap() == Some(40) {
+                        nested += 1;
+                    }
+                    true
+                })
+                .unwrap(),
+                Some(33)
+            );
+            assert_eq!(nested, 1);
+        })
+        .unwrap();
+}

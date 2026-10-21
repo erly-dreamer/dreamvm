@@ -74,15 +74,17 @@ and table handles preserve physical storage without prolonging runtime work.
 
 Borrowing is selected once from the complete sealed key/value graph before a
 new binding publishes. Supported graphs contain only nonempty tuples, cons
-cells, numeric values, ordinary references, PIDs, Ports, binary windows, maps
-and immediates. Internal PID and Port records retain their zero-word immediate
+cells, numeric values, ordinary and magic references, resources, PIDs, Ports,
+binary windows, maps and immediates. Internal PID and Port records retain their zero-word immediate
 semantics and acquire no literal origin. The cached area includes the actual
 pair and source-qualified objects; shared binary windows count each original
 BinRef carrier once, independently of shared payload bytes; map entries and
 nested stores are traversed once with duplicate stores deduped.
 
-A native record, empty tuple, fun, resource or magic reference anywhere
-in either key or value selects ordinary owning copies for the whole binding.
+Resource and magic-reference shells contribute three semantic words per
+original source locus, independently of shared payload ownership. A native
+record, empty tuple or fun anywhere in either key or value selects ordinary
+owning copies for the whole binding.
 They emit no borrow origins or literal-release task, and no partial or
 zero area authorizes OLD reservation. Direct table-value qualification masks
 older inherited origins even when the binding is copied-only or retired.

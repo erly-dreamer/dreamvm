@@ -2128,8 +2128,10 @@ incoming-message copies select independent occurrence expansion.
 The received-map binary control qualifies one admitted shell across repeated
 selection, immediate-key update, Full and Minor collection, with no duplicate
 binary-heap charge. Persistent bindings containing native records, empty
-tuples, funs, resources or magic references retain copied imports; temporary
-sealing of a nested Store is not evidence of literal origin.
+tuples or funs retain copied imports. Qualified Resource and MagicRef shells
+are admitted at three semantic words per original source locus, independently
+of shared payload ownership. Temporary sealing of a nested Store is not
+evidence of literal origin.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery.
