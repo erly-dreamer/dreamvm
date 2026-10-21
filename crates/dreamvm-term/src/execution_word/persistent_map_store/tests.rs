@@ -9134,7 +9134,8 @@ fn fragment_forest_totals_fixed_work() {
         digest ^= run_fragment_forest_totals_consumer(roles, shared);
     }
     eprintln!(
-        "fragment_forest roles={roles} shared={shared} repetitions={repetitions} digest={digest}"
+        "fragment_forest roles={roles} shared={shared} repetitions={repetitions} digest={digest} workspace_bytes={}",
+        size_of::<PersistentSemanticWorkspace>()
     );
 }
 
