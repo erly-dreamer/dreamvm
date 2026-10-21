@@ -10809,7 +10809,10 @@ impl RegionSetOwner {
     /// # Errors
     /// Returns the unchanged trace on source, geometry or candidate refusal.
     #[doc(hidden)]
-    #[allow(clippy::result_large_err, reason = "return the original move-only trace on refusal")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the original move-only trace on refusal"
+    )]
     pub fn resume_deferred_collection_with_layout(
         &mut self,
         lease: &SchedulerTermLease,

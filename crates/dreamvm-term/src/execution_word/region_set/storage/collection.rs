@@ -142,9 +142,7 @@ impl RegionSetOwner {
             let floor = select_layout.take().expect("one admitted layout selection")(
                 RegionSetCollectionMarkedFacts::default(),
             );
-            if floor != 0
-                && matches!(mode, B5CollectionMode::Minor | B5CollectionMode::Full)
-            {
+            if floor != 0 && matches!(mode, B5CollectionMode::Minor | B5CollectionMode::Full) {
                 empty_floor = Some(floor);
             } else {
                 return Ok(B5CollectionOutcome::Collected(B5CollectionSuccess {
@@ -623,9 +621,8 @@ impl RegionSetOwner {
             minor_roots,
             reachability,
             excluded,
-            marked_geometry: existing_totals.map(|totals| {
-                (totals.heap_words, totals.destination_young_words)
-            }),
+            marked_geometry: existing_totals
+                .map(|totals| (totals.heap_words, totals.destination_young_words)),
         };
         // Preserve the original exclusion-only max-heap admission frontier.
         // Literal geometry and planner allocation belong only to an allowed
@@ -647,16 +644,8 @@ impl RegionSetOwner {
             heap_words_after: totals.heap_words.after_collection(mode)?,
             destination_young_words: totals.destination_young_words,
         });
-        self.finish_stopped_collection_trace(
-            lease,
-            roots,
-            source,
-            &trace,
-            floor,
-            None,
-            faults,
-        )
-        .map(PreparedB5CollectionAttempt::Ready)
+        self.finish_stopped_collection_trace(lease, roots, source, &trace, floor, None, faults)
+            .map(PreparedB5CollectionAttempt::Ready)
     }
 
     pub(super) fn marked_collection_facts(

@@ -1827,34 +1827,32 @@ impl HeapParts<'_> {
                 let mut original_excluded = None;
                 let mut selected_limits = None;
                 let preliminary = request.max_heap.check_minor_before_full;
-                match self
-                    .region_set
-                    .compact_stopped_roots_with_admitted_layout(
-                        lease,
-                        request.kind,
-                        &mut words,
-                        excluded_roots,
-                        |excluded| {
-                            let mut phase_before = before;
-                            if preliminary {
-                                phase_before.request.kind = RegionSetCollectionKind::Minor;
-                            }
-                            let selected = collection_max_heap_admission(phase_before, excluded);
-                            let allow = !preliminary
-                                && request
-                                    .max_heap
-                                    .limit
-                                    .is_none_or(|limit| selected.total_words <= limit);
-                            admission = Some(selected);
-                            original_excluded = Some(excluded);
-                            allow
-                        },
-                        |facts| {
-                            let limits = select_collection_limits(before, facts);
-                            selected_limits = Some(limits);
-                            limits.physical_young_floor(request.kind, facts)
-                        },
-                    ) {
+                match self.region_set.compact_stopped_roots_with_admitted_layout(
+                    lease,
+                    request.kind,
+                    &mut words,
+                    excluded_roots,
+                    |excluded| {
+                        let mut phase_before = before;
+                        if preliminary {
+                            phase_before.request.kind = RegionSetCollectionKind::Minor;
+                        }
+                        let selected = collection_max_heap_admission(phase_before, excluded);
+                        let allow = !preliminary
+                            && request
+                                .max_heap
+                                .limit
+                                .is_none_or(|limit| selected.total_words <= limit);
+                        admission = Some(selected);
+                        original_excluded = Some(excluded);
+                        allow
+                    },
+                    |facts| {
+                        let limits = select_collection_limits(before, facts);
+                        selected_limits = Some(limits);
+                        limits.physical_young_floor(request.kind, facts)
+                    },
+                ) {
                     Ok(Ok(commit)) => (
                         commit,
                         selected_limits
